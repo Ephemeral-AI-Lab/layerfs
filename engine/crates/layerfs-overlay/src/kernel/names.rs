@@ -49,37 +49,86 @@ fn packed_name<'a>(
     Some(key)
 }
 
-/// One name needs just one allocation. Promotion and demotion move a
-/// single surviving key when the set crosses the two-name boundary.
+/// Longest name stored inline inside `FileNames` without heap allocation.
+const INLINE_NAME_BYTES: usize = 14;
+
+fn pack_box(parent: u64, name: &[u8]) -> Box<[u8]> {
+    let mut out = Vec::with_capacity(8 + name.len());
+    out.extend_from_slice(&parent.to_be_bytes());
+    out.extend_from_slice(name);
+    out.into_boxed_slice()
+}
+
+/// Names up to `INLINE_NAME_BYTES` live inline (`len == 0` is the empty
+/// tombstone) with zero heap allocation; longer single names use `Small`,
+/// and a second distinct alias promotes to `Many`.
 pub(crate) enum FileNames {
+    Inline {
+        len: u8,
+        name: [u8; INLINE_NAME_BYTES],
+        parent: u64,
+    },
     Small(Box<[u8]>),
     // Boxing the set keeps it the same size as the compact variant.
     #[allow(clippy::box_collection)]
     Many(Box<BTreeSet<Box<[u8]>>>),
 }
+const _: () = assert!(std::mem::size_of::<FileNames>() == 24);
 
 impl FileNames {
+    const EMPTY: Self = Self::Inline {
+        len: 0,
+        name: [0; INLINE_NAME_BYTES],
+        parent: 0,
+    };
+    fn pack_inline(parent: u64, name: &[u8]) -> Self {
+        let mut buf = [0u8; INLINE_NAME_BYTES];
+        buf[..name.len()].copy_from_slice(name);
+        Self::Inline {
+            len: name.len() as u8,
+            name: buf,
+            parent,
+        }
+    }
+    fn single_from_box(key: Box<[u8]>) -> Self {
+        if key.is_empty() {
+            return Self::EMPTY;
+        }
+        if let Some((parent, name)) = key.split_first_chunk::<8>() {
+            if !name.is_empty() && name.len() <= INLINE_NAME_BYTES {
+                return Self::pack_inline(u64::from_be_bytes(*parent), name);
+            }
+        }
+        Self::Small(key)
+    }
     fn pair(first: Box<[u8]>, second: Box<[u8]>) -> Self {
         Self::Many(Box::new(BTreeSet::from([first, second])))
     }
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> {
-        let (small, many) = match self {
-            Self::Small(key) => (Some(key.as_ref()), None),
-            Self::Many(keys) => (None, Some(keys.as_ref())),
+        let (inline, small, many) = match self {
+            Self::Inline { len, name, parent } => {
+                let item = (*len != 0).then_some((*parent, &name[..usize::from(*len)]));
+                (item, None, None)
+            }
+            Self::Small(key) => (None, Some(key.as_ref()), None),
+            Self::Many(keys) => (None, None, Some(keys.as_ref())),
         };
-        small
-            .into_iter()
-            .chain(
-                many.into_iter()
-                    .flat_map(|keys| keys.iter().map(Box::as_ref)),
-            )
-            .filter_map(|key| {
-                let (parent, name) = key.split_first_chunk::<8>()?;
-                Some((u64::from_be_bytes(*parent), name))
-            })
+        inline.into_iter().chain(
+            small
+                .into_iter()
+                .chain(
+                    many.into_iter()
+                        .flat_map(|keys| keys.iter().map(Box::as_ref)),
+                )
+                .filter_map(|key| {
+                    let (parent, name) = key.split_first_chunk::<8>()?;
+                    Some((u64::from_be_bytes(*parent), name))
+                }),
+        )
     }
     fn is_empty(&self) -> bool {
         match self {
+            Self::Inline { len, .. } => *len == 0,
             Self::Small(key) => key.is_empty(),
             Self::Many(keys) => keys.is_empty(),
         }
@@ -90,8 +139,10 @@ impl FileNames {
 enum NameUndo {
     /// The file had no entry.
     Created(u64),
-    /// An empty single-name slot was filled, or a second alias promoted it.
-    ReplacedSmall(u64, Box<[u8]>),
+    /// An empty tombstone slot was filled.
+    ReplacedEmpty(u64),
+    /// A single-name slot was promoted to two aliases (`true`: added key is last).
+    Promoted(u64, bool),
     /// One alias joined an already promoted set.
     Added(u64, Box<[u8]>),
     /// One alias left.
@@ -109,10 +160,14 @@ pub(crate) struct NameTable {
 
 impl NameTable {
     pub fn commit(&mut self, disposals: &mut OpenDisposals) {
+        const UNDO_RETAIN_CAP: usize = 128;
         for undo in self.undo.drain(..) {
             if let NameUndo::Forgot(_, names @ FileNames::Many(_)) = undo {
                 disposals.alias_sets.push(names);
             }
+        }
+        if self.undo.capacity() > UNDO_RETAIN_CAP {
+            self.undo.shrink_to(UNDO_RETAIN_CAP);
         }
     }
     pub fn rollback(&mut self) {
@@ -121,9 +176,24 @@ impl NameTable {
                 NameUndo::Created(serial) => {
                     self.rows.remove(&serial);
                 }
-                NameUndo::ReplacedSmall(serial, key) => {
+                NameUndo::ReplacedEmpty(serial) => {
                     if let Some(names) = self.rows.get_mut(&serial) {
-                        *names = FileNames::Small(key);
+                        *names = FileNames::EMPTY;
+                    }
+                }
+                NameUndo::Promoted(serial, added_is_last) => {
+                    if let Some(entry) = self.rows.get_mut(&serial) {
+                        if let FileNames::Many(names) = entry {
+                            if added_is_last {
+                                names.pop_last();
+                            } else {
+                                names.pop_first();
+                            }
+                            debug_assert_eq!(names.len(), 1);
+                            if let Some(survivor) = names.pop_first() {
+                                *entry = FileNames::single_from_box(survivor);
+                            }
+                        }
                     }
                 }
                 NameUndo::Added(serial, key) => {
@@ -134,7 +204,20 @@ impl NameTable {
                 NameUndo::Removed(serial, key) => {
                     if let Some(names) = self.rows.get_mut(&serial) {
                         match names {
-                            FileNames::Small(name) if name.is_empty() => *name = key,
+                            FileNames::Inline { len: 0, .. } => {
+                                *names = FileNames::single_from_box(key);
+                            }
+                            FileNames::Inline {
+                                len,
+                                name: held_name,
+                                parent: held_parent,
+                            } => {
+                                let first = pack_box(*held_parent, &held_name[..usize::from(*len)]);
+                                *names = FileNames::pair(first, key);
+                            }
+                            FileNames::Small(name) if name.is_empty() => {
+                                *names = FileNames::single_from_box(key);
+                            }
                             FileNames::Small(name) => {
                                 *names = FileNames::pair(std::mem::take(name), key);
                             }
@@ -152,30 +235,67 @@ impl NameTable {
     }
     /// Adds `name` in `parent` to `serial`'s names; `create` makes its
     /// entry when it has none.
-    fn add(&mut self, serial: u64, parent: u64, name: &[u8], create: bool) {
-        let mut packed = [0; 8 + NAME_BYTES];
-        let Some(key) = packed_name(&mut packed, parent, name) else {
+    pub(crate) fn add(&mut self, serial: u64, parent: u64, name: &[u8], create: bool) {
+        if name.len() > NAME_BYTES {
             return;
+        }
+        let single = || {
+            if !name.is_empty() && name.len() <= INLINE_NAME_BYTES {
+                FileNames::pack_inline(parent, name)
+            } else {
+                FileNames::Small(pack_box(parent, name))
+            }
         };
         match self.rows.get_mut(&serial) {
             Some(names) => match names {
-                FileNames::Small(name) if name.is_empty() => {
-                    let before = std::mem::replace(name, key.into());
-                    self.undo.push(NameUndo::ReplacedSmall(serial, before));
+                FileNames::Inline { len: 0, .. } => {
+                    *names = single();
+                    self.undo.push(NameUndo::ReplacedEmpty(serial));
                 }
-                FileNames::Small(name) if name.as_ref() != key => {
-                    let before = name.clone();
-                    *names = FileNames::pair(std::mem::take(name), key.into());
-                    self.undo.push(NameUndo::ReplacedSmall(serial, before));
+                FileNames::Inline {
+                    len,
+                    name: held_name,
+                    parent: held_parent,
+                } => {
+                    let held_slice = &held_name[..usize::from(*len)];
+                    if *held_parent == parent && held_slice == name {
+                        return;
+                    }
+                    let added_is_last = (parent, name) > (*held_parent, held_slice);
+                    let first = pack_box(*held_parent, held_slice);
+                    let second = pack_box(parent, name);
+                    *names = FileNames::pair(first, second);
+                    self.undo.push(NameUndo::Promoted(serial, added_is_last));
                 }
-                FileNames::Many(names) if !names.contains(key) => {
-                    names.insert(key.into());
-                    self.undo.push(NameUndo::Added(serial, key.into()));
+                FileNames::Small(held) if held.is_empty() => {
+                    *names = single();
+                    self.undo.push(NameUndo::ReplacedEmpty(serial));
                 }
-                _ => {}
+                FileNames::Small(held) => {
+                    let mut packed = [0; 8 + NAME_BYTES];
+                    let Some(key) = packed_name(&mut packed, parent, name) else {
+                        return;
+                    };
+                    if held.as_ref() == key {
+                        return;
+                    }
+                    let added_is_last = key > held.as_ref();
+                    *names = FileNames::pair(std::mem::take(held), key.into());
+                    self.undo.push(NameUndo::Promoted(serial, added_is_last));
+                }
+                FileNames::Many(aliases) => {
+                    let mut packed = [0; 8 + NAME_BYTES];
+                    let Some(key) = packed_name(&mut packed, parent, name) else {
+                        return;
+                    };
+                    if !aliases.contains(key) {
+                        aliases.insert(key.into());
+                        self.undo.push(NameUndo::Added(serial, key.into()));
+                    }
+                }
             },
             None if create => {
-                self.rows.insert(serial, FileNames::Small(key.into()));
+                self.rows.insert(serial, single());
                 self.undo.push(NameUndo::Created(serial));
             }
             None => {}
@@ -186,20 +306,44 @@ impl NameTable {
     /// the old name and binds the new one in either order, and the new one
     /// is recorded because the entry exists.
     fn drop_name(&mut self, serial: u64, parent: u64, name: &[u8]) {
-        let mut packed = [0; 8 + NAME_BYTES];
-        let Some(key) = packed_name(&mut packed, parent, name) else {
+        if name.len() > NAME_BYTES {
             return;
-        };
+        }
         let Some(names) = self.rows.get_mut(&serial) else {
             return;
         };
         let removed = match names {
-            FileNames::Small(name) if name.as_ref() == key => Some(std::mem::take(name)),
+            FileNames::Inline {
+                len,
+                name: held_name,
+                parent: held_parent,
+            } if *len != 0 && *held_parent == parent && &held_name[..usize::from(*len)] == name => {
+                let key = pack_box(parent, name);
+                *names = FileNames::EMPTY;
+                Some(key)
+            }
+            FileNames::Small(held) if !held.is_empty() => {
+                let mut packed = [0; 8 + NAME_BYTES];
+                let Some(key) = packed_name(&mut packed, parent, name) else {
+                    return;
+                };
+                if held.as_ref() == key {
+                    let before = std::mem::replace(held, Box::new([]));
+                    *names = FileNames::EMPTY;
+                    Some(before)
+                } else {
+                    None
+                }
+            }
             FileNames::Many(aliases) => {
+                let mut packed = [0; 8 + NAME_BYTES];
+                let Some(key) = packed_name(&mut packed, parent, name) else {
+                    return;
+                };
                 let removed = aliases.take(key);
                 if aliases.len() == 1 {
                     let survivor = aliases.pop_first().expect("the one surviving alias");
-                    *names = FileNames::Small(survivor);
+                    *names = FileNames::single_from_box(survivor);
                 }
                 removed
             }

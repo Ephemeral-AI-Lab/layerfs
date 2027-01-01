@@ -29,6 +29,8 @@ pub struct MetadataState {
     pub fail_register: Option<PersistenceError>,
     /// Answer a publication with a malformed lost list and store nothing (#1439).
     pub malformed_lost: bool,
+    /// A scan window's visit of this pack fails so.
+    pub refused: Option<(i64, PersistenceError)>,
 }
 impl Default for MetadataState {
     fn default() -> Self {
@@ -43,6 +45,7 @@ impl Default for MetadataState {
             registrations: Vec::new(),
             fail_register: None,
             malformed_lost: false,
+            refused: None,
         }
     }
 }
@@ -120,6 +123,46 @@ impl PackPersistence for MemoryMetadata {
             out.copy_from_slice(bytes);
             Ok(())
         })
+    }
+    fn reads_ranges(&self) -> bool {
+        true
+    }
+    fn visit_packs(&self, ids: &[i64], visit: &mut VisitPack<'_>) -> Result<(), PersistenceError> {
+        self.calls.lock().unwrap().push(("visit_packs", ids.len()));
+        let state = self.state.lock().unwrap();
+        for (at, id) in ids.iter().enumerate() {
+            let refused = state.refused.iter().find(|(pack, _)| pack == id);
+            let pack = match refused {
+                Some((_, failure)) => Err(failure.clone()),
+                None => state.packs.get(id).ok_or(PersistenceError::Missing),
+            };
+            let mut read;
+            let pack = match pack {
+                Ok(pack) => {
+                    read = |offset: usize, out: &mut [u8]| {
+                        let bytes = pack.body.get(offset..offset + out.len());
+                        out.copy_from_slice(bytes.ok_or(PersistenceError::Malformed)?);
+                        Ok(())
+                    };
+                    Ok((pack.body.len(), &mut read as &mut ReadAt<'_>))
+                }
+                Err(error) => Err(error),
+            };
+            if !visit(at, pack) {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn locate_places(
+        &self,
+        ids: &[ObjectId],
+        out: &mut Vec<ObjectLocation>,
+    ) -> Result<(), PersistenceError> {
+        self.calls.lock().unwrap().push(("locate", ids.len()));
+        let state = self.state.lock().unwrap();
+        out.extend(ids.iter().filter_map(|id| state.objects.get(id)).copied());
+        Ok(())
     }
     fn read_packs(
         &self,

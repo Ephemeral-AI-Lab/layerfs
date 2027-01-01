@@ -134,7 +134,7 @@ fn a_large_generation_is_retired_a_page_at_a_time() {
 }
 
 /// The page that a table of a generation that is alone does not end with is
-/// followed by a step that empties the table, the digests with the inode rows.
+/// followed by a step that empties the table.
 #[test]
 fn a_table_goes_whole_after_a_page_when_one_generation_is_left() {
     let temp = Temp::new();
@@ -145,10 +145,10 @@ fn a_table_goes_whole_after_a_page_when_one_generation_is_left() {
         for serial in 100..200 {
             named(&db, source, serial, format!("f{serial}"), 10);
         }
-        named(&db, source, 200, "digest".into(), DIGEST_FLOOR as usize);
+        named(&db, source, 200, "long".into(), DIGEST_FLOOR as usize);
         db.release_base_source(source).unwrap();
         let cells = 100 + DIGEST_FLOOR / RUN_BYTES as u64;
-        assert_eq!(left(&db), [cells, 101, 102, 1, 0]);
+        assert_eq!(left(&db), [cells, 101, 102, 0, 0]);
         commit(&db, round);
         let cells = [(14, false), (cells - 14, false)];
         let names = [(64, false), (101 - 64, false)];
@@ -273,12 +273,12 @@ fn a_later_generation_keeps_its_rows_between_the_retired_ones() {
     let source = db.acquire_base_source(1).unwrap();
     named(&db, source, 200, "new".into(), DIGEST_FLOOR as usize);
     db.release_base_source(source).unwrap();
-    assert_eq!(left(&db)[1..4], [3, 5, 3]);
+    assert_eq!(left(&db)[1..3], [3, 5]);
     db.install(capture, [8; 32]).unwrap();
     maintain(&db);
-    // The new file, its name, its directory's row and its digest.
+    // The new file, its name and its directory's row.
     let runs = DIGEST_FLOOR / RUN_BYTES as u64;
-    assert_eq!(left(&db), [runs, 1, 2, 1, 0]);
+    assert_eq!(left(&db), [runs, 1, 2, 0, 0]);
     commit(&db, 9);
     maintain(&db);
     assert_eq!(left(&db), [0; 5]);

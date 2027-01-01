@@ -10,11 +10,11 @@ use regex::{Regex, RegexBuilder};
 use std::collections::VecDeque;
 
 const DISPLAY_BYTES: usize = 1024;
-const MATCH_BYTES: usize = 1024 * 1024;
-/// Bytes of the longest literal a whole text is searched for: to compile it
-/// for that takes about 300 KiB at this length where its letters may have
-/// either case, and for a longer one a thousand times its bytes.
-const WHOLE_LITERAL: usize = 256;
+pub(crate) const MATCH_BYTES: usize = 1024 * 1024;
+
+pub(super) fn line_too_long(n: u64) -> SdkRefusal {
+    invalid(format!("line {n} exceeds the 1 MiB grep line limit"))
+}
 pub const MAX_CONTEXT: usize = 2000;
 
 pub struct Options {
@@ -33,8 +33,10 @@ pub struct Options {
 enum Whole {
     /// The lines' own expression: a line matches it only where the text does.
     Regex,
-    /// The literal, for lines that must contain it.
-    Literal(Regex),
+    /// Exact literal bytes searched without compiling a regex (any length).
+    Fixed(super::bytes_scan::OwnedFinder),
+    /// ASCII case-folded literal bytes searched without compiling a regex (any length).
+    FixedFold(super::bytes_scan::OwnedFinderFold),
     /// None: the lines alone show it.
     None,
 }
@@ -86,8 +88,13 @@ impl Options {
         } else {
             let fold = matches!(args.get("ignoreCase"), Some(SdkValue::Bool(true)));
             let whole = match whole {
-                true => literal(pattern, fold),
-                false => Whole::None,
+                true if !pattern.is_empty() && !fold => Whole::Fixed(
+                    super::bytes_scan::OwnedFinder::new(pattern.as_bytes().into()),
+                ),
+                true if !pattern.is_empty() => Whole::FixedFold(
+                    super::bytes_scan::OwnedFinderFold::new(pattern.as_bytes().into()),
+                ),
+                _ => Whole::None,
             };
             (None, whole)
         };
@@ -108,7 +115,7 @@ impl Options {
     }
 
     pub fn uses_literal_scan(&self) -> bool {
-        self.regex.is_none() && self.before == 0 && self.after == 0 && !self.summary()
+        self.regex.is_none() && self.before == 0 && self.after == 0
     }
 
     /// Whether one search over the file's whole text shows that no line of it
@@ -117,18 +124,117 @@ impl Options {
     /// a line past the limit. An expression's line also ends before a CR,
     /// which `$` in the text does not, so a text with one goes line by line.
     pub fn absent(&self, view: Option<&FileView>) -> bool {
-        let (find, cr) = match (&self.whole, &self.regex) {
-            (Whole::Regex, Some(regex)) => (regex, true),
-            (Whole::Literal(literal), _) => (literal, false),
-            _ => return false,
-        };
         let Some(Ok(Some(bytes))) = view.map(FileView::whole_file_bytes) else {
             return false;
         };
-        bytes.len() <= MATCH_BYTES
-            && !bytes.contains(&0)
-            && !(cr && bytes.contains(&b'\r'))
-            && std::str::from_utf8(bytes).is_ok_and(|text| !find.is_match(text))
+        self.absent_bytes(bytes)
+    }
+
+    /// Whole-text rejection directly over raw whole-file payload bytes.
+    pub fn absent_bytes(&self, bytes: &[u8]) -> bool {
+        if bytes.len() > MATCH_BYTES {
+            return false;
+        }
+        if let Whole::Fixed(finder) = &self.whole {
+            let finder = finder.as_finder();
+            if super::bytes_scan::ascii_no_nul_lacks(bytes, &finder) {
+                return true;
+            }
+            let clean = match super::bytes_scan::ascii_no_nul(bytes, false) {
+                Ok(()) => true,
+                Err(at) => {
+                    let tail = &bytes[at..];
+                    super::bytes_scan::find_byte(0, tail).is_none()
+                        && std::str::from_utf8(tail).is_ok()
+                }
+            };
+            return clean && finder.find(bytes).is_none();
+        }
+        if let Whole::FixedFold(finder) = &self.whole {
+            let clean = match super::bytes_scan::ascii_no_nul(bytes, false) {
+                Ok(()) => true,
+                Err(at) => {
+                    let tail = &bytes[at..];
+                    super::bytes_scan::find_byte(0, tail).is_none()
+                        && std::str::from_utf8(tail).is_ok()
+                }
+            };
+            return clean && finder.as_finder().find(bytes).is_none();
+        }
+        let (find, cr) = match (&self.whole, &self.regex) {
+            (Whole::Regex, Some(regex)) => (regex, true),
+            _ => return false,
+        };
+        let clean = match super::bytes_scan::ascii_no_nul(bytes, cr) {
+            Ok(()) => true,
+            Err(at) => {
+                let tail = &bytes[at..];
+                super::bytes_scan::find_byte(0, tail).is_none()
+                    && !(cr && super::bytes_scan::find_byte(b'\r', tail).is_some())
+            }
+        };
+        clean && std::str::from_utf8(bytes).is_ok_and(|text| !find.is_match(text))
+    }
+
+    /// Checks whether raw whole-file payload bytes contain any matching line
+    /// (for regex or context pre-sifting) without allocating a `FileView`.
+    pub(super) fn has_match_bytes(
+        &self,
+        bytes: &[u8],
+        pattern: &str,
+        fold: bool,
+    ) -> Result<bool, SdkRefusal> {
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        let (text, bad) = window::checked(bytes, 0, bytes.len() as u64, true);
+        let raw = text.as_bytes();
+        let finder = (self.regex.is_none() && !pattern.is_empty())
+            .then(|| super::bytes_scan::AnyFinder::new(pattern.as_bytes(), fold));
+        let mut pos = 0;
+        let mut line_no = 1u64;
+        while let Some(i) = super::bytes_scan::find_byte(b'\n', &raw[pos..]) {
+            let line_len = i + 1;
+            if line_len > MATCH_BYTES {
+                return Err(line_too_long(line_no));
+            }
+            let line = &text[pos..pos + line_len];
+            let matched = match &self.regex {
+                Some(regex) => {
+                    let body = line.strip_suffix('\n').unwrap_or(line);
+                    let body = body.strip_suffix('\r').unwrap_or(body);
+                    regex.is_match(body)
+                }
+                None => finder
+                    .as_ref()
+                    .is_none_or(|f| f.find(line.as_bytes()).is_some()),
+            };
+            if matched {
+                return Ok(true);
+            }
+            line_no += 1;
+            pos += line_len;
+        }
+        if bad {
+            return Err(window::binary());
+        }
+        if pos < raw.len() {
+            if raw.len() - pos > MATCH_BYTES {
+                return Err(line_too_long(line_no));
+            }
+            let line = &text[pos..];
+            let matched = match &self.regex {
+                Some(regex) => {
+                    let body = line.strip_suffix('\r').unwrap_or(line);
+                    regex.is_match(body)
+                }
+                None => finder
+                    .as_ref()
+                    .is_none_or(|f| f.find(line.as_bytes()).is_some()),
+            };
+            return Ok(matched);
+        }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -144,14 +250,11 @@ impl Options {
         start_following: usize,
         mut emit: impl FnMut(u64, Line, usize) -> bool,
     ) -> Result<(), SdkRefusal> {
-        let pattern = if fold {
-            pattern.to_ascii_lowercase()
-        } else {
-            pattern.to_owned()
-        };
+        let finder = (self.regex.is_none() && !pattern.is_empty())
+            .then(|| super::bytes_scan::AnyFinder::new(pattern.as_bytes(), fold));
         let mut pending = VecDeque::new();
         let mut following = start_following;
-        window::lines_in_from(
+        window::lines_in_from_borrowed(
             reader,
             entry,
             view,
@@ -160,30 +263,41 @@ impl Options {
             MATCH_BYTES,
             start_line,
             u64::MAX,
-            |n, mut line| {
-                if line.truncated {
-                    return Err(invalid(format!(
-                        "line {n} exceeds the 1 MiB grep line limit"
-                    )));
+            |n, raw, full_len, end_offset, truncated| {
+                if truncated {
+                    return Err(line_too_long(n));
                 }
-                line.matched = match &self.regex {
+                let matched = match &self.regex {
                     Some(regex) => {
-                        let text = line.text.strip_suffix('\n').unwrap_or(&line.text);
+                        let text = raw.strip_suffix('\n').unwrap_or(raw);
                         let text = text.strip_suffix('\r').unwrap_or(text);
                         regex.is_match(text)
                     }
-                    None if fold => line.text.to_ascii_lowercase().contains(&pattern),
-                    None => line.text.contains(&pattern),
+                    None => finder
+                        .as_ref()
+                        .is_none_or(|finder| finder.find(raw.as_bytes()).is_some()),
                 };
-                if line.text.len() > DISPLAY_BYTES {
+                if !matched && following == 0 && self.before == 0 {
+                    return Ok(true);
+                }
+                let mut shown = raw;
+                let mut clipped = false;
+                if shown.len() > DISPLAY_BYTES {
                     let mut end = DISPLAY_BYTES;
-                    while !line.text.is_char_boundary(end) {
+                    while !shown.is_char_boundary(end) {
                         end -= 1;
                     }
-                    line.text.truncate(end);
-                    line.truncated = true;
+                    shown = &shown[..end];
+                    clipped = true;
                 }
-                if line.matched {
+                let line = Line {
+                    text: shown.to_owned(),
+                    bytes: full_len as u64,
+                    end_offset,
+                    truncated: clipped,
+                    matched,
+                };
+                if matched {
                     for (n, before) in pending.drain(..) {
                         if !emit(n, before, 0) {
                             return Ok(false);
@@ -195,12 +309,10 @@ impl Options {
                     following -= 1;
                     Ok(emit(n, line, following))
                 } else {
-                    if self.before > 0 {
-                        if pending.len() == self.before {
-                            pending.pop_front();
-                        }
-                        pending.push_back((n, line));
+                    if pending.len() == self.before {
+                        pending.pop_front();
                     }
+                    pending.push_back((n, line));
                     Ok(true)
                 }
             },
@@ -220,23 +332,6 @@ fn by_line(pattern: &str) -> bool {
     let flags = |group: &str| group.find([')', ':', '<']).map_or(group.len(), |end| end);
     let other = |group: &str| group[..flags(group)].contains(['-', 'R', 'x']);
     !pattern.contains("\\A") && !pattern.contains("\\z") && !pattern.split("(?").skip(1).any(other)
-}
-
-/// A literal, its ASCII letters in either case with `fold`, as the search of
-/// a whole text; none when it is longer than [`WHOLE_LITERAL`].
-fn literal(pattern: &str, fold: bool) -> Whole {
-    if pattern.len() > WHOLE_LITERAL {
-        return Whole::None;
-    }
-    let either = |c: char| match c.is_ascii_alphabetic() {
-        true => format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()),
-        false => regex::escape(&c.to_string()),
-    };
-    let text = match fold {
-        true => pattern.chars().map(either).collect(),
-        false => regex::escape(pattern),
-    };
-    Regex::new(&text).map_or(Whole::None, Whole::Literal)
 }
 
 fn context(args: &SdkValue, key: &str) -> Result<usize, SdkRefusal> {

@@ -214,6 +214,8 @@ async fn enumerate(
     } = shared;
     let mut reply_bytes = 0;
     let mut sent = 0;
+    let mut saw_batch = false;
+    let mut reached_eof = false;
     for (name, serial, cookie) in stream.dots() {
         let inode = match identity.inode(serial) {
             Ok(inode) => inode,
@@ -242,10 +244,16 @@ async fn enumerate(
             // Nothing is held in the engine after the visits: the reply
             // ends the request.
             Ok(DirectoryStep::End(_)) => {
+                if !saw_batch || reached_eof {
+                    shared.accounting.readdir_eof();
+                }
                 reply.ok();
                 return RequestDisposition::Complete;
             }
-            Ok(DirectoryStep::Batch(batch)) => batch,
+            Ok(DirectoryStep::Batch(batch)) => {
+                saw_batch = true;
+                batch
+            }
             Err(error) => {
                 reply.error(terminal::errno(error.fenced(), error.stale()));
                 return terminal::directory(fence, error).await;
@@ -292,8 +300,12 @@ async fn enumerate(
         } else if !batch.at_end(accepted) {
             room.taken(reply_bytes, sent);
         }
+        reached_eof = batch.at_end(accepted);
         stream = match batch.accept(accepted).await {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                shared.accounting.readdir_entries(accepted as u64);
+                stream
+            }
             // A fenced publication published nothing: the offered entries
             // are never sent. Any other failure here is retained.
             Err(error) => {

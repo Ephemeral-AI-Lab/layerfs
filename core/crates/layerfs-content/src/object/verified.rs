@@ -13,9 +13,11 @@ use crate::policy::MAX_CANONICAL_OBJECT_BYTES;
 
 /// Canonical bytes and the identity they hash to.
 ///
-/// Only [`Self::hash`] and [`Self::verify`] build one, and each hashes the
-/// bytes it keeps. The bytes are handed out read-only or moved out whole, so
-/// the identity stays the hash of exactly these bytes for the object's life.
+/// [`Self::hash`] and [`Self::verify`] hash the bytes they keep;
+/// [`Self::scanned`] wraps a whole-file payload already hashed to `id` by
+/// `layerfs-storage`'s scan window under the canonical prefix. The bytes are
+/// handed out read-only or moved out whole, so the identity stays the hash of
+/// exactly these bytes for the object's life.
 #[derive(Clone, Debug)]
 pub struct VerifiedObject {
     id: ObjectId,
@@ -29,6 +31,27 @@ impl VerifiedObject {
             id: ObjectId::for_bytes(&bytes),
             bytes,
         }
+    }
+
+    /// The whole file `id` with these bytes, which a scan window has hashed to
+    /// `id` already, in one piece with what its identity covers before them.
+    pub fn scanned(id: ObjectId, payload: &[u8]) -> ContentResult<Self> {
+        let (front, _) = crate::payload_front(payload.len(), false)?;
+        let head = &front[front.len() - crate::policy::WHOLE_FILE_CANONICAL_OVERHEAD..];
+        let total = head
+            .len()
+            .checked_add(payload.len())
+            .ok_or(ContentError::LengthOverflow)?;
+        if total > MAX_CANONICAL_OBJECT_BYTES {
+            return Err(ContentError::ObjectLimitExceeded {
+                limit: MAX_CANONICAL_OBJECT_BYTES,
+                actual: total,
+            });
+        }
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(head);
+        bytes.extend_from_slice(payload);
+        Ok(Self { id, bytes })
     }
 
     /// `bytes` as the object `expected`, when they are no larger than a

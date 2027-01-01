@@ -4,8 +4,7 @@ use super::{super::Diagnostics, arriving::Carried, locator_cache::LocatorCache};
 use crate::save::select::counters::PortWait;
 use crate::{
     error::{StorageError, StorageResult},
-    location::{LocatedObject, ObjectLocation, PackDomain, PackInfo, SignatureRow, Source},
-    pack::layout,
+    location::{ObjectLocation, PackDomain, PackInfo, SignatureRow, Source},
     policy::{DEPENDENCY_PACK_CACHE_BYTES, READ_OBJECT_LIMIT, SINGLETON_PACK_LIMIT},
     port::{PackPersistence, PersistenceError},
 };
@@ -361,6 +360,36 @@ impl Fetch {
             || self.serve_published.get()
                 && (self.published.borrow().get(id).is_some() || self.own_holds(id))
     }
+    /// Borrows a cached payload pack directory when `pack_id` and `length` match.
+    pub(in crate::read) fn with_payload_directory<R>(
+        &self,
+        pack_id: i64,
+        length: usize,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        let hints = self.hints.borrow();
+        hints.payload_prefix(pack_id, length).map(read)
+    }
+    /// Caches a validated payload pack directory when its descriptor is known.
+    pub(in crate::read) fn remember_payload_directory(
+        &self,
+        pack_id: i64,
+        length: usize,
+        prefix: &[u8],
+    ) {
+        let Some(info) = self.descriptors.borrow().get(&pack_id).copied() else {
+            return;
+        };
+        if info.length == length && info.domain == PackDomain::Payload {
+            self.hints
+                .borrow_mut()
+                .keep_payload_directory(info, prefix.to_vec());
+        }
+    }
+    /// Drops any kept payload directory for `pack_id` after a read failure.
+    pub(in crate::read) fn forget_payload_directory(&self, pack_id: i64) {
+        self.hints.borrow_mut().forget_directory(pack_id);
+    }
     pub(crate) fn locate(&self, ids: &[ObjectId]) -> StorageResult<()> {
         self.locate_inner(ids, None, false, None)
     }
@@ -392,15 +421,21 @@ impl Fetch {
     ) -> StorageResult<()> {
         let mut missing = BTreeSet::new();
         let mut chunks = Vec::new();
-        for id in ids {
-            let kept = self.locators.borrow().get(id).map(|row| row.location);
-            // An id a per-object demand found unpacked is not located again.
-            if kept.is_some() || self.absent.borrow().contains(id) || self.unpacked(*id).is_some() {
-                self.note(|c| c.locator_hits += 1);
-                chunks.extend(kept.filter(|at| carried.is_some() && at.role == ObjectRole::Chunk));
-            } else {
-                self.note(|c| c.locator_misses += 1);
-                missing.insert(*id);
+        {
+            let locators = self.locators.borrow();
+            let absent = self.absent.borrow();
+            for id in ids {
+                let kept = locators.get(id).map(|row| row.location);
+                // An id a per-object demand found unpacked is not located again.
+                if kept.is_some() || absent.contains(id) || self.unpacked(*id).is_some() {
+                    self.note(|c| c.locator_hits += 1);
+                    chunks.extend(
+                        kept.filter(|at| carried.is_some() && at.role == ObjectRole::Chunk),
+                    );
+                } else {
+                    self.note(|c| c.locator_misses += 1);
+                    missing.insert(*id);
+                }
             }
         }
         // Held locations answer as the Store will once they are published.
@@ -917,54 +952,5 @@ impl Source for Fetch {
         Fetch::drop_hints(self, chain)
     }
 }
-/// One locate page's rows, each asked for once and well formed: the role of
-/// every object located.
-pub(super) fn checked_rows(
-    page: &[ObjectId],
-    rows: &[LocatedObject],
-) -> StorageResult<BTreeMap<ObjectId, ObjectRole>> {
-    let mut seen = BTreeMap::new();
-    for row in rows {
-        let location = row.location;
-        if page.binary_search(&location.object_id).is_err()
-            || seen.insert(location.object_id, location.role).is_some()
-            || location.pack_id != row.pack.pack_id
-            || location.pack_id <= 0
-            || bad_position(
-                location.group_number,
-                location.record_number,
-                location.canonical_length,
-            )
-        {
-            return Err(StorageError::Integrity("port locator"));
-        }
-        check_info(row.pack)?;
-    }
-    Ok(seen)
-}
-/// Whether a located position is out of bounds: a row's and a chain
-/// member's alike (a member's length must also be at least one).
-pub(super) fn bad_position(group: usize, record: usize, canonical_length: usize) -> bool {
-    canonical_length > crate::policy::CANONICAL_LIMIT
-        || group >= crate::policy::GROUP_COUNT_LIMIT
-        || record >= crate::policy::RECORD_COUNT_LIMIT
-}
-pub(super) fn check_info(info: PackInfo) -> StorageResult<()> {
-    if info.pack_id <= 0 || !(32..=SINGLETON_PACK_LIMIT).contains(&info.length) {
-        return Err(StorageError::Integrity("port pack descriptor"));
-    }
-    if info.domain == PackDomain::Metadata && info.length > crate::policy::PACK_LIMIT {
-        return Err(StorageError::Integrity("metadata pack bound"));
-    }
-    Ok(())
-}
-pub(super) fn validate_frame(info: PackInfo, body: &[u8]) -> StorageResult<()> {
-    check_info(info)?;
-    let header = layout::parse_header(body)?;
-    if layout::declared_length(body)? != body.len()
-        || PackDomain::for_lane(header.lane) != info.domain
-    {
-        return Err(StorageError::Integrity("sealed pack length/domain"));
-    }
-    Ok(())
-}
+pub(in crate::read) use super::validate::bad_position;
+pub(super) use super::validate::{check_info, checked_rows, validate_frame};

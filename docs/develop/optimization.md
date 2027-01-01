@@ -615,9 +615,19 @@ The cheapest request is one the kernel never sends.
   survived and 4.4 s when it did not.
 - **Do not.** Lengthen a lifetime, drop permissions, or turn on kernel
   writeback for default mounts to cut requests (it is a per-mount opt-in). Do not treat lifetime expiry as correctness.
-- **Current profile.** 60 s entry and attribute lifetime, cached reads,
-  writeback off unless the mount opted in, `default_permissions`, background
-  depth 1
+- **Current profile.** 60 s entry and attribute lifetime (`TTL = 60 s`),
+  `FUSE_NO_OPEN_SUPPORT` on default mounts, plain `READDIR` with
+  `FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR` for directory caching (child `Entry`
+  invalidations before parent `Inode`, `READDIR` `InodeMemo` + `SiblingGroup`
+  priming; `FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO` off by default),
+  24-byte `KernelReference` (`SPILL_FOLDERS` + `lookup_spill`), inline
+  `<= 14 B` `FileNames`, shared 16 MiB `DecodedPages`, `Storage::load_kept`
+  with body-verified `Hints::payload_prefix` and `Places::told_base_place`,
+  PostgreSQL `locate_places` plus streamed `ctid` `visit_packs` (`AHEAD_PACKS`
+  256, `AHEAD_BYTES` 8 MiB, `HEAD_BYTES` `policy::PACK_LIMIT`) and open-flight
+  `extra_call_texts`, safe-Rust 64-bit SWAR `bytes_scan` (`Finder`/`FinderFold`,
+  no `memchr` dependency), writeback off unless the mount opted in,
+  `default_permissions`, background depth 1
   ([`reply.rs`](../../engine/crates/layerfs-fuse/src/request/reply.rs),
   [`mount.rs`](../../engine/crates/layerfs-fuse/src/mount.rs)).
   Changing it is an owner decision.

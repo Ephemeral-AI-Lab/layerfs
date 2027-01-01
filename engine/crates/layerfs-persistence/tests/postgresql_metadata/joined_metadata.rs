@@ -106,11 +106,12 @@ fn only_a_locate_that_may_bring_groups_sends_the_statement_that_lends_them() {
     let ids: Vec<_> = absent.chain([file.id()]).collect();
     let (one, many) = (&ids[LOCATED_GROUP_OBJECTS..], &ids[..]);
     // One text each: the locate alone and with packs, ranges, values and
-    // directories; a mount's locate with groups, and a call's first read.
+    // directories; a mount's locate with groups, and a call's first read;
+    // plus the 6 read statements pre-prepared in open flight (extra_call_texts, #549 H062).
     for (session, handles, opened, expected) in [
         ("a writer", store.open(), 0, [1, 0, 1, 0, 0]),
-        ("a mount's reader", reader(None), 6, [0; 5]),
-        ("a call's session", reader(Some(&call)), 6, [0, 0, 1, 0, 0]),
+        ("a mount's reader", reader(None), 12, [0; 5]),
+        ("a call's session", reader(Some(&call)), 12, [0, 0, 1, 0, 0]),
     ] {
         let count = || handles.diagnostics().unwrap().prepares;
         assert_eq!(count(), opened, "{session}");

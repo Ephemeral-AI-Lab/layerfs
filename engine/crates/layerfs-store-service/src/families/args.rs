@@ -92,7 +92,7 @@ pub fn first_read(method: &str, args: &SdkValue) -> Option<FirstRead> {
             context_target(args).map(|(project, _, target)| (project, target))
         }
         "branch.list" => named_branch(args),
-        "commit.get" | "commit.list" | "commit.diff" | "file.history" => None,
+        "commit.get" | "commit.list" | "commit.diff" | "file.history" | "project.stats" => None,
         _ => return None,
     };
     let project = |name| HistoryName::new(name).map(FirstRead::Project).ok();

@@ -61,9 +61,6 @@ pub(super) const QUEUE_SLOTS_SQLITE: usize = 8;
 /// peak within the 10% line on both backends (#439).
 pub(super) const QUEUE_SLOTS_PG: usize = 32;
 
-/// How long a wait polls before it parks its thread.
-const POLL: Duration = Duration::from_micros(200);
-
 type Reply = ContentResult<Vec<Vec<u8>>>;
 /// The job's result with the producer's walls: its sends, and its waits for
 /// a read's answer.
@@ -178,22 +175,16 @@ impl FinalizedConsumer for PipeSink<'_> {
     }
 }
 
-/// The next message, or None once its sender is gone. A hand-over or a
-/// read's answer usually follows within microseconds, while waking a parked
-/// thread costs much more: a small Commit makes a dozen such exchanges, so
-/// each wait first polls for [`POLL`] before it parks. Its whole wall is
-/// added to `wait`.
+/// The next message, or None once its sender is gone. Checks non-blocking
+/// first to avoid parking when a message is already queued, then blocks
+/// without spinning (`sched_yield` stalls `nice 19` threads under contention).
+/// Its whole wall is added to `wait`.
 fn next<T>(receiver: &mpsc::Receiver<T>, wait: &mut Duration) -> Option<T> {
     let started = Instant::now();
-    let message = loop {
-        match receiver.try_recv() {
-            Ok(message) => break Some(message),
-            Err(mpsc::TryRecvError::Disconnected) => break None,
-            Err(mpsc::TryRecvError::Empty) if started.elapsed() < POLL => {
-                std::thread::yield_now();
-            }
-            Err(mpsc::TryRecvError::Empty) => break receiver.recv().ok(),
-        }
+    let message = match receiver.try_recv() {
+        Ok(message) => Some(message),
+        Err(mpsc::TryRecvError::Disconnected) => None,
+        Err(mpsc::TryRecvError::Empty) => receiver.recv().ok(),
     };
     *wait += started.elapsed();
     message

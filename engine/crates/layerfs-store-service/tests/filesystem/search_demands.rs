@@ -18,8 +18,16 @@ use layerfs_store_service::{
 use std::{cell::Cell, fs, path::Path};
 use support::{Fixture, Work};
 
-/// The work of one search that finds nothing.
-fn search(fixture: &Fixture, method: &str, pattern: &str, path: &str) -> Work {
+/// The work of one search that finds nothing, keeping the measured folder cold
+/// (only `/` is warmed so root metadata and the root directory page are cached,
+/// matching the pre-DecodedPages baseline) while returning the repeated-call work
+/// too so callers can assert `DecodedPages` reuse.
+fn search_cold_and_repeat(
+    fixture: &Fixture,
+    method: &str,
+    pattern: &str,
+    path: &str,
+) -> (Work, Work) {
     let call = || {
         fixture.call(
             method,
@@ -30,12 +38,27 @@ fn search(fixture: &Fixture, method: &str, pattern: &str, path: &str) -> Work {
             ],
         )
     };
-    // The first call leaves what both read above the folders.
-    call();
-    let before = fixture.work();
-    let found = call();
-    assert!(matches!(found.get("items"), Some(SdkValue::List(items)) if items.is_empty()));
-    fixture.since(before)
+    fixture.call(
+        "file.list",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/")),
+        ],
+    );
+    let cold_before = fixture.work();
+    let cold_found = call();
+    let cold = fixture.since(cold_before);
+    assert!(matches!(cold_found.get("items"), Some(SdkValue::List(items)) if items.is_empty()));
+    let repeat_before = fixture.work();
+    let repeat_found = call();
+    let repeat = fixture.since(repeat_before);
+    assert!(matches!(repeat_found.get("items"), Some(SdkValue::List(items)) if items.is_empty()));
+    assert_eq!(cold_found, repeat_found);
+    (cold, repeat)
+}
+
+fn search(fixture: &Fixture, method: &str, pattern: &str, path: &str) -> Work {
+    search_cold_and_repeat(fixture, method, pattern, path).0
 }
 
 #[test]
@@ -57,13 +80,69 @@ fn a_demand_of_a_search_holds_one_folder_or_sixty_four_texts() {
     });
     let few = search(&fixture, "file.grep", "NEVER_PRESENT", "/few");
     let many = search(&fixture, "file.grep", "NEVER_PRESENT", "/many");
-    let tree = search(&fixture, "file.glob", "never", "/tree");
-    println!("SDK_SEARCH_DEMANDS few={few:?} many={many:?} tree={tree:?}");
+    let (tree, tree_repeat) = search_cold_and_repeat(&fixture, "file.glob", "never", "/tree");
+    println!("SDK_SEARCH_DEMANDS few={few:?} many={many:?} tree={tree:?} repeat={tree_repeat:?}");
     // The 48 files more take one inode page more and no demand for texts.
     assert_eq!(many.object_ids - few.object_ids, 48 + 1);
     assert_eq!(many.object_batches - few.object_batches, 1);
-    // Each of the 65 folders on its own.
-    assert_eq!((tree.object_ids, tree.object_batches), (72, 71));
+    // Each of the 65 folders on its own when cold (with `/` warmed by file.list);
+    // repeated search hits DecodedPages (1 root batch, 0 directory page reads).
+    assert_eq!((tree.object_ids, tree.object_batches), (68, 68));
+    assert_eq!((tree_repeat.object_ids, tree_repeat.object_batches), (1, 1));
+    assert!(tree_repeat.statements <= 10, "{tree_repeat:?}");
+    fixture.cleanup();
+}
+
+/// The first page of a search for names may end soon, and the folders read ahead
+/// for it would be for nothing. So on SQLite it reads folders together only once
+/// it has come to 256 of them with its page nearly empty.
+#[test]
+fn a_search_reads_folders_together_once_its_page_will_not_fill_soon() {
+    const FOLDERS: usize = 400;
+    let fixture = Fixture::new("sdk-search-together", |source| {
+        for n in 0..FOLDERS {
+            let folder = source.join(format!("tree/d{n:03}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(format!("leaf{n}")), format!("{n}\n")).unwrap();
+        }
+        1 + 2 * FOLDERS
+    });
+    let (none, none_repeat) = search_cold_and_repeat(&fixture, "file.glob", "never", "/tree");
+    // Second cold fixture so `all` is measured without `none`'s DecodedPages hits.
+    let all_fixture = Fixture::new("sdk-search-together-all", |source| {
+        for n in 0..FOLDERS {
+            let folder = source.join(format!("tree/d{n:03}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(format!("leaf{n}")), format!("{n}\n")).unwrap();
+        }
+        1 + 2 * FOLDERS
+    });
+    all_fixture.call(
+        "file.list",
+        vec![
+            ("branch", SdkValue::text("main")),
+            ("path", SdkValue::text("/")),
+        ],
+    );
+    let before = all_fixture.work();
+    let fields = vec![
+        ("branch", SdkValue::text("main")),
+        ("pattern", SdkValue::text("leaf*")),
+        ("path", SdkValue::text("/tree")),
+        ("pageSize", SdkValue::Int(1_000)),
+    ];
+    let every = support::items(&all_fixture.call("file.glob", fields)).len();
+    let all = all_fixture.since(before);
+    println!("SDK_SEARCH_TOGETHER none={none:?} repeat={none_repeat:?} all={all:?}");
+    assert_eq!(every, FOLDERS);
+    // 255 folders alone and then up to 64 at once, or each of them alone (with `/` warmed).
+    // Fixture's 64 KiB cache evicts decoded pages past budget while KeptReads serves repeat
+    // calls from RAM with 0 directory SQLite reads.
+    assert_eq!((none.object_batches, all.object_batches), (273, 417));
+    assert!(none_repeat.statements <= 10, "{none_repeat:?}");
+    assert!(none_repeat.rows <= 5, "{none_repeat:?}");
+    assert!(none.object_ids.abs_diff(all.object_ids) <= 4);
+    all_fixture.cleanup();
     fixture.cleanup();
 }
 

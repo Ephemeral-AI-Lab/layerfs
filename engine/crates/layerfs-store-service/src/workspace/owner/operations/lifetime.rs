@@ -66,7 +66,7 @@ impl OwnerClient {
         after: Option<(u64, Vec<u8>)>,
         rows: usize,
     ) -> Result<Vec<layerfs_overlay::ChangedName>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
+        self.observe(route, move |db| {
             db.changed_names(after.as_ref().map(|(p, n)| (*p, n.as_slice())), rows)
         })
     }
@@ -78,9 +78,7 @@ impl OwnerClient {
         from: Option<layerfs_overlay::ChangePosition>,
         rows: usize,
     ) -> Result<layerfs_overlay::ListedChanges, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.listed_changes(from.as_ref(), rows)
-        })
+        self.observe(route, move |db| db.listed_changes(from.as_ref(), rows))
     }
     /// Follows names that an installed merge moved (`Overlay::rebind_places`).
     pub fn rebind_places(
@@ -101,9 +99,7 @@ impl OwnerClient {
     /// The serials of one window of `changed` that a changed active row
     /// overlaps (`Overlay::active_overlap`).
     pub fn active_overlap(&self, route: Route, changed: Vec<u64>) -> Result<Vec<u64>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.active_overlap(&changed)
-        })
+        self.observe(route, move |db| db.active_overlap(&changed))
     }
     pub fn release_base_source(&self, route: Route, source: BaseSource) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
@@ -122,6 +118,50 @@ impl OwnerClient {
             Some(Readiness::Capture),
             move |db| db.capture(),
         )
+    }
+    /// Fuses clean-state check and capture into one owner job when
+    /// `expected_local_base` is `Some`. Returns `Ok(Ok((capture, attempt)))`
+    /// when dirty and captured, or `Ok(Err(state))` when clean at that base.
+    pub fn capture_if_dirty(
+        &self,
+        route: Route,
+        expected_local_base: Option<[u8; 32]>,
+        supplied: Option<layerfs_history::CommitAttempt>,
+    ) -> Result<
+        Result<
+            (layerfs_overlay::Capture, layerfs_history::CommitAttempt),
+            layerfs_overlay::WorkspaceState,
+        >,
+        OwnerError,
+    > {
+        let ready = expected_local_base.map_or(Readiness::Capture, Readiness::CaptureIfDirty);
+        self.call(route, ServiceClass::General, Some(ready), move |db| {
+            if let Some(expected) = expected_local_base {
+                let state = db.state()?;
+                if state.dirty_inodes == 0
+                    && state.dirty_directory_entries == 0
+                    && state.captured.is_none()
+                    && state.consolidating.is_none()
+                    && state.base_root == expected
+                {
+                    return Ok(Err(state));
+                }
+            }
+            // Draw attempt only when dirty and before `db.capture()`, so a
+            // failed random read leaves nothing to fold back.
+            let attempt = match supplied {
+                Some(attempt) => attempt,
+                None => {
+                    let mut bytes = [0; 16];
+                    layerfs_os::random::fill(&mut bytes).map_err(|_| {
+                        OverlayError::Invalid("Commit attempt: /dev/urandom read failed")
+                    })?;
+                    layerfs_history::CommitAttempt::from_bytes(bytes)
+                }
+            };
+            let capture = db.capture()?;
+            Ok(Ok((capture, attempt)))
+        })
     }
     pub fn resolve_failed(&self, route: Route, capture: Capture) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {

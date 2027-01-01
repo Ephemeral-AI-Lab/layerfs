@@ -59,7 +59,11 @@ impl<K: Ord + Clone, V> JournalMap<K, V> {
         Ok(value)
     }
     pub fn commit(&mut self) {
+        const UNDO_RETAIN_CAP: usize = 128;
         self.undo.clear();
+        if self.undo.capacity() > UNDO_RETAIN_CAP {
+            self.undo.shrink_to(UNDO_RETAIN_CAP);
+        }
     }
     pub fn rollback(&mut self) {
         for (key, before) in self.undo.drain(..).rev() {
@@ -105,10 +109,6 @@ impl<R: Ord + Copy, V: Copy> OwnerTable<R, V> {
     }
     pub fn get(&self, owner: u64) -> Option<(V, R)> {
         self.owners.rows.get(&owner).copied()
-    }
-    pub fn retained(&self, request: R) -> Option<V> {
-        let owner = self.requests.rows.get(&request)?;
-        self.owners.rows.get(owner).map(|(value, _)| *value)
     }
     pub fn update(&mut self, owner: u64, value: V) -> OverlayResult<()> {
         let (_, request) = self.get(owner).ok_or(OverlayError::Stale)?;

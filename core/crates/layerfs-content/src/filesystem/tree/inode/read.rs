@@ -111,12 +111,16 @@ pub fn visit_many(
             return Err(ContentError::InvalidRecord("inode serial"));
         }
     }
-    let mut order: Vec<usize> = (0..serials.len()).collect();
-    if !serials.is_sorted() {
+    let order: Option<Vec<usize>> = if serials.is_sorted() {
+        None
+    } else {
+        let mut order: Vec<usize> = (0..serials.len()).collect();
         order.sort_unstable_by_key(|index| serials[*index]);
-    }
+        Some(order)
+    };
+    let index_at = |pos: usize| order.as_deref().map_or(pos, |order| order[pos]);
     type Demand = (ObjectId, bool, Option<(u8, u64)>, Range<usize>);
-    let mut level: Vec<Demand> = vec![(table.root, true, None, 0..order.len())];
+    let mut level: Vec<Demand> = vec![(table.root, true, None, 0..serials.len())];
     let mut depth = 0_u8;
     while !level.is_empty() {
         if depth > crate::filesystem::limits::MAXIMUM_TREE_LEVEL {
@@ -132,25 +136,35 @@ pub fn visit_many(
                 match page(decoded.inode_wire()?, *root_page, *expected)? {
                     Page::Leaf { rows } => {
                         let mut at = 0;
-                        for index in &order[run.clone()] {
+                        for pos in run.clone() {
+                            let index = index_at(pos);
                             work.demands = work.demands.saturating_add(1);
-                            at = rows.before_from(at, serials[*index]);
-                            if let Some(value) = rows.value_at(at, serials[*index])? {
-                                each(*index, value);
+                            at = rows.before_from(at, serials[index]);
+                            if let Some(value) = rows.value_at(at, serials[index])? {
+                                each(index, value);
                             }
                         }
                     }
                     Page::Branch { level, children } => {
                         let mut start = run.start;
                         while start < run.end {
-                            let at = children.before(serials[order[start]]);
+                            let at = children.before(serials[index_at(start)]);
                             // Past the last child the table holds no serial.
                             let Some((maximum, child)) = children.child(at)? else {
                                 break;
                             };
-                            let end = start
-                                + order[start..run.end]
-                                    .partition_point(|index| serials[*index] <= maximum);
+                            let end = match order.as_deref() {
+                                Some(order) => {
+                                    start
+                                        + order[start..run.end]
+                                            .partition_point(|index| serials[*index] <= maximum)
+                                }
+                                None => {
+                                    start
+                                        + serials[start..run.end]
+                                            .partition_point(|serial| *serial <= maximum)
+                                }
+                            };
                             next.push((child, false, Some((level - 1, maximum)), start..end));
                             start = end;
                         }

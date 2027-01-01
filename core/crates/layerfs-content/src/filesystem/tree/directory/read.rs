@@ -73,6 +73,82 @@ pub fn lookup_counted(
     }
 }
 
+/// Whole leaf pages of one directory ([`leaves_of`]).
+#[derive(Default)]
+pub struct Leaves {
+    /// Their bindings, the asked leaf's first.
+    pub entries: Vec<(PathName, u64)>,
+    /// The branch page right above them, and their places in it: none when
+    /// the directory is one leaf.
+    pub places: Option<(ObjectId, Vec<usize>)>,
+}
+
+/// Every binding of the leaf page that holds `name`, or would, and of up to
+/// `more` other leaves of the same branch that `taken` does not name, the ones
+/// after it first, in one demand.
+pub fn leaves_of(
+    reader: &dyn AuthenticatedObjects,
+    root: DirectoryRoot,
+    name: &PathName,
+    more: usize,
+    taken: impl Fn(ObjectId, usize) -> bool,
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Leaves> {
+    let mut cursor = Binding::new(root.0);
+    let mut above: Option<(ObjectId, Arc<Decoded>)> = None;
+    let mut found = Leaves::default();
+    loop {
+        work.pages_read = work.pages_read.saturating_add(1);
+        work.read_waves = work.read_waves.saturating_add(1);
+        let (id, decoded) = (
+            cursor.id,
+            decoded::page(reader, cursor.id, Role::Directory)?,
+        );
+        match cursor.step(&decoded, name)? {
+            BindingStep::PastEnd => return Ok(found),
+            BindingStep::Child => above = Some((id, decoded)),
+            BindingStep::Leaf(_) => {
+                take_leaf(&mut found.entries, decoded.directory_wire()?);
+                break;
+            }
+        }
+    }
+    let Some((branch, page)) = above else {
+        return Ok(found);
+    };
+    let rows = &page.directory_wire()?.entries;
+    let at = rows.partition_point(|row| row.key < *name);
+    let others: Vec<usize> = (at + 1..rows.len())
+        .chain((0..at).rev())
+        .filter(|place| !taken(branch, *place))
+        .take(more)
+        .collect();
+    let child = |place: &usize| rows[*place].child;
+    let ids: Vec<ObjectId> = others
+        .iter()
+        .map(child)
+        .collect::<Option<_>>()
+        .ok_or(ContentError::InvalidRecord("directory child"))?;
+    if !ids.is_empty() {
+        work.read_waves = work.read_waves.saturating_add(1);
+        work.pages_read = work.pages_read.saturating_add(ids.len() as u64);
+        for (leaf, place) in decoded::pages(reader, &ids, Role::Directory)?
+            .iter()
+            .zip(&others)
+        {
+            let wire = checked(leaf, false, Some(0), Some(&rows[*place].key))?;
+            take_leaf(&mut found.entries, wire);
+        }
+    }
+    found.places = Some((branch, std::iter::once(at).chain(others).collect()));
+    Ok(found)
+}
+
+fn take_leaf(entries: &mut Vec<(PathName, u64)>, wire: &Wire<PathName, u64>) {
+    let rows = wire.entries.iter();
+    entries.extend(rows.filter_map(|row| Some((row.key.clone(), row.value?))));
+}
+
 /// One root-to-name descent. Point and history reads use the same fences
 /// even when several historical roots share a decoded child.
 pub(crate) struct Binding {

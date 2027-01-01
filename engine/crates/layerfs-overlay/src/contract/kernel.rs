@@ -32,6 +32,17 @@ pub struct KernelLink {
     pub name: Vec<u8>,
 }
 
+/// What the kernel may know of some files, and where it learned them
+/// (`Overlay::kernel_lookups`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KernelLookups {
+    /// The referenced ones, in the order asked for.
+    pub serials: Vec<u64>,
+    /// The folders with a LOOKUP answer that may still bring one of them,
+    /// each once, sorted.
+    pub folders: Vec<u64>,
+}
+
 /// Result of the caller's bounded semantic decision over one SourceRows view.
 /// None requires no acquisition (for example missing facts or a negative name).
 pub enum KernelDecision<T> {

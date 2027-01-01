@@ -9,7 +9,7 @@ use super::{
     visibility::Visibility,
 };
 use crate::{
-    history::saved,
+    history::rows::Rows,
     lookup as args,
     store::{Store, StorePorts},
 };
@@ -45,7 +45,9 @@ pub fn count(
     project: &str,
     path: &str,
 ) -> args::Answer {
-    let seen = Visibility::for_snap(store, snap)?;
+    let mut rows = Rows::new(store);
+    let stack = rows.record(snap.node)?.stack();
+    let seen = Visibility::for_stack(store, stack, snap.serial)?;
     if let Some(frontier) = seen.hidden(path) {
         return Err(Visibility::refusal(path, frontier));
     }
@@ -86,7 +88,7 @@ pub fn count(
     measured += lengths(reader, &mut roots)?;
     let bytes = i64::try_from(measured).unwrap_or(i64::MAX);
     let logical = if whole {
-        let record = saved::record(store, snap.node)?;
+        let record = rows.details(snap.node)?;
         let logical = (record.get_int("logical"))
             .ok_or_else(|| args::failed("saved tree has no logical size"))?;
         logical.saturating_sub(bytes)
@@ -95,7 +97,7 @@ pub fn count(
     };
     let mut fields = vec![
         ("project", SdkValue::text(project)),
-        ("at", saved::reference(store, snap.node)?),
+        ("at", rows.reference(snap.node)?),
         ("files", SdkValue::Int(files)),
         ("directories", SdkValue::Int(directories)),
         ("symlinks", SdkValue::Int(symlinks)),

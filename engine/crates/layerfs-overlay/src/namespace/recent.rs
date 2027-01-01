@@ -93,7 +93,11 @@ impl<const PLACES: usize> Uses<PLACES> {
         places.min_by_key(|place| self.of[*place]).unwrap_or(set)
     }
 }
-pub(crate) struct RecentRows {
+/// Lazily boxed so clean overlays carry only an 8-byte `Option<Box<_>>`
+/// inline instead of ~2.3 KiB of arrays.
+#[derive(Default)]
+pub(crate) struct RecentRows(Option<Box<RecentRowsInner>>);
+struct RecentRowsInner {
     view: View,
     /// The serial of each place in `rows`; zero marks a free one.
     serials: [i64; INODES],
@@ -102,7 +106,7 @@ pub(crate) struct RecentRows {
     names: Vec<Name>,
     name_uses: Uses<NAMES>,
 }
-impl Default for RecentRows {
+impl Default for RecentRowsInner {
     fn default() -> Self {
         Self {
             view: (0, 0),
@@ -114,7 +118,7 @@ impl Default for RecentRows {
         }
     }
 }
-impl RecentRows {
+impl RecentRowsInner {
     fn clear(&mut self) {
         self.serials = [0; INODES];
         for name in &mut self.names {
@@ -148,20 +152,36 @@ impl Overlay {
     /// What the statement for the latest row of `serial` would answer:
     /// outer None is not known here, inner None is no row.
     pub(crate) fn recent_row(&self, serial: i64, view: View) -> Option<Option<LocalRow>> {
+        self.with_recent_row(serial, view, |row| row.cloned())
+    }
+    /// Borrow-on-hit variant of `recent_row` for callers that need only a field.
+    pub(crate) fn with_recent_row<R>(
+        &self,
+        serial: i64,
+        view: View,
+        f: impl FnOnce(Option<&LocalRow>) -> R,
+    ) -> Option<R> {
         let mut recent = self.recent.borrow_mut();
+        let recent = recent.0.as_deref_mut()?;
         recent.enter(view);
         let place = recent.place(serial)?;
         recent.row_uses.mark(place);
-        Some(recent.rows[place].clone())
+        Some(f(recent.rows[place].as_ref()))
     }
     /// The same for a reader of any view: one of other generations than the
     /// entries' own finds nothing here and drops nothing.
     pub(crate) fn held_row(&self, serial: i64, view: View) -> Option<Option<LocalRow>> {
-        let current = self.recent.borrow().view == view;
+        let current = self
+            .recent
+            .borrow()
+            .0
+            .as_ref()
+            .is_some_and(|recent| recent.view == view);
         current.then(|| self.recent_row(serial, view)).flatten()
     }
     pub(crate) fn keep_row(&self, serial: i64, view: View, row: Option<LocalRow>) {
         let mut recent = self.recent.borrow_mut();
+        let recent = recent.0.get_or_insert_with(Box::default);
         recent.enter(view);
         if recent.rows.is_empty() {
             recent.rows.resize(INODES, None);
@@ -177,6 +197,7 @@ impl Overlay {
     /// What the statement for the rows of one name would answer, if known.
     pub(crate) fn recent_name(&self, parent: i64, name: &[u8], view: View) -> Option<NameLayers> {
         let mut recent = self.recent.borrow_mut();
+        let recent = recent.0.as_deref_mut()?;
         recent.enter(view);
         let place = recent.name_place(parent, name)?;
         recent.name_uses.mark(place);
@@ -187,6 +208,7 @@ impl Overlay {
             return;
         }
         let mut recent = self.recent.borrow_mut();
+        let recent = recent.0.get_or_insert_with(Box::default);
         recent.enter(view);
         if recent.names.is_empty() {
             recent.names.resize(NAMES, NO_NAME);
@@ -213,6 +235,9 @@ impl Overlay {
         active: Option<(Option<i64>, bool)>,
     ) {
         let mut recent = self.recent.borrow_mut();
+        let Some(recent) = recent.0.as_deref_mut() else {
+            return;
+        };
         let Some(place) = recent.name_place(parent, name) else {
             return;
         };
@@ -228,6 +253,9 @@ impl Overlay {
     /// The layer whose row this is holds a reference piece from now on.
     pub(crate) fn renew_referenced(&self, serial: i64, gen: i64) {
         let mut recent = self.recent.borrow_mut();
+        let Some(recent) = recent.0.as_deref_mut() else {
+            return;
+        };
         let place = recent.place(serial);
         let row = place.and_then(|place| recent.rows[place].as_mut());
         if let Some(row) = row.filter(|row| row.gen == gen) {
@@ -238,6 +266,9 @@ impl Overlay {
     /// `put_inode_domain`.
     pub(crate) fn forget_row(&self, serial: i64) {
         let mut recent = self.recent.borrow_mut();
+        let Some(recent) = recent.0.as_deref_mut() else {
+            return;
+        };
         if let Some(place) = recent.place(serial) {
             recent.serials[place] = 0;
             recent.row_uses.of[place] = 0;
@@ -245,6 +276,8 @@ impl Overlay {
     }
     /// Drops every entry.
     pub(crate) fn forget_rows(&self) {
-        self.recent.borrow_mut().clear();
+        if let Some(recent) = self.recent.borrow_mut().0.as_deref_mut() {
+            recent.clear();
+        }
     }
 }

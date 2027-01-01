@@ -193,10 +193,19 @@ fn repeated_commits_and_cleanup_leave_no_digest_or_predecessor() {
     }
 }
 
+/// As many new files as are followed at once: the digest of a file put before
+/// them is a row now.
+fn follow_others(db: &Overlay) {
+    for serial in 1_000..1_000 + FOLLOWED_FILES as u64 {
+        put(db, serial, &format!("other{serial}"));
+    }
+}
+
 #[test]
 fn a_later_generation_row_keeps_its_digest_until_it_is_retired() {
     let (_temp, db) = opened(222);
     put(&db, 100, "f");
+    follow_others(&db);
     let first = db.capture().unwrap();
     // A mode change in the next generation moves the digest to its own row.
     let mut changed = file(100, BYTES.len() as u64);
@@ -239,6 +248,7 @@ fn a_failed_capture_keeps_the_predecessor_the_next_capture_reads() {
 fn an_unlinked_open_file_leaves_no_digest_after_its_last_close() {
     let (_temp, db) = opened(224);
     put(&db, 100, "f");
+    follow_others(&db);
     assert_eq!(rows(&db).1, 1);
     let source = db.acquire_base_source(2).unwrap();
     let open = kernel_open_file(&db, 1, &file(100, BYTES.len() as u64), true);

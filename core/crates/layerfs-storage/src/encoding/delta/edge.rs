@@ -44,6 +44,22 @@ impl RecordDirectory {
         Self::parse(count, ends, group.len())
     }
 
+    /// Bytes of the directory that a group of `length` bytes starts with, from
+    /// its first four.
+    pub(crate) fn area(front: &[u8], length: usize) -> StorageResult<usize> {
+        Ok(4 + 4 * count_of(front.get(..4), length)?)
+    }
+
+    /// The directory of a group of `length` bytes that `front` starts, which
+    /// holds all of its directory ([`Self::area`]).
+    pub(crate) fn of_front(front: &[u8], length: usize) -> StorageResult<Self> {
+        let area = Self::area(front, length)?;
+        let ends = front
+            .get(4..area)
+            .ok_or(StorageError::Integrity("group record directory"))?;
+        Self::parse(ends.len() / 4, ends, length)
+    }
+
     fn parse(count: usize, ends: &[u8], group_length: usize) -> StorageResult<Self> {
         // The one validator of a directory: counts, ordering and the exact
         // record area. What follows only copies offsets it accepted.
@@ -51,11 +67,10 @@ impl RecordDirectory {
         let area = 4 + ends.len();
         let mut bounds = Vec::with_capacity(count + 1);
         bounds.push(area);
-        for end in ends.chunks_exact(4) {
-            let mut field = [0; 4];
-            field.copy_from_slice(end);
-            bounds.push(area + u32::from_le_bytes(field) as usize);
-        }
+        bounds.extend(
+            (ends.chunks_exact(4))
+                .map(|end| area + u32::from_le_bytes([end[0], end[1], end[2], end[3]]) as usize),
+        );
         Ok(Self { bounds })
     }
 

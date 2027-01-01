@@ -189,15 +189,58 @@ impl DecodedPages {
         work.hits += 1;
         Ok(Some(page.clone()))
     }
+    fn get_many(&self, ids: &[ObjectId], role: Role) -> ContentResult<Vec<Option<Arc<Decoded>>>> {
+        let mut state = self.state()?;
+        let State { trees, work, .. } = &mut *state;
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            let hit = trees
+                .pages
+                .get(id)
+                .filter(|(page, ..)| Role::of(page) == role)
+                .map(|(page, place, _)| {
+                    trees.order.touch(*place);
+                    work.hits += 1;
+                    page.clone()
+                });
+            found.push(hit);
+        }
+        Ok(found)
+    }
     fn put(&self, id: ObjectId, page: Arc<Decoded>) -> ContentResult<()> {
         let charge = Self::charge(&page);
         let mut state = self.state()?;
+        if state.trees.pages.contains_key(&id) {
+            return Ok(());
+        }
         state.work.misses += 1;
-        if charge > self.budget || state.trees.pages.contains_key(&id) {
+        if charge > self.budget {
             return Ok(());
         }
         state.make_room(charge, self.budget);
         state.trees.insert(id, page, charge);
+        Ok(())
+    }
+    fn put_many(&self, decoded: &[(ObjectId, Arc<Decoded>)]) -> ContentResult<()> {
+        if decoded.is_empty() {
+            return Ok(());
+        }
+        let charged: Vec<(ObjectId, &Arc<Decoded>, usize)> = decoded
+            .iter()
+            .map(|(id, page)| (*id, page, Self::charge(page)))
+            .collect();
+        let mut state = self.state()?;
+        for (id, page, charge) in charged {
+            if state.trees.pages.contains_key(&id) {
+                continue;
+            }
+            state.work.misses += 1;
+            if charge > self.budget {
+                continue;
+            }
+            state.make_room(charge, self.budget);
+            state.trees.insert(id, page.clone(), charge);
+        }
         Ok(())
     }
     /// The kept mapping page of `id`, its entry count checked where its reader
@@ -220,6 +263,56 @@ impl DecodedPages {
         page.check_count(root)?;
         Ok(Some(page))
     }
+    fn get_mappings_many(
+        &self,
+        wanted: &[(ObjectId, bool)],
+    ) -> ContentResult<Vec<Option<Arc<ExtentNode>>>> {
+        let mut found = Vec::with_capacity(wanted.len());
+        {
+            let mut state = self.state()?;
+            let State { mappings, work, .. } = &mut *state;
+            for (id, _) in wanted {
+                let hit = mappings.pages.get(id).map(|(page, place, _)| {
+                    mappings.order.touch(*place);
+                    work.hits += 1;
+                    page.clone()
+                });
+                found.push(hit);
+            }
+        }
+        for (slot, (_, root)) in found.iter().zip(wanted) {
+            if let Some(page) = slot {
+                page.check_count(*root)?;
+            }
+        }
+        Ok(found)
+    }
+    fn put_mappings_many(&self, decoded: &[(ObjectId, Arc<ExtentNode>)]) -> ContentResult<()> {
+        if decoded.is_empty() {
+            return Ok(());
+        }
+        let charged: Vec<(ObjectId, &Arc<ExtentNode>, usize)> = decoded
+            .iter()
+            .map(|(id, page)| (*id, page, PAGE_CHARGE + page.entry_bytes()))
+            .collect();
+        let share = self.budget / MAPPING_SHARE;
+        let mut state = self.state()?;
+        for (id, page, charge) in charged {
+            if state.mappings.pages.contains_key(&id) {
+                continue;
+            }
+            state.work.misses += 1;
+            if charge > share {
+                continue;
+            }
+            while state.mappings.charged + charge > share && state.mappings.release_oldest() {
+                state.work.evictions += 1;
+            }
+            state.make_room(charge, self.budget);
+            state.mappings.insert(id, page.clone(), charge);
+        }
+        Ok(())
+    }
     /// Those of the mapping pages `ids` that are not kept: a caller that
     /// fetches pages ahead of their use needs no others. The kept ones count as
     /// used now, so that those it fetches do not push them out before their use.
@@ -235,8 +328,11 @@ impl DecodedPages {
         let charge = PAGE_CHARGE + page.entry_bytes();
         let share = self.budget / MAPPING_SHARE;
         let mut state = self.state()?;
+        if state.mappings.pages.contains_key(&id) {
+            return Ok(());
+        }
         state.work.misses += 1;
-        if charge > share || state.mappings.pages.contains_key(&id) {
+        if charge > share {
             return Ok(());
         }
         while state.mappings.charged + charge > share && state.mappings.release_oldest() {
@@ -264,26 +360,40 @@ impl DecodedPages {
     }
 }
 
-/// The pages `wanted` names, in order: `kept` ones, and the rest read as one
-/// batch and given to `decode`.
+/// The pages `wanted` names, in order: `found` ones, and the rest read as one
+/// batch, decoded with `decode`, and stored via `store`.
 fn collect<W, P>(
     reader: &dyn AuthenticatedObjects,
     wanted: &[W],
     id: impl Fn(&W) -> ObjectId,
-    kept: impl Fn(&W) -> ContentResult<Option<Arc<P>>>,
+    mut found: Vec<Option<Arc<P>>>,
     decode: impl Fn(&W, &[u8]) -> ContentResult<Arc<P>>,
+    store: impl FnOnce(&[(ObjectId, Arc<P>)]) -> ContentResult<()>,
 ) -> ContentResult<Vec<Arc<P>>> {
-    let mut found = wanted.iter().map(kept).collect::<ContentResult<Vec<_>>>()?;
     let missing = (wanted.iter().zip(&mut found)).filter(|(_, slot)| slot.is_none());
     let missing: Vec<_> = missing.collect();
     if !missing.is_empty() {
         let ids: Vec<ObjectId> = missing.iter().map(|(page, _)| id(page)).collect();
         let canonical = crate::object::checked_shared_batch(reader, &ids)?;
+        let mut decoded = Vec::with_capacity(missing.len());
         for ((page, slot), bytes) in missing.into_iter().zip(canonical) {
-            *slot = Some(decode(page, &bytes)?);
+            let parsed = decode(page, &bytes)?;
+            decoded.push((id(page), Arc::clone(&parsed)));
+            *slot = Some(parsed);
         }
+        store(&decoded)?;
     }
     Ok(found.into_iter().flatten().collect())
+}
+
+fn decode_page_uncached(role: Role, canonical: &[u8]) -> ContentResult<Arc<Decoded>> {
+    if canonical.len() > MAXIMUM_PAGE_BYTES {
+        return Err(ContentError::ObjectLimitExceeded {
+            limit: MAXIMUM_PAGE_BYTES,
+            actual: canonical.len(),
+        });
+    }
+    Ok(Arc::new(role.decode(canonical)?))
 }
 
 fn decode_page(
@@ -292,13 +402,7 @@ fn decode_page(
     role: Role,
     canonical: &[u8],
 ) -> ContentResult<Arc<Decoded>> {
-    if canonical.len() > MAXIMUM_PAGE_BYTES {
-        return Err(ContentError::ObjectLimitExceeded {
-            limit: MAXIMUM_PAGE_BYTES,
-            actual: canonical.len(),
-        });
-    }
-    let page = Arc::new(role.decode(canonical)?);
+    let page = decode_page_uncached(role, canonical)?;
     if let Some(cache) = cache {
         cache.put(id, page.clone())?;
     }
@@ -314,9 +418,15 @@ pub(crate) fn pages(
     role: Role,
 ) -> ContentResult<Vec<Arc<Decoded>>> {
     let cache = reader.decoded_pages();
-    let kept = |id: &ObjectId| cache.map_or(Ok(None), |cache| cache.get(*id, role));
-    let decode = |id: &ObjectId, bytes: &[u8]| decode_page(cache, *id, role, bytes);
-    collect(reader, ids, |id| *id, kept, decode)
+    let found = match cache {
+        Some(cache) => cache.get_many(ids, role)?,
+        None => vec![None; ids.len()],
+    };
+    let decode = |_: &ObjectId, bytes: &[u8]| decode_page_uncached(role, bytes);
+    let store = |decoded: &[(ObjectId, Arc<Decoded>)]| {
+        cache.map_or(Ok(()), |cache| cache.put_many(decoded))
+    };
+    collect(reader, ids, |id| *id, found, decode, store)
 }
 
 /// One page as [`pages`] answers it.
@@ -343,17 +453,35 @@ pub(crate) fn page_ahead(
     ahead: &[ObjectId],
     role: Role,
 ) -> ContentResult<PageAhead> {
-    if let Some(page) = cached_page(reader, demanded, role)? {
-        return Ok((page, Vec::new()));
-    }
     let cache = reader.decoded_pages();
-    let decode = |id, bytes: &[u8]| decode_page(cache, id, role, bytes);
     let mut missing = Vec::new();
-    if cache.is_some() && reader.batches_read_ahead() {
-        for &id in ahead {
-            if id != demanded && !missing.contains(&id) && cached_page(reader, id, role)?.is_none()
-            {
-                missing.push(id);
+    if let Some(cache) = cache {
+        let mut state = cache.state()?;
+        let State { trees, work, .. } = &mut *state;
+        if let Some((page, place, _)) = trees
+            .pages
+            .get(&demanded)
+            .filter(|(page, ..)| Role::of(page) == role)
+        {
+            trees.order.touch(*place);
+            work.hits += 1;
+            return Ok((page.clone(), Vec::new()));
+        }
+        if reader.batches_read_ahead() {
+            for &id in ahead {
+                if id == demanded || missing.contains(&id) {
+                    continue;
+                }
+                if let Some((_, place, _)) = trees
+                    .pages
+                    .get(&id)
+                    .filter(|(page, ..)| Role::of(page) == role)
+                {
+                    trees.order.touch(*place);
+                    work.hits += 1;
+                } else {
+                    missing.push(id);
+                }
             }
         }
     }
@@ -364,17 +492,32 @@ pub(crate) fn page_ahead(
             returned: rest.len(),
         });
     }
-    let first = decode(demanded, &first_bytes)?;
+    let first = decode_page_uncached(role, &first_bytes)?;
+    let mut to_store = if cache.is_some() {
+        let mut vec = Vec::with_capacity(1 + missing.len());
+        vec.push((demanded, Arc::clone(&first)));
+        vec
+    } else {
+        Vec::new()
+    };
     let mut failed = Vec::new();
     for (id, outcome) in missing.into_iter().zip(rest) {
         let Some(outcome) = outcome else {
             continue;
         };
-        if let Err(error) =
-            outcome.and_then(|bytes| decode(id, &bytes).map_err(crate::object::deferred))
+        match outcome
+            .and_then(|bytes| decode_page_uncached(role, &bytes).map_err(crate::object::deferred))
         {
-            failed.push((id, error));
+            Ok(page) => {
+                if cache.is_some() {
+                    to_store.push((id, page));
+                }
+            }
+            Err(error) => failed.push((id, error)),
         }
+    }
+    if let Some(cache) = cache {
+        cache.put_many(&to_store)?;
     }
     Ok((first, failed))
 }
@@ -415,9 +558,17 @@ pub fn mapping_pages(
     wanted: &[(ObjectId, bool)],
 ) -> ContentResult<Vec<Arc<ExtentNode>>> {
     let cache = reader.decoded_pages();
-    let kept = |page: &_| cache.map_or(Ok(None), |cache| cache.mapping(*page));
-    let decode = |page: &_, canonical: &[u8]| mapping_page(cache, *page, canonical);
-    collect(reader, wanted, |page| page.0, kept, decode)
+    let found = match cache {
+        Some(cache) => cache.get_mappings_many(wanted)?,
+        None => vec![None; wanted.len()],
+    };
+    let decode = |page: &(ObjectId, bool), canonical: &[u8]| {
+        Ok(Arc::new(decode_node_with_context(canonical, page.1)?))
+    };
+    let store = |decoded: &[(ObjectId, Arc<ExtentNode>)]| {
+        cache.map_or(Ok(()), |cache| cache.put_mappings_many(decoded))
+    };
+    collect(reader, wanted, |page| page.0, found, decode, store)
 }
 
 impl Decoded {

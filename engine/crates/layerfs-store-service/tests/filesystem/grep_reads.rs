@@ -51,6 +51,14 @@ fn grep_reads_each_root_once_whatever_its_size() {
             ],
         );
     }
+    // Warm `/` in DecodedPages so `small` and `large` start from the same cache state.
+    fixture.call(
+        "file.list",
+        vec![
+            ("branch", SdkValue::text("edited")),
+            ("path", SdkValue::text("/")),
+        ],
+    );
     let small = grep(&fixture, "/small.txt");
     let large = grep(&fixture, "/large.txt");
     println!("SDK_GREP_READS small={small:?} large={large:?} large_bytes={} profile=Normal cache=uncontrolled diagnostic_count_gate=true", text(2800, "large 2").len());

@@ -35,6 +35,8 @@ pub(super) struct Hints {
     /// of that generation. A root's own is member 0.
     next: BTreeMap<ObjectId, (ObjectId, u64, usize)>,
     directories: BTreeMap<i64, (PackInfo, Vec<u8>)>,
+    /// Packs whose kept directory prefix was read and parsed from `pack.body`.
+    body_directories: BTreeSet<i64>,
     directory_bytes: usize,
     generation: u64,
     /// Packs whose descriptor only a bound member gave: forgotten with the
@@ -51,11 +53,65 @@ impl Hints {
     }
     /// Keeps one checked pack directory within the bound.
     fn directory(&mut self, pack: PackInfo, prefix: Vec<u8>) {
+        self.insert_directory(pack, prefix, false);
+    }
+    /// Keeps a pack directory read and validated from `pack.body` within the bound.
+    fn insert_directory(&mut self, pack: PackInfo, prefix: Vec<u8>, from_body: bool) {
+        if let Some((old, old_prefix)) = self.directories.get(&pack.pack_id) {
+            if *old == pack {
+                if !from_body || self.body_directories.contains(&pack.pack_id) {
+                    return;
+                }
+                let next_bytes = self
+                    .directory_bytes
+                    .saturating_sub(old_prefix.len())
+                    .saturating_add(prefix.len());
+                if next_bytes > DEPENDENCY_PACK_CACHE_BYTES {
+                    (self.directories, self.directory_bytes) = Default::default();
+                    self.body_directories.clear();
+                }
+                self.directory_bytes += prefix.len();
+                if let Some((_, prev)) = self.directories.insert(pack.pack_id, (pack, prefix)) {
+                    self.directory_bytes = self.directory_bytes.saturating_sub(prev.len());
+                }
+                self.body_directories.insert(pack.pack_id);
+                return;
+            }
+        }
         if self.directory_bytes + prefix.len() > DEPENDENCY_PACK_CACHE_BYTES {
             (self.directories, self.directory_bytes) = Default::default();
+            self.body_directories.clear();
         }
         self.directory_bytes += prefix.len();
-        self.directories.insert(pack.pack_id, (pack, prefix));
+        if let Some((_, old)) = self.directories.insert(pack.pack_id, (pack, prefix)) {
+            self.directory_bytes = self.directory_bytes.saturating_sub(old.len());
+            self.body_directories.remove(&pack.pack_id);
+        }
+        if from_body {
+            self.body_directories.insert(pack.pack_id);
+        }
+    }
+    /// The kept body-verified directory bytes of payload pack `pack_id`.
+    pub(super) fn payload_prefix(&self, pack_id: i64, length: usize) -> Option<&[u8]> {
+        if !self.body_directories.contains(&pack_id) {
+            return None;
+        }
+        let (info, prefix) = self.directories.get(&pack_id)?;
+        (info.length == length && info.domain == crate::location::PackDomain::Payload)
+            .then_some(&prefix[..])
+    }
+    /// Keeps one checked payload pack directory read from `pack.body`.
+    pub(super) fn keep_payload_directory(&mut self, info: PackInfo, prefix: Vec<u8>) {
+        if info.domain == crate::location::PackDomain::Payload {
+            self.insert_directory(info, prefix, true);
+        }
+    }
+    /// Drops any kept directory entry for `pack_id` after a read failure.
+    pub(super) fn forget_directory(&mut self, pack_id: i64) {
+        if let Some((_, old)) = self.directories.remove(&pack_id) {
+            self.directory_bytes = self.directory_bytes.saturating_sub(old.len());
+        }
+        self.body_directories.remove(&pack_id);
     }
     /// The pack `id`, when its directory is kept.
     pub(super) fn pack_of_directory(&self, id: i64) -> Option<PackInfo> {
@@ -181,7 +237,7 @@ impl Fetch {
         for pack in packs {
             let body = pack.body();
             if let Ok(header) = layout::parse_header(body) {
-                hints.directory(pack.info(), body[..header.body_offset].to_vec());
+                hints.insert_directory(pack.info(), body[..header.body_offset].to_vec(), true);
             }
         }
     }

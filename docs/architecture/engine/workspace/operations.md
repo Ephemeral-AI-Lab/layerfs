@@ -88,7 +88,9 @@ would skip the base names between
 | ctime | Not stored: portable metadata reports mtime as ctime | — |
 
 `SetAttributes` addresses a serial; `SetOpenAttributes` an open descriptor,
-which also works on a removed file. A smaller size is a logical cut-off:
+which also works on a removed file. So do `SetAttributes` and writes of a
+descriptor-less kernel request under `FUSE_NO_OPEN_SUPPORT`: the kernel
+reference checked by the visit stands for it. A smaller size is a logical cut-off:
 discarded bytes are hidden at once and never read again after a regrow.
 Access checks belong to the mount's default-permissions identity
 ([`attributes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/attributes.rs),
@@ -203,14 +205,15 @@ inode is still `InvalidRecord`.
 | --- | --- | --- |
 | Offset from before the handle was last listed from 0 | `rewound()`: lists nothing | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
 | Window of whiteouts only | Empty with a continuation; the request reads the next window | same |
-| READDIRPLUS reply | Names and kinds come first (batched per inode-tree level), the reply's offer truncates the window to the names it publishes, and only those names' facts are read outside the owner: a re-sent reply reads nothing for a name it does not send | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
+| Plain READDIR and attributed replies | Default FUSE mounts negotiate plain READDIR (refusing READDIRPLUS with `ENOSYS`, priming `InodeMemo` and `SiblingGroup` from cached lengths) and `BaseView::resident_value_length_and_slice` answers resident `<= 64 KiB` whole-file reads under a single cache lock. On attributed listings (NFS), names and kinds come first (batched per inode-tree level), the reply's offer truncates the window to the names it publishes, and `publish_kernel_cookies` returns outgoing serials atomically | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs), [`cookie.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/cookie.rs) |
 | Names the kernel buffer accepted | Become resume cookies; nothing is held between the two visits or after the reply | same |
 
 ## Kernel mutations
 
 `kernel_mutation_visit` wraps the ordinary `NamespaceJob` in one owner job.
-The descriptor the kernel names becomes the `OpenFile` of a handle-addressed
-operation; on publication, `effect` hands the reply its kernel custody
+The descriptor a request names (writeback mounts and NFS) becomes the
+`OpenFile` of a handle-addressed operation; a request without one names the
+file by its serial (`Write`, `Store`, `SetAttributes`). On publication, `effect` hands the reply its kernel custody
 ([`mutation.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/mutation.rs)).
 
 | Operation | Custody the applied reply takes |

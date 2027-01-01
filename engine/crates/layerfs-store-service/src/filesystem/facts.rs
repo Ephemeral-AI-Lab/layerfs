@@ -117,7 +117,7 @@ pub fn value_bytes(value: &SdkValue) -> usize {
     match value {
         SdkValue::Null => 4,
         SdkValue::Bool(_) => 5,
-        SdkValue::Int(n) => 9usize.max(n.to_string().len()),
+        SdkValue::Int(n) => 9usize.max(int_digits(*n)),
         SdkValue::Text(s) => text_bytes(s),
         SdkValue::Bytes(b) => 5 + b.len(),
         SdkValue::List(items) => 5 + items.iter().map(|v| value_bytes(v) + 1).sum::<usize>(),
@@ -128,6 +128,17 @@ pub fn value_bytes(value: &SdkValue) -> usize {
                 .sum::<usize>()
         }
     }
+}
+
+/// Exact byte width of `n.to_string()` without heap allocation.
+fn int_digits(n: i64) -> usize {
+    n.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1 + usize::from(n < 0)
+}
+
+/// Exact [`value_bytes`] charge for a directory listing entry with type `"symlink"`,
+/// without allocating a temporary `SdkValue::map`.
+pub(super) fn entry_bytes(name: &str, path: &str, inode: i64) -> usize {
+    50 + text_bytes(name) + text_bytes(path) + 9usize.max(int_digits(inode))
 }
 
 /// The same charge as a text value, also for a cursor the page may never send.

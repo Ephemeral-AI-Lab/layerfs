@@ -186,6 +186,52 @@ impl Fetch {
             }
         }
     }
+    /// Moves to `found` those whole-file ids of `keys` that another reader
+    /// told of. Unlike [`Self::told_locations`], this needs no pack directory
+    /// copy because [`crate::read::Scan`] reads the pack header and hashes
+    /// every rebuilt object itself.
+    pub(in crate::read) fn told_places(
+        &self,
+        keys: &mut Vec<ObjectId>,
+        mut found: impl FnMut(ObjectId, crate::read::Place),
+    ) {
+        let Some((places, generation)) = self.shared_places() else {
+            return;
+        };
+        keys.retain(|id| {
+            let Some((at, length)) = places.find(&Name::new(id, generation, 0)) else {
+                return true;
+            };
+            let place = crate::read::Place {
+                pack: (at >> (GROUP_BITS + RECORD_BITS)) as i64,
+                canonical: length as u32,
+                group: ((at >> RECORD_BITS) & ((1 << GROUP_BITS) - 1)) as u16,
+                record: (at & ((1 << RECORD_BITS) - 1)) as u16,
+                role: ObjectRole::WholeFile,
+            };
+            found(*id, place);
+            false
+        });
+    }
+    /// A told delta base place at `depth` (`1..=BASES`) under leaf `root_id` (`H103`).
+    pub(in crate::read) fn told_base_place(
+        &self,
+        root_id: &ObjectId,
+        depth: usize,
+    ) -> Option<crate::read::Place> {
+        if depth == 0 || depth > BASES {
+            return None;
+        }
+        let (places, generation) = self.shared_places()?;
+        let (at, length) = places.find(&Name::new(root_id, generation, depth))?;
+        Some(crate::read::Place {
+            pack: (at >> (GROUP_BITS + RECORD_BITS)) as i64,
+            canonical: length as u32,
+            group: ((at >> RECORD_BITS) & ((1 << GROUP_BITS) - 1)) as u16,
+            record: (at & ((1 << RECORD_BITS) - 1)) as u16,
+            role: ObjectRole::WholeFile,
+        })
+    }
     /// Moves to `rows` those of `missing` that another reader told of and whose
     /// pack's directory this one has, and keeps the chains told with them:
     /// their groups can be read at once.

@@ -61,7 +61,7 @@ use crate::backend::error::{BackendError, TRANSACTION_POOLED};
 use crate::backend::postgresql::{
     metadata::{
         allocation::{alone_sql, give_back_sql},
-        chains,
+        chains, locations,
         signatures::signatures_sql,
         values,
     },
@@ -194,19 +194,7 @@ pub(crate) fn with_roots(packs: &str, schema: &str) -> String {
     fenced(&joined.replace("{schema}", schema), schema)
 }
 
-/// What the demands of a mount's reader send for objects: those of a call's
-/// session, and the locate that brings chunk groups. A Workspace's snapshot
-/// and markers are the writer's.
-pub(crate) fn reader_texts(schema: &str) -> Vec<String> {
-    let mut texts = call_texts(schema);
-    texts.push(with_roots(chains::CARRIED_PACKS, schema));
-    texts
-}
-
-/// What a session's demands for objects send, each a fenced autocommit read:
-/// the chain locates, the pack ranges, the inode value blocks and the pack
-/// directories.
-pub(crate) fn call_texts(schema: &str) -> Vec<String> {
+fn base_call_texts(schema: &str) -> Vec<String> {
     vec![
         fenced(&chains::ROOTS.replace("{schema}", schema), schema),
         with_roots(chains::WHOLE_PACKS_ALL, schema),
@@ -214,6 +202,38 @@ pub(crate) fn call_texts(schema: &str) -> Vec<String> {
         fenced(&values::values_sql(schema), schema),
         fenced(&chains::PACKS.replace("{schema}", schema), schema),
     ]
+}
+
+fn extra_call_texts(schema: &str) -> Vec<String> {
+    vec![
+        fenced(&locations::places_sql(schema), schema),
+        fenced(&read::visit_sql(schema), schema),
+        fenced(&read::ranged_sql(schema), schema),
+        fenced(&read::head_sql(schema), schema),
+        fenced(&read::read_sql(schema), schema),
+        fenced(&read::classified_sql(schema), schema),
+    ]
+}
+
+/// What the demands of a mount's reader send for objects: those of a call's
+/// session, and the locate that brings chunk groups. A Workspace's snapshot
+/// and markers are the writer's.
+///
+/// Keep the first six entries aligned with `internals::postgresql_kept_texts`.
+pub(crate) fn reader_texts(schema: &str) -> Vec<String> {
+    let mut texts = base_call_texts(schema);
+    texts.push(with_roots(chains::CARRIED_PACKS, schema));
+    texts.extend(extra_call_texts(schema));
+    texts
+}
+
+/// What a session's demands for objects send, each a fenced autocommit read:
+/// the chain locates, the pack ranges, the inode value blocks, the pack
+/// directories, and the scan/place/range/read statements.
+pub(crate) fn call_texts(schema: &str) -> Vec<String> {
+    let mut texts = base_call_texts(schema);
+    texts.extend(extra_call_texts(schema));
+    texts
 }
 
 impl Session {

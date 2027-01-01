@@ -2,7 +2,7 @@
 use layerfs_history::HistoryError;
 use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
-    KernelDirectoryAttributeScope, KernelMount, Publication,
+    KernelDirectoryAttributeScope, KernelMount, OverlayError, Publication,
 };
 use layerfs_store_service::{
     store::{BoundWorkspace, PortError, ReadAdmissionError, RequestScope},
@@ -97,6 +97,15 @@ impl FilesystemPort {
     ) -> ServiceFuture<'_, ServiceReply<T>> {
         ready(self.run(command, gated))
     }
+    fn call_visit<T: Send + 'static>(
+        &self,
+        command: impl FnOnce(
+            &layerfs_store_service::OwnerClient,
+            layerfs_vfs::Route,
+        ) -> Result<T, OwnerError>,
+    ) -> ServiceFuture<'_, ServiceReply<T>> {
+        ready(self.run_mapped(command, true, map_visit_stale))
+    }
     fn run<T>(
         &self,
         command: impl FnOnce(
@@ -105,11 +114,43 @@ impl FilesystemPort {
         ) -> Result<T, OwnerError>,
         gated: bool,
     ) -> Result<ServiceReply<T>, ServiceError> {
+        self.run_mapped(command, gated, |cause| Box::new(cause))
+    }
+    fn run_mapped<T>(
+        &self,
+        command: impl FnOnce(
+            &layerfs_store_service::OwnerClient,
+            layerfs_vfs::Route,
+        ) -> Result<T, OwnerError>,
+        gated: bool,
+        map_err: fn(OwnerError) -> ServiceError,
+    ) -> Result<ServiceReply<T>, ServiceError> {
         self.fenced(gated)?;
-        let value = command(self.0.overlay(), self.0.workspace().route())
-            .map_err(|cause| Box::new(cause) as ServiceError)?;
+        let value = command(self.0.overlay(), self.0.workspace().route()).map_err(map_err)?;
         // Keep the Workspace backing alive through the reply attempt.
         Ok(ServiceReply::new(value, self.0.bound().clone()))
+    }
+}
+/// A direct `OwnerError::Overlay(OverlayError::Stale)` from a read or
+/// directory visit means the kernel named a serial/handle dropped by an
+/// install (or a rewound floor), never a wrapped/unattempted owner failure
+/// (`OwnerError::Unattempted` / `Retained`). Project it to `WorkspaceError`
+/// so `layerfs_vfs::ports::mount::stale` returns `ESTALE` instead of stopping
+/// the mount.
+fn map_visit_stale(cause: OwnerError) -> ServiceError {
+    match cause {
+        OwnerError::Overlay(OverlayError::Stale) => {
+            Box::new(WorkspaceError::Overlay(OverlayError::Stale))
+        }
+        OwnerError::Attempted(ref failure)
+            if matches!(
+                failure.cause.as_ref(),
+                OwnerError::Overlay(OverlayError::Stale)
+            ) =>
+        {
+            Box::new(WorkspaceError::Overlay(OverlayError::Stale))
+        }
+        other => Box::new(other),
     }
 }
 impl RequestServices for FilesystemPort {
@@ -132,12 +173,9 @@ impl RequestServices for FilesystemPort {
             read,
         );
         match visit {
-            Ok(visit) => self.call(
-                move |job_client: &crate::OwnerClient, route| {
-                    job_client.kernel_directory_visit(route, visit)
-                },
-                true,
-            ),
+            Ok(visit) => self.call_visit(move |job_client: &crate::OwnerClient, route| {
+                job_client.kernel_directory_visit(route, visit)
+            }),
             Err(error) => ready(Err(Box::new(error))),
         }
     }
@@ -146,24 +184,18 @@ impl RequestServices for FilesystemPort {
         scope: KernelDirectoryAttributeScope,
         candidates: Vec<KernelDirectoryAttributeCandidate>,
     ) -> ServiceFuture<'_, ServiceReply<Vec<KernelDirectoryAttribute>>> {
-        self.call(
-            move |job_client: &crate::OwnerClient, route| {
-                job_client.kernel_directory_attributes(route, scope, candidates)
-            },
-            true,
-        )
+        self.call_visit(move |job_client: &crate::OwnerClient, route| {
+            job_client.kernel_directory_attributes(route, scope, candidates)
+        })
     }
     fn publish_cookies(
         &self,
         offer: KernelCookieOffer,
         names: Vec<layerfs_vfs::NameBytes>,
-    ) -> ServiceFuture<'_, ServiceReply<()>> {
-        self.call(
-            move |job_client: &crate::OwnerClient, route| {
-                job_client.kernel_directory_publish(route, offer, names)
-            },
-            true,
-        )
+    ) -> ServiceFuture<'_, ServiceReply<Vec<u64>>> {
+        self.call_visit(move |job_client: &crate::OwnerClient, route| {
+            job_client.kernel_directory_publish(route, offer, names)
+        })
     }
     fn close_directory(
         &self,
@@ -199,12 +231,9 @@ impl RequestServices for FilesystemPort {
             length,
         );
         match visit {
-            Ok(visit) => self.call(
-                move |job_client: &crate::OwnerClient, route| {
-                    job_client.kernel_read_visit(route, Box::new(visit))
-                },
-                true,
-            ),
+            Ok(visit) => self.call_visit(move |job_client: &crate::OwnerClient, route| {
+                job_client.kernel_read_visit(route, Box::new(visit))
+            }),
             Err(error) => ready(Err(Box::new(error))),
         }
     }

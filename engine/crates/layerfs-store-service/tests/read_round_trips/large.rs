@@ -47,9 +47,11 @@ const NONE: Counts = [0, 0, 0, 0];
 ///   takes the range read's trip); `grep.large` stays within [`SPREAD`].
 /// - #412: a read finds the caches the last call left: statements
 ///   `glob.large.warm` 22 → 15.
+/// - layerfs-project#461: a grep reads its files in the order their packs hold
+///   them: `grep.large` SQLite cold 226 → 215, warm 186 → 135 statements.
 const SQLITE: &[Pin] = &[
-    pin("grep.large.cold", NONE, [0, 0, 226, 5], NONE),
-    pin("grep.large.warm", NONE, [0, 0, 186, 5], NONE),
+    pin("grep.large.cold", NONE, [0, 0, 215, 5], NONE),
+    pin("grep.large.warm", NONE, [0, 0, 135, 5], NONE),
     pin("glob.large.cold", NONE, [0, 0, 40, 5], NONE),
     pin("glob.large.warm", NONE, [0, 0, 15, 5], NONE),
 ];
@@ -60,10 +62,12 @@ const SQLITE: &[Pin] = &[
 ///   `grep.large.cold` 222 → 193, `grep.large.warm` 185 → 170.
 /// - #412: a search counts the names of the folders it reads together before
 ///   it lists them: round trips `grep.large.cold` 193 → 191.
+/// - #549 Phase 1 (H062): pre-prepared statements in the open flight cut
+///   cold round trips by 5 (with 1 prepare transaction); warm grep drops 3.
 const POSTGRESQL: &[Pin] = &[
-    pin("grep.large.cold", NONE, [1, 191, 185, 0], NONE),
-    pin("grep.large.warm", NONE, [0, 170, 170, 0], NONE),
-    pin("glob.large.cold", NONE, [1, 21, 15, 0], NONE),
+    pin("grep.large.cold", NONE, [1, 186, 185, 1], NONE),
+    pin("grep.large.warm", NONE, [0, 167, 167, 0], NONE),
+    pin("glob.large.cold", NONE, [1, 16, 15, 1], NONE),
     pin("glob.large.warm", NONE, [0, 1, 1, 0], NONE),
 ];
 

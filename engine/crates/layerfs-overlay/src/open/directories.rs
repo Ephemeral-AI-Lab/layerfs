@@ -1,7 +1,10 @@
 //! Directory reply positions with per-job undo and disposal outside service.
 use super::OpenState;
 use crate::{kernel::names::FileNames, KernelDirectory, Overlay, OverlayError, OverlayResult};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{btree_map::Entry, BTreeMap},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct DirectoryState {
@@ -61,11 +64,14 @@ impl OpenState {
     }
     pub fn put_cookie(&mut self, key: u64, first: u64, page: CookiePage) -> OverlayResult<()> {
         let store = self.cookies.get_mut(&key).ok_or(OverlayError::Stale)?;
-        if store.offsets.contains_key(&first) {
+        let Entry::Vacant(slot) = store.offsets.entry(first) else {
             return Err(OverlayError::Invalid("duplicate directory cookie"));
-        }
-        let before = store.put(first, Arc::new(page));
-        self.cookie_undo.push(CookieUndo::Page(key, first, before));
+        };
+        let page = Arc::new(page);
+        let after = page.after.clone();
+        slot.insert(page);
+        store.after.insert((after, first), ());
+        self.cookie_undo.push(CookieUndo::Page(key, first, None));
         Ok(())
     }
     pub fn retire_cookies(&mut self, key: u64, floor: u64, maximum: usize) -> OverlayResult<()> {
@@ -91,6 +97,9 @@ impl OpenState {
             if let CookieUndo::Close(_, store) = undo {
                 self.disposals.stores.push(store);
             }
+        }
+        if self.cookie_undo.capacity() > 128 {
+            self.cookie_undo.shrink_to(128);
         }
     }
     pub fn rollback_cookies(&mut self) {

@@ -8,8 +8,8 @@ use crate::{CanonicalClient, WorkspaceResult};
 use layerfs_content::file::mapping::{FileState, ReadStream};
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::tree::directory::read::{
-    list_after, list_after_bytes_ahead, lookup_counted, lookup_many as names_in, root_shape,
-    root_shapes, DirectoryReadWork,
+    leaves_of, list_after, list_after_bytes_ahead, lookup_counted, lookup_many as names_in,
+    root_shape, root_shapes, DirectoryReadWork, ListingPage,
 };
 use layerfs_content::filesystem::tree::inode::{
     lookup, lookup_many, rows_after, visit_many, InodeReadWork, InodeTable,
@@ -47,6 +47,12 @@ const LIST_AHEAD_MIN_BYTES: usize = 4096;
 /// A planned name's serial and value, if its directory binds it (#818 W6).
 pub type Planned = Option<(u64, InodeValue)>;
 /// Immutable binding whose identity remains valid across later local installs.
+pub(crate) type ResidentSlice = (
+    Option<InodeValue>,
+    Option<u64>,
+    ContentResult<Option<(SharedSlice, u64)>>,
+);
+
 #[derive(Clone)]
 pub struct BaseView {
     client: Arc<CanonicalClient>,
@@ -149,6 +155,9 @@ impl BaseView {
     /// A tree walk looks names up in listing order, so their stats then come
     /// from memory instead of one Store demand per file. Bounded by the
     /// window and by the cache's own allowance; nothing is held otherwise.
+    /// A look for a name before the one looked for last takes the whole page of
+    /// that name instead ([`crate::base::walk::Folders`]): those after it are
+    /// known, and no page is walked again for each of its files.
     pub(crate) fn provide_sibling_lengths(
         &self,
         parent: u64,
@@ -165,6 +174,13 @@ impl BaseView {
             && root_shape(self.in_memory().client().as_ref(), dir_root)
                 .is_ok_and(|(level, _)| level > 0);
         let dir_key = (self.identity.0, parent);
+        let back = match !self.client.is_resident()
+            && self.client.cache_capacity() >= SIBLING_PREFETCH_MIN_CACHE
+        {
+            true => (self.client.state()?.folders).look(dir_key, name.as_bytes()),
+            false => None,
+        };
+        let multi_leaf = multi_leaf && back.is_none();
         let scan = if multi_leaf {
             self.client
                 .state()?
@@ -204,7 +220,24 @@ impl BaseView {
             1 => (SEQUENTIAL_SIBLING_FIRST, SEQUENTIAL_SIBLING_BYTES, true),
             _ => (SEQUENTIAL_SIBLING_MAX, SEQUENTIAL_SIBLING_BYTES, true),
         };
-        let page = if ahead {
+        let mut took = None;
+        let page = if let Some(seen) = &back {
+            leaves_of(
+                guessing.as_ref(),
+                dir_root,
+                name,
+                seen.more(),
+                |branch, place| seen.holds(branch, place),
+                &mut DirectoryReadWork::default(),
+            )
+            .map(|leaves| {
+                took = leaves.places;
+                ListingPage {
+                    entries: leaves.entries,
+                    continuation: None,
+                }
+            })
+        } else if ahead {
             list_after_bytes_ahead(
                 guessing.as_ref(),
                 dir_root,
@@ -223,7 +256,7 @@ impl BaseView {
                 &mut DirectoryReadWork::default(),
             )
         };
-        // All names after the resolved file are guesses. Never reissue a
+        // All names beside the resolved file are guesses. Never reissue a
         // failed window, even if it contained an inode we would warm next.
         let Ok(page) = page else {
             return only_first();
@@ -279,6 +312,9 @@ impl BaseView {
                 prefetched_until,
             );
         }
+        if let Some((branch, places)) = took {
+            (self.client.state()?.folders).took(dir_key, branch, &places);
+        }
         let mut roots = vec![first.value.content_root];
         let mut siblings = Vec::new();
         if first.value.namespace_ref_count == 1 {
@@ -296,7 +332,7 @@ impl BaseView {
                 continue;
             };
             roots.push(value.content_root);
-            if value.namespace_ref_count == 1 {
+            if value.namespace_ref_count == 1 && *serial != first.serial {
                 siblings.push(Sibling {
                     name: name.as_bytes(),
                     serial: *serial,
@@ -591,21 +627,38 @@ impl BaseView {
             logical_len,
         })
     }
-    /// One inode's value and, for a regular file, its length, as far as this
-    /// view's client answers. A memory-only client answers a resident inode
-    /// and a remembered length; what it cannot answer is absent, not an error.
-    pub(crate) fn value_and_length(&self, serial: u64) -> (Option<InodeValue>, Option<u64>) {
+    /// One inode's value, remembered length, and (for a regular file) resident
+    /// whole-file slice (`<= 64 KiB`), acquiring `CanonicalCache::state` once.
+    pub(crate) fn resident_value_length_and_slice(
+        &self,
+        serial: u64,
+        offset: u64,
+        length: u32,
+    ) -> ResidentSlice {
         let Ok((found, known)) = self.known(serial) else {
-            return (None, None);
+            return (None, None, Ok(None));
         };
         if found.value.kind != InodeKind::RegularFile {
-            return (Some(found.value), None);
+            return (Some(found.value), None, Ok(None));
         }
-        let length = match known.or_else(|| self.extent(found).ok()) {
-            Some(Extent::Length(length)) => Some(length),
+        let known_length = match known {
+            Some(Extent::Length(len)) => Some(len),
             _ => None,
         };
-        (Some(found.value), length)
+        let (remembered, slice) = self.client.resident_length_and_slice(
+            (self.identity.0, serial),
+            found.value.content_root,
+            known_length,
+            offset,
+            length,
+        );
+        if known_length.is_none() {
+            if let Some(len) = remembered {
+                self.client
+                    .remember_extent(self.table().root, serial, Extent::Length(len));
+            }
+        }
+        (Some(found.value), remembered, slice)
     }
     /// A range of a resident whole-file payload (`<= 64 KiB`), as a slice of
     /// the cached body, when this view uses a memory-only client. Returns
@@ -749,6 +802,14 @@ impl BaseRead {
     /// reads it. One demanded range is retained as its shared body; several
     /// are flattened once for the reply.
     pub fn shared(&self) -> ContentResult<SharedSlice> {
+        match self.read_reply()? {
+            ReplyBytes::Shared(data) => Ok(data),
+            ReplyBytes::Vec(data) => Ok(data.into()),
+        }
+    }
+    /// Like [`Self::shared`], keeping a flattened multi-slice reply unshared
+    /// in a `Vec<u8>` instead of wrapping it in an `Arc`.
+    pub(crate) fn read_reply(&self) -> ContentResult<ReplyBytes> {
         let range = self.start..self.end;
         let mut slices = Timing::disabled("base.read", |scope| match self.chunked() {
             Some(state) => {
@@ -768,13 +829,14 @@ impl BaseRead {
         if slices.len() == 1 {
             return slices
                 .pop()
+                .map(ReplyBytes::Shared)
                 .ok_or(ContentError::InvalidRecord("shared reply"));
         }
         let mut data = Vec::with_capacity(self.length() as usize);
         for slice in slices {
             data.extend_from_slice(slice.as_slice());
         }
-        Ok(data.into())
+        Ok(ReplyBytes::Vec(data))
     }
     /// The mapping of a nonempty planned range of chunked content.
     fn chunked(&self) -> Option<FileState> {
@@ -782,5 +844,20 @@ impl BaseRead {
             return None;
         }
         self.file.file_state().ok().flatten()
+    }
+}
+
+/// Reply bytes that stay shared on cache/single-slice hits and avoid `Arc`
+/// allocation on unshared single-use buffers.
+pub(crate) enum ReplyBytes {
+    Shared(SharedSlice),
+    Vec(Vec<u8>),
+}
+impl ReplyBytes {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(data) => data.as_slice(),
+            Self::Vec(data) => data.as_slice(),
+        }
     }
 }

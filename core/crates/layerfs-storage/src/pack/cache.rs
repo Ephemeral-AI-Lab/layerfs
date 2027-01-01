@@ -272,6 +272,23 @@ impl PackCache {
         );
         Ok(())
     }
+    /// Removes isolated singleton entries exceeding `DEPENDENCY_PACK_CACHE_BYTES`
+    /// while preserving ordinary pack entries.
+    pub fn trim_oversized(&mut self) {
+        let keys: Vec<(i64, Option<usize>)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.body.len() > policy::DEPENDENCY_PACK_CACHE_BYTES)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            let _ = self.remove_entry(key);
+        }
+    }
+    /// Removes one cached whole pack body if present.
+    pub fn evict_whole(&mut self, id: i64) {
+        let _ = self.remove_entry((id, None));
+    }
     fn remove_entry(&mut self, key: (i64, Option<usize>)) -> Option<Body> {
         let entry = self.entries.remove(&key)?;
         self.retained -= entry.body.len();

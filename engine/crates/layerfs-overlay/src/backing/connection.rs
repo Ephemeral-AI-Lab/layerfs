@@ -47,6 +47,9 @@ pub struct Overlay {
     /// Copies of the last few inode and name rows of the current view: a read
     /// of one of them issues no SQL. A failed job empties it.
     pub(crate) recent: RefCell<crate::namespace::recent::RecentRows>,
+    /// The files the merge about to be installed removes, sorted
+    /// (`Overlay::set_outgoing`); empty when none is ahead.
+    pub(crate) outgoing: RefCell<Arc<[u64]>>,
     /// Whether the running atomic job may still finish one orphan's release
     /// itself. Set when a job starts, cleared by the first last reference
     /// that uses it and by every maintenance step, so one job does at most
@@ -423,6 +426,9 @@ impl Overlay {
                 })
             }
         }
+    }
+    pub(crate) fn in_transaction(&self) -> bool {
+        self.transaction.get() != Transaction::None
     }
     /// Runs one job atomically. Reads before the job's first writing statement
     /// execute in autocommit: this connection is the only one, holds the

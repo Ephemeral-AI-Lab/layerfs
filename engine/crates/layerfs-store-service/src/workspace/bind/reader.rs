@@ -1,9 +1,10 @@
 //! One pooled or control read-only session and exact unknown-outcome custody.
 use crate::store::{handle::Counts, PortError, ReadAdmissionError};
-use layerfs_content::{ObjectId, VerifiedObject};
+use layerfs_content::{ObjectId, ObjectRole, VerifiedObject};
 use layerfs_history::{BranchId, BranchSnapshot, HistoryCatalog};
 use layerfs_storage::{
-    read::CapturedLocators, Diagnostics, KeptReads, ReadCache, Storage, StorageResult,
+    read::{CapturedLocators, Place, Scan},
+    Diagnostics, KeptReads, ReadCache, Storage, StorageResult,
 };
 use std::{
     sync::{
@@ -77,6 +78,9 @@ struct State {
     /// for as long as the session stays in the pool (see [`ReadSession::cached`]);
     /// the control reader's are those its last call left ([`ReadSession::leave`]).
     cache: Option<KeptReads>,
+    /// The window this pooled session's last demand for small files read them
+    /// through ([`ReadSession::small_files`]), about 2.5 MiB, kept as long.
+    window: Option<Box<Scan>>,
 }
 /// How long a close waits for the demand its reader is running before it
 /// ends that demand with its connection ([`StoreReader::with_stop`]).
@@ -102,6 +106,7 @@ pub(crate) struct ReadSession {
     ended: Condvar,
     /// The reader's own [`StoreReader::with_stop`].
     stop: Option<Arc<dyn Fn() + Send + Sync>>,
+    needs_usable: bool,
     counts: Arc<Counts>,
     failure: OnceLock<Arc<PortError>>,
     /// Set for good once this session starts to close: a demand that has not
@@ -133,9 +138,11 @@ impl ReadSession {
             running: Mutex::new(false),
             ended: Condvar::new(),
             stop: reader.stop.clone(),
+            needs_usable: reader.usable.is_some(),
             state: Mutex::new(State {
                 reader: Some(reader),
                 cache: None,
+                window: None,
             }),
             counts,
             failure: OnceLock::new(),
@@ -153,13 +160,22 @@ impl ReadSession {
         })
     }
 
-    fn attempt<T>(
+    fn attempt_state<T>(
         &self,
-        call: impl FnOnce(&StoreReader, &mut Option<KeptReads>, &Counts) -> Result<T, PortError>,
+        call: impl FnOnce(
+            &StoreReader,
+            &mut Option<KeptReads>,
+            &mut Option<Box<Scan>>,
+            &Counts,
+        ) -> Result<T, PortError>,
     ) -> Result<T, Arc<PortError>> {
         let before = Instant::now();
         let mut state = self.lock()?;
-        let State { reader, cache } = &mut *state;
+        let State {
+            reader,
+            cache,
+            window,
+        } = &mut *state;
         let waited = before.elapsed();
         layerfs_telemetry::timer::waits::add(
             layerfs_telemetry::timer::waits::Wait::ReadSession,
@@ -185,7 +201,7 @@ impl ReadSession {
             .ok_or_else(|| Arc::new(PortError::ReadAdmission(ReadAdmissionError::Stopped)))?;
         self.requests.fetch_add(1, Ordering::Relaxed);
         let reopens = reader.reopens;
-        call(reader, cache, &self.counts).map_err(|error| {
+        call(reader, cache, window, &self.counts).map_err(|error| {
             let error = Arc::new(error);
             if uncertain(&error) && !reopens {
                 self.failure.get_or_init(|| error).clone()
@@ -193,6 +209,13 @@ impl ReadSession {
                 error
             }
         })
+    }
+
+    fn attempt<T>(
+        &self,
+        call: impl FnOnce(&StoreReader, &mut Option<KeptReads>, &Counts) -> Result<T, PortError>,
+    ) -> Result<T, Arc<PortError>> {
+        self.attempt_state(|reader, cache, _, counts| call(reader, cache, counts))
     }
     /// One demand of `ids`, counted by `counted` before it is read.
     fn demand<T>(
@@ -243,19 +266,318 @@ impl ReadSession {
             })
         })
     }
-    /// Each object's own result, in one demand through the mounted reader's
-    /// ordinary kept pack cache, every object carrying the identity its bytes
-    /// were hashed to where they were read, as [`Self::objects_verified`].
-    pub fn objects_each_verified(
+    /// Where each of `ids` is, for [`Self::window`]; `None` where the Store has
+    /// no range reads.
+    pub fn places(&self, ids: &[ObjectId]) -> Result<Option<Vec<Option<Place>>>, Arc<PortError>> {
+        self.attempt(|handle, _, counts| {
+            counts.objects.fetch_add(1, Ordering::Relaxed);
+            counts
+                .object_ids
+                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+            handle.storage.places(ids).map_err(PortError::Storage)
+        })
+    }
+    /// The small whole files `ids` at `places`, in their order, as many as one
+    /// `window` holds: answers how many. Their stored records are read under this
+    /// session's lock and rebuilt without it, so a close waits for the former
+    /// only, and each goes to `take` as its own result.
+    pub fn window(
+        &self,
+        window: &mut Scan,
+        ids: &[ObjectId],
+        places: &[Option<Place>],
+        take: &mut dyn FnMut(usize, layerfs_storage::StorageResult<&[u8]>),
+    ) -> Result<usize, Arc<PortError>> {
+        let many = self.attempt_state(|handle, cache, _, _| {
+            let loaded = if self.index == 0 {
+                handle.storage.load(window, ids, places)
+            } else {
+                let kept = cache.get_or_insert_with(KeptReads::new);
+                handle.storage.load_kept(kept, window, ids, places)
+            };
+            loaded.map_err(PortError::Storage)
+        })?;
+        self.unpack_window(window, &ids[..many], many, take)?;
+        Ok(many)
+    }
+    fn unpack_window(
+        &self,
+        window: &mut Scan,
+        ids: &[ObjectId],
+        many: usize,
+        take: &mut dyn FnMut(usize, layerfs_storage::StorageResult<&[u8]>),
+    ) -> Result<(), Arc<PortError>> {
+        let mut each = |at: usize, payload: layerfs_storage::StorageResult<&[u8]>| {
+            take(at, payload);
+            true
+        };
+        window.unpack(0, many, &mut each);
+        let failed = window.failed();
+        let mut state = self.lock()?;
+        let State { reader, cache, .. } = &mut *state;
+        if let Some(handle) = reader.as_ref() {
+            if failed {
+                handle.storage.doubt_window_kept(window, cache.as_mut());
+            }
+            handle.storage.spend_window_locators(ids, cache.as_ref());
+        }
+        Ok(())
+    }
+    /// Small whole files for a read and those it brings with it, each object its
+    /// own result. Locates, takes the session window, and loads the first chunk
+    /// under a single session lock while unpacking outside it. Mixed batches
+    /// keep `WholeFile` places in the window and send only non-`WholeFile`
+    /// indices to `read_each_kept_verified` / `read_objects_each_verified`. Pooled readers keep the window
+    /// across demands; the control reader (index 0) drops it after the call.
+    pub fn small_files(
         &self,
         ids: &[ObjectId],
-    ) -> Result<Vec<StorageResult<VerifiedObject>>, Arc<PortError>> {
-        self.demand(objects, ids, |handle, cache| {
-            self.cached(cache, |cache| match cache {
-                Some(cache) => handle.storage.read_each_kept_verified(cache, ids),
-                None => handle.storage.reader()?.read_objects_each_verified(ids),
-            })
-        })
+    ) -> Result<Vec<layerfs_storage::StorageResult<VerifiedObject>>, Arc<PortError>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        enum FirstPass {
+            Done(Vec<StorageResult<VerifiedObject>>),
+            Whole {
+                places: Vec<Option<Place>>,
+                window: Box<Scan>,
+                many: usize,
+            },
+            Mixed {
+                whole_indices: Vec<usize>,
+                whole_ids: Vec<ObjectId>,
+                whole_places: Vec<Option<Place>>,
+                other_indices: Vec<usize>,
+                other_ids: Vec<ObjectId>,
+                window: Box<Scan>,
+                many: usize,
+            },
+        }
+        let pass = self.attempt_state(|handle, cache, kept_window, counts| {
+            counts.objects.fetch_add(1, Ordering::Relaxed);
+            counts
+                .object_ids
+                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+            let read_each = |cache: &mut Option<KeptReads>, each: &[ObjectId]| {
+                self.cached(cache, |cache| match cache {
+                    Some(cache) => handle.storage.read_each_kept_verified(cache, each),
+                    None => handle.storage.reader()?.read_objects_each_verified(each),
+                })
+                .map_err(PortError::Storage)
+            };
+            let Some(places) = handle
+                .storage
+                .places_unspent(ids)
+                .map_err(PortError::Storage)?
+            else {
+                return Ok(FirstPass::Done(read_each(cache, ids)?));
+            };
+            let is_whole = |place: &Option<Place>| {
+                place
+                    .as_ref()
+                    .is_none_or(|place| place.role == ObjectRole::WholeFile)
+            };
+            let other_count = places.iter().filter(|place| !is_whole(place)).count();
+            if other_count == ids.len() {
+                return Ok(FirstPass::Done(read_each(cache, ids)?));
+            }
+            let taken = if self.index == 0 {
+                None
+            } else {
+                kept_window.take()
+            };
+            let mut window = match taken {
+                Some(window) => window,
+                None => Box::new(Scan::new().map_err(PortError::Storage)?),
+            };
+            if other_count == 0 {
+                let loaded = if self.index == 0 {
+                    handle.storage.load(&mut window, ids, &places)
+                } else {
+                    let kept = cache.get_or_insert_with(KeptReads::new);
+                    handle.storage.load_kept(kept, &mut window, ids, &places)
+                };
+                match loaded {
+                    Ok(many) => Ok(FirstPass::Whole {
+                        places,
+                        window,
+                        many,
+                    }),
+                    Err(error) => {
+                        if self.index != 0 {
+                            *kept_window = Some(window);
+                        }
+                        Err(PortError::Storage(error))
+                    }
+                }
+            } else {
+                let whole_cap = ids.len() - other_count;
+                let mut whole_indices = Vec::with_capacity(whole_cap);
+                let mut whole_ids = Vec::with_capacity(whole_cap);
+                let mut whole_places = Vec::with_capacity(whole_cap);
+                let mut other_indices = Vec::with_capacity(other_count);
+                let mut other_ids = Vec::with_capacity(other_count);
+                for (idx, (id, place)) in ids.iter().copied().zip(places).enumerate() {
+                    if is_whole(&place) {
+                        whole_indices.push(idx);
+                        whole_ids.push(id);
+                        whole_places.push(place);
+                    } else {
+                        other_indices.push(idx);
+                        other_ids.push(id);
+                    }
+                }
+                let loaded = if self.index == 0 {
+                    handle.storage.load(&mut window, &whole_ids, &whole_places)
+                } else {
+                    let kept = cache.get_or_insert_with(KeptReads::new);
+                    handle
+                        .storage
+                        .load_kept(kept, &mut window, &whole_ids, &whole_places)
+                };
+                match loaded {
+                    Ok(many) => Ok(FirstPass::Mixed {
+                        whole_indices,
+                        whole_ids,
+                        whole_places,
+                        other_indices,
+                        other_ids,
+                        window,
+                        many,
+                    }),
+                    Err(error) => {
+                        if self.index != 0 {
+                            *kept_window = Some(window);
+                        }
+                        Err(PortError::Storage(error))
+                    }
+                }
+            }
+        })?;
+        struct WindowGuard<'a> {
+            session: &'a ReadSession,
+            window: Option<Box<Scan>>,
+        }
+        impl WindowGuard<'_> {
+            fn restore(mut self) -> Result<(), Arc<PortError>> {
+                if self.session.index != 0 {
+                    if let Some(window) = self.window.take() {
+                        let mut state = self.session.lock()?;
+                        if state.reader.is_some() {
+                            state.window = Some(window);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+        impl Drop for WindowGuard<'_> {
+            fn drop(&mut self) {
+                if self.session.index == 0 {
+                    return;
+                }
+                if let Some(window) = self.window.take() {
+                    if let Ok(mut state) = self.session.state.lock() {
+                        if state.reader.is_some() {
+                            state.window = Some(window);
+                        }
+                    }
+                }
+            }
+        }
+        match pass {
+            FirstPass::Done(found) => Ok(found),
+            FirstPass::Whole {
+                places,
+                window,
+                many,
+            } => {
+                let mut guard = WindowGuard {
+                    session: self,
+                    window: Some(window),
+                };
+                let mut found = Vec::with_capacity(ids.len());
+                {
+                    let window = guard.window.as_mut().expect("window present");
+                    self.unpack_window(window, &ids[..many], many, &mut |at, payload| {
+                        found.push(payload.and_then(|payload| {
+                            VerifiedObject::scanned(ids[at], payload).map_err(Into::into)
+                        }));
+                    })?;
+                    while found.len() < ids.len() {
+                        let from = found.len();
+                        let (slice_ids, slice_places) = (&ids[from..], &places[from..]);
+                        self.window(window, slice_ids, slice_places, &mut |at, payload| {
+                            found.push(payload.and_then(|payload| {
+                                VerifiedObject::scanned(slice_ids[at], payload).map_err(Into::into)
+                            }));
+                        })?;
+                    }
+                }
+                guard.restore()?;
+                Ok(found)
+            }
+            FirstPass::Mixed {
+                whole_indices,
+                whole_ids,
+                whole_places,
+                other_indices,
+                other_ids,
+                window,
+                many,
+            } => {
+                let mut guard = WindowGuard {
+                    session: self,
+                    window: Some(window),
+                };
+                let mut slots: Vec<Option<StorageResult<VerifiedObject>>> =
+                    (0..ids.len()).map(|_| None).collect();
+                {
+                    let window = guard.window.as_mut().expect("window present");
+                    self.unpack_window(window, &whole_ids[..many], many, &mut |at, payload| {
+                        slots[whole_indices[at]] = Some(payload.and_then(|payload| {
+                            VerifiedObject::scanned(whole_ids[at], payload).map_err(Into::into)
+                        }));
+                    })?;
+                    let mut done = many;
+                    while done < whole_ids.len() {
+                        let (slice_ids, slice_places) = (&whole_ids[done..], &whole_places[done..]);
+                        let base = done;
+                        let step =
+                            self.window(window, slice_ids, slice_places, &mut |at, payload| {
+                                slots[whole_indices[base + at]] =
+                                    Some(payload.and_then(|payload| {
+                                        VerifiedObject::scanned(slice_ids[at], payload)
+                                            .map_err(Into::into)
+                                    }));
+                            })?;
+                        done += step;
+                    }
+                }
+                guard.restore()?;
+                let others = self.attempt(|handle, cache, _| {
+                    self.cached(cache, |cache| match cache {
+                        Some(cache) => handle.storage.read_each_kept_verified(cache, &other_ids),
+                        None => handle
+                            .storage
+                            .reader()?
+                            .read_objects_each_verified(&other_ids),
+                    })
+                    .map_err(PortError::Storage)
+                })?;
+                for (orig, value) in other_indices.into_iter().zip(others) {
+                    slots[orig] = Some(value);
+                }
+                Ok(slots
+                    .into_iter()
+                    .map(|slot| {
+                        slot.unwrap_or(Err(layerfs_storage::StorageError::Integrity(
+                            "small_files slot",
+                        )))
+                    })
+                    .collect())
+            }
+        }
     }
     /// [`Self::objects`] through a caller's caches; the lock is held for
     /// this one demand only.
@@ -340,10 +662,12 @@ impl ReadSession {
     /// that borrow it reuse the pack bodies, decoded groups and pooled
     /// values an earlier one read instead of a fresh reader's. Its rows never
     /// change once visible and every object is authenticated as before; it
-    /// keeps only what was read, never an absence. It is kept only after a
-    /// demand that succeeded and left at most [`KeptReads::ORDINARY_BYTES`]
-    /// (3 MiB; each demand's decode arena is its own, as before); otherwise
-    /// it is dropped and the next demand starts empty. Session 0 is the
+    /// keeps only what was read, never an absence. Definite non-uncertain
+    /// errors leave the authenticated caches intact; an unknown-outcome error
+    /// drops the cached `KeptReads` slot, while retained size above
+    /// [`KeptReads::ORDINARY_BYTES`] (3 MiB; each demand's decode arena is its
+    /// own, as before) trims oversized entries via `KeptReads::trim_oversized`.
+    /// Session 0 is the
     /// Store's control reader (`ReadSet::new`), which serves every SDK call
     /// and Store-level operation: its demands read through a fresh reader, or
     /// through the call's own caches ([`Self::objects_with`]), which one call
@@ -358,8 +682,11 @@ impl ReadSession {
         }
         let cache = slot.get_or_insert_with(KeptReads::new);
         let result = read(Some(&mut *cache));
-        if result.is_err() || cache.retained_bytes() > KeptReads::ORDINARY_BYTES {
+        let uncertain_err = matches!(&result, Err(error) if error.is_unknown_outcome());
+        if uncertain_err {
             *slot = None;
+        } else if cache.retained_bytes() > KeptReads::ORDINARY_BYTES {
+            cache.trim_oversized();
         }
         result
     }
@@ -436,6 +763,7 @@ impl ReadSession {
             return Err(cause.clone());
         }
         state.cache = None;
+        state.window = None;
         let reader = state.reader.take();
         drop(state);
         Ok(reader.filter(|_| !stopped))
@@ -455,6 +783,7 @@ impl ReadSession {
             Err(poison) => poison.into_inner(),
         };
         state.cache = None;
+        state.window = None;
         let reader = state.reader.take();
         drop(state);
         drop(reader);
@@ -490,6 +819,12 @@ impl ReadSession {
             .ok()
             .and_then(|state| state.reader.as_ref().map(|reader| reader.usable()))
             .unwrap_or(false)
+    }
+    pub(super) fn needs_usable_check(&self) -> bool {
+        self.needs_usable
+    }
+    pub(super) fn is_quarantined_or_closing(&self) -> bool {
+        self.quarantined() || self.closing.load(Ordering::Acquire)
     }
     /// Whether this session has started to close; a demand that returns
     /// now must close it instead of lending it to another mount.

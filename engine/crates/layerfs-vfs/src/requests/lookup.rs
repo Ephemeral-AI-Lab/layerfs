@@ -138,6 +138,7 @@ impl KernelRead {
             Some(KernelReadDecision::Value(decided)) => Ok(KernelReadValue {
                 stat: decided.inode.clone().into(),
                 parent: decided.parent.clone().map(Into::into),
+                outgoing: decided.outgoing,
                 file: original.open_candidate,
                 directory: original.directory_candidate,
                 original,

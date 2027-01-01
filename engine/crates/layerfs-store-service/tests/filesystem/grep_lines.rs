@@ -280,7 +280,8 @@ fn a_search_of_whole_texts_answers_as_one_of_their_lines() {
             false => line.contains(*pattern),
         };
         let left = left_out(&views, &fields, &matched);
-        assert_eq!(left > 0, pattern.len() <= 256, "{fields:?}");
+        // Whole::Fixed / Whole::FixedFold lift the old 256 B regex cliff (H002/H005).
+        assert!(left > 0, "{fields:?}");
         check(&fixture, fields, &matched);
     }
     fixture.cleanup();

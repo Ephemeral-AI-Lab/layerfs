@@ -5,7 +5,7 @@ use super::{
         cache::{self, Cached},
         facts,
         root::{answer, found, header, kind_name, size_in, Snap},
-        text::{grep, search, window},
+        text::{grep, search, sift, window},
     },
     visibility::Visibility,
     walk,
@@ -17,13 +17,14 @@ use layerfs_content::{
     filesystem::tree::entries::EntryFacts,
     filesystem::tree::{
         attribute::{read_portable, AttributeReadWork},
-        directory::read::{list_after, DirectoryReadWork},
+        directory::read::{list_after, list_after_bytes_ahead, DirectoryReadWork},
         pages::DirectoryRoot,
     },
     object::inode_leaf::InodeKind,
     AuthenticatedObjects,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const REPLY_BUDGET: usize = window::BYTES;
@@ -222,6 +223,7 @@ pub fn stat(cached: &Cached, snap: &Snap, path: &str, entry: Option<EntryFacts>)
 /// directory and inode lookups. `seen` drops the hidden entries; a caller that
 /// already counted the directory's hidden children passes `None` when it found
 /// none, since then no listed entry is hidden.
+#[allow(clippy::too_many_arguments)]
 pub fn list(
     pages: &dyn AuthenticatedObjects,
     snap: &Snap,
@@ -230,6 +232,7 @@ pub fn list(
     seen: Option<&Visibility>,
     paging: Arg<(usize, u64)>,
     mut after: Option<PathName>,
+    wide: bool,
 ) -> Answer {
     let dir = found(snap, path, entry)?;
     if dir.value.kind != InodeKind::Directory {
@@ -246,14 +249,25 @@ pub fn list(
     let room = room(skeleton);
     let (mut skipped, mut items, mut spent, mut more) = (0u64, Vec::new(), 0, false);
     'pages: loop {
-        let page = list_after(
-            pages,
-            DirectoryRoot(dir.value.content_root),
-            after.as_ref(),
-            64,
-            REPLY_BUDGET,
-            &mut DirectoryReadWork::default(),
-        )
+        let page = if wide {
+            list_after_bytes_ahead(
+                pages,
+                DirectoryRoot(dir.value.content_root),
+                after.as_ref().map(PathName::as_bytes),
+                walk::WIDE_DIRECTORY_WINDOW,
+                REPLY_BUDGET,
+                &mut DirectoryReadWork::default(),
+            )
+        } else {
+            list_after(
+                pages,
+                DirectoryRoot(dir.value.content_root),
+                after.as_ref(),
+                64,
+                REPLY_BUDGET,
+                &mut DirectoryReadWork::default(),
+            )
+        }
         .map_err(args::content)?;
         let mut taken = Vec::new();
         for (name, serial) in &page.entries {
@@ -272,12 +286,7 @@ pub fn list(
             // Charged as answered, the type at its longest name, with the
             // cursor (`nextAfterName`) it would end the page with.
             let joined = layerfs_content::filesystem::tree::entries::join(path, name);
-            let cost = facts::value_bytes(&SdkValue::map([
-                ("name", SdkValue::text(name.as_str())),
-                ("path", SdkValue::text(&joined)),
-                ("type", SdkValue::text("symlink")),
-                ("inode", SdkValue::Int(*serial as i64)),
-            ])) + 1;
+            let cost = facts::entry_bytes(name.as_str(), &joined, *serial as i64) + 1;
             let cursor = facts::text_bytes(name.as_str());
             if !args::admit(
                 items.len() + taken.len(),
@@ -400,6 +409,7 @@ pub fn grep<'a>(
         last_match: None,
         last_position: None,
         last_emitted_skipped: resume.map_or(0, |r| r.skipped),
+        ahead: cache::ROOTS,
     };
     let mut reuse = search::Reuse::default();
     // The walk and the file scans share one call's read caches; files are
@@ -408,6 +418,7 @@ pub fn grep<'a>(
     let excluded = |file: &str| filters.excluded(file);
     let wide = cached.wide();
     let mut files = cache::ROOTS;
+    let few = Cell::new(true);
     let mut walked = BTreeSet::new();
     let mut first_memo = Some(memo);
     let mut pending_resume = resume;
@@ -446,13 +457,13 @@ pub fn grep<'a>(
         };
         page.active_root.clear();
         page.active_root.push_str(&root);
-        walk::walk_excluding_after(
+        walk::search(
             first_memo.take().unwrap_or_else(|| Memo::new(cached)),
             snap,
             &root,
             entry,
             None,
-            wide,
+            (!wide).then_some(&few),
             after_path,
             inclusive,
             excluded,
@@ -465,9 +476,11 @@ pub fn grep<'a>(
                 }
                 if window.len() == files {
                     page.scan(cached, &mut reuse, &mut window)?;
-                    if wide {
-                        files = (4 * files).min(cache::GATHERED);
-                    }
+                    few.set(nearly_empty(page.items.len(), limit));
+                    files = match wide {
+                        true => (4 * files).min(cache::GATHERED),
+                        false => page.ahead,
+                    };
                 }
                 Ok(!page.more)
             },
@@ -545,6 +558,8 @@ struct Page<'p> {
     /// None means that file is finished, including a whole-file summary.
     last_position: Option<Position>,
     last_emitted_skipped: i64,
+    /// Files the next window gathers where a demand is no round trip.
+    ahead: usize,
 }
 
 impl Page<'_> {
@@ -557,12 +572,31 @@ impl Page<'_> {
         reuse: &mut search::Reuse,
         window: &mut Vec<(String, EntryFacts)>,
     ) -> Result<(), SdkRefusal> {
-        let mut named = BTreeSet::new();
-        let ids: Vec<_> = window
-            .iter()
-            .map(|(_, entry)| entry.value.content_root)
-            .filter(|id| !reuse.kept(id) && named.insert(*id))
-            .collect();
+        let needle = sift::Needle {
+            pattern: self.pattern,
+            fold: self.fold,
+            options: self.options,
+        };
+        // One line past the limit ends the page.
+        let need = (self.limit - self.items.len())
+            .saturating_add(usize::try_from(self.pos - self.found).unwrap_or(usize::MAX))
+            .saturating_add(1);
+        // PG (cached.wide()) uses CARRIED_PACKS + ranges_sql (66 rt vs sift's 103 rt on 1 MiB windows).
+        let sifted = if !cached.wide() {
+            sift::sift(cached, needle, reuse, window, need)?
+        } else {
+            None
+        };
+        if let Some(sifted) = &sifted {
+            self.ahead = sifted.ahead(window.len(), need);
+        }
+        let mut ids = Vec::new();
+        if sifted.is_none() {
+            let mut named = BTreeSet::new();
+            let contents = window.iter().map(|(_, entry)| entry.value.content_root);
+            ids.extend(contents.filter(|id| !reuse.kept(id) && named.insert(*id)));
+        }
+        let mut sifted = sifted.unwrap_or_default();
         let mut batches = cached.batched(&ids)?.into_iter();
         // The contents not yet scanned, and the views read of the first.
         let (mut unread, mut views) = (ids.iter().peekable(), Vec::new().into_iter());
@@ -579,7 +613,17 @@ impl Page<'_> {
                 self.in_file_resume = None;
             }
             let content = entry.value.content_root;
-            let mut view = None;
+            let refused = (sifted.refused.last()).is_some_and(|(first, _)| *first == content);
+            if let Some((_, refusal)) = refused.then(|| sifted.refused.pop()).flatten() {
+                return Err(refusal);
+            }
+            if file_resume.is_none() {
+                if let Some(binary) = sifted.none.get(&content) {
+                    self.skipped += i64::from(*binary);
+                    continue;
+                }
+            }
+            let mut view = sifted.views.get(&content).cloned();
             if unread.next_if_eq(&&content).is_some() {
                 if views.len() == 0 {
                     let batch = batches.next().unwrap_or_default();
@@ -595,7 +639,51 @@ impl Page<'_> {
             let scan = if absent {
                 Ok(())
             } else if self.options.uses_literal_scan() {
-                if let Some((start_offset, start_line, _)) = file_resume {
+                if self.options.summary() {
+                    if reuse.kept(&content) {
+                        Ok(())
+                    } else {
+                        let (start_offset, start_line, _) = file_resume.unwrap_or((0, 1, 0));
+                        let mut count = 0i64;
+                        let options = self.options;
+                        let result = search::matches_checked(
+                            cached,
+                            &entry,
+                            view,
+                            0,
+                            pattern,
+                            fold,
+                            start_offset,
+                            start_line,
+                            Some(grep::MATCH_BYTES),
+                            |_, _| {
+                                count += 1;
+                                Ok(!options.files_only)
+                            },
+                        );
+                        if count == 0 && file_resume.is_none() && result.is_ok() {
+                            reuse.none(content);
+                        }
+                        if count > 0
+                            && (result.is_ok() || matches!(&result, Err(e) if e.code == "Binary"))
+                        {
+                            let mut item = vec![("path", SdkValue::text(&file))];
+                            if options.count {
+                                item.push(("count", SdkValue::Int(count)));
+                            }
+                            self.push(
+                                &file,
+                                SdkValue::Map(
+                                    item.into_iter()
+                                        .map(|(key, value)| (key.to_owned(), value))
+                                        .collect(),
+                                ),
+                                None,
+                            );
+                        }
+                        result
+                    }
+                } else if let Some((start_offset, start_line, _)) = file_resume {
                     search::matches_from(
                         cached,
                         &entry,
@@ -751,13 +839,14 @@ pub fn glob<'a>(
     let top = super::super::root::found(snap, path, entry)?;
     let within = globs.leading();
     let excluded = |file: &str| filters.excluded(file);
-    walk::walk_excluding_after(
+    let few = Cell::new(true);
+    walk::search(
         memo,
         snap,
         path,
         top,
         within,
-        wide,
+        (!wide).then_some(&few),
         after_path,
         false,
         excluded,
@@ -785,6 +874,7 @@ pub fn glob<'a>(
             }
             spent += cost;
             items.push(item);
+            few.set(nearly_empty(items.len(), limit));
             Ok(true)
         },
     )?;
@@ -798,6 +888,12 @@ pub fn glob<'a>(
         ("nextAfterPath", next_after),
     ]);
     answer(fields)
+}
+
+/// Whether a search is far from the end of its page: under a sixteenth of the
+/// rows it may take ([`walk::search`]).
+fn nearly_empty(rows: usize, limit: usize) -> bool {
+    16 * rows < limit
 }
 
 /// One path a glob matched, as a folder listing's entry: `{ path, type,

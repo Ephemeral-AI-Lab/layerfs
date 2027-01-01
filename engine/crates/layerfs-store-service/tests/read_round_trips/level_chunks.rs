@@ -82,8 +82,8 @@ const NAMES: usize = 8;
 /// file times fixed. Measured (#1322) with one folder a chunk: 380 and 371;
 /// with waves of 512 serials: 39 and 30 (a wave over 1,024 fails the
 /// level walk's compile-time check against the storage reader's limit).
-const SQLITE_STATEMENTS: u64 = 37;
-const POSTGRESQL_ROUND_TRIPS: u64 = 28;
+const SQLITE_STATEMENTS: u64 = 31;
+const POSTGRESQL_ROUND_TRIPS: u64 = 23;
 
 fn wide_chunks(mut store: Store) {
     let source = store.dir.join("source");

@@ -50,6 +50,29 @@ pub(crate) fn read(
     locate_rows(tx, ids, out, typed_location)
 }
 
+/// Locators alone, for a scan window: no join, so no pack row is read.
+pub(crate) fn places(
+    tx: &Transaction<'_>,
+    ids: &[ObjectId],
+    out: &mut Vec<ObjectLocation>,
+) -> Result<(), PersistenceError> {
+    const PLACES: &str = "SELECT object_id,pack_id,group_number,record_number,role,canonical_length FROM object_location WHERE object_id IN";
+    let limit = tx.input_limit(1, 256, 2)?;
+    for page in ids.chunks(limit) {
+        let width = locate_width(page.len(), limit);
+        let named = page.iter().chain(std::iter::repeat(&page[page.len() - 1]));
+        let keys: Vec<&[u8]> = named.take(width).map(|id| &id.as_bytes()[..]).collect();
+        let values: Vec<&dyn rusqlite::ToSql> = keys.iter().map(|key| key as _).collect();
+        let sql = format!("{PLACES}({}?)", "?,".repeat(width - 1));
+        let bytes = keys.iter().map(|key| key.len() as u64).sum();
+        let found = tx
+            .prepare(&sql)?
+            .mapped_bulk(&values, bytes, page.len(), locator)?;
+        out.extend(found);
+    }
+    Ok(())
+}
+
 pub(crate) fn diagnostic_rows(
     tx: &Transaction<'_>,
     ids: &[ObjectId],

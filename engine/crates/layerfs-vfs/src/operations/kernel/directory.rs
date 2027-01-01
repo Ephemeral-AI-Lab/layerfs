@@ -21,13 +21,13 @@ use layerfs_content::filesystem::tree::inode::{lookup_many, InodeReadWork};
 pub use layerfs_content::filesystem::NameBytes;
 use layerfs_content::filesystem::Resolved;
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
-use layerfs_content::{ContentError, ObjectId};
+use layerfs_content::{AuthenticatedObjects, ContentError, ObjectId};
 pub use layerfs_overlay::KernelDirectoryRead;
 use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttributeScope, KernelDirectoryCursor, KernelDirectoryPage,
     KernelMount, Overlay, OverlayError, OverlayResult, PAGE_ROWS,
 };
-use std::{collections::BTreeMap, collections::BTreeSet, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelDirectoryEntry {
@@ -72,6 +72,33 @@ pub struct KernelDirectoryWindow {
     /// local row: a reply's `dir_attributes` then costs no further read.
     pub directory: Option<ViewStat>,
     has_merged_names: bool,
+    merged: Option<SavedMerged>,
+}
+/// Clone/Debug copy of `ListedNames` kept when `listing_with_values` misses
+/// a resident inode leaf so `finish_with` does not re-run `merge()`.
+#[derive(Clone, Debug)]
+struct SavedMerged {
+    entries: Vec<(NameBytes, u64)>,
+    continuation: Option<Vec<u8>>,
+    visited: usize,
+}
+impl From<ListedNames> for SavedMerged {
+    fn from(listed: ListedNames) -> Self {
+        Self {
+            entries: listed.entries,
+            continuation: listed.continuation,
+            visited: listed.visited,
+        }
+    }
+}
+impl From<SavedMerged> for ListedNames {
+    fn from(saved: SavedMerged) -> Self {
+        Self {
+            entries: saved.entries,
+            continuation: saved.continuation,
+            visited: saved.visited,
+        }
+    }
 }
 /// The entries one reply may offer, in order, with their offsets.
 #[derive(Clone, Debug)]
@@ -155,6 +182,7 @@ impl KernelDirectoryVisit {
                 offer: None,
                 directory: None,
                 has_merged_names: false,
+                merged: None,
             });
         }
         let merged = (self.resident.identity().0.to_bytes() == page.source().root())
@@ -173,7 +201,15 @@ impl KernelDirectoryVisit {
         // kinds come from: no inode is read twice here, so only the names
         // memory left undecided take the one Store read.
         let facts = self.read.attributes;
-        let listing = merged.and_then(|merged| listing(&self.resident, &page, merged, facts).ok());
+        let (listing, kept_merged) = match merged {
+            Some(listed) => {
+                match listing_with_values(&self.resident, &page, listed, facts, false) {
+                    Ok((listing, _)) => (Some(listing), None),
+                    Err((_, saved)) => (None, saved),
+                }
+            }
+            None => (None, None),
+        };
         let offer = match &listing {
             Some(listing) if listing.entries.is_empty() => None,
             _ => Some(db.offer_kernel_cookies(&page)?),
@@ -189,6 +225,7 @@ impl KernelDirectoryVisit {
             offer,
             directory,
             has_merged_names,
+            merged: kept_merged,
         })
     }
 }
@@ -247,6 +284,7 @@ impl KernelDirectoryWindow {
             offer,
             directory,
             has_merged_names,
+            merged: kept_merged,
         } = self;
         if attributes && !page.local_kinds.is_empty() {
             return Err(
@@ -263,14 +301,24 @@ impl KernelDirectoryWindow {
             Some(base) if merged.is_none() || undecided => Some(base.at(page.source().root())?),
             _ => None,
         };
-        let listing = match (merged, base.as_deref()) {
-            (Some(listing), _) => listing,
+        let (listing, mut values) = match (merged, base.as_deref()) {
+            (Some(listing), _) => (listing, None),
             // Names and kinds only: a re-sent reply that publishes fewer
             // names than this window lists reads no fact of one it will not
             // send. `facts` reads what the truncated reply does send.
             (_, Some(base)) => {
-                let listed = merge(base, &page)?;
-                listing(base, &page, listed, false)?
+                let listed = match kept_merged {
+                    Some(saved) => saved.into(),
+                    None => merge(base, &page)?,
+                };
+                listing_with_values(
+                    base,
+                    &page,
+                    listed,
+                    false,
+                    attributes || !base.client().is_resident(),
+                )
+                .map_err(|(err, _)| err)?
             }
             (_, None) => {
                 return Err(
@@ -297,6 +345,9 @@ impl KernelDirectoryWindow {
                 {
                     truncated = names.len() < entries.len();
                     entries.truncate(names.len());
+                    if let Some(values) = &mut values {
+                        values.truncate(names.len());
+                    }
                     (first, None)
                 }
                 _ => (offer.first(), Some(offer)),
@@ -304,7 +355,7 @@ impl KernelDirectoryWindow {
         };
         if attributes {
             if let Some(base) = base.as_deref() {
-                facts(base, &page, &mut entries)?;
+                facts(base, &page, &mut entries, values.as_deref())?;
             }
         }
         // Finish all demanded inode reads first. A failed guess must never
@@ -360,20 +411,40 @@ fn facts(
     base: &BaseView,
     page: &KernelDirectoryPage,
     entries: &mut [KernelDirectoryEntry],
+    values: Option<&[Option<InodeValue>]>,
 ) -> WorkspaceResult<()> {
-    let mut seen = BTreeSet::new();
-    let inherited: Vec<u64> = entries
+    let mut inherited: Vec<u64> = entries
         .iter()
-        .filter(|entry| entry.stat.is_none() && local_row(page, entry.serial).is_none())
-        .map(|entry| entry.serial)
-        .filter(|serial| seen.insert(*serial))
+        .enumerate()
+        .filter(|(index, entry)| {
+            entry.stat.is_none()
+                && local_row(page, entry.serial).is_none()
+                && values
+                    .and_then(|kept| kept.get(*index).copied().flatten())
+                    .is_none()
+        })
+        .map(|(_, entry)| entry.serial)
         .collect();
-    let found = inherited_values(base, page, entries, &inherited)?;
-    for entry in entries.iter_mut().filter(|entry| entry.stat.is_none()) {
+    inherited.sort_unstable();
+    inherited.dedup();
+    let found = inherited_values(base, page, entries, &inherited, values)?;
+    let lookup_found = |serial: u64| {
+        inherited
+            .binary_search(&serial)
+            .ok()
+            .and_then(|pos| found.get(pos).copied().flatten())
+    };
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if entry.stat.is_some() {
+            continue;
+        }
         entry.stat = Some(match local_row(page, entry.serial) {
             Some(row) => ViewStat::from(row.clone()),
             None => {
-                let value = *found.get(&entry.serial).ok_or(ContentError::PathNotFound)?;
+                let value = values
+                    .and_then(|kept| kept.get(index).copied().flatten())
+                    .or_else(|| lookup_found(entry.serial))
+                    .ok_or(ContentError::PathNotFound)?;
                 base_facts(base, entry.serial, value)?
             }
         });
@@ -382,22 +453,26 @@ fn facts(
 }
 /// The base values of the window's inherited serials, in one batch inode
 /// demand for each level of the inode tree the cache does not already answer.
-fn inode_values(base: &BaseView, serials: &[u64]) -> WorkspaceResult<BTreeMap<u64, InodeValue>> {
+fn inode_values(base: &BaseView, serials: &[u64]) -> WorkspaceResult<Vec<Option<InodeValue>>> {
     if serials.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     }
+    let client = base.client();
+    let table = base.table();
     let values = lookup_many(
-        base.client().as_ref(),
-        base.table(),
+        client.as_ref(),
+        table,
         serials,
         &mut InodeReadWork::default(),
     )?;
-    Ok(serials
-        .iter()
-        .copied()
-        .zip(values)
-        .filter_map(|(serial, value)| Some((serial, value?)))
-        .collect())
+    if !client.is_resident() {
+        for (&serial, value) in serials.iter().zip(&values) {
+            if let Some(value) = value {
+                client.remember_inode(table.root, serial, *value);
+            }
+        }
+    }
+    Ok(values)
 }
 /// The base values of the window's inherited serials, in one batch inode
 /// demand for each level of the inode tree the cache does not already answer,
@@ -407,22 +482,39 @@ fn inherited_values(
     page: &KernelDirectoryPage,
     entries: &[KernelDirectoryEntry],
     serials: &[u64],
-) -> WorkspaceResult<BTreeMap<u64, InodeValue>> {
+    kept: Option<&[Option<InodeValue>]>,
+) -> WorkspaceResult<Vec<Option<InodeValue>>> {
     let values = inode_values(base, serials)?;
+    let value_of = |index: usize, serial: u64| {
+        kept.and_then(|rows| rows.get(index).copied().flatten())
+            .or_else(|| {
+                serials
+                    .binary_search(&serial)
+                    .ok()
+                    .and_then(|pos| values.get(pos).copied().flatten())
+            })
+    };
     // Every ordinary file's length, in directory listing order, from the one
     // demand this window makes.
-    let roots: Vec<ObjectId> = serials
+    let roots: Vec<ObjectId> = entries
         .iter()
-        .filter_map(|serial| values.get(serial))
+        .enumerate()
+        .filter(|(_, entry)| entry.stat.is_none() && local_row(page, entry.serial).is_none())
+        .filter_map(|(index, entry)| value_of(index, entry.serial))
         .filter(|value| value.kind == InodeKind::RegularFile)
         .map(|value| value.content_root)
         .collect();
     if !roots.is_empty() {
         let siblings: Vec<_> = entries
             .iter()
-            .filter(|entry| page.inherited_binding(&entry.name))
-            .filter_map(|entry| {
-                let value = values.get(&entry.serial)?;
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.stat.is_none()
+                    && local_row(page, entry.serial).is_none()
+                    && page.inherited_binding(&entry.name)
+            })
+            .filter_map(|(index, entry)| {
+                let value = value_of(index, entry.serial)?;
                 (value.kind == InodeKind::RegularFile && value.namespace_ref_count == 1).then_some(
                     crate::base::streams::Sibling {
                         name: &entry.name,
@@ -438,6 +530,36 @@ fn inherited_values(
             &roots,
             &siblings,
         )?;
+    }
+    // Batch uncached non-inline metadata roots and symlink targets through the
+    // guessing client so per-entry failures stay attributed in base_facts().
+    let client = base.client();
+    if !client.is_resident() && client.batches_read_ahead() {
+        let mut extra: Vec<ObjectId> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.stat.is_some() || local_row(page, entry.serial).is_some() {
+                continue;
+            }
+            let Some(value) = value_of(index, entry.serial) else {
+                continue;
+            };
+            if let Some(meta_root) = value.metadata_root.root() {
+                if !client.caches_object(meta_root) {
+                    extra.push(meta_root);
+                }
+            }
+            if value.kind == InodeKind::Symlink && !client.caches_object(value.content_root) {
+                extra.push(value.content_root);
+            }
+        }
+        extra.sort_unstable();
+        extra.dedup();
+        if let Some((&first, rest)) = extra.split_first() {
+            if !rest.is_empty() {
+                let guessing = client.guessing();
+                let _ = guessing.read_canonical_shared_ahead(first, rest);
+            }
+        }
     }
     Ok(values)
 }
@@ -536,12 +658,20 @@ fn missing_local_inodes(
 /// about it: its local row, or its base value with the metadata and length
 /// this daemon's caches hold. Anything else is absent
 /// here, and the request's one Store read supplies it.
-fn listing(
+type ListingWithValues = Result<
+    (KernelDirectoryListing, Option<Vec<Option<InodeValue>>>),
+    (WorkspaceError, Option<SavedMerged>),
+>;
+
+fn listing_with_values(
     base: &BaseView,
     page: &KernelDirectoryPage,
     merged: ListedNames,
     facts: bool,
-) -> WorkspaceResult<KernelDirectoryListing> {
+    keep_values: bool,
+) -> ListingWithValues {
+    let continuation = merged.continuation;
+    let visited = merged.visited;
     let mut entries = Vec::with_capacity(merged.entries.len());
     // The inherited serials, and the entry of each.
     let mut inherited = Vec::with_capacity(merged.entries.len());
@@ -561,21 +691,98 @@ fn listing(
             stat: row.map(|row| ViewStat::from(row.clone())),
         });
     }
-    let mut found = 0;
-    base.visit_values(&inherited, |index, value| {
-        let entry: &mut KernelDirectoryEntry = &mut entries[positions[index]];
-        entry.kind = value.kind;
-        if facts {
-            entry.stat = base_facts(base, entry.serial, *value).ok();
+    let mut values = keep_values.then(|| vec![None; entries.len()]);
+    let client = base.client();
+    let table_root = base.table().root;
+    let mut misses = Vec::new();
+    let mut miss_positions = Vec::new();
+    for (serial, pos) in inherited.into_iter().zip(positions) {
+        if let Some((value, _)) = client.remembered_inode(table_root, serial) {
+            let entry: &mut KernelDirectoryEntry = &mut entries[pos];
+            entry.kind = value.kind;
+            if let Some(kept) = values.as_mut() {
+                kept[pos] = Some(value);
+            }
+            if facts {
+                entry.stat = base_facts(base, entry.serial, value).ok();
+            }
+        } else {
+            misses.push(serial);
+            miss_positions.push(pos);
         }
-        found += 1;
-    })?;
-    if found != inherited.len() {
-        return Err(ContentError::PathNotFound.into());
     }
-    Ok(KernelDirectoryListing {
-        entries,
-        continuation: merged.continuation,
-        visited: merged.visited,
-    })
+    let mut found = 0;
+    if !misses.is_empty() {
+        let populate = !client.is_resident();
+        let result = base.visit_values(&misses, |index, value| {
+            let pos = miss_positions[index];
+            if populate {
+                client.remember_inode(table_root, misses[index], *value);
+            }
+            let entry: &mut KernelDirectoryEntry = &mut entries[pos];
+            entry.kind = value.kind;
+            if let Some(kept) = values.as_mut() {
+                kept[pos] = Some(*value);
+            }
+            if facts {
+                entry.stat = base_facts(base, entry.serial, *value).ok();
+            }
+            found += 1;
+        });
+        if let Err(err) = result {
+            let saved = SavedMerged {
+                entries: entries
+                    .into_iter()
+                    .map(|entry| (entry.name, entry.serial))
+                    .collect(),
+                continuation,
+                visited,
+            };
+            return Err((err.into(), Some(saved)));
+        }
+    }
+    if found != misses.len() {
+        let saved = SavedMerged {
+            entries: entries
+                .into_iter()
+                .map(|entry| (entry.name, entry.serial))
+                .collect(),
+            continuation,
+            visited,
+        };
+        return Err((ContentError::PathNotFound.into(), Some(saved)));
+    }
+    // Scheme A (H041): prime SiblingGroup for regular files whose lengths are already cached.
+    if !facts && !client.is_resident() {
+        if let Some(kept) = values.as_ref() {
+            let siblings: Vec<_> = entries
+                .iter()
+                .zip(kept.iter())
+                .filter(|(entry, _)| page.inherited_binding(&entry.name))
+                .filter_map(|(entry, value)| {
+                    let value = (*value)?;
+                    (value.kind == InodeKind::RegularFile
+                        && value.namespace_ref_count == 1
+                        && client.remembers_length(value.content_root))
+                    .then_some(crate::base::streams::Sibling {
+                        name: &entry.name,
+                        serial: entry.serial,
+                        root: value.content_root,
+                    })
+                })
+                .collect();
+            if !siblings.is_empty() {
+                let _ = client
+                    .remember_siblings((base.identity().0, page.directory().serial()), &siblings);
+            }
+        }
+    }
+    Ok((
+        KernelDirectoryListing {
+            entries,
+            continuation,
+            visited,
+        },
+        values,
+    ))
 }

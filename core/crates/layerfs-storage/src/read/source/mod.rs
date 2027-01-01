@@ -14,6 +14,7 @@ pub(crate) mod per_object;
 pub(crate) mod places;
 pub(crate) mod ring;
 pub(crate) mod units;
+pub(crate) mod validate;
 pub(crate) mod values;
 pub(crate) mod waits;
 pub(crate) mod window;

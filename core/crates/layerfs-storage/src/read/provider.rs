@@ -275,6 +275,19 @@ impl KeptReads {
     pub fn retained_bytes(&self) -> usize {
         self.0.retained_bytes()
     }
+    /// Drops isolated singleton packs exceeding `DEPENDENCY_PACK_CACHE_BYTES` (`H053`)
+    /// while keeping ordinary packs, decoded groups, and pooled values warm.
+    pub fn trim_oversized(&mut self) {
+        self.0.trim_oversized();
+    }
+    /// Shared access to kept encoded packs (`H049`).
+    pub(super) fn packs_ref(&self) -> &crate::encoding::PackCache {
+        self.0.packs()
+    }
+    /// Mutable access to kept encoded packs for `Scan::load_kept` (`H101`).
+    pub(super) fn packs_mut(&mut self) -> &mut crate::encoding::PackCache {
+        self.0.packs_mut()
+    }
 }
 impl Default for KeptReads {
     fn default() -> Self {

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 /// Files in the length tests.
 const FILES: usize = 600;
-const LARGE: usize = 20 * 1024;
+const LARGE: usize = 100 * 1024;
 /// The cache's allowance; a quarter of it is probation's.
 const ALLOWANCE: usize = 8 * 1024 * 1024;
 

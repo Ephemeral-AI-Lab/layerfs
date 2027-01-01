@@ -397,16 +397,12 @@ impl DirectoryBatch {
         };
         // Each handle's kind and name go with it: a directory's name is its
         // retained parent name, and any other's is recorded.
-        let entries: Vec<(u64, bool, bool, Vec<u8>)> = self.batch.entries[..accepted]
-            .iter()
-            .filter(|entry| entry.stat.is_some())
-            .map(|entry| {
-                let directory = entry.kind == InodeKind::Directory;
-                let regular = entry.kind == InodeKind::RegularFile;
-                (entry.serial, directory, regular, entry.name.to_vec())
-            })
-            .collect();
-        offer.adopt(entries);
+        offer.adopt(self.batch.entries[..accepted].iter().filter_map(|entry| {
+            entry.stat.as_ref()?;
+            let directory = entry.kind == InodeKind::Directory;
+            let regular = entry.kind == InodeKind::RegularFile;
+            Some((entry.serial, directory, regular, entry.name.to_vec()))
+        }));
     }
     /// The facts of the directory this reply lists, for its `dir_attributes`.
     pub fn directory(&self) -> Option<&ViewStat> {
@@ -433,26 +429,22 @@ impl DirectoryBatch {
         // One published window ends this reply even when names remain; the
         // next kernel read resumes after the last accepted offset.
         stream.ended = true;
-        let Some(offer) = batch
+        if let Some(offer) = batch
             .publish
             .take()
             .filter(|offer| accepted != 0 || offer.rewinds())
-        else {
-            return Ok(stream);
-        };
-        let names = batch.entries[..accepted]
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect();
-        match stream.services.publish_cookies(offer, names).await {
-            Ok(reply) => {
-                drop(reply);
-                Ok(stream)
-            }
-            Err(reason) => {
-                Err(DirectoryFailure::new(reason, stream, Some(batch)).with_prefix(accepted, true))
+        {
+            let names = batch.entries[..accepted]
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            if let Err(reason) = stream.services.publish_cookies(offer, names).await {
+                return Err(
+                    DirectoryFailure::new(reason, stream, Some(batch)).with_prefix(accepted, true)
+                );
             }
         }
+        Ok(stream)
     }
     pub fn retain(self, reason: ServiceError) -> DirectoryFailure {
         DirectoryFailure::new(reason, self.stream, Some(self.batch))

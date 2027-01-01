@@ -185,6 +185,10 @@ impl AuthenticatedObjects for Memo<'_> {
 
     /// Hits count against `bytes`; the misses are read within what they
     /// left of it.
+    fn decoded_pages(&self) -> Option<&crate::filesystem::tree::pages::decoded::DecodedPages> {
+        self.inner.decoded_pages()
+    }
+
     fn read_canonical_batch_within(
         &self,
         ids: &[ObjectId],

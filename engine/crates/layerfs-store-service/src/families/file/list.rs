@@ -8,25 +8,8 @@ use crate::{
     },
     StoreService,
 };
-use layerfs_content::filesystem::{name::path::PathName, tree::pages::decoded::DecodedPages};
-use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
+use layerfs_content::filesystem::name::path::PathName;
 use layerfs_protocol::sdk::SdkValue;
-
-/// Keep decoded listing pages so marker windows can reuse their upper pages.
-struct ListingPages<'a> {
-    source: &'a dyn AuthenticatedObjects,
-    decoded: DecodedPages,
-}
-
-impl AuthenticatedObjects for ListingPages<'_> {
-    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
-        self.source.read_canonical_batch(ids)
-    }
-
-    fn decoded_pages(&self) -> Option<&DecodedPages> {
-        Some(&self.decoded)
-    }
-}
 
 /// `list(path?, { branch, commit?, pageSize?, pagePos?, afterName? })`: one window of a directory.
 pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
@@ -46,18 +29,15 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
     let (snap, saved) = snapshot_in(service, &stack, &cached, name)?;
     let path = optional_path(args)?;
     let seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
-    let pages = ListingPages {
-        source: &cached,
-        decoded: DecodedPages::new(512 * 1024),
-    };
-    let entry = visibility::checked(&pages, &snap, &path, &seen)?;
-    let removed = seen.hidden_children(&pages, &path, entry.as_ref())?;
+    let entry = visibility::checked(&cached, &snap, &path, &seen)?;
+    let removed = seen.hidden_children(&cached, &path, entry.as_ref())?;
     let answer = if args.get("page").is_some() {
         results::list(
             &service.store,
-            &reader,
+            &cached,
             &snap,
             &path,
+            entry,
             &seen,
             query::result_page(args)?,
         )
@@ -68,22 +48,30 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
         // child's own marker could hide an entry, and the count looked up
         // every such marker's name. Debug builds check each listed entry.
         let filter = (removed > 0).then_some(&seen);
-        positional::list(&pages, &snap, &path, entry, filter, paging(args), after).map(|value| {
-            match filter {
-                Some(_) => visibility::with_removed_count(value, removed),
-                None => {
-                    debug_assert!(
-                        match value.get("items") {
-                            Some(SdkValue::List(items)) => items.iter().all(|item| {
-                                item.get_text("path")
-                                    .is_some_and(|path| seen.hidden(path).is_none())
-                            }),
-                            _ => true,
-                        },
-                        "file.list counted no hidden child of {path} but lists a hidden entry"
-                    );
-                    visibility::with_removed_count(value, removed)
-                }
+        positional::list(
+            &cached,
+            &snap,
+            &path,
+            entry,
+            filter,
+            paging(args),
+            after,
+            cached.wide(),
+        )
+        .map(|value| match filter {
+            Some(_) => visibility::with_removed_count(value, removed),
+            None => {
+                debug_assert!(
+                    match value.get("items") {
+                        Some(SdkValue::List(items)) => items.iter().all(|item| {
+                            item.get_text("path")
+                                .is_some_and(|path| seen.hidden(path).is_none())
+                        }),
+                        _ => true,
+                    },
+                    "file.list counted no hidden child of {path} but lists a hidden entry"
+                );
+                visibility::with_removed_count(value, removed)
             }
         })
     };

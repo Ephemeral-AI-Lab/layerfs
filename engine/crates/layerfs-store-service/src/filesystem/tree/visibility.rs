@@ -280,13 +280,31 @@ impl Visibility {
         globs: &crate::filesystem::text::search::Globs,
         excluded: impl Fn(&str) -> bool,
     ) -> Result<i64, SdkRefusal> {
+        self.hidden_matches_wide(pages, snap, path, globs, false, excluded)
+    }
+
+    /// [`Self::hidden_matches`] passing `wide` into subtree walks and sharing
+    /// one [`Memo`] across eligible markers after skipping dead markers first.
+    pub fn hidden_matches_wide(
+        &self,
+        pages: &dyn AuthenticatedObjects,
+        snap: &root::Snap,
+        path: &str,
+        globs: &crate::filesystem::text::search::Globs,
+        wide: bool,
+        excluded: impl Fn(&str) -> bool,
+    ) -> Result<i64, SdkRefusal> {
         if self.markers.is_empty() {
             return Ok(0);
         }
+        let memo = Memo::new(pages);
         let root = path.trim_start_matches('/');
         let mut found = BTreeSet::new();
         let mut walked = HashSet::new();
         for marker in &self.markers {
+            if marker.frontier_serial < self.serial {
+                continue;
+            }
             let Ok(relative) = std::str::from_utf8(&marker.path) else {
                 continue;
             };
@@ -298,15 +316,12 @@ impl Visibility {
                 continue;
             }
             let full = format!("/{relative}");
-            if excluded(&full) {
+            if excluded(&full) || self.hidden(&full).is_none() {
                 continue;
             }
-            let Some(entry) = root::find(pages, &snap.tree, &full)? else {
+            let Some(entry) = root::find(&memo, &snap.tree, &full)? else {
                 continue;
             };
-            if self.hidden(&full).is_none() {
-                continue;
-            }
             if globs.matches_path(&full) {
                 found.insert(full.clone());
             }
@@ -317,12 +332,12 @@ impl Visibility {
                 // match; `found` deduplicates a marker on a descendant.
                 walked.insert(relative);
                 walk::walk_excluding(
-                    Memo::new(pages),
+                    Memo::new(&memo),
                     snap,
                     &full,
                     entry,
                     None,
-                    false,
+                    wide,
                     &excluded,
                     |child, _| {
                         if globs.matches_path(child) {

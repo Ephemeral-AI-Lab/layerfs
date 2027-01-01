@@ -1,13 +1,13 @@
-//! Literal search for `file.grep`: the standard library's substring search over
-//! a whole text part, with line numbers counted across the gaps and line
+//! Literal search for `file.grep`: a vector substring search over a whole
+//! text part, with line numbers counted across the gaps and line
 //! bounds found only around a match. A call scans each content once.
 use super::window::{self, after_last_newline, newlines, Line, Open};
 use layerfs_content::merge::{Rule, Rules};
 use layerfs_content::{
-    file::FileView, filesystem::tree::entries::EntryFacts, AuthenticatedObjects, ObjectId,
+    file::FileView, filesystem::tree::entries::EntryFacts, object::IdentityMap,
+    AuthenticatedObjects, ObjectId,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::collections::HashMap;
 
 /// Which paths a search reads and how it matches: each glob in the rules
 /// syntax matches a path or one of its folders (`node_modules` leaves out
@@ -172,7 +172,36 @@ pub fn matches_from(
     start_line: u64,
     visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
 ) -> Result<(), SdkRefusal> {
-    matches_bounded_from(
+    matches_checked(
+        reader,
+        entry,
+        view,
+        prefix,
+        pattern,
+        fold,
+        start_offset,
+        start_line,
+        None,
+        visit,
+    )
+}
+
+/// [`matches_from`] with an optional per-line byte limit (preserving the 1 MiB
+/// grep line limit error for `--files-only` / `--count` summary scans).
+#[allow(clippy::too_many_arguments)]
+pub fn matches_checked(
+    reader: &dyn AuthenticatedObjects,
+    entry: &EntryFacts,
+    view: Option<FileView>,
+    prefix: usize,
+    pattern: &str,
+    fold: bool,
+    start_offset: u64,
+    start_line: u64,
+    max_line: Option<usize>,
+    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
+) -> Result<(), SdkRefusal> {
+    matches_bounded_from_checked(
         reader,
         entry,
         view,
@@ -182,6 +211,7 @@ pub fn matches_from(
         start_offset,
         start_line,
         u64::MAX,
+        max_line,
         visit,
     )
     .map(|_| ())
@@ -220,45 +250,87 @@ pub fn matches_bounded_from(
     start_offset: u64,
     start_line: u64,
     budget: u64,
+    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
+) -> Result<window::Scan, SdkRefusal> {
+    matches_bounded_from_checked(
+        reader,
+        entry,
+        view,
+        prefix,
+        pattern,
+        fold,
+        start_offset,
+        start_line,
+        budget,
+        None,
+        visit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_bounded_from_checked(
+    reader: &dyn AuthenticatedObjects,
+    entry: &EntryFacts,
+    view: Option<FileView>,
+    prefix: usize,
+    pattern: &str,
+    fold: bool,
+    start_offset: u64,
+    start_line: u64,
+    budget: u64,
+    max_line: Option<usize>,
     mut visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
 ) -> Result<window::Scan, SdkRefusal> {
-    let folded = fold.then(|| pattern.to_ascii_lowercase());
-    let pattern = folded.as_deref().unwrap_or(pattern);
-    let never = pattern.as_bytes()[..pattern.len() - 1].contains(&b'\n');
+    let needle = pattern.as_bytes();
+    let never = needle[..needle.len() - 1].contains(&b'\n');
     // The open line's last bytes, for a match that crosses into the next part.
-    let keep = pattern.len() - 1;
+    let keep = needle.len() - 1;
+    let finder = super::bytes_scan::AnyFinder::new(needle, fold);
     let (mut open, mut matched, mut tail, mut stopped) =
         (Open::from_line(start_line), false, String::new(), false);
     let mut offset = start_offset;
     let scan = window::texts_bounded_from(reader, entry, view, start_offset, budget, |text| {
-        let lowered = fold.then(|| text.to_ascii_lowercase());
-        let hay = lowered.as_deref().unwrap_or(text);
         let bytes = text.as_bytes();
         let chunk_start = offset;
         offset += bytes.len() as u64;
         if never {
-            open.number += newlines(bytes);
+            if let Some(limit) = max_line {
+                let mut pos = 0;
+                while let Some(i) = super::bytes_scan::find_byte(b'\n', &bytes[pos..]) {
+                    if open.length + i + 1 > limit {
+                        return Err(super::grep::line_too_long(open.number));
+                    }
+                    open.number += 1;
+                    open.length = 0;
+                    pos += i + 1;
+                }
+                open.length += bytes.len() - pos;
+            } else {
+                open.number += newlines(bytes);
+            }
             return Ok(true);
         }
         if !matched && !tail.is_empty() {
-            let line = bytes
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |i| i + 1);
+            let line = super::bytes_scan::find_byte(b'\n', bytes).map_or(bytes.len(), |i| i + 1);
             let mut reach = line.min(keep);
             while !text.is_char_boundary(reach) {
                 reach += 1;
             }
-            matched = format!("{tail}{}", &hay[..reach]).contains(pattern);
+            matched = seam_contains(tail.as_bytes(), &bytes[..reach], needle, fold);
         }
         let mut at = 0;
         loop {
             if matched {
-                let Some(i) = text[at..].find('\n') else {
+                let Some(i) = super::bytes_scan::find_byte(b'\n', &bytes[at..]) else {
                     open.take(&bytes[at..], prefix);
                     return Ok(true);
                 };
                 open.take(&bytes[at..at + i + 1], prefix);
+                if let Some(limit) = max_line {
+                    if open.length > limit {
+                        return Err(super::grep::line_too_long(open.number));
+                    }
+                }
                 let end_offset = chunk_start + (at + i + 1) as u64;
                 if !visit(open.number, open.finish(true, end_offset))? {
                     stopped = true;
@@ -268,24 +340,47 @@ pub fn matches_bounded_from(
                 tail.clear();
                 continue;
             }
-            let found = hay[at..].find(pattern).map(|i| at + i);
+            let found = finder.find(&bytes[at..]).map(|i| at + i);
             let end = found.unwrap_or(bytes.len());
             let gap = &bytes[at..end];
-            let begin = match after_last_newline(gap) {
-                Some(after) => {
-                    open.number += newlines(gap);
-                    open.clear();
-                    tail.clear();
-                    at + after
+            let begin = match max_line {
+                Some(limit) => {
+                    let mut pos = 0;
+                    let mut last_after = None;
+                    while let Some(i) = super::bytes_scan::find_byte(b'\n', &gap[pos..]) {
+                        if open.length + i + 1 > limit {
+                            return Err(super::grep::line_too_long(open.number));
+                        }
+                        open.number += 1;
+                        open.length = 0;
+                        pos += i + 1;
+                        last_after = Some(pos);
+                    }
+                    match last_after {
+                        Some(after) => {
+                            open.clear();
+                            tail.clear();
+                            at + after
+                        }
+                        None => at,
+                    }
                 }
-                None => at,
+                None => match after_last_newline(gap) {
+                    Some(after) => {
+                        open.number += newlines(gap);
+                        open.clear();
+                        tail.clear();
+                        at + after
+                    }
+                    None => at,
+                },
             };
             open.take(&bytes[begin..end], prefix);
             if let Some(found) = found {
                 (matched, at) = (true, found);
                 continue;
             }
-            let part = &hay[begin..];
+            let part = &text[begin..];
             let mut cut = part.len().saturating_sub(keep);
             while !part.is_char_boundary(cut) {
                 cut -= 1;
@@ -299,10 +394,118 @@ pub fn matches_bounded_from(
             return Ok(true);
         }
     })?;
-    if !stopped && matched {
-        visit(open.number, open.finish(true, offset))?;
+    if !stopped {
+        if let Some(limit) = max_line {
+            if open.length > limit {
+                return Err(super::grep::line_too_long(open.number));
+            }
+        }
+        if matched {
+            visit(open.number, open.finish(true, offset))?;
+        }
     }
     Ok(scan)
+}
+
+/// True when `needle` occurs straddling `tail` followed by `head` without
+/// allocating a combined buffer.
+fn seam_contains(tail: &[u8], head: &[u8], needle: &[u8], fold: bool) -> bool {
+    let n = needle.len();
+    let total = tail.len() + head.len();
+    if total < n {
+        return false;
+    }
+    let eq = |a: &[u8], b: &[u8]| {
+        if fold {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let start_min = tail.len().saturating_sub(n - 1);
+    let start_max = (total - n).min(tail.len());
+    for t in start_min..=start_max {
+        let left_len = tail.len() - t;
+        let right_len = n - left_len;
+        if eq(&tail[t..], &needle[..left_len]) && eq(&head[..right_len], &needle[left_len..]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether raw whole-file payload bytes contain a matching line using
+/// the same 16 KiB window validation and optional 1 MiB line limit as
+/// [`matches_checked`], without allocating a `FileView`.
+pub(super) fn matches_bytes(
+    bytes: &[u8],
+    pattern: &str,
+    fold: bool,
+    max_line: Option<usize>,
+) -> Result<bool, SdkRefusal> {
+    if bytes.is_empty() {
+        return Ok(false);
+    }
+    let needle = pattern.as_bytes();
+    let never = needle[..needle.len() - 1].contains(&b'\n');
+    let (text, bad) = window::checked(bytes, 0, bytes.len() as u64, true);
+    let raw = text.as_bytes();
+    if never {
+        if let Some(limit) = max_line {
+            let mut pos = 0;
+            let mut line_no = 1u64;
+            while let Some(i) = super::bytes_scan::find_byte(b'\n', &raw[pos..]) {
+                if i + 1 > limit {
+                    return Err(super::grep::line_too_long(line_no));
+                }
+                line_no += 1;
+                pos += i + 1;
+            }
+            if !bad && raw.len() - pos > limit {
+                return Err(super::grep::line_too_long(line_no));
+            }
+        }
+        return if bad {
+            Err(window::binary())
+        } else {
+            Ok(false)
+        };
+    }
+    let finder = super::bytes_scan::AnyFinder::new(needle, fold);
+    match max_line {
+        None => {
+            if finder.find(raw).is_some() {
+                Ok(true)
+            } else if bad {
+                Err(window::binary())
+            } else {
+                Ok(false)
+            }
+        }
+        Some(limit) => {
+            let mut pos = 0;
+            let mut line_no = 1u64;
+            while let Some(i) = super::bytes_scan::find_byte(b'\n', &raw[pos..]) {
+                let seg = &raw[pos..pos + i + 1];
+                if seg.len() > limit {
+                    return Err(super::grep::line_too_long(line_no));
+                }
+                if finder.find(seg).is_some() {
+                    return Ok(true);
+                }
+                line_no += 1;
+                pos += i + 1;
+            }
+            if bad {
+                return Err(window::binary());
+            }
+            let seg = &raw[pos..];
+            if seg.len() > limit {
+                return Err(super::grep::line_too_long(line_no));
+            }
+            Ok(finder.find(seg).is_some())
+        }
+    }
 }
 
 /// What one content's complete scan reported: its lines, then whether it
@@ -323,7 +526,7 @@ const ENTRY: usize = 64;
 /// give the same lines, so the second and later are answered from the first.
 #[derive(Default)]
 pub struct Reuse {
-    found: HashMap<ObjectId, Found>,
+    found: IdentityMap<Found>,
     spent: usize,
 }
 

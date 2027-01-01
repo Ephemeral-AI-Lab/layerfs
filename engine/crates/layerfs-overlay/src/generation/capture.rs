@@ -68,6 +68,7 @@ impl Overlay {
                 .0
                 .checked_add(1)
                 .ok_or(OverlayError::Invalid("generation exhausted"))?;
+            self.capture_digests(&state)?;
             self.change_state(|current| {
                 current.captured = Some(state.active);
                 current.captured_revision = Some(state.revision);

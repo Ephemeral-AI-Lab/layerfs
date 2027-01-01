@@ -99,7 +99,7 @@ impl OwnerClient {
         route: Route,
         offer: KernelCookieOffer,
         names: Vec<impl AsRef<[u8]> + Send + 'static>,
-    ) -> Result<(), OwnerError> {
+    ) -> Result<Vec<u64>, OwnerError> {
         self.serving(route, move |db| db.publish_kernel_cookies(&offer, &names))
     }
     pub fn kernel_directory_close(
@@ -124,7 +124,7 @@ impl OwnerClient {
         route: Route,
         commit: bool,
     ) -> Result<Vec<layerfs_overlay::KernelNames>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
+        let read = move |db: &layerfs_overlay::Overlay| {
             if commit {
                 db.watch_renames()?;
             }
@@ -142,14 +142,17 @@ impl OwnerClient {
                     },
                 )
                 .collect())
-        })
+        };
+        if commit {
+            self.call(route, ServiceClass::General, None, read)
+        } else {
+            self.observe(route, read)
+        }
     }
     /// Every serial the attached mount holds a writable kernel handle of
     /// (`Overlay::kernel_write_handles`).
     pub fn kernel_write_handles(&self, route: Route) -> Result<Vec<u64>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.kernel_write_handles()
-        })
+        self.observe(route, move |db| db.kernel_write_handles())
     }
     /// Each serial's link count as the live view's local rows hold it, in
     /// order; `None` for one with no local row.
@@ -158,7 +161,7 @@ impl OwnerClient {
         route: Route,
         serials: Vec<u64>,
     ) -> Result<Vec<Option<u64>>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
+        self.observe(route, move |db| {
             serials
                 .iter()
                 .map(|&serial| Ok(db.inode(serial)?.map(|inode| inode.nlink)))
@@ -172,9 +175,7 @@ impl OwnerClient {
         route: Route,
         serials: Vec<u64>,
     ) -> Result<Option<layerfs_overlay::KernelEntries>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.kernel_release_entries(&serials)
-        })
+        self.observe(route, move |db| db.kernel_release_entries(&serials))
     }
     /// The names the kernel gave each of `serials` that has one
     /// (`Overlay::kernel_names`).
@@ -183,9 +184,7 @@ impl OwnerClient {
         route: Route,
         serials: Vec<u64>,
     ) -> Result<Vec<layerfs_overlay::KernelNames>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.kernel_names(&serials)
-        })
+        self.observe(route, move |db| db.kernel_names(&serials))
     }
     /// The serials of one window of `serials` the attached mount references
     /// (`Overlay::kernel_referenced`).
@@ -194,8 +193,37 @@ impl OwnerClient {
         route: Route,
         serials: Vec<u64>,
     ) -> Result<Vec<u64>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.kernel_referenced(&serials)
+        self.observe(route, move |db| db.kernel_referenced(&serials))
+    }
+    /// Announces the files and folders the next install removes
+    /// (`Overlay::set_outgoing`).
+    pub fn set_outgoing(
+        &self,
+        route: Route,
+        serials: std::sync::Arc<[u64]>,
+    ) -> Result<(), OwnerError> {
+        self.observe(route, move |db| {
+            db.set_outgoing(serials);
+            Ok(())
         })
+    }
+    /// What the kernel may know of one window of `serials`
+    /// (`Overlay::kernel_lookups`), asked by a Commit between its install
+    /// and its answer.
+    pub fn kernel_lookups(
+        &self,
+        route: Route,
+        serials: Vec<u64>,
+    ) -> Result<layerfs_overlay::KernelLookups, OwnerError> {
+        self.observe(route, move |db| db.kernel_lookups(&serials))
+    }
+    /// Which of `serials` the attached mount references
+    /// (`Overlay::kernel_lookup_serials`), skipping folder collection.
+    pub fn kernel_lookup_serials(
+        &self,
+        route: Route,
+        serials: Vec<u64>,
+    ) -> Result<Vec<u64>, OwnerError> {
+        self.observe(route, move |db| db.kernel_lookup_serials(&serials))
     }
 }

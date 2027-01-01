@@ -220,7 +220,7 @@ pub trait RequestServices: Send + Sync {
         &self,
         offer: KernelCookieOffer,
         names: Vec<NameBytes>,
-    ) -> ServiceFuture<'_, ServiceReply<()>>;
+    ) -> ServiceFuture<'_, ServiceReply<Vec<u64>>>;
     /// RELEASEDIR as one owner job: the open descriptor is found and closed.
     fn close_directory(
         &self,

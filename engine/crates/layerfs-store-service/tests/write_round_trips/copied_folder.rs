@@ -133,10 +133,11 @@ fn postgresql_thirty_files_are_copied_without_a_trip_each() {
         .unwrap();
     let work = rt::since(&opened.work(), &before);
     // layerfs-project#469: the reader 12 before, when a stat of a directory
-    // read the kinds of its children.
+    // read the kinds of its children. #549 Phase 1 (H062): pre-prepared
+    // statements in the open flight save 3 control-reader round trips.
     assert_eq!(
         work.map(|w| w.round_trips),
-        [22, 79, 9],
+        [22, 76, 9],
         "file.cp --at main"
     );
     let read = opened

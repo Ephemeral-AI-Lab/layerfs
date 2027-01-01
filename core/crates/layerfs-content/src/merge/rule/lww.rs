@@ -41,6 +41,7 @@ pub struct Rule {
     anchored: bool,
     name_only: bool,
     literal_name: bool,
+    ascii: bool,
     tokens: Vec<Token>,
 }
 
@@ -146,12 +147,29 @@ impl Rules {
 
     /// The deciding rule for an absolute path, if any.
     pub fn matching(&self, path: &str) -> Option<&Rule> {
-        let path: Vec<char> = path.trim_start_matches('/').chars().collect();
+        let rel = path.trim_start_matches('/');
         // One pair of state rows serves every rule of the lookup (#273).
         let mut rows = Rows::default();
+        if rel.is_ascii() {
+            let bytes = rel.as_bytes();
+            let mut chars_cache: Option<Vec<char>> = None;
+            return self
+                .rules
+                .iter()
+                .rfind(|rule| {
+                    if rule.ascii {
+                        rule.matches_any_or_parent(bytes, &mut rows)
+                    } else {
+                        let chars = chars_cache.get_or_insert_with(|| rel.chars().collect());
+                        rule.matches_any_or_parent(chars, &mut rows)
+                    }
+                })
+                .filter(|rule| !rule.negated);
+        }
+        let path: Vec<char> = rel.chars().collect();
         self.rules
             .iter()
-            .rfind(|rule| rule.matches_path_or_parent(&path, &mut rows))
+            .rfind(|rule| rule.matches_any_or_parent(&path, &mut rows))
             .filter(|rule| !rule.negated)
     }
 }
@@ -198,6 +216,7 @@ fn parse(line: &str) -> Rule {
     let body = body.strip_prefix('/').unwrap_or(body);
     let name_only = !anchored && !body.contains("**");
     let literal_name = name_only && !body.contains(['*', '?']);
+    let ascii = body.is_ascii();
     let mut tokens = Vec::new();
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
@@ -226,6 +245,7 @@ fn parse(line: &str) -> Rule {
         anchored,
         name_only,
         literal_name,
+        ascii,
         tokens,
     }
 }
@@ -253,9 +273,20 @@ impl Rule {
             };
             (tokens, path) = (before, rest);
         }
+        if self.anchored || self.name_only {
+            while let [Token::Char(first), after @ ..] = tokens {
+                let Some(rest) = path.strip_prefix(*first) else {
+                    return false;
+                };
+                (tokens, path) = (after, rest);
+            }
+        }
         match tokens {
             [] => path.is_empty(),
             [Token::Name] if self.name_only => true,
+            _ if self.ascii && path.is_ascii() => {
+                self.matches_positions(tokens, path.as_bytes(), true, &mut Rows::default())
+            }
             _ => {
                 let path: Vec<char> = path.chars().collect();
                 self.matches_positions(tokens, &path, true, &mut Rows::default())
@@ -263,11 +294,11 @@ impl Rule {
         }
     }
 
-    fn matches_path_or_parent(&self, path: &[char], rows: &mut Rows) -> bool {
+    fn matches_any_or_parent<T: MatchElem>(&self, path: &[T], rows: &mut Rows) -> bool {
         if self.name_only {
-            return path.split(|&c| c == '/').any(|name| {
+            return path.split(|&c| c.is_slash()).any(|name| {
                 if self.literal_name {
-                    self.matches_literal(name.iter().copied())
+                    self.matches_literal(name)
                 } else {
                     self.matches_positions(&self.tokens, name, true, rows)
                 }
@@ -276,32 +307,32 @@ impl Rule {
         self.matches_positions(&self.tokens, path, false, rows)
     }
 
-    fn matches_literal(&self, mut name: impl Iterator<Item = char>) -> bool {
-        self.tokens
-            .iter()
-            .all(|token| matches!(token, Token::Char(c) if name.next() == Some(*c)))
-            && name.next().is_none()
+    fn matches_literal<T: MatchElem>(&self, name: &[T]) -> bool {
+        let mut iter = name.iter().copied();
+        self.tokens.iter().all(
+            |token| matches!(token, Token::Char(c) if iter.next().is_some_and(|x| x.eq_char(*c))),
+        ) && iter.next().is_none()
     }
 
     /// Every one of `tokens`, the first of the rule's, advances the union of
     /// the eligible starts in two reused rows. If a token reaches no
     /// position, later tokens cannot reach one.
-    fn matches_positions(
+    fn matches_positions<T: MatchElem>(
         &self,
         tokens: &[Token],
-        path: &[char],
+        path: &[T],
         whole: bool,
         rows: &mut Rows,
     ) -> bool {
         let n = path.len();
+        let len = n + 1;
         let Rows { current, next } = rows;
-        current.clear();
-        current.resize(n + 1, false);
-        current[0] = true;
+        current.reset(len);
+        current.set(0);
         if !self.anchored && !self.name_only {
             for (p, &c) in path.iter().enumerate() {
-                if c == '/' {
-                    current[p + 1] = true;
+                if c.is_slash() {
+                    current.set(p + 1);
                 }
             }
         }
@@ -310,50 +341,170 @@ impl Rule {
             let Some(from) = first else {
                 return false;
             };
-            next.clear();
-            next.resize(n + 1, false);
+            next.reset(len);
             match token {
                 Token::Char(c) => {
-                    for p in from..n {
-                        next[p + 1] = current[p] && path[p] == *c;
+                    for (p, elem) in path.iter().enumerate().take(n).skip(from) {
+                        if current.get(p) && elem.eq_char(*c) {
+                            next.set(p + 1);
+                        }
                     }
                 }
                 Token::One => {
-                    for p in from..n {
-                        next[p + 1] = current[p] && path[p] != '/';
+                    for (p, elem) in path.iter().enumerate().take(n).skip(from) {
+                        if current.get(p) && !elem.is_slash() {
+                            next.set(p + 1);
+                        }
                     }
                 }
                 Token::Name => {
                     let mut reached = false;
-                    for p in from..n {
-                        reached |= current[p];
-                        next[p] = reached;
-                        reached &= path[p] != '/';
+                    for (p, elem) in path.iter().enumerate().take(n).skip(from) {
+                        reached |= current.get(p);
+                        if reached {
+                            next.set(p);
+                        }
+                        reached &= !elem.is_slash();
                     }
-                    next[n] = reached || current[n];
+                    if reached || current.get(n) {
+                        next.set(n);
+                    }
                 }
-                Token::Any => next[from..].fill(true),
+                Token::Any => next.set_range_from(from, len),
                 Token::Directories => {
-                    next.copy_from_slice(current);
-                    for p in from..n {
-                        if path[p] == '/' {
-                            next[p + 1] = true;
+                    next.copy_from(current, len);
+                    for (p, elem) in path.iter().enumerate().take(n).skip(from) {
+                        if elem.is_slash() {
+                            next.set(p + 1);
                         }
                     }
                 }
             }
             std::mem::swap(current, next);
-            first = current.iter().position(|reached| *reached);
+            first = current.first_set(len);
         }
         first.is_some_and(|from| {
-            (from..=n).any(|p| current[p] && (p == n || (!whole && path[p] == '/')))
+            (from..=n).any(|p| current.get(p) && (p == n || (!whole && path[p].is_slash())))
         })
+    }
+}
+
+trait MatchElem: Copy {
+    fn is_slash(self) -> bool;
+    fn eq_char(self, c: char) -> bool;
+}
+
+impl MatchElem for char {
+    #[inline]
+    fn is_slash(self) -> bool {
+        self == '/'
+    }
+    #[inline]
+    fn eq_char(self, c: char) -> bool {
+        self == c
+    }
+}
+
+impl MatchElem for u8 {
+    #[inline]
+    fn is_slash(self) -> bool {
+        self == b'/'
+    }
+    #[inline]
+    fn eq_char(self, c: char) -> bool {
+        self as char == c
+    }
+}
+
+/// One matcher state row: stack `[u64; 4]` bitset for paths up to 255 bytes,
+/// heap `Vec<bool>` fallback beyond that.
+#[derive(Default)]
+struct Row {
+    bits: [u64; 4],
+    wide: Vec<bool>,
+    use_wide: bool,
+}
+
+impl Row {
+    #[inline]
+    fn reset(&mut self, len: usize) {
+        if len <= 256 {
+            self.use_wide = false;
+            self.bits = [0; 4];
+        } else {
+            self.use_wide = true;
+            self.wide.clear();
+            self.wide.resize(len, false);
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> bool {
+        if self.use_wide {
+            self.wide[i]
+        } else {
+            (self.bits[i >> 6] & (1u64 << (i & 63))) != 0
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize) {
+        if self.use_wide {
+            self.wide[i] = true;
+        } else {
+            self.bits[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+
+    #[inline]
+    fn set_range_from(&mut self, from: usize, len: usize) {
+        if self.use_wide {
+            self.wide[from..len].fill(true);
+        } else {
+            let mut i = from;
+            while i < len {
+                let w = i >> 6;
+                let bit = i & 63;
+                let rem = len - i;
+                let mask = if rem >= 64 - bit {
+                    !0u64 << bit
+                } else {
+                    ((1u64 << rem) - 1) << bit
+                };
+                self.bits[w] |= mask;
+                i += (64 - bit).min(rem);
+            }
+        }
+    }
+
+    #[inline]
+    fn copy_from(&mut self, other: &Row, len: usize) {
+        if self.use_wide {
+            self.wide.copy_from_slice(&other.wide[..len]);
+        } else {
+            self.bits = other.bits;
+        }
+    }
+
+    #[inline]
+    fn first_set(&self, len: usize) -> Option<usize> {
+        if self.use_wide {
+            self.wide[..len].iter().position(|&b| b)
+        } else {
+            for (word_idx, &word) in self.bits.iter().enumerate() {
+                if word != 0 {
+                    let pos = (word_idx << 6) + word.trailing_zeros() as usize;
+                    return (pos < len).then_some(pos);
+                }
+            }
+            None
+        }
     }
 }
 
 /// The matcher's two state rows: positions reached before and after a token.
 #[derive(Default)]
 struct Rows {
-    current: Vec<bool>,
-    next: Vec<bool>,
+    current: Row,
+    next: Row,
 }

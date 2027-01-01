@@ -25,10 +25,8 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
     if pattern.is_empty() {
         return Err(invalid("pattern is empty"));
     }
-    // Whole texts are not searched on a SQLite Store, whose one reader the
-    // calls of a host worker share: a search that computes less between its
-    // demands leaves the small reads beside it fewer gaps to take it in.
-    let options = Options::of(args, pattern, cached.wide())?;
+    // Most files have no line for the page: each is searched as a whole first.
+    let options = Options::of(args, pattern, true)?;
     let path =
         if options.paths.is_empty() || args.get_text("path").is_some_and(|path| !path.is_empty()) {
             Some(optional_path(args)?)
@@ -49,6 +47,10 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
                 "page cannot be combined with include, exclude or ignoreCase",
             ));
         }
+        let (target_path, target_entry) = match (&path, first) {
+            (Some(path), Some(entry)) => (path.as_str(), entry),
+            _ => ("/", visibility::checked(&memo, &snap, "/", &seen)?),
+        };
         return results::pin(
             &service.store,
             &snap,
@@ -56,10 +58,12 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
             &saved.recorded,
             results::grep(
                 &service.store,
-                &reader,
+                &cached,
+                memo,
                 &snap,
                 pattern,
-                path.as_deref().unwrap_or("/"),
+                target_path,
+                target_entry,
                 &seen,
                 query::result_page(args)?,
             ),
@@ -72,15 +76,19 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
             crate::filesystem::root::found(&snap, path, entry)?,
         );
     }
-    for path in &options.paths {
-        if roots.contains_key(path) {
-            continue;
+    if cached.wide() && options.paths.len() > 1 {
+        resolve_paths(&memo, &snap, &seen, &options.paths, &mut roots)?;
+    } else {
+        for path in &options.paths {
+            if roots.contains_key(path) {
+                continue;
+            }
+            let entry = visibility::checked(&memo, &snap, path, &seen)?;
+            roots.insert(
+                path.clone(),
+                crate::filesystem::root::found(&snap, path, entry)?,
+            );
         }
-        let entry = visibility::checked(&memo, &snap, path, &seen)?;
-        roots.insert(
-            path.clone(),
-            crate::filesystem::root::found(&snap, path, entry)?,
-        );
     }
     let (limit, pos) = paging(args)?;
     // The keyset fields only continue after a path; without one they would
@@ -226,6 +234,151 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
         &saved.recorded,
         Ok(answer),
     )
+}
+
+/// Resolves multiple grep root paths level-by-level in one directory wave per
+/// depth while preserving sequential `paths` refusal precedence.
+fn resolve_paths(
+    memo: &Memo<'_>,
+    snap: &Snap,
+    seen: &visibility::Visibility,
+    paths: &[String],
+    roots: &mut std::collections::BTreeMap<
+        String,
+        layerfs_content::filesystem::tree::entries::EntryFacts,
+    >,
+) -> Result<(), layerfs_protocol::sdk::SdkRefusal> {
+    use layerfs_content::filesystem::name::path::PathName;
+    use layerfs_content::filesystem::tree::directory::read::{
+        lookup_directories, DirectoryReadWork,
+    };
+    use layerfs_content::filesystem::tree::entries::EntryFacts;
+    use layerfs_content::filesystem::tree::pages::DirectoryRoot;
+    use layerfs_content::object::inode_leaf::InodeKind;
+    use std::collections::HashSet;
+
+    let mut todo: Vec<&str> = Vec::new();
+    let mut queued: HashSet<&str> = HashSet::new();
+    for p in paths {
+        if !roots.contains_key(p.as_str()) && queued.insert(p.as_str()) {
+            todo.push(p.as_str());
+        }
+    }
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let root_serial = snap.tree.root_serial();
+    let root_value = snap
+        .tree
+        .value(memo, root_serial)
+        .map_err(crate::lookup::content)?
+        .ok_or_else(|| crate::lookup::failed("bound inode record"))?;
+    let parts: Vec<Vec<&str>> = todo
+        .iter()
+        .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
+        .collect();
+    let mut results: Vec<
+        Option<
+            Result<
+                Option<layerfs_content::filesystem::tree::entries::EntryFacts>,
+                layerfs_protocol::sdk::SdkRefusal,
+            >,
+        >,
+    > = (0..todo.len()).map(|_| None).collect();
+    let mut active: Vec<(usize, DirectoryRoot)> = Vec::new();
+    for (idx, &p) in todo.iter().enumerate() {
+        if parts[idx].is_empty() {
+            let entry = EntryFacts {
+                serial: root_serial,
+                value: root_value,
+            };
+            results[idx] = Some(match visibility::refuse(p, seen) {
+                Some(refusal) => Err(refusal),
+                None => Ok(Some(entry)),
+            });
+        } else if root_value.kind != InodeKind::Directory {
+            results[idx] = Some(Ok(None));
+        } else {
+            active.push((idx, DirectoryRoot(root_value.content_root)));
+        }
+    }
+    let mut first_open = 0usize;
+    let mut depth = 0usize;
+    loop {
+        while first_open < todo.len() && results[first_open].is_some() {
+            let p = todo[first_open];
+            match results[first_open].take().unwrap() {
+                Ok(entry) => {
+                    roots.insert(
+                        p.to_owned(),
+                        crate::filesystem::root::found(snap, p, entry)?,
+                    );
+                    first_open += 1;
+                }
+                Err(refusal) => return Err(refusal),
+            }
+        }
+        if first_open == todo.len() || active.is_empty() {
+            break;
+        }
+        let mut demands: Vec<(DirectoryRoot, PathName)> = Vec::with_capacity(active.len());
+        let mut asked: Vec<(usize, PathName, bool)> = Vec::with_capacity(active.len());
+        let mut next_active: Vec<(usize, DirectoryRoot)> = Vec::new();
+        for (idx, dir_root) in active.drain(..) {
+            let p = todo[idx];
+            let comp = parts[idx][depth];
+            let more = depth + 1 < parts[idx].len();
+            match PathName::new(comp) {
+                Err(_) => results[idx] = Some(Err(invalid(format!("`{p}` is not valid")))),
+                Ok(name) => {
+                    demands.push((dir_root, name.clone()));
+                    asked.push((idx, name, more));
+                }
+            }
+        }
+        if !demands.is_empty() {
+            let bound = lookup_directories(memo, &demands, &mut DirectoryReadWork::default())
+                .map_err(crate::lookup::content)?;
+            let serials: Vec<u64> = bound.iter().copied().flatten().collect();
+            let mut values = snap
+                .tree
+                .values(memo, &serials)
+                .map_err(crate::lookup::content)?
+                .into_iter();
+            for ((idx, name, more), child) in asked.into_iter().zip(bound) {
+                let p = todo[idx];
+                let Some(serial) = child else {
+                    results[idx] = Some(Ok(None));
+                    continue;
+                };
+                let value = values
+                    .next()
+                    .flatten()
+                    .ok_or_else(|| crate::lookup::failed("bound inode record"))?;
+                if more {
+                    if value.kind == InodeKind::Symlink {
+                        results[idx] = Some(Err(invalid(format!(
+                            "`{}` is a symlink; `{p}` cannot be resolved",
+                            name.as_str()
+                        ))));
+                    } else if value.kind != InodeKind::Directory {
+                        results[idx] = Some(Ok(None));
+                    } else {
+                        next_active.push((idx, DirectoryRoot(value.content_root)));
+                    }
+                } else {
+                    let entry = EntryFacts { serial, value };
+                    results[idx] = Some(match visibility::refuse(p, seen) {
+                        Some(refusal) => Err(refusal),
+                        None => Ok(Some(entry)),
+                    });
+                }
+            }
+        }
+        active = next_active;
+        depth += 1;
+    }
+    Ok(())
 }
 
 /// The bytes a grep offset proof authenticates: a BLAKE3 digest of the

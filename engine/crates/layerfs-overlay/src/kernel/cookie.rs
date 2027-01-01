@@ -3,7 +3,7 @@
 use super::directory::INLINE_PAGES;
 use super::directory_read::decode_names;
 use crate::{
-    contract::kernel_directory::Published, KernelCookieOffer, KernelDirectoryCursor,
+    contract::kernel_directory::Published, db::integer, KernelCookieOffer, KernelDirectoryCursor,
     KernelDirectoryPage, Overlay, OverlayError, OverlayResult, PAGE_ROWS,
 };
 impl Overlay {
@@ -73,11 +73,14 @@ impl Overlay {
         &self,
         offer: &KernelCookieOffer,
         names: &[N],
-    ) -> OverlayResult<()> {
-        let names = names.iter().map(N::as_ref);
-        let mut blob = Vec::with_capacity(names.clone().map(|name| 1 + name.len()).sum());
+    ) -> OverlayResult<Vec<u64>> {
+        if names.len() > PAGE_ROWS {
+            return Err(OverlayError::Invalid("kernel cookie names"));
+        }
+        let mut blob = Vec::with_capacity(names.len() * 16);
         let mut last = offer.after.as_slice();
-        for name in names.clone() {
+        for name in names {
+            let name = name.as_ref();
             // Every byte is looked at: a name is short.
             let refused = |bad, byte: &u8| bad | (*byte == 0) | (*byte == b'/');
             if name.is_empty()
@@ -93,7 +96,7 @@ impl Overlay {
             blob.extend_from_slice(name);
             last = name;
         }
-        if names.len() > PAGE_ROWS || (blob.is_empty() && !offer.rewinds()) {
+        if blob.is_empty() && !offer.rewinds() {
             return Err(OverlayError::Invalid("kernel cookie names"));
         }
         let directory = offer.directory;
@@ -119,7 +122,7 @@ impl Overlay {
                     .retire_cookies(directory.owner, floor, INLINE_PAGES)?;
             }
             if blob.is_empty() {
-                return Ok(());
+                return Ok(Vec::new());
             }
             self.open.borrow_mut().put_cookie(
                 directory.owner,
@@ -135,25 +138,66 @@ impl Overlay {
             // entry's fence answers without a LOOKUP of its own. A name that
             // is no longer current still holds its reference, and a later
             // LOOKUP of it gives the extra one back, as one answered by
-            // `entry_taken`.
+            // `entry_taken`. Check `outgoing` in the same job so callers
+            // reply TTL=0 atomically with acquiring the lookup reference.
+            let at = directory.serial;
+            let at_i64 = integer(at)?;
+            let names_clean = state.dirty_directory_entries == 0
+                && state.sealed_directory_entries == 0
+                && state.captured.is_none()
+                && state.consolidating.is_none();
+            let same_base = offer.base == state.base_root;
+            let outgoing_guard = self.outgoing.borrow();
+            let outgoing_slice: &[u64] = &outgoing_guard;
+            let mut outgoing = Vec::new();
+            let mut present = Vec::with_capacity(offer.handled.len());
             for entry in &offer.handled {
-                self.add_kernel_lookup(directory.mount, entry.serial)?;
-                // Listed in an earlier job: it may have been moved since.
-                let now = self.name_change(&state, directory.serial, &entry.name)?;
-                let there = now.map_or(offer.base == state.base_root, |(now, _)| {
-                    now == Some(entry.serial)
-                });
-                let (at, name) = (directory.serial, entry.name.as_slice());
+                if !outgoing_slice.is_empty() && outgoing_slice.binary_search(&entry.serial).is_ok()
+                {
+                    outgoing.push(entry.serial);
+                }
+                let there = if names_clean {
+                    same_base
+                } else {
+                    // Listed in an earlier job: it may have been moved since.
+                    let layers = self.name_layers(&state, at_i64, &entry.name)?;
+                    layers
+                        .active
+                        .or(layers.lower)
+                        .map_or(same_base, |now| now == Some(entry.serial))
+                };
+                present.push(there);
+            }
+            drop(outgoing_guard);
+            let mut open = self.open.borrow_mut();
+            open.held_mount(directory.mount.owner)
+                .ok_or(OverlayError::Stale)?;
+            let naming = open.naming.rows.contains_key(&());
+            for (entry, there) in offer.handled.iter().zip(present) {
+                Self::add_kernel_lookup_held(&mut open, || self.mint_owner(), entry.serial, at)?;
+                let name = entry.name.as_slice();
                 if !entry.directory {
-                    if there {
-                        let file = (entry.serial, entry.regular);
-                        self.note_kernel_name(directory.mount, file, at, name)?;
+                    if there && (entry.regular || !naming) {
+                        integer(entry.serial)?;
+                        open.names.add(entry.serial, at, name, true);
                     }
-                } else if there || self.kernel_parent(directory.mount, entry.serial).is_err() {
-                    self.set_kernel_parent(directory.mount, entry.serial, (at, there), name)?;
+                } else if there
+                    || open
+                        .parents
+                        .rows
+                        .get(&entry.serial)
+                        .is_none_or(|row| row.owner != directory.mount.owner)
+                {
+                    Self::set_kernel_parent_held(
+                        &mut open,
+                        directory.mount,
+                        entry.serial,
+                        (at, there),
+                        name,
+                    )?;
                 }
             }
-            Ok(())
+            Ok(outgoing)
         })
     }
 }

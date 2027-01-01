@@ -5,12 +5,13 @@
 //! boundary guard); it is allowed here and only here, because the pinned codec
 //! is the zstd C API. The complete FFI inventory: `ZSTD_isError` and
 //! `ZSTD_getErrorCode` (numeric return interpretation), `ZSTD_compressBound`
-//! and `ZSTD_estimateCCtxSize_usingCParams` (size arithmetic before any
-//! allocation), `ZSTD_initStaticCCtx` and `ZSTD_initStaticDCtx` (static contexts
-//! in caller-owned aligned workspaces), `ZSTD_CCtx_reset`/`ZSTD_CCtx_setParameter`
-//! /`ZSTD_CCtx_setCParams`/`ZSTD_CCtx_setFParams`/`ZSTD_CCtx_refPrefix`/
-//! `ZSTD_compress2` (encoding), `ZSTD_DCtx_reset`/`ZSTD_DCtx_setParameter`/
-//! `ZSTD_DCtx_refPrefix`/`ZSTD_decompressDCtx` (decoding), `ZSTD_getCParams`
+//! `ZSTD_estimateCCtxSize_usingCParams`, and `ZSTD_estimateDCtxSize` (size
+//! arithmetic before any allocation), `ZSTD_initStaticCCtx` and
+//! `ZSTD_initStaticDCtx` (static contexts in caller-owned aligned workspaces),
+//! `ZSTD_CCtx_reset`/`ZSTD_CCtx_setParameter`/`ZSTD_CCtx_setCParams`/
+//! `ZSTD_CCtx_setFParams`/`ZSTD_CCtx_refPrefix`/`ZSTD_compress2` (encoding),
+//! `ZSTD_DCtx_reset`/`ZSTD_DCtx_setParameter`/`ZSTD_DCtx_refPrefix`/
+//! `ZSTD_decompressDCtx`/`ZSTD_decompress_usingDict` (decoding), `ZSTD_getCParams`
 //! (group parameters), `ZSTD_getFrameHeader` and `ZSTD_findFrameCompressedSize`
 //! (frame validation). Every block carries its own SAFETY argument; sizes are
 //! read from the frame header and checked against declared limits before any
@@ -39,9 +40,9 @@ use zstd_sys::{
     ZSTD_CCtx_setParameter, ZSTD_DCtx, ZSTD_DCtx_refPrefix, ZSTD_DCtx_reset,
     ZSTD_DCtx_setParameter, ZSTD_ErrorCode, ZSTD_FrameType_e, ZSTD_ResetDirective, ZSTD_cParameter,
     ZSTD_compress2, ZSTD_compressBound, ZSTD_dParameter, ZSTD_decompressDCtx,
-    ZSTD_estimateCCtxSize_usingCParams, ZSTD_findFrameCompressedSize, ZSTD_frameParameters,
-    ZSTD_getCParams, ZSTD_getErrorCode, ZSTD_getFrameHeader, ZSTD_initStaticCCtx,
-    ZSTD_initStaticDCtx, ZSTD_isError,
+    ZSTD_decompress_usingDict, ZSTD_estimateCCtxSize_usingCParams, ZSTD_findFrameCompressedSize,
+    ZSTD_frameParameters, ZSTD_getCParams, ZSTD_getErrorCode, ZSTD_getFrameHeader,
+    ZSTD_initStaticCCtx, ZSTD_initStaticDCtx, ZSTD_isError,
 };
 
 use crate::error::{StorageError, StorageResult};
@@ -505,6 +506,8 @@ pub struct DecompressionWorkspace {
     /// it is found there again and no pointer is kept: an idle workspace may
     /// serve another thread next.
     ready: bool,
+    /// Last `ZSTD_d_windowLogMax` successfully configured on the active decoder.
+    last_window_log: Option<i32>,
 }
 
 impl DecompressionWorkspace {
@@ -520,6 +523,7 @@ impl DecompressionWorkspace {
         Ok(Self {
             memory: Vec::new(),
             ready: false,
+            last_window_log: None,
         })
     }
 
@@ -532,6 +536,7 @@ impl DecompressionWorkspace {
         Ok(Self {
             memory: workspace(bytes)?,
             ready: false,
+            last_window_log: None,
         })
     }
 
@@ -548,6 +553,7 @@ impl DecompressionWorkspace {
         Ok(Self {
             memory,
             ready: false,
+            last_window_log: None,
         })
     }
 
@@ -581,6 +587,7 @@ impl DecompressionWorkspace {
                 return Err(resource());
             }
             self.ready = true;
+            self.last_window_log = None;
         }
         Ok(self.memory.as_mut_ptr().cast::<ZSTD_DCtx>())
     }
@@ -632,38 +639,34 @@ impl DecompressionWorkspace {
         prefix: Option<&[u8]>,
         out: &mut Vec<u8>,
     ) -> StorageResult<()> {
-        if frame.is_empty()
-            || frame.len() > profile.frame_limit()
-            || raw_length == 0
-            || raw_length > profile.raw_limit()
-            || prefix.is_some_and(|base| base.is_empty() || base.len() > profile.raw_limit())
-            || out.capacity() - out.len() < raw_length
-        {
+        if out.capacity() - out.len() < raw_length {
             return Err(StorageError::Integrity("Zstandard frame bounds"));
         }
+        check_frame(profile, frame, raw_length, prefix.map(<[u8]>::len))?;
         let context = self.context()?;
+        let window_log = profile.window_log();
         // SAFETY: as in `decompress` and `decompress_prefix`. The destination
         // is `raw_length` spare bytes of `out`, checked above; `out` grows
         // over them only once the codec reports that it wrote all of them.
         unsafe {
-            let header = parse_frame_header(frame)?;
-            if header.frameType != ZSTD_FrameType_e::ZSTD_frame
-                || header.frameContentSize != raw_length as u64
-                || header.windowSize > (1_u64 << profile.window_log())
-                || header.dictID != 0
-                || header.checksumFlag != 1
-            {
-                return Err(StorageError::Integrity("Zstandard frame fields"));
+            if self.last_window_log == Some(window_log) {
+                checked(ZSTD_DCtx_reset(
+                    context,
+                    ZSTD_ResetDirective::ZSTD_reset_session_only,
+                ))?;
+            } else {
+                self.last_window_log = None;
+                checked(ZSTD_DCtx_reset(
+                    context,
+                    ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
+                ))?;
+                checked(ZSTD_DCtx_setParameter(
+                    context,
+                    ZSTD_dParameter::ZSTD_d_windowLogMax,
+                    window_log,
+                ))?;
+                self.last_window_log = Some(window_log);
             }
-            checked(ZSTD_DCtx_reset(
-                context,
-                ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
-            ))?;
-            checked(ZSTD_DCtx_setParameter(
-                context,
-                ZSTD_dParameter::ZSTD_d_windowLogMax,
-                profile.window_log(),
-            ))?;
             if let Some(base) = prefix {
                 checked(ZSTD_DCtx_refPrefix(
                     context,
@@ -679,12 +682,12 @@ impl DecompressionWorkspace {
                 frame.len(),
             ));
             if prefix.is_some() {
-                // The borrowed prefix is released on success and failure alike.
-                checked(ZSTD_DCtx_refPrefix(context, ptr::null(), 0))?;
-                checked(ZSTD_DCtx_reset(
-                    context,
-                    ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
-                ))?;
+                // The borrowed prefix is released on success and failure alike;
+                // the next decode resets the session before reading anything.
+                if let Err(error) = checked(ZSTD_DCtx_refPrefix(context, ptr::null(), 0)) {
+                    self.last_window_log = None;
+                    return Err(error);
+                }
             }
             if decoded? != raw_length {
                 return Err(StorageError::Integrity("Zstandard frame length"));
@@ -692,6 +695,104 @@ impl DecompressionWorkspace {
             out.set_len(out.len() + raw_length);
             Ok(())
         }
+    }
+
+    /// Decompresses one payload frame into `room[at..at + length]`, against the
+    /// base payload at `room[base..at]` when that is not empty, with the checks
+    /// of [`Self::decompress_onto`].
+    ///
+    /// The base lies right before the output, so zstd takes it as what was just
+    /// decompressed: no dictionary object is made, and no match is cut in two.
+    pub(crate) fn decompress_after(
+        &mut self,
+        profile: CodecProfile,
+        frame: &[u8],
+        room: &mut [u8],
+        base: usize,
+        at: usize,
+        length: usize,
+    ) -> StorageResult<()> {
+        if base > at || room.len().saturating_sub(at) < length {
+            return Err(StorageError::Integrity("Zstandard frame bounds"));
+        }
+        check_frame(profile, frame, length, (base < at).then_some(at - base))?;
+        let context = self.context()?;
+        let window_log = profile.window_log();
+        // SAFETY: the context lives in `self.memory`, borrowed for the call;
+        // the output and the base are disjoint parts of `room`, and the frame
+        // another live slice. zstd writes at most `length` bytes.
+        unsafe {
+            if self.last_window_log == Some(window_log) {
+                checked(ZSTD_DCtx_reset(
+                    context,
+                    ZSTD_ResetDirective::ZSTD_reset_session_only,
+                ))?;
+            } else {
+                self.last_window_log = None;
+                checked(ZSTD_DCtx_reset(
+                    context,
+                    ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
+                ))?;
+                checked(ZSTD_DCtx_setParameter(
+                    context,
+                    ZSTD_dParameter::ZSTD_d_windowLogMax,
+                    window_log,
+                ))?;
+                self.last_window_log = Some(window_log);
+            }
+            let pointer = room.as_mut_ptr();
+            let under = at - base;
+            // A base that begins as a trained dictionary does is still raw bytes.
+            let dictionary = under > 0 && room[base..at].starts_with(&[0x37, 0xa4, 0x30, 0xec]);
+            let decoded = if under == 0 {
+                ZSTD_decompressDCtx(
+                    context,
+                    pointer.add(at).cast::<c_void>(),
+                    length,
+                    frame.as_ptr().cast::<c_void>(),
+                    frame.len(),
+                )
+            } else if dictionary {
+                checked(ZSTD_DCtx_refPrefix(
+                    context,
+                    pointer.add(base).cast::<c_void>(),
+                    under,
+                ))?;
+                let raw = ZSTD_decompressDCtx(
+                    context,
+                    pointer.add(at).cast::<c_void>(),
+                    length,
+                    frame.as_ptr().cast::<c_void>(),
+                    frame.len(),
+                );
+                // The borrowed prefix is cleared on success and failure alike.
+                if let Err(error) = checked(ZSTD_DCtx_refPrefix(context, ptr::null(), 0)) {
+                    self.last_window_log = None;
+                    return Err(error);
+                }
+                raw
+            } else {
+                let raw = ZSTD_decompress_usingDict(
+                    context,
+                    pointer.add(at).cast::<c_void>(),
+                    length,
+                    frame.as_ptr().cast::<c_void>(),
+                    frame.len(),
+                    pointer.add(base).cast::<c_void>(),
+                    under,
+                );
+                // Dictionary decode does not guarantee preserved parameter state.
+                self.last_window_log = None;
+                raw
+            };
+            let count = checked(decoded).inspect_err(|_| {
+                self.last_window_log = None;
+            })?;
+            if count != length {
+                return Err(StorageError::Integrity("Zstandard frame length"));
+            }
+        }
+        Ok(())
     }
 
     /// Decompresses one ordinary group body frame.
@@ -715,6 +816,7 @@ impl DecompressionWorkspace {
             {
                 return Err(StorageError::Integrity("group body frame fields"));
             }
+            self.last_window_log = None;
             checked(ZSTD_DCtx_reset(
                 context,
                 ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
@@ -733,6 +835,35 @@ impl DecompressionWorkspace {
             Ok(raw)
         }
     }
+}
+
+/// Checks a payload frame against `profile` before it is decompressed: its
+/// bounds and its base's, and that its header says what its record does.
+fn check_frame(
+    profile: CodecProfile,
+    frame: &[u8],
+    raw_length: usize,
+    base: Option<usize>,
+) -> StorageResult<()> {
+    if frame.is_empty()
+        || frame.len() > profile.frame_limit()
+        || raw_length == 0
+        || raw_length > profile.raw_limit()
+        || base.is_some_and(|base| base == 0 || base > profile.raw_limit())
+    {
+        return Err(StorageError::Integrity("Zstandard frame bounds"));
+    }
+    // SAFETY: header parsing only reads `frame`.
+    let header = unsafe { parse_frame_header(frame)? };
+    if header.frameType != ZSTD_FrameType_e::ZSTD_frame
+        || header.frameContentSize != raw_length as u64
+        || header.windowSize > (1_u64 << profile.window_log())
+        || header.dictID != 0
+        || header.checksumFlag != 1
+    {
+        return Err(StorageError::Integrity("Zstandard frame fields"));
+    }
+    Ok(())
 }
 
 /// Validates the shared frame prefix, exact frame length and reserved bits.

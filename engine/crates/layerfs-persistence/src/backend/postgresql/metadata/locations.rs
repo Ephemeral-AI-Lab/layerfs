@@ -28,6 +28,51 @@ pub(crate) fn locate(
     Ok(())
 }
 
+/// The text of [`places`]: locators alone, no join to `pack`.
+pub(crate) fn places_sql(schema: &str) -> String {
+    format!(
+        "SELECT CASE WHEN octet_length(o.object_id)=32 THEN o.object_id END,                o.role::bigint,o.canonical_length::bigint,o.pack_id,                o.group_number::bigint,o.record_number::bigint          FROM unnest((SELECT $1::bytea[])) k(i)          CROSS JOIN LATERAL (SELECT object_id,role,canonical_length,pack_id,group_number,record_number                              FROM {schema}.object_location x                              WHERE x.object_id=k.i AND (x.pack_id>0 OR to_tsvector('') IS NULL)                              OFFSET 0) o"
+    )
+}
+
+/// Locators alone, for a scan window: no join to `pack`.
+pub(crate) fn places(
+    tx: &Transaction<'_>,
+    ids: &[ObjectId],
+    out: &mut Vec<ObjectLocation>,
+) -> Result<(), PersistenceError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Vec<u8>> = ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|id| id.as_bytes().to_vec())
+        .collect();
+    let sql = places_sql(tx.schema);
+    for row in tx.typed(&sql, &[&ids], ids.len() as u64 * 40)? {
+        let r = super::super::session::rows::record(&row)?;
+        let number =
+            |index| usize::try_from(r.get::<i64>(index)?).map_err(|_| BackendError::Integrity);
+        out.push(ObjectLocation {
+            object_id: ObjectId::from_bytes(&r.get::<Vec<u8>>(0)?)
+                .map_err(|_| BackendError::Integrity)?,
+            role: ObjectRole::from_code(
+                u8::try_from(r.get::<i64>(1)?).map_err(|_| BackendError::Integrity)?,
+            )
+            .map_err(|_| BackendError::Integrity)?,
+            canonical_length: number(2)?,
+            pack_id: r.get(3)?,
+            group_number: number(4)?,
+            record_number: number(5)?,
+            base: None,
+        });
+    }
+    Ok(())
+}
+
 /// [`LOCATE`] for a verification, which only needs the first locator and
 /// whether another exists. A missing pack cannot hide a locator. The
 /// independent inventory cursor still visits all rows.

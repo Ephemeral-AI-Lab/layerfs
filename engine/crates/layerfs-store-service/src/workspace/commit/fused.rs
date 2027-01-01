@@ -36,7 +36,7 @@ use layerfs_persistence::Fused;
 use layerfs_storage::{PreparedTail, WriteOutcome};
 use layerfs_telemetry::timer::{Active, TimingScope};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use {
@@ -62,6 +62,7 @@ struct HotBranchState {
 pub(crate) struct FusedCounts {
     committed: AtomicU64,
     fallbacks: AtomicU64,
+    hot_count: AtomicUsize,
     hot_branches: Mutex<HashMap<layerfs_history::BranchId, HotBranchState>>,
 }
 
@@ -85,10 +86,14 @@ impl FusedCounts {
                 entry.races = 1;
             }
             entry.last_race = now;
+            self.hot_count.store(map.len(), Ordering::Release);
         }
     }
 
     fn is_hot(&self, branch: layerfs_history::BranchId) -> bool {
+        if self.hot_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let now = Instant::now();
         if let Ok(mut map) = self.hot_branches.lock() {
             if let Some(state) = map.get(&branch) {
@@ -96,7 +101,9 @@ impl FusedCounts {
                     return state.races >= HOT_BRANCH_THRESHOLD;
                 }
             }
-            map.remove(&branch);
+            if map.remove(&branch).is_some() {
+                self.hot_count.store(map.len(), Ordering::Release);
+            }
         }
         false
     }

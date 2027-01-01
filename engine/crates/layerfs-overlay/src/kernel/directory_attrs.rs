@@ -13,6 +13,13 @@ const INODES: &str = "SELECT i.inode,i.kind,i.mode,i.mtime_seconds,i.mtime_nanos
     AND i.generation=(SELECT max(j.generation) FROM fs_inode j
         WHERE j.inode=requested.value AND j.generation>?2 AND j.generation<=?3)";
 
+/// Single-generation form when `active == installed + 1`: only `active` lies
+/// in `(installed, active]`, so no correlated `max(j.generation)` scan runs.
+const INODES_OWN: &str = "SELECT i.inode,i.kind,i.mode,i.mtime_seconds,i.mtime_nanoseconds,i.nlink,
+    i.size,i.inherited_cutoff,i.born,i.entries
+    FROM json_each(?1) AS requested JOIN fs_inode i ON i.inode=requested.value
+    AND i.generation=?2";
+
 /// On concurrent publication only, check effective bindings against the
 /// immutable names the directory already read. A NULL binding with a local
 /// row is a whiteout; it is never equivalent to an absent local row.
@@ -59,11 +66,33 @@ impl Overlay {
         if serials.len() > PAGE_ROWS || !serials.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(OverlayError::Invalid("directory inode batch"));
         }
-        let requested = inode::serials_json(serials)?;
+        let touched = self.touched.borrow();
+        let mut filtered = Vec::new();
+        for &serial in serials {
+            if touched.inode(integer(serial)?) {
+                filtered.push(serial);
+            }
+        }
+        drop(touched);
+        if filtered.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested = inode::serials_json(&filtered)?;
+        let single = installed.checked_add(1) == Some(active.0);
+        let bound: [&dyn rusqlite::ToSql; 3] = if single {
+            [&requested, &active.0, &installed]
+        } else {
+            [&requested, &installed, &active.0]
+        };
+        let (sql, bound) = if single {
+            (INODES_OWN, &bound[..2])
+        } else {
+            (INODES, &bound[..])
+        };
         let mut rows = self.query(
             StatementKind::Inode,
-            INODES,
-            &[&requested, &installed, &active.0],
+            sql,
+            bound,
             requested.len() as u64 + 16,
             |row| inode::decode(row).map(|inode| (inode.serial, inode)),
         )?;
@@ -89,12 +118,11 @@ impl Overlay {
         {
             return Err(OverlayError::Stale);
         }
-        page.local_inodes.extend(self.kernel_directory_inode_rows(
-            serials,
-            state.active,
-            state.installed,
-        )?);
-        page.local_inodes.sort_unstable_by_key(|row| row.0);
+        let added = self.kernel_directory_inode_rows(serials, state.active, state.installed)?;
+        if !added.is_empty() {
+            page.local_inodes.extend(added);
+            page.local_inodes.sort_unstable_by_key(|row| row.0);
+        }
         Ok(())
     }
 
@@ -124,7 +152,9 @@ impl Overlay {
             return Ok(entries.iter().map(|_| Unverified).collect());
         }
         let mut verified = vec![true; entries.len()];
-        if state.revision != scope.revision {
+        let parent_touched = state.revision != scope.revision
+            && self.touched.borrow().parent(integer(directory.serial)?);
+        if parent_touched {
             let names = names_json(entries);
             let bindings = self.query(
                 StatementKind::DirectoryEntry,

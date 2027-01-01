@@ -121,6 +121,8 @@ pub struct Accounting {
     served_ns: AtomicU64,
     nanos: [AtomicU64; OPCODES],
     phases: Arc<Phases>,
+    readdir_entries: AtomicU64,
+    readdir_eof: AtomicU64,
 }
 /// Monotonic counters copied without a lock; fields are individually exact.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,6 +157,10 @@ pub struct OpcodeWork {
     /// Count and nanoseconds of each [`Phase`] inside the callbacks.
     pub phase_counts: [u64; PHASES],
     pub phase_nanos: [u64; PHASES],
+    /// Ordinary entries added to plain READDIR replies (excluding `.` and `..`).
+    pub readdir_entries: u64,
+    /// Plain READDIR replies that reached directory EOF.
+    pub readdir_eof: u64,
 }
 impl OpcodeWork {
     pub fn count(&self, opcode: Opcode) -> u64 {
@@ -177,6 +183,8 @@ impl Default for Accounting {
             served_ns: AtomicU64::new(0),
             nanos: std::array::from_fn(|_| AtomicU64::new(0)),
             phases: Arc::new(Phases::default()),
+            readdir_entries: AtomicU64::new(0),
+            readdir_eof: AtomicU64::new(0),
         }
     }
 }
@@ -236,6 +244,14 @@ impl Accounting {
             Ordering::Relaxed,
         );
     }
+    pub(super) fn readdir_entries(&self, count: u64) {
+        if count > 0 {
+            self.readdir_entries.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+    pub(super) fn readdir_eof(&self) {
+        self.readdir_eof.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn observe(&self) -> OpcodeWork {
         let disposal = |value: Disposal| self.disposals[value as usize].load(Ordering::Relaxed);
         OpcodeWork {
@@ -253,6 +269,8 @@ impl Accounting {
             nanos: std::array::from_fn(|index| self.nanos[index].load(Ordering::Relaxed)),
             phase_counts: self.phases.counts(),
             phase_nanos: self.phases.nanos(),
+            readdir_entries: self.readdir_entries.load(Ordering::Relaxed),
+            readdir_eof: self.readdir_eof.load(Ordering::Relaxed),
         }
     }
 }

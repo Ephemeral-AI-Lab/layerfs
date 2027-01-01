@@ -14,9 +14,32 @@ impl Overlay {
         (parent, known): (u64, bool),
         name: &[u8],
     ) -> OverlayResult<()> {
+        Self::set_kernel_parent_held(
+            &mut self.open.borrow_mut(),
+            mount,
+            serial,
+            (parent, known),
+            name,
+        )
+    }
+    pub(crate) fn set_kernel_parent_held(
+        open: &mut crate::open::OpenState,
+        mount: KernelMount,
+        serial: u64,
+        (parent, known): (u64, bool),
+        name: &[u8],
+    ) -> OverlayResult<()> {
         integer(serial)?;
         integer(parent)?;
-        self.open.borrow_mut().parents.put(
+        if open.parents.rows.get(&serial).is_some_and(|row| {
+            row.known == known
+                && row.owner == mount.owner
+                && row.parent == parent
+                && row.name.as_ref() == name
+        }) {
+            return Ok(());
+        }
+        open.parents.put(
             serial,
             KernelParent {
                 known,

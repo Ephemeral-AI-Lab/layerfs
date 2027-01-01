@@ -7,7 +7,7 @@ use layerfs_storage::{
     policy,
     port::{
         AcquiredPackRead, GroupRead, PackRange, PackReadPlan, PersistedPack, PersistedPackRead,
-        PersistenceError,
+        PersistenceError, VisitPack,
     },
 };
 use postgres::Row;
@@ -256,6 +256,11 @@ pub(crate) fn head_sql(schema: &str) -> String {
     format!("SELECT {HEAD_COLUMNS} FROM {schema}.pack p WHERE p.pack_id=$1")
 }
 
+/// The text of a single ranged pack body read (`SELECT substring(...)`).
+pub(crate) fn ranged_sql(schema: &str) -> String {
+    format!("SELECT substring(body FROM $2 FOR $3) FROM {schema}.pack WHERE pack_id=$1")
+}
+
 /// Exact ranges of one body: the body is stored uncompressed out of line
 /// (`STORAGE EXTERNAL`), so `substring` fetches only the chunks it covers.
 /// The descriptor and the body's head come in one statement; a read the
@@ -291,10 +296,7 @@ fn read_with<T>(
         return Err(PersistenceError::Malformed);
     }
     let head = &pack.head;
-    let ranged = format!(
-        "SELECT substring(body FROM $2 FOR $3) FROM {}.pack WHERE pack_id=$1",
-        tx.schema
-    );
+    let ranged = ranged_sql(tx.schema);
     acquire(descriptor, &mut |offset, bytes| {
         if let Some(held) = offset
             .checked_add(bytes.len())
@@ -614,4 +616,173 @@ fn range_query(schema: &str, classified: bool) -> String {
          CROSS JOIN LATERAL (SELECT substring(p.body FROM g.o FOR g.l) AS span OFFSET 0) s \
          CROSS JOIN LATERAL generate_series(g.first,g.first+g.n-1) AS k"
     )
+}
+
+/// The text of [`visit`]: fetches descriptors and up to `$2` (`HEAD_BYTES`)
+/// from each pack's body in order, admitting rows until the cumulative fetched
+/// bytes reach `$3` (`AHEAD_BYTES`). Missing rows stay null; damaged rows omit
+/// their body head so [`visit`] reports `Malformed` without transferring bytes.
+pub(crate) fn visit_sql(schema: &str) -> String {
+    format!(
+        "WITH req AS ( SELECT i.pack_id, i.n, p.pack_tid, p.pack_id AS found_id, p.length, CASE WHEN p.pack_id IS NOT NULL THEN octet_length(p.body) END AS actual_len FROM unnest((SELECT $1::bigint[])) WITH ORDINALITY AS i(pack_id, n) LEFT JOIN LATERAL (SELECT x.ctid AS pack_tid, x.pack_id, x.length, x.body FROM {schema}.pack x WHERE x.pack_id=i.pack_id AND (x.pack_id>0 OR to_tsvector('') IS NULL) OFFSET 0) p ON true ), bounded AS ( SELECT r.*, sum(CASE WHEN r.found_id IS NOT NULL AND r.actual_len = r.length AND r.length BETWEEN 32 AND $4::bigint THEN least(r.length, ($2::int4)::bigint) ELSE 0 END) OVER (ORDER BY r.n) AS held FROM req r ) SELECT b.n::bigint, b.found_id, b.length, b.actual_len::bigint, CASE WHEN b.found_id IS NOT NULL AND b.actual_len = b.length AND b.length BETWEEN 32 AND $4::bigint AND b.held <= $3::bigint THEN substring(p.body FROM 1 FOR $2) END AS head FROM bounded b LEFT JOIN LATERAL (SELECT x.body FROM {schema}.pack x WHERE x.ctid=b.pack_tid OFFSET 0) p ON b.found_id IS NOT NULL AND b.actual_len = b.length AND b.length BETWEEN 32 AND $4::bigint AND b.held <= $3::bigint"
+    )
+}
+
+/// Offset reads of payload packs in bounded batches (up to [`AHEAD_PACKS`] and
+/// [`AHEAD_BYTES`] per SQL round trip). Ordinary packs (`<= HEAD_BYTES`) arrive
+/// whole in the batch and serve every offset read from memory; rare singleton
+/// packs fall back to a ranged `substring` read for bytes beyond the head.
+pub(crate) fn visit(
+    tx: &Transaction<'_>,
+    ids: &[i64],
+    visit: &mut VisitPack<'_>,
+) -> Result<(), PersistenceError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if ids.iter().any(|id| *id <= 0) {
+        return Err(PersistenceError::Malformed);
+    }
+    let singleton = policy::SINGLETON_PACK_LIMIT as i64;
+    let sql = visit_sql(tx.schema);
+    let ranged = ranged_sql(tx.schema);
+    enum VisitRow {
+        Missing,
+        Malformed,
+        PastBound,
+        Head { length: usize, head: Vec<u8> },
+    }
+    let mut base = 0usize;
+    while base < ids.len() {
+        let end = (base + AHEAD_PACKS).min(ids.len());
+        let chunk = ids[base..end].to_vec();
+        // Stream rows via `typed_each` so driver receive frames drop as each
+        // head is copied out, instead of buffering `Vec<Row>` alongside `Vec<u8>`.
+        // `visit_sql` omits `ORDER BY b.n`; place each row by its 1-based ordinal
+        // (matching `placed()`), rejecting out-of-range, duplicate, or missing slots.
+        let mut fetched: Vec<Option<VisitRow>> = (0..chunk.len()).map(|_| None).collect();
+        let mut seen = 0usize;
+        tx.typed_each(
+            &sql,
+            &[&chunk, &HEAD_BYTES, &AHEAD_BYTES, &singleton],
+            chunk.len() as u64 * 8 + 20,
+            |row| -> Result<(), PersistenceError> {
+                let ordinal: i64 = row.try_get(0).map_err(|e| rows::error(&e))?;
+                let idx = ordinal
+                    .checked_sub(1)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n < chunk.len())
+                    .ok_or(PersistenceError::Malformed)?;
+                if fetched[idx].is_some() {
+                    return Err(PersistenceError::Malformed);
+                }
+                let found_id: Option<i64> = row.try_get(1).map_err(|e| rows::error(&e))?;
+                let length: Option<i64> = row.try_get(2).map_err(|e| rows::error(&e))?;
+                let actual_len: Option<i64> = row.try_get(3).map_err(|e| rows::error(&e))?;
+                let head: Option<Vec<u8>> = row.try_get(4).map_err(|e| rows::error(&e))?;
+                let item = match found_id {
+                    None => VisitRow::Missing,
+                    Some(found_id) => {
+                        if found_id != chunk[idx] {
+                            return Err(PersistenceError::Malformed);
+                        }
+                        match (length, actual_len) {
+                            (Some(length), Some(actual_len))
+                                if length == actual_len && (32..=singleton).contains(&length) =>
+                            {
+                                match head {
+                                    None => {
+                                        // Past `AHEAD_BYTES` for this batch; fetch starting here next.
+                                        // A single valid pack's head (<= HEAD_BYTES = 256 KiB) always
+                                        // fits in AHEAD_BYTES (8 MiB), so `idx == 0` is impossible.
+                                        if idx == 0 {
+                                            return Err(PersistenceError::Malformed);
+                                        }
+                                        VisitRow::PastBound
+                                    }
+                                    Some(head) => {
+                                        let length_usize = usize::try_from(length)
+                                            .map_err(|_| PersistenceError::Malformed)?;
+                                        if head.len() != length_usize.min(HEAD_BYTES as usize) {
+                                            VisitRow::Malformed
+                                        } else {
+                                            VisitRow::Head {
+                                                length: length_usize,
+                                                head,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => VisitRow::Malformed,
+                        }
+                    }
+                };
+                fetched[idx] = Some(item);
+                seen += 1;
+                Ok(())
+            },
+        )?;
+        if seen != chunk.len() {
+            return Err(PersistenceError::Malformed);
+        }
+        // Invoke the caller closure after `typed_each` ends so any singleton
+        // ranged fallback never multiplexes onto an active `query_raw` stream.
+        let mut advanced = 0usize;
+        for (idx, item) in fetched.into_iter().enumerate() {
+            let item = item.ok_or(PersistenceError::Malformed)?;
+            let pos = base + idx;
+            let id = chunk[idx];
+            match item {
+                VisitRow::Missing => {
+                    if !visit(pos, Err(PersistenceError::Missing)) {
+                        return Ok(());
+                    }
+                }
+                VisitRow::Malformed => {
+                    if !visit(pos, Err(PersistenceError::Malformed)) {
+                        return Ok(());
+                    }
+                }
+                VisitRow::PastBound => break,
+                VisitRow::Head { length, head } => {
+                    let go_on = visit(
+                        pos,
+                        Ok((length, &mut |offset, bytes| {
+                            if let Some(held) = offset
+                                .checked_add(bytes.len())
+                                .and_then(|stop| head.get(offset..stop))
+                            {
+                                bytes.copy_from_slice(held);
+                                return Ok(());
+                            }
+                            let from = offset
+                                .checked_add(1)
+                                .and_then(|n| i32::try_from(n).ok())
+                                .ok_or(PersistenceError::Malformed)?;
+                            let count = i32::try_from(bytes.len())
+                                .map_err(|_| PersistenceError::Malformed)?;
+                            let fetched = tx.typed(&ranged, &[&id, &from, &count], 16)?;
+                            let slice: Vec<u8> = fetched
+                                .first()
+                                .ok_or(PersistenceError::Missing)?
+                                .try_get(0)
+                                .map_err(|e| PersistenceError::from(rows::error(&e)))?;
+                            if slice.len() != bytes.len() {
+                                return Err(PersistenceError::Malformed);
+                            }
+                            bytes.copy_from_slice(&slice);
+                            Ok(())
+                        })),
+                    );
+                    if !go_on {
+                        return Ok(());
+                    }
+                }
+            }
+            advanced = idx + 1;
+        }
+        base += advanced;
+    }
+    Ok(())
 }

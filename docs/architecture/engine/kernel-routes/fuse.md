@@ -45,7 +45,7 @@ fuse -> workspace, never back.
 
 | Negotiated value | Value | Source |
 | --- | --- | --- |
-| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Nothing else, except `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported` | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
+| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Without writeback also `FUSE_NO_OPEN_SUPPORT` (protocol 7.23), required the same way: [files open without a request](#files-open-without-a-request). Directories set `FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR` and plain `READDIR` is negotiated by default (default and writeback mounts do not negotiate `FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO`, avoiding 4 KiB `READDIRPLUS` metadata/length amplification on name-only walks while plain `READDIR` primes `InodeMemo` and `SiblingGroup` from cached lengths). Nothing else, except `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported` | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_write`, `max_readahead` | `READ_WINDOW` (128 KiB) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_background`, `congestion_threshold` | 1, 1; a writeback mount uses `WRITEBACK_BACKGROUND` (4) for both, chosen by an exploratory measurement | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Time granularity; `page_size` | 1 ns; `sysconf(PAGE_SIZE)` for the symlink-target limit | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
@@ -73,15 +73,41 @@ throughout the drain.
 
 Dropping a `KernelSession` performs no detach, abort, join or revocation;
 `Drained` is necessary for terminal unmount, not sufficient. The daemon uses
-the `Invalidator` only after a Commit
-installed a root other than the one shown, for each `Stale::Inode` or
-`Stale::Entry` that `stale_after_install` returns
-([`invalidate.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/invalidate.rs)).
+the `Invalidator` only for a Commit that installs a root other than the one
+shown: before the install for the files it removes
+([below](#files-a-merge-removes)), after it for each `Stale::Entry` before
+`Stale::Inode` or `Stale::Removed` returned by `stale_after_install`
+([`invalidate.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/invalidate.rs)),
+skipping inodes the kernel does not reference (see [below](#late-lookup-answers)).
 The adapter itself defers one inode invalidation after an `O_APPEND` WRITE
 whose resolved end differs from the kernel's (see
 [Writes and `O_APPEND`](#writes-and-o_append)); it runs on the page thread
 because an invalidation waits for pages a writer keeps locked until its
 request is answered, which a receive loop must never wait for.
+
+### Late LOOKUP answers
+
+The kernel creates the inode named by a LOOKUP answer only after `request_wait_answer` (`fuse_iget`).
+An inode invalidation before that finds no inode and does nothing, leaving pre-install mode, size, and
+mtime cached for the 60 s attribute lifetime. Each `KernelReference` is 24 bytes (grown from 16 bytes on `main`; 32-byte undo tuple unchanged via `NonZeroU64`; `owner: NonZeroU64`, `count: u64`, `folder: u64` holding one
+parent serial, `ARRIVED`, `ANY_FOLDER`, or `SPILL_FOLDERS`); 2..=`INLINE_FOLDERS` (4) distinct parent
+folders spill into undo-journaled `OpenState::lookup_spill` (`SpillFolders`), falling back to `ANY_FOLDER`
+on a fifth distinct folder. Before sending inode invalidations, the daemon queries `kernel_lookups` in
+batches of 512 changed inodes and sends one entry notification per folder (`Invalidator::answered`), taking
+each folder's lock once to wait for in-flight LOOKUP answers. A file already used after a single LOOKUP
+transitions to `Arrived` and incurs no wait.
+
+### Files a merge removes
+
+Default mounts answer `OPEN` with `ENOSYS`, so no `OPEN` refuses a cached path between a merged install
+and its post-install invalidation. Before taking the publication lane, `BoundWorkspace::announce_removed`
+marks files and folders removed by the merged root (`Overlay::set_outgoing`), emits `FUSE_EXPIRE_ONLY`
+entry expirations (`Invalidator::expire`) before `answered(folder)` barriers for referenced names, and
+compares listings (`Announced`, falling back to `stale_after_install` above 1 MiB or after an in-lane merge
+step). Normal names, attributes, and missing names keep `TTL = 60 s` (`NAME_TTL = TTL`); files marked
+`outgoing` reply with `Duration::ZERO` on `LOOKUP` (`READDIRPLUS` is not negotiated and answers `ENOSYS`). A directory that is removed keeps its name until after the install while its
+attributes expire (`Invalidator::attributes`). The install clears the outgoing marks in its own job; a
+failed Commit leaves them so affected names continue re-checking until the next merge.
 
 ## Dispatch (`dispatch/`)
 
@@ -128,11 +154,11 @@ The mount's `requests` counter also includes inline replies and refusals.
 | --- | --- | --- |
 | Fenced step (forced teardown) | `ENOTCONN`, counted on the fence | [`terminal.rs`](../../../../engine/crates/layerfs-fuse/src/request/terminal.rs) |
 | Failed base demand of this request | `EIO`; the mount keeps serving | [`terminal.rs`](../../../../engine/crates/layerfs-fuse/src/request/terminal.rs) |
-| Stale serial: a LOOKUP, GETATTR, OPEN, OPENDIR, READ, READLINK or READDIR names a serial that neither a local row nor the base has, because an install dropped it while the kernel held it (a merge rebuilt that directory or file under a fresh serial, or took the other side's removal) | `ESTALE` for that request alone; nothing is retained and the mount keeps serving. Only the engine's own `Stale` answer counts (`ports::stale`): an uncertain, retained or owner failure that carries one stays retained. A name that binds an absent inode, or a count leaving its range, is still corruption and still retained | [`terminal.rs`](../../../../engine/crates/layerfs-fuse/src/request/terminal.rs), [`mount.rs`](../../../../engine/crates/layerfs-vfs/src/ports/mount.rs), [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
+| Stale serial: a LOOKUP, GETATTR, OPEN, OPENDIR, READ, READLINK or READDIR names a serial that neither a local row nor the base has, because an install dropped it while the kernel held it (a merge rebuilt that directory or file under a fresh serial, or took the other side's removal) | `ESTALE` for that request alone; nothing is retained and the mount keeps serving. Only the engine's own `Stale` answer counts (`ports::stale`); on the four read/directory visit methods (`directory_visit`, `directory_attributes`, `publish_cookies`, `read_visit`), `ports.rs::map_visit_stale` maps direct `OwnerError::Overlay(OverlayError::Stale)` and `OwnerError::Attempted` wrapping `OverlayError::Stale` to `WorkspaceError::Overlay(OverlayError::Stale)` so transient post-merge races return `ESTALE` instead of stopping the mount, while `Unattempted`, `Retained`, mutations, closes, and forgets stay unchanged. A name that binds an absent inode, or a count leaving its range, is still corruption and still retained | [`terminal.rs`](../../../../engine/crates/layerfs-fuse/src/request/terminal.rs), [`mount.rs`](../../../../engine/crates/layerfs-vfs/src/ports/mount.rs), [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
 | `Refusal` | `EEXIST`, `ENOENT`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EPERM`, `EOPNOTSUPP`, `EINVAL`, `EMLINK`, `EFBIG` | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | `Declined::NoSpace`, `Contended`, `TargetTooLong` | `ENOSPC`, `EAGAIN`, `ENAMETOOLONG` | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
-| Missing LOOKUP name | Negative entry (node 0), 60 s entry TTL; every create, link, mkdir, symlink or rename through the mount replaces it | [`reply.rs`](../../../../engine/crates/layerfs-fuse/src/request/reply.rs) |
-| FLUSH, FSYNC, FSYNCDIR and the unsupported set | `ENOSYS` | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
+| Missing LOOKUP name | Negative entry (node 0), 60 s (`TTL`); every create, link, mkdir, symlink or rename through the mount replaces it | [`reply.rs`](../../../../engine/crates/layerfs-fuse/src/request/reply.rs) |
+| FLUSH, FSYNC, FSYNCDIR and the unsupported set; OPEN of a regular file, except on a writeback mount | `ENOSYS` | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
 | Shared-mapping store | WRITE with `FUSE_WRITE_CACHE`, counted in `store_units`, at its own offset (a writeback mount: an ordinary WRITE, below) | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
 | WRITE through an `O_APPEND` descriptor (the file flags of every WRITE, ABI 7.9) | Written at the file's end as the engine job finds it (`Position::End`), not at the kernel's offset; the full count is replied, then the inode's pages are invalidated if the two ends differ | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs), [`mutation.rs`](../../../../engine/crates/layerfs-fuse/src/request/mutation.rs) |
 | Reply not composable from the published result | `EIO`, request retained | [`mutation.rs`](../../../../engine/crates/layerfs-fuse/src/request/mutation.rs) |
@@ -144,6 +170,15 @@ The mount's `requests` counter also includes inline replies and refusals.
 | Link count | Directory: 0 once a non-root directory is removed, else 1 (root included); others: namespace references | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Block size (`st_blksize`) | Empty regular file: 64 KiB (`EMPTY_FILE_BUFFER_BYTES`), so programs that size their buffers from it write a new file in fewer WRITEs; every other file: 4 KiB, because a program that seeks fills its whole buffer each time. It is a suggestion and says nothing about storage | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Times | One stored mtime shows as atime, mtime, ctime and crtime | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
+
+### Files open without a request
+
+On default mounts, the first `OPEN` answers `ENOSYS`, so the kernel opens files itself, retains page cache
+across opens (`FOPEN_KEEP_CACHE`), and omits `OPEN`, `FLUSH`, and `RELEASE`. `READ`, `WRITE`, `GETATTR`, and
+`SETATTR` address the inode directly; lookup references keep unlinked-but-open files alive as orphans until
+`FORGET`. Directories still send `OPENDIR`/`RELEASEDIR` with `FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR` so repeat
+scans hit the kernel directory cache until child `Entry` and parent `Inode` invalidations fire; plain `READDIR` primes `InodeMemo` and `SiblingGroup` from cached lengths (`READDIRPLUS` is not negotiated and answers `ENOSYS`). Writeback mounts
+keep `OPEN`/`RELEASE` for drain tracking, and NFS keeps its own descriptors.
 
 ### Writes and `O_APPEND`
 
@@ -196,7 +231,7 @@ READ/WRITE frames ([`accounting.rs`](../../../../engine/crates/layerfs-fuse/src/
 | Function | Syscall | Rule |
 | --- | --- | --- |
 | `create_directory` | `mkdir` 0755 | An existing directory is never adopted by it. An explicit target (`SessionConfig::adopted`) skips it: the daemon checked that directory is empty, and the session never removes it |
-| `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes the only descriptor |
+| `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes it; the `Invalidator` keeps a duplicate descriptor for notifications not sent by the library, closed with the session |
 | `attach` | `mount` type `fuse`, source `layerfs` | The daemon is mount owner; commands enter through `allow_other` |
 | `attach_user` | `fusermount3` (setuid helper on `PATH`) | `Mounting::User` (the `fuse-user` route): no `allow_other` by default, so only the owner's identity, which the commands share, enters; with `SessionConfig::allow_other` (a host mount's `--allow-other`, below) it is added and any identity enters under `default_permissions`; type `fuse`, source `layerfs` as for `attach` |
 | `detach_lazy` | `umount2(dir, MNT_DETACH)`; `fusermount3 -uz -- dir` for `Mounting::User` | Forced teardown: detaches the mount from the namespace immediately even while external processes hold descriptors or working directories there; bounded by `HELPER_WAIT` on `Mounting::User` |
@@ -406,10 +441,7 @@ regular file the kernel references, every `(parent, name)` it received the
 file under (LOOKUP, CREATE, MKNOD, LINK; FUSE refuses READDIRPLUS with `ENOSYS`),
 moves the name on a rename, removes it on an unlink or a rename over it
 (only that name of a hard-linked file) and drops them all on FORGET (overlay
-`kernel/names.rs`); directories keep their retained parents. One name uses a compact
-packed allocation. Multiple aliases use an ordered set keyed by parent and
-raw name, with per-alias edits recorded in the undo journal. Removing all but
-one alias returns the entry to the compact representation. A binding change finds
+`kernel/names.rs`); directories keep their retained parents. `FileNames` is a 24-byte enum that stores a single name up to `INLINE_NAME_BYTES` (14 bytes) inline with zero heap allocation; longer single names use `Small(Box<[u8]>)`, and multiple aliases use `Many(Box<BTreeSet<Box<[u8]>>>)`, with per-alias edits recorded in the undo journal. Removing all but one alias returns the entry to the compact inline or `Small` representation. A binding change finds
 name holders among the serials its own job changed or bound. The drain's
 identity check rejects stale names after a merge rebinds them. The
 [writeback RSS test](../../../../engine/crates/layerfs-daemon/tests/writeback_faults2/memory.rs)

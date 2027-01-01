@@ -11,6 +11,7 @@ pub(crate) mod lengths;
 pub(crate) mod read;
 pub(crate) mod runs;
 pub(crate) mod streams;
+pub(crate) mod streams_batch;
 pub(crate) mod walk;
 pub(crate) use batch::BaseFiles;
 pub(crate) use earlier::Replaced;

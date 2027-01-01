@@ -401,6 +401,21 @@ impl PackPersistence for PostgresStorage {
         self.session
             .read_immutable(|tx| super::read::scoped(tx, id, plan))
     }
+    fn locate_places(
+        &self,
+        ids: &[ObjectId],
+        out: &mut Vec<layerfs_storage::location::ObjectLocation>,
+    ) -> Result<(), PersistenceError> {
+        self.session
+            .read_immutable(|tx| super::super::metadata::locations::places(tx, ids, out))
+    }
+    fn reads_ranges(&self) -> bool {
+        true
+    }
+    fn visit_packs(&self, ids: &[i64], visit: &mut VisitPack<'_>) -> Result<(), PersistenceError> {
+        self.session
+            .read_immutable(|tx| super::read::visit(tx, ids, visit))
+    }
     fn inode_values(
         &self,
         ordinals: &[u32],

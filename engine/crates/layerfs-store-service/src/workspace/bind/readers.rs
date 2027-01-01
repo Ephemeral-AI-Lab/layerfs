@@ -510,46 +510,61 @@ impl ReadSet {
                 )));
             }
             if let Some(candidate) = state.idle.pop() {
-                state.checking.insert(candidate.index, candidate.clone());
-                drop(state);
-                let mut checking_guard = CheckingGuard {
-                    set: self,
-                    index: candidate.index,
-                    active: true,
-                };
-                let ok = candidate.usable();
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| Arc::new(PortError::Poisoned))?;
-                state.checking.remove(&candidate.index);
-                checking_guard.active = false;
-                if !ok {
+                if candidate.needs_usable_check() {
+                    state.checking.insert(candidate.index, candidate.clone());
+                    drop(state);
+                    let mut checking_guard = CheckingGuard {
+                        set: self,
+                        index: candidate.index,
+                        active: true,
+                    };
+                    let ok = candidate.usable();
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| Arc::new(PortError::Poisoned))?;
+                    state.checking.remove(&candidate.index);
+                    checking_guard.active = false;
+                    if !ok {
+                        state.closing += 1;
+                        drop(state);
+                        close_sessions_outside_lock(self, vec![candidate]);
+                        continue;
+                    }
+                    if state.stopping {
+                        state.closing += 1;
+                        drop(state);
+                        close_sessions_outside_lock(self, vec![candidate]);
+                        return Err(Arc::new(PortError::ReadAdmission(
+                            ReadAdmissionError::Stopped,
+                        )));
+                    }
+                    if closing.load(Ordering::Acquire) {
+                        if state.mounted.is_empty() && state.idle.len() >= POOL_MIN {
+                            state.closing += 1;
+                            drop(state);
+                            close_sessions_outside_lock(self, vec![candidate]);
+                        } else {
+                            state.idle.push(candidate);
+                            self.ready.notify_one();
+                        }
+                        return Err(Arc::new(PortError::ReadAdmission(
+                            ReadAdmissionError::NoReaders,
+                        )));
+                    }
+                    state.lent.insert(candidate.index, candidate.clone());
+                    state.lent_owner.insert(candidate.index, closing.clone());
+                    self.counts.readers_reused.fetch_add(1, Ordering::Relaxed);
+                    return Ok(ReaderLease {
+                        set: self.clone(),
+                        session: Some(candidate),
+                    });
+                }
+                if candidate.is_quarantined_or_closing() {
                     state.closing += 1;
                     drop(state);
                     close_sessions_outside_lock(self, vec![candidate]);
                     continue;
-                }
-                if state.stopping {
-                    state.closing += 1;
-                    drop(state);
-                    close_sessions_outside_lock(self, vec![candidate]);
-                    return Err(Arc::new(PortError::ReadAdmission(
-                        ReadAdmissionError::Stopped,
-                    )));
-                }
-                if closing.load(Ordering::Acquire) {
-                    if state.mounted.is_empty() && state.idle.len() >= POOL_MIN {
-                        state.closing += 1;
-                        drop(state);
-                        close_sessions_outside_lock(self, vec![candidate]);
-                    } else {
-                        state.idle.push(candidate);
-                        self.ready.notify_one();
-                    }
-                    return Err(Arc::new(PortError::ReadAdmission(
-                        ReadAdmissionError::NoReaders,
-                    )));
                 }
                 state.lent.insert(candidate.index, candidate.clone());
                 state.lent_owner.insert(candidate.index, closing.clone());

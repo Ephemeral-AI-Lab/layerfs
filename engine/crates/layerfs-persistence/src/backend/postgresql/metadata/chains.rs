@@ -61,8 +61,9 @@ pub(crate) const WHOLE_PACKS_ALL: &str =
 /// chunk groups it takes at most, `$5` the chunk groups it holds,
 /// `(pack_id << 16) + group_number`. A new connection's first executions take
 /// half as long again as those of [`WHOLE_PACKS_ALL`], so no other locate sends
-/// it. Only a pack whose located rows are all FULL (`ancestors = ''`) is
-/// carried. Rows of kind 2 are whole metadata packs (`pack_id`, the body); rows
+/// it. Only FULL rows (`ancestors = ''`) select carried groups or packs;
+/// mixed packs carry their contiguous FULL group run (for groups `0..=255`).
+/// Rows of kind 2 are whole metadata packs (`pack_id`, the body); rows
 /// of kind 3, after them, the run of groups from the first to the last a chunk
 /// pack's rows name, when they name every group between (`pack_id`, the groups,
 /// their offset in `length`): an exact range, computed from the pack's

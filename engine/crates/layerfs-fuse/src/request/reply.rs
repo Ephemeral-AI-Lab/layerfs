@@ -17,9 +17,30 @@ use std::{
     sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
-/// Entry and attribute lifetime of every reply. It bounds how long the kernel
-/// may answer without asking; it is never what makes an answer correct.
+/// How long the kernel may keep the attributes of an inode, and that a name
+/// does not exist. It bounds how long the kernel may answer without asking; it
+/// is never what makes an answer correct.
 pub(super) const TTL: Duration = Duration::from_secs(60);
+/// How long the kernel may keep the name of a normal file or folder: kept at
+/// the existing 60 s TTL (layerfs-project#549 does not change default TTL).
+pub(super) const NAME_TTL: Duration = TTL;
+/// How long the kernel may keep a name a LOOKUP answers and the attributes of
+/// an inode. Nothing refuses an open of a file that is gone, so until a merge
+/// is installed the kernel asks for each name of a file it removes at every
+/// open. A folder it removes keeps its name, which programs may be in, and the
+/// kernel asks for its attributes at every step into it.
+pub(super) const fn name_ttl(outgoing: bool, kind: FileType) -> Duration {
+    match (outgoing, kind) {
+        (false, _) | (true, FileType::Directory) => NAME_TTL,
+        (true, _) => Duration::ZERO,
+    }
+}
+pub(super) const fn attributes_ttl(outgoing: bool, kind: FileType) -> Duration {
+    match (outgoing, kind) {
+        (true, FileType::Directory) => Duration::ZERO,
+        _ => TTL,
+    }
+}
 
 pub(super) enum ReadReply {
     Entry(ReplyEntry),
@@ -129,7 +150,12 @@ impl ReadReply {
                         std::io::Error::other("successful kernel open has no handle"),
                     ))));
                 };
-                reply.opened(FileHandle(handle), open_flags());
+                let flags = if directory {
+                    open_dir_flags()
+                } else {
+                    open_flags()
+                };
+                reply.opened(FileHandle(handle), flags);
             }
             reply => {
                 let attributes = match shared.identity.attributes(&value.stat) {
@@ -143,10 +169,16 @@ impl ReadReply {
                     }
                 };
                 match reply {
-                    Self::Entry(reply) => {
-                        reply.entry(&TTL, &attributes, Generation(mount.owner_id()))
-                    }
-                    Self::Attr(reply) => reply.attr(&TTL, &attributes),
+                    Self::Entry(reply) => reply.entry_with_ttls(
+                        &attributes_ttl(value.outgoing, attributes.kind),
+                        &name_ttl(value.outgoing, attributes.kind),
+                        &attributes,
+                        Generation(mount.owner_id()),
+                    ),
+                    Self::Attr(reply) => reply.attr(
+                        &attributes_ttl(value.outgoing, attributes.kind),
+                        &attributes,
+                    ),
                     _ => unreachable!("data is served before, opens above"),
                 }
             }
@@ -190,4 +222,9 @@ fn dispose(answer: KernelRead) -> RequestDisposition {
 /// never around it (no `FOPEN_DIRECT_IO`).
 pub(super) fn open_flags() -> FopenFlags {
     FopenFlags::FOPEN_KEEP_CACHE
+}
+/// Kept folder listings: kernel caches directory entries between scans until
+/// invalidated (child `Entry` invalidations always precede parent `Inode`).
+pub(super) fn open_dir_flags() -> FopenFlags {
+    FopenFlags::FOPEN_KEEP_CACHE | FopenFlags::FOPEN_CACHE_DIR
 }

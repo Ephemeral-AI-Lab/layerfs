@@ -2165,6 +2165,8 @@ fn a_damaged_folder_refuses_after_the_entries_before_it() {
     };
     let gone = vec![7u8; 32];
     let set = |from: &[u8], to: &[u8]| {
+        // an open Store keeps the pages it has read
+        layerfs_api::close();
         let sql = "UPDATE object_location SET object_id=?2 WHERE object_id=?1";
         assert_eq!(database().execute(sql, [from, to]).unwrap(), 1);
     };

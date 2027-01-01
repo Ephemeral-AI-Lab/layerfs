@@ -110,7 +110,9 @@ impl State {
         wanted: bool,
     ) -> bool {
         let count = match ready {
-            Some(super::jobs::Readiness::Capture) => &mut self.captures_waiting,
+            Some(super::jobs::Readiness::Capture | super::jobs::Readiness::CaptureIfDirty(_)) => {
+                &mut self.captures_waiting
+            }
             Some(super::jobs::Readiness::Install(_)) => &mut self.installs_waiting,
             Some(super::jobs::Readiness::Serving) | None => return false,
         };

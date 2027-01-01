@@ -11,8 +11,8 @@
 //! are empty.
 use crate::{Overlay, OverlayResult, StatementKind};
 use std::{
-    collections::{hash_map::DefaultHasher, BTreeMap},
-    hash::Hasher,
+    collections::{hash_map::RandomState, BTreeMap},
+    hash::{BuildHasher, Hasher},
 };
 
 /// Serials one bitmap covers. New files take consecutive serials.
@@ -35,6 +35,8 @@ pub(crate) struct Touched {
     predecessors: Bitmaps,
     /// Two bits for each name marked, at the places its hash gives.
     names: Box<[u64]>,
+    /// Per-instance seed initialized when `names` is first allocated.
+    seed: u64,
     /// The bitmaps are used up: every serial and directory counts as marked.
     all: bool,
     /// The installed generation at the last time the tables were found empty.
@@ -49,13 +51,20 @@ fn marked(set: &Bitmaps, serial: i64) -> bool {
     set.get(&key).is_some_and(|bitmap| bitmap[word] & mask != 0)
 }
 /// The words and masks of one name's two bits in the filter.
-fn name_bits(parent: i64, name: &[u8]) -> [(usize, u64); 2] {
-    let mut hasher = DefaultHasher::new();
-    hasher.write_i64(parent);
-    hasher.write(name);
-    let hash = hasher.finish();
+fn name_bits(seed: u64, parent: i64, name: &[u8]) -> [(usize, u64); 2] {
+    let mut hash = seed ^ (parent as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for &byte in name {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    // SplitMix64 finalizer so both halves depend uniformly on all input bytes,
+    // preserving the Bloom filter's ~1/180 false-positive rate at 10,000 names.
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
     [hash, hash >> 32].map(|place| {
-        let place = place as usize % NAME_BITS;
+        let place = place as usize & (NAME_BITS - 1);
         (place / 64, 1 << (place % 64))
     })
 }
@@ -71,7 +80,7 @@ impl Touched {
     /// False only when no row of this name exists in any generation.
     pub fn name(&self, parent: i64, name: &[u8]) -> bool {
         !self.names.is_empty()
-            && name_bits(parent, name)
+            && name_bits(self.seed, parent, name)
                 .iter()
                 .all(|(word, mask)| self.names[*word] & mask != 0)
     }
@@ -90,8 +99,9 @@ impl Touched {
         self.mark(|touched| &mut touched.parents, parent);
         if self.names.is_empty() {
             self.names = vec![0; NAME_BITS / 64].into();
+            self.seed = RandomState::new().build_hasher().finish();
         }
-        for (word, mask) in name_bits(parent, name) {
+        for (word, mask) in name_bits(self.seed, parent, name) {
             self.names[word] |= mask;
         }
     }

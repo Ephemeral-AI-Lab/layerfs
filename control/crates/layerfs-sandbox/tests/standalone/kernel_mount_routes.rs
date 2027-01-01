@@ -314,13 +314,16 @@ fn fresh_mounts_repeat_and_one_mount_sustains_uncached_work() {
     }
     until("asynchronous releases served", || {
         let work = h.mount_work(ready.token);
-        work.active == 0
+        work.active == 0 && work.completed - before.completed >= (2 * ROUNDS * 7) as u64
     });
     let after = h.mount_work(ready.token);
-    // Per round: open, four windowed reads, two tail reads, opendir, at least
-    // one readdir and both releases.
+    // Per round: five O_DIRECT reads (four 4 KiB windows plus one 123-byte tail;
+    // the final read at known EOF returns 0 in VFS without a FUSE READ) plus
+    // opendir and releasedir (whole_root already cached `.git` in the kernel
+    // directory cache under FOPEN_CACHE_DIR, so repeat listings send no readdir).
+    // A file is opened and closed without a request.
     assert!(
-        after.completed - before.completed >= (2 * ROUNDS * 10) as u64,
+        after.completed - before.completed >= (2 * ROUNDS * 7) as u64,
         "{before:?} {after:?}"
     );
     assert_eq!(after.terminal, 0);

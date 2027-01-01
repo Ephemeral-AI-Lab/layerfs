@@ -20,6 +20,9 @@ pub(super) const DEMAND_BYTES: usize = 32 * 1024 * 1024;
 /// Largest object a memory-only read answers. Such a read runs inside an owner
 /// job; a larger object is left to the ordinary demand outside it.
 const RESIDENT_BYTES: usize = 64 * 1024;
+/// Largest whole-file canonical object a resident slice read answers (includes envelope overhead).
+const RESIDENT_WHOLE_FILE_BYTES: usize =
+    RESIDENT_BYTES + layerfs_content::policy::WHOLE_FILE_CANONICAL_OVERHEAD;
 
 /// Bounded cumulative object observations; no hidden namespace inventory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -346,23 +349,30 @@ impl CanonicalClient {
             })
             .collect();
 
-        let mut state = self.state()?;
+        let canonical_metadata = !whole && is_non_whole_metadata(canonical.as_bytes());
         let mut observed = Acquired::default();
+        observed.add_classified(canonical.len(), whole, canonical_metadata);
+        for (_, value) in &siblings {
+            observed.add_classified(value.len(), true, false);
+        }
+        observed.default_verified_fallbacks = fallbacks;
         let canonical = Arc::new(canonical.into_bytes());
-        observed.add(&canonical);
         let kept = Arc::clone(&canonical);
+        let siblings: Vec<_> = siblings
+            .into_iter()
+            .map(|(id, value)| (id, Arc::new(value.into_bytes())))
+            .collect();
+
+        let mut state = self.state()?;
         let evictions = match whole {
             true => state.cache.insert_ahead(root, kept, long, true),
-            false => state.cache.insert(root, kept),
+            false => state.cache.insert_with_kind(root, kept, canonical_metadata),
         };
         state.work.evictions = state.work.evictions.saturating_add(evictions);
         for (id, value) in siblings {
-            observed.add(value.as_bytes());
-            let value = Arc::new(value.into_bytes());
             let evictions = state.cache.insert_ahead(id, value, long, false);
             state.work.evictions = state.work.evictions.saturating_add(evictions);
         }
-        observed.default_verified_fallbacks = fallbacks;
         observed.record(&mut state.work);
         Ok(Some(canonical))
     }
@@ -386,20 +396,16 @@ impl CanonicalClient {
     /// tracking when `offset == 0 && length > 0`. Returns `Ok(None)` if not
     /// resident, larger than `RESIDENT_BYTES`, or chunked; framing errors
     /// propagate instead of being swallowed.
-    pub(crate) fn resident_whole_file_slice(
-        &self,
+    fn resident_slice_locked(
+        state: &mut crate::cache::State,
         binding: Binding,
         root: ObjectId,
         offset: u64,
         length: u32,
     ) -> ContentResult<Option<(SharedSlice, u64)>> {
-        if !self.resident {
-            return Ok(None);
-        }
-        let mut state = self.state()?;
         let found = state
             .cache
-            .visit_resident(root, RESIDENT_BYTES, |canonical| {
+            .visit_resident(root, RESIDENT_WHOLE_FILE_BYTES, |canonical| {
                 let Some(payload) = layerfs_content::file::whole_file_payload(canonical)? else {
                     return Ok(None);
                 };
@@ -418,6 +424,44 @@ impl CanonicalClient {
             }
         }
         Ok(found)
+    }
+    pub(crate) fn resident_whole_file_slice(
+        &self,
+        binding: Binding,
+        root: ObjectId,
+        offset: u64,
+        length: u32,
+    ) -> ContentResult<Option<(SharedSlice, u64)>> {
+        if !self.resident {
+            return Ok(None);
+        }
+        let mut state = self.state()?;
+        Self::resident_slice_locked(&mut state, binding, root, offset, length)
+    }
+    /// Reads remembered length and, when `offset < length` (or length is
+    /// unknown), a resident whole-file slice (`<= RESIDENT_BYTES`) under one
+    /// `CanonicalCache::state` lock.
+    pub(crate) fn resident_length_and_slice(
+        &self,
+        binding: Binding,
+        root: ObjectId,
+        known_length: Option<u64>,
+        offset: u64,
+        length: u32,
+    ) -> (Option<u64>, ContentResult<Option<(SharedSlice, u64)>>) {
+        if !self.resident {
+            return (known_length, Ok(None));
+        }
+        let mut state = match self.state() {
+            Ok(state) => state,
+            Err(error) => return (known_length, Err(error)),
+        };
+        let remembered = known_length.or_else(|| state.cache.length(root));
+        if remembered.is_some_and(|end| offset >= end) || length > 128 * 1024 {
+            return (remembered, Ok(None));
+        }
+        let found = Self::resident_slice_locked(&mut state, binding, root, offset, length);
+        (remembered, found)
     }
     pub(super) fn state(&self) -> ContentResult<std::sync::MutexGuard<'_, crate::cache::State>> {
         self.cache
@@ -683,6 +727,15 @@ impl CanonicalClient {
             }
             result.push(value);
         }
+        if misses.is_empty() {
+            return Ok(result);
+        }
+        let mut observed = Acquired::default();
+        let mut miss_kinds = Vec::with_capacity(misses.len());
+        for &(index, _) in &misses {
+            miss_kinds.push(observed.classify(&result[index]));
+        }
+        observed.default_verified_fallbacks = fallbacks;
         let mut state = self
             .cache
             .state
@@ -690,13 +743,12 @@ impl CanonicalClient {
             .map_err(|_| ContentError::ProviderFailure {
                 what: "base cache owner",
             })?;
-        let mut observed = Acquired::default();
-        for (index, id) in misses {
-            let evictions = state.cache.insert(id, Arc::clone(&result[index]));
+        for ((index, id), metadata) in misses.into_iter().zip(miss_kinds) {
+            let evictions = state
+                .cache
+                .insert_with_kind(id, Arc::clone(&result[index]), metadata);
             state.work.evictions = state.work.evictions.saturating_add(evictions);
-            observed.add(&result[index]);
         }
-        observed.default_verified_fallbacks = fallbacks;
         observed.record(&mut state.work);
         Ok(result)
     }
@@ -805,27 +857,40 @@ impl CanonicalClient {
                 Err(error) => results[index] = Some(Err(error)),
             }
         }
-        let mut state = self.state()?;
         let mut observed = Acquired::default();
-        let evictions = state.cache.insert(demanded, Arc::clone(&first_bytes));
-        state.work.evictions = state.work.evictions.saturating_add(evictions);
-        observed.add(&first_bytes);
-        for (id, body) in insert_ahead {
-            let evictions = state.cache.insert(id, Arc::clone(&body));
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
-            observed.add(&body);
-        }
+        let first_metadata = observed.classify(&first_bytes);
+        let insert_ahead: Vec<_> = insert_ahead
+            .into_iter()
+            .map(|(id, body)| {
+                let metadata = observed.classify(&body);
+                (id, body, metadata)
+            })
+            .collect();
         observed.default_verified_fallbacks = fallbacks;
+        let mut state = self.state()?;
+        let evictions =
+            state
+                .cache
+                .insert_with_kind(demanded, Arc::clone(&first_bytes), first_metadata);
+        state.work.evictions = state.work.evictions.saturating_add(evictions);
+        for (id, body, metadata) in insert_ahead {
+            let evictions = state.cache.insert_with_kind(id, body, metadata);
+            state.work.evictions = state.work.evictions.saturating_add(evictions);
+        }
         observed.record(&mut state.work);
         Ok((first_bytes, results))
     }
 }
 
-pub(super) fn is_canonical_metadata(bytes: &[u8]) -> bool {
+fn is_non_whole_metadata(bytes: &[u8]) -> bool {
     let Ok(value) = layerfs_content::object::codec::decode_bytes_object(bytes) else {
         return false;
     };
     !value.starts_with(CHUNK_MAGIC)
+}
+
+pub(super) fn is_canonical_metadata(bytes: &[u8]) -> bool {
+    is_non_whole_metadata(bytes)
         && layerfs_content::whole_file_payload(bytes).is_ok_and(|payload| payload.is_none())
 }
 
@@ -837,13 +902,27 @@ pub(super) struct Acquired {
     pub(super) default_verified_fallbacks: u64,
 }
 impl Acquired {
-    pub(super) fn add(&mut self, bytes: &[u8]) {
+    pub(super) fn add_classified(&mut self, len: usize, whole: bool, metadata: bool) {
+        self.authenticated_bytes += len as u64;
+        if whole {
+            self.whole_file_bytes += len as u64;
+        } else {
+            self.metadata |= metadata;
+        }
+    }
+    pub(super) fn classify(&mut self, bytes: &[u8]) -> bool {
         self.authenticated_bytes += bytes.len() as u64;
         if layerfs_content::whole_file_payload(bytes).is_ok_and(|payload| payload.is_some()) {
             self.whole_file_bytes += bytes.len() as u64;
+            false
         } else {
-            self.metadata |= is_canonical_metadata(bytes);
+            let metadata = is_non_whole_metadata(bytes);
+            self.metadata |= metadata;
+            metadata
         }
+    }
+    pub(super) fn add(&mut self, bytes: &[u8]) {
+        let _ = self.classify(bytes);
     }
     pub(super) fn record(self, work: &mut ClientWork) {
         work.authenticated_bytes = work

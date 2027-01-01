@@ -153,6 +153,14 @@ impl ReadState {
     pub(super) fn packs(&self) -> &crate::encoding::PackCache {
         &self.packs
     }
+    /// Mutable access to kept encoded packs (`H101`).
+    pub(super) fn packs_mut(&mut self) -> &mut crate::encoding::PackCache {
+        &mut self.packs
+    }
+    /// Drops isolated singleton packs exceeding `DEPENDENCY_PACK_CACHE_BYTES` (`H053`).
+    pub(super) fn trim_oversized(&mut self) {
+        self.packs.trim_oversized();
+    }
     /// Exchanges the chain memo with `other`'s.
     pub(super) fn swap_memo(&mut self, other: &mut PoolReader) {
         let memo = self.pool.take_memo();

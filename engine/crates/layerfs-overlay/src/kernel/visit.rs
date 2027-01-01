@@ -4,9 +4,12 @@
 //! cannot run inside it. A visit that cannot decide changes nothing; its
 //! request holds nothing until it visits again.
 use crate::{
-    db::integer, inode, BaseSource, Changes, InodeKind, KernelApplied, KernelDecision,
-    KernelEffect, KernelMount, KernelObservation, LocalRead, OpenFile, Overlay, OverlayError,
-    OverlayResult, SourceRows, WorkspaceState,
+    db::integer,
+    inode,
+    open::{KernelReference, ANY_FOLDER, ARRIVED, SPILL_FOLDERS},
+    BaseSource, Changes, InodeKind, KernelApplied, KernelDecision, KernelEffect, KernelMount,
+    KernelObservation, LocalRead, OpenFile, Overlay, OverlayError, OverlayResult, SourceRows,
+    WorkspaceState,
 };
 
 /// The kernel's own reference on the inode a kernel request names.
@@ -35,7 +38,7 @@ impl Overlay {
     pub(crate) fn visit_source(&self, state: WorkspaceState) -> OverlayResult<BaseSource> {
         Ok(BaseSource {
             engine: self.identity,
-            owner: self.mint_owner()?,
+            owner: 0,
             class: 3,
             root: state.base_root,
             installed: state.installed,
@@ -82,9 +85,42 @@ impl Overlay {
         if live && state.closed {
             return Err(OverlayError::Closed);
         }
-        let open = self.open.borrow();
+        let mut open_guard = self.open.borrow_mut();
+        let open = &mut *open_guard;
         if open.mount != Some((mount, false)) {
             return Err(OverlayError::Stale);
+        }
+        if matches!(held, Held::Lookup) {
+            let spilled = {
+                let row = open
+                    .kernel
+                    .rows
+                    .get_mut(&serial)
+                    .ok_or(OverlayError::Stale)?;
+                if !row.arrives() {
+                    return Ok((state, 1));
+                }
+                if row.folder == SPILL_FOLDERS {
+                    if self.in_transaction() {
+                        Some(KernelReference {
+                            folder: ARRIVED,
+                            ..*row
+                        })
+                    } else {
+                        row.folder = ARRIVED;
+                        open.lookup_spill.rows.remove(&serial);
+                        None
+                    }
+                } else {
+                    row.folder = ARRIVED;
+                    None
+                }
+            };
+            if let Some(updated) = spilled {
+                open.kernel.put(serial, updated);
+                open.lookup_spill.remove(serial);
+            }
+            return Ok((state, 1));
         }
         let file = |handle| {
             open.files
@@ -98,7 +134,7 @@ impl Overlay {
                 .filter(|held| held.directory.mount == mount && held.directory.serial == serial)
         };
         let value = match held {
-            Held::Lookup => open.kernel_reference(mount.owner, serial).map(|_| 1),
+            Held::Lookup => unreachable!(),
             Held::File(handle) => file(handle).map(|(file, _)| i64::from(file.writable)),
             Held::Handle(handle) => {
                 if file(handle).is_some() || directory(handle).is_some() {
@@ -134,7 +170,7 @@ impl Overlay {
             match live_leaf {
                 None => Ok(None),
                 Some(false) => Err(OverlayError::Stale),
-                Some(true) => self.add_kernel_lookup(mount, serial).map(Some),
+                Some(true) => self.add_kernel_lookup(mount, serial, ANY_FOLDER).map(Some),
             }
         })
     }
@@ -201,7 +237,8 @@ impl Overlay {
         let mut decision = None;
         let mut open_candidate = None;
         let mut directory_candidate = None;
-        let result = self.atomic(|| {
+        let readonly = open.is_none() && lookup.is_none();
+        let run = || {
             let held = handle.map_or(Held::Lookup, Held::Handle);
             let (state, _) = self.fence(mount, serial, held, true)?;
             let source = self.visit_source(state)?;
@@ -222,7 +259,7 @@ impl Overlay {
                 if inode.nlink == 0 && inode.serial != mount.root {
                     return Err(OverlayError::Missing);
                 }
-                self.add_kernel_lookup(mount, inode.serial)?;
+                self.add_kernel_lookup(mount, inode.serial, serial)?;
                 if inode.kind == InodeKind::Directory {
                     self.set_kernel_parent(mount, inode.serial, (serial, true), name)?;
                 } else {
@@ -255,7 +292,12 @@ impl Overlay {
             let key = super::file::kernel_request(request);
             open_candidate = Some(self.retain_file(mount.owner, key, serial, writable)?);
             Ok(())
-        });
+        };
+        let result = if readonly && !self.in_transaction() {
+            run()
+        } else {
+            self.atomic(run)
+        };
         KernelObservation {
             decision,
             result,
@@ -263,12 +305,12 @@ impl Overlay {
             directory_candidate,
         }
     }
-    /// The local part of one READ window, through its descriptor, or of one
-    /// READLINK window, under the kernel's lookup reference, and the base
+    /// The local part of one READ or READLINK window, through the request's
+    /// descriptor or else under the kernel's lookup reference, and the base
     /// root its inherited bytes belong to. The job only reads: it records no
     /// request, source or reader, so its request has nothing to release and
-    /// holds back no install, revoke or close. An unlinked file is read
-    /// through its descriptor from the layers and root its orphan retains.
+    /// holds back no install, revoke or close. An unlinked file is read from
+    /// the layers and root its orphan retains.
     pub fn read_kernel_visit(
         &self,
         mount: KernelMount,
@@ -283,7 +325,7 @@ impl Overlay {
         // No orphan row exists while this engine holds none.
         if self.orphan_seen.get() {
             if let Some(orphan) = self.orphan(key)? {
-                let local = self.orphan_read(key, &orphan, offset, length, handle.is_none())?;
+                let local = self.orphan_read(key, &orphan, offset, length)?;
                 return Ok((orphan.root, local));
             }
         }

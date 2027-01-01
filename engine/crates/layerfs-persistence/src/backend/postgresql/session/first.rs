@@ -107,7 +107,7 @@ impl State {
     /// it, if this connection has prepared it.
     pub(crate) fn first(&self, schema: &str, (key, params): (&str, Vec<Param>)) -> Option<First> {
         let text = fenced(key, schema)?;
-        let statement = self.statements.get(&text)?.clone();
+        let statement = self.cached_statement(&text)?.clone();
         Some(First {
             text,
             params,
@@ -135,9 +135,11 @@ impl State {
         let (messages, statements) =
             self.client
                 .opening(check, &ahead.texts, begin, ahead.first)?;
-        let prepared = ahead.texts.into_iter().zip(statements);
-        self.statements
-            .extend(prepared.filter_map(|(text, statement)| Some((text, statement?))));
+        for (text, statement) in ahead.texts.into_iter().zip(statements) {
+            if let Some(statement) = statement {
+                self.insert_statement(text, statement);
+            }
+        }
         Ok(messages)
     }
 }

@@ -35,8 +35,9 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
         ));
     }
     // The count covers the filtered query before pagination.
-    let removed =
-        seen.hidden_matches(&memo, &snap, &path, &globs, |path| filters.excluded(path))?;
+    let removed = seen.hidden_matches_wide(&memo, &snap, &path, &globs, cached.wide(), |path| {
+        filters.excluded(path)
+    })?;
     if numbered {
         return results::pin(
             &service.store,
@@ -45,12 +46,14 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
             &saved.recorded,
             results::glob(
                 &service.store,
-                &reader,
+                memo,
                 &snap,
                 pattern,
                 &path,
+                entry,
                 &seen,
                 query::result_page(args)?,
+                cached.wide(),
             )
             .map(|value| visibility::with_removed_count(value, removed)),
         );

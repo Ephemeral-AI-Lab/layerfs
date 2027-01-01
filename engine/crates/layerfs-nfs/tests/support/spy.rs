@@ -128,7 +128,7 @@ impl RequestServices for Request {
         &self,
         offer: KernelCookieOffer,
         names: Vec<layerfs_vfs::NameBytes>,
-    ) -> ServiceFuture<'_, ServiceReply<()>> {
+    ) -> ServiceFuture<'_, ServiceReply<Vec<u64>>> {
         self.watch.cookie_publishes.fetch_add(1, Ordering::Relaxed);
         self.inner.publish_cookies(offer, names)
     }

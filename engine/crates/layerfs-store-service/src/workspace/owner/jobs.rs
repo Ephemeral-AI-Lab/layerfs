@@ -98,6 +98,7 @@ pub enum Readiness {
     /// A live kernel operation, distinct from teardown and release jobs.
     Serving,
     Capture,
+    CaptureIfDirty([u8; 32]),
     Install(layerfs_overlay::Capture),
 }
 impl fmt::Display for OwnerError {
@@ -625,7 +626,8 @@ impl<'a> Admitted<'a> {
         if class == ServiceClass::Mutation {
             state = step::make_room(shared, state).map_err(|_| OwnerError::Stopped)?;
         }
-        if matches!(ready, Some(Readiness::Capture)) {
+        let mut asked_capture = matches!(ready, Some(Readiness::Capture));
+        if asked_capture {
             step::ask_again(shared, &mut state);
         }
         // A waiting Capture or known install owns a finite frontier: mutations
@@ -667,6 +669,24 @@ impl<'a> Admitted<'a> {
                         })
                     })
                 }
+                Some(Readiness::CaptureIfDirty(expected_base)) => db.state().and_then(|current| {
+                    if current.dirty_inodes == 0
+                        && current.dirty_directory_entries == 0
+                        && current.captured.is_none()
+                        && current.consolidating.is_none()
+                        && current.base_root == expected_base
+                    {
+                        Ok(Ok(()))
+                    } else {
+                        db.capture_ready().and_then(|ready| {
+                            Ok(if ready {
+                                Ok(())
+                            } else {
+                                Err(db.state()?.consolidating.is_none())
+                            })
+                        })
+                    }
+                }),
                 Some(Readiness::Install(capture)) => {
                     db.install_ready(capture)
                         .map(|ready| if ready { Ok(()) } else { Err(true) })
@@ -693,11 +713,21 @@ impl<'a> Admitted<'a> {
             }
             let hold = running.end(db);
             let mut check = JobWork::one(wait, &hold);
-            let State { db, work, .. } = &mut *state;
-            work.job(class, wait, hold.ns);
-            let db = db.as_deref().expect("live connection");
-            work.foreground(&hold, db, Some(&mut check));
+            let db_broken = {
+                let State { db, work, .. } = &mut *state;
+                work.job(class, wait, hold.ns);
+                let db = db.as_deref().expect("live connection");
+                work.foreground(&hold, db, Some(&mut check));
+                db.broken()
+            };
             checks.get_or_insert_with(Box::default).add(&check);
+            if !asked_capture
+                && matches!(ready, Some(Readiness::CaptureIfDirty(_)))
+                && matches!(observed_ready, Ok(Err(_)))
+            {
+                asked_capture = true;
+                step::ask_again(shared, &mut state);
+            }
             let frontier = matches!(observed_ready, Ok(Err(true)));
             let refused = match observed_ready {
                 // A capture behind a fold-back: only a step ends that wait,
@@ -707,7 +737,7 @@ impl<'a> Admitted<'a> {
                     .clone()
                     .map(OwnerError::MaintenanceStopped),
                 Ok(_) => None,
-                Err(cause) if db.broken() => Some(OwnerError::Retained(
+                Err(cause) if db_broken => Some(OwnerError::Retained(
                     shared.break_with(&mut state, OwnerError::Overlay(cause)),
                 )),
                 Err(cause) => Some(OwnerError::Overlay(cause)),

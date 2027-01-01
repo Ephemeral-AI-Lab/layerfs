@@ -8,21 +8,22 @@ FROM (
            sum(p.width) OVER (PARTITION BY p.chunks ORDER BY p.pack_id) AS bytes
     FROM (
         SELECT pack_id, min(group_number)::integer AS low, max(group_number)::integer AS high,
-               max(group_number) < 16
-               AND bit_or(1 << group_number) = (2 << max(group_number)) - (1 << min(group_number)) AS run
+               min(group_number) >= 0
+               AND max(group_number) < 256
+               AND count(DISTINCT group_number) = max(group_number)::bigint - min(group_number)::bigint + 1 AS run
         FROM o
         WHERE (pack_id << 16) + group_number <> ALL($5::bigint[])
+          AND COALESCE(ancestors = ''::bytea, false)
         GROUP BY pack_id
-        HAVING bool_and(COALESCE(ancestors = ''::bytea, false))
     ) wanted
     CROSS JOIN LATERAL (
         SELECT y.pack_id, y.body, v.chunks,
-               CASE WHEN v.chunks THEN
+               CASE WHEN v.chunks AND wanted.run AND octet_length(y.directory) >= 40 + 16 * wanted.high THEN
                    get_byte(y.directory, 24 + 16 * wanted.low)
                    + (get_byte(y.directory, 25 + 16 * wanted.low) << 8)
                    + (get_byte(y.directory, 26 + 16 * wanted.low) << 16)
                ELSE 0 END AS start,
-               CASE WHEN v.chunks THEN
+               CASE WHEN v.chunks AND wanted.run AND octet_length(y.directory) >= 40 + 16 * wanted.high THEN
                    get_byte(y.directory, 24 + 16 * wanted.high)
                    + (get_byte(y.directory, 25 + 16 * wanted.high) << 8)
                    + (get_byte(y.directory, 26 + 16 * wanted.high) << 16)

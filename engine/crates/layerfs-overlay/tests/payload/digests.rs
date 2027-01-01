@@ -234,12 +234,94 @@ fn opened(db: &Overlay) -> OpenFile {
     kernel_open_file(db, 7, &node(FILE, InodeKind::File, 0), true)
 }
 
+/// Nothing says that a file is complete, so an open one has the digest of
+/// what the capture sealed, and the next capture that of what came after.
 #[test]
-fn a_file_open_at_capture_has_no_digest() {
+fn a_file_that_grows_over_a_capture_has_the_digest_of_the_sealed_bytes() {
     let (_temp, db) = created();
     let open = opened(&db);
     write(&db, Some(open), 0, &long(b""), LONG);
-    assert_eq!(captured(&db), None);
+    let capture = db.capture().unwrap();
+    write(&db, Some(open), LONG, b"more", LONG + 4);
+    let reader = db.acquire_captured_reader(capture, 1).unwrap();
+    let sealed = db.captured_digests(reader, &[FILE]).unwrap()[0].unwrap();
+    assert_eq!(
+        (Some(sealed.digest), sealed.length),
+        (digest(&long(b"")), LONG)
+    );
+    db.release_captured_reader(reader).unwrap();
+    db.resolve_failed_capture(capture).unwrap();
+    let mut cursor = MaintenanceCursor::default();
+    while let Some(step) = db.maintain(cursor).unwrap() {
+        cursor = step.cursor;
+    }
+    assert_eq!(captured(&db), digest(&long(b"more")));
+    kernel_close_open_file(&db, open).unwrap();
+}
+
+/// A change that is no append between the capture and the Commit's question
+/// ends the following: the Commit goes without the digest.
+#[test]
+fn a_file_overwritten_after_its_capture_has_no_digest() {
+    let (_temp, db) = created();
+    write(&db, None, 0, &long(b""), LONG);
+    let capture = db.capture().unwrap();
+    write(&db, None, 0, b"j", LONG);
+    let reader = db.acquire_captured_reader(capture, 1).unwrap();
+    assert_eq!(db.captured_digests(reader, &[FILE]).unwrap(), [None]);
+    db.release_captured_reader(reader).unwrap();
+}
+
+/// One more file than are followed at once: the digest of the one that was
+/// not appended to for longest is stored, and a mode change moves it along.
+#[test]
+fn a_file_beyond_the_followed_ones_keeps_its_digest() {
+    let (_temp, db) = created();
+    write(&db, None, 0, &long(b""), LONG);
+    let others = FILE + 1..=FILE + FOLLOWED_FILES as u64;
+    for serial in others.clone() {
+        let written = Changes {
+            created: Some(serial),
+            inodes: vec![node(serial, InodeKind::File, LONG)],
+            write: Some(PayloadWrite {
+                serial,
+                offset: 0,
+                data: Arc::from(long(b"")),
+            }),
+            ..Changes::default()
+        };
+        let empty = Changes {
+            created: Some(serial),
+            inodes: vec![node(serial, InodeKind::File, 0)],
+            ..Changes::default()
+        };
+        apply(&db, &empty);
+        apply(
+            &db,
+            &Changes {
+                created: None,
+                ..written
+            },
+        );
+    }
+    let stored = || db.resources().unwrap().counts.digest_rows;
+    assert_eq!(stored(), 1);
+    let mut changed = node(FILE, InodeKind::File, LONG);
+    changed.mode = 0o600;
+    apply(
+        &db,
+        &Changes {
+            inodes: vec![changed],
+            ..Changes::default()
+        },
+    );
+    let capture = db.capture().unwrap();
+    let reader = db.acquire_captured_reader(capture, 1).unwrap();
+    for serial in std::iter::once(FILE).chain(others) {
+        let found = db.captured_digests(reader, &[serial]).unwrap()[0];
+        assert_eq!(found.map(|row| row.digest), digest(&long(b"")), "{serial}");
+    }
+    db.release_captured_reader(reader).unwrap();
 }
 
 #[test]
@@ -255,11 +337,11 @@ fn a_descriptor_write_closed_before_capture_carries_its_digest() {
 }
 
 #[test]
-fn a_finished_file_opened_again_during_the_commit_has_no_digest() {
+fn a_finished_file_opened_again_during_the_commit_keeps_its_digest() {
     let (_temp, db) = created();
     write(&db, None, 0, &long(b""), LONG);
     let open = opened(&db);
-    assert_eq!(captured(&db), None);
+    assert_eq!(captured(&db), digest(&long(b"")));
     kernel_close_open_file(&db, open).unwrap();
 }
 

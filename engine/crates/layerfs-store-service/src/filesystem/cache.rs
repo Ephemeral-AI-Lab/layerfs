@@ -7,6 +7,7 @@ use crate::lookup as args;
 use crate::store::{PortError, StorePorts};
 use layerfs_content::{
     compare::DirectoryMemo,
+    encode_whole_file_payload,
     file::{mapping::FILE_STATE_CANONICAL_BYTES, FileView},
     filesystem::tree::entries::{EntryFacts, TreeTable},
     filesystem::{
@@ -14,18 +15,22 @@ use layerfs_content::{
         tree::{directory::read::lookup, pages::DirectoryRoot},
         FilesystemRootId,
     },
-    object::inode_leaf::InodeKind,
+    object::{inode_leaf::InodeKind, IdentityMap},
     policy::WHOLE_FILE_CANONICAL_OVERHEAD,
-    AuthenticatedObjects, ContentError, ContentResult, ObjectId,
+    AuthenticatedObjects, ContentError, ContentResult, ObjectId, ObjectRole,
 };
 use layerfs_protocol::sdk::SdkRefusal;
-use layerfs_storage::ReadCache;
+use layerfs_storage::{
+    read::{Place, Scan, WINDOW_BYTES},
+    ReadCache, StorageError,
+};
 use std::{
     cell::{Cell, RefCell, RefMut},
-    collections::HashMap,
     sync::Arc,
 };
 
+/// Objects located under one hold of the Store's reader.
+const PLACED: usize = 256;
 /// The caches are made at the call's first demand, not with the call: a
 /// failure to make them is that demand's failure, so it refuses where a
 /// demand's failure always did, never ahead of a lookup refusal (#818 R3
@@ -54,9 +59,12 @@ pub struct Cached<'a> {
     /// Whether a read through the caches failed.
     spoiled: Cell<bool>,
     directories: RefCell<DirectoryMemo>,
-    failed: RefCell<HashMap<ObjectId, ContentError>>,
-    lengths: RefCell<HashMap<ObjectId, Result<u64, Arc<PortError>>>>,
-    held: RefCell<(HashMap<ObjectId, Vec<u8>>, usize)>,
+    failed: RefCell<IdentityMap<ContentError>>,
+    lengths: RefCell<IdentityMap<Result<u64, Arc<PortError>>>>,
+    held: RefCell<(IdentityMap<Vec<u8>>, usize)>,
+    /// The buffers of the call's ordered passes, made at its first
+    /// ([`Self::scan`]).
+    scan: RefCell<Option<Scan>>,
 }
 
 /// Names a history call's directory memo keeps at most (#818 H3): lane C's
@@ -78,9 +86,10 @@ impl<'a> Cached<'a> {
             cache: RefCell::new(None),
             spoiled: Cell::new(false),
             directories: RefCell::new(DirectoryMemo::new(MEMO)),
-            failed: RefCell::new(HashMap::new()),
-            lengths: RefCell::new(HashMap::new()),
-            held: RefCell::new((HashMap::new(), 0)),
+            failed: RefCell::new(IdentityMap::default()),
+            lengths: RefCell::new(IdentityMap::default()),
+            held: RefCell::new((IdentityMap::default(), 0)),
+            scan: RefCell::new(None),
         })
     }
 
@@ -140,10 +149,10 @@ impl<'a> Cached<'a> {
     /// stay within [`ROOT_BYTES`]; an object's own failure is recorded as
     /// every per-object read records it.
     pub fn hold_each(&self, ids: &[ObjectId]) -> ContentResult<()> {
-        *self.held.borrow_mut() = (HashMap::new(), 0);
-        let mut seen = std::collections::HashSet::new();
+        *self.held.borrow_mut() = (IdentityMap::default(), 0);
+        let mut seen = IdentityMap::with_capacity_and_hasher(ids.len(), Default::default());
         let mut wanted = ids.to_vec();
-        wanted.retain(|id| seen.insert(*id));
+        wanted.retain(|id| seen.insert(*id, ()).is_none());
         // Nothing is read ahead once the failure record could fill.
         if wanted.is_empty() || !self.room(wanted.len()) {
             return Ok(());
@@ -256,11 +265,15 @@ impl<'a> Cached<'a> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let lengths = self.lengths(ids)?;
-        if lengths.len() != ids.len() {
-            return Err(args::failed("file length cardinality"));
+        match self.canonical_lengths(ids).map_err(args::content)? {
+            Some(lengths) => {
+                if lengths.len() != ids.len() {
+                    return Err(args::failed("file length cardinality"));
+                }
+                Ok(runs(lengths.into_iter(), over_wide))
+            }
+            None => Ok((0..ids.len()).map(|i| i..i + 1).collect()),
         }
-        Ok(wide_batches(&lengths))
     }
 
     /// Regular files' lengths through the call's caches (#818 R4).
@@ -280,6 +293,125 @@ impl<'a> Cached<'a> {
             _ => self
                 .with(|cache| self.ports.lengths_with(cache, ids))
                 .map_err(args::failed),
+        }
+    }
+
+    /// Where the regular files `ids` lie; `None` where the Store has no range
+    /// reads.
+    pub fn places(&self, ids: &[ObjectId]) -> Result<Option<Placed>, SdkRefusal> {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        self.places_sorted_unique(&sorted)
+    }
+
+    /// [`Self::places`] for callers whose slice is already sorted and unique.
+    pub fn places_sorted_unique(&self, sorted: &[ObjectId]) -> Result<Option<Placed>, SdkRefusal> {
+        let mut placed = Placed::default();
+        let width = if self.wide() {
+            layerfs_storage::policy::READ_OBJECT_LIMIT
+        } else {
+            PLACED
+        };
+        for page in sorted.chunks(width) {
+            let Some(places) = self.ports.places(page).map_err(args::failed)? else {
+                return Ok(None);
+            };
+            for (id, place) in page.iter().zip(places) {
+                match place {
+                    Some(place)
+                        if place.role == ObjectRole::WholeFile
+                            && place.payload_length().is_ok() =>
+                    {
+                        placed.whole.push((*id, place));
+                    }
+                    Some(_) => placed.other.push(*id),
+                    None => placed.missing.push(*id),
+                }
+            }
+        }
+        placed
+            .whole
+            .sort_unstable_by_key(|(_, place)| (place.pack, place.group, place.record));
+        Ok(Some(placed))
+    }
+
+    /// Shows the whole files at `rows`, in the order [`Self::places`] gives
+    /// them, each once it is rebuilt, or why it is not, and keeps none; those no
+    /// longer `wanted` are left out.
+    pub fn scan(
+        &self,
+        rows: &[(ObjectId, Place)],
+        wanted: &dyn Fn(&ObjectId) -> bool,
+        show: &mut dyn FnMut(ObjectId, Result<FileView, SdkRefusal>),
+    ) -> Result<(), SdkRefusal> {
+        self.scan_bytes(rows, wanted, &mut |id, payload| {
+            let view = payload.and_then(|payload| {
+                encode_whole_file_payload(payload)
+                    .and_then(|canonical| FileView::from_canonical(id, canonical))
+                    .map_err(args::content)
+            });
+            show(id, view);
+        })
+    }
+
+    /// Shows raw authenticated whole-file payload bytes borrowed from `Scan::room`,
+    /// letting callers filter before allocating canonical framing or `FileView`.
+    #[allow(clippy::type_complexity)]
+    pub fn scan_bytes(
+        &self,
+        rows: &[(ObjectId, Place)],
+        wanted: &dyn Fn(&ObjectId) -> bool,
+        show: &mut dyn FnMut(ObjectId, Result<&[u8], SdkRefusal>),
+    ) -> Result<(), SdkRefusal> {
+        // What is missing is named, as where its record is.
+        let refused = |error| match PortError::Storage(error) {
+            missing @ PortError::Storage(StorageError::ObjectMissing(_)) => args::failed(missing),
+            error => args::content(error.object_demand()),
+        };
+        let mut slot = self.scan.borrow_mut();
+        let window = match &mut *slot {
+            Some(window) => window,
+            empty => empty.insert(
+                Scan::new().map_err(|error| args::failed(Arc::new(PortError::Storage(error))))?,
+            ),
+        };
+        let mut rest = rows;
+        loop {
+            let (mut ids, mut places, mut ends, mut bytes) = (vec![], vec![], vec![], 0);
+            for (at, (id, place)) in rest.iter().enumerate() {
+                if !wanted(id) {
+                    continue;
+                }
+                bytes += place.canonical as usize;
+                if bytes > WINDOW_BYTES && !ids.is_empty() {
+                    break;
+                }
+                ids.push(*id);
+                places.push(Some(*place));
+                ends.push(at + 1);
+            }
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let mut take = |at: usize, payload: layerfs_storage::StorageResult<&[u8]>| {
+                let id = ids[at];
+                if wanted(&id) {
+                    show(id, payload.map_err(refused));
+                }
+            };
+            let took = match self.ports.window(window, &ids, &places, &mut take) {
+                Ok(took) => took,
+                // The window's failure is that of each of its files.
+                Err(error) if error.object_owned() => {
+                    for id in &ids {
+                        show(*id, Err(args::content(error.object_demand())));
+                    }
+                    ids.len()
+                }
+                Err(error) => return Err(args::failed(error)),
+            };
+            rest = &rest[ends[took - 1]..];
         }
     }
 
@@ -303,6 +435,17 @@ impl<'a> Cached<'a> {
     }
 }
 
+/// Where regular files lie ([`Cached::places`]).
+#[derive(Default)]
+pub struct Placed {
+    /// The whole files, in the order their packs hold them.
+    pub whole: Vec<(ObjectId, Place)>,
+    /// What a window does not read: the roots of chunked files, and empty files.
+    pub other: Vec<ObjectId>,
+    /// What is not stored.
+    pub missing: Vec<ObjectId>,
+}
+
 impl Drop for Cached<'_> {
     fn drop(&mut self) {
         if let (Some(cache), false) = (self.cache.take(), self.spoiled.get()) {
@@ -317,8 +460,9 @@ pub const ROOTS: usize = 64;
 pub const ROOT_BYTES: usize = 4 * 1024 * 1024;
 /// Files `file.grep` gathers at most before it reads them, [`ROOT_BYTES`] a
 /// demand, where a demand costs a round trip (PostgreSQL). It begins with
-/// [`ROOTS`], all it takes elsewhere, then takes four times as many each
-/// time: a page that is full early has read few files past its last line.
+/// [`ROOTS`], then takes four times as many each time: a page that is full
+/// early has read few files past its last line. Elsewhere it reads them in
+/// stored order, [`MEMO`] at most (`text::sift`).
 pub const GATHERED: usize = 1_024;
 /// Folders a count's walk reads together (#1303), and files whose roots one
 /// demand of a grep reads up to [`ROOT_BYTES`]; more files only within
@@ -401,9 +545,9 @@ impl AuthenticatedObjects for Cached<'_> {
         let wanted: Vec<ObjectId> = {
             let failed = self.failed.borrow();
             let mut wanted: Vec<ObjectId> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = IdentityMap::with_capacity_and_hasher(ids.len(), Default::default());
             for id in ids {
-                if !failed.contains_key(id) && seen.insert(*id) {
+                if !failed.contains_key(id) && seen.insert(*id, ()).is_none() {
                     wanted.push(*id);
                 }
             }
@@ -424,7 +568,8 @@ impl AuthenticatedObjects for Cached<'_> {
                 returned: read.len(),
             });
         }
-        let mut found: HashMap<ObjectId, Vec<u8>> = HashMap::with_capacity(wanted.len());
+        let mut found: IdentityMap<Vec<u8>> =
+            IdentityMap::with_capacity_and_hasher(wanted.len(), Default::default());
         {
             let mut failed = self.failed.borrow_mut();
             for (id, read) in wanted.into_iter().zip(read) {
@@ -446,6 +591,12 @@ impl AuthenticatedObjects for Cached<'_> {
                 None => found.get(id).cloned().ok_or(ContentError::MissingObject),
             })
             .collect())
+    }
+
+    fn decoded_pages(
+        &self,
+    ) -> Option<&layerfs_content::filesystem::tree::pages::decoded::DecodedPages> {
+        Some(self.ports.decoded_pages())
     }
 
     fn reads_each_at_once(&self) -> bool {

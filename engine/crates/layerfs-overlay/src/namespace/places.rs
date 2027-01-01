@@ -211,6 +211,13 @@ impl Overlay {
     /// folder that lost its place, and was given none yet, is at no known one,
     /// and neither is what was below it.
     pub fn rebind_places(&self, rebound: &[Rebound], last: bool) -> OverlayResult<()> {
+        if rebound.is_empty() {
+            self.live()?;
+            if last {
+                self.unfollowed.set(false);
+            }
+            return Ok(());
+        }
         self.atomic(|| {
             let state = self.live()?;
             for entry in rebound {
