@@ -217,6 +217,12 @@ impl StorePorts {
     pub fn fresh(&self) -> Arc<Self> {
         self.over_the_same(Arc::default(), false)
     }
+    /// Demand custody for reads ahead of what is needed first: an object's
+    /// own failure is each read's answer and stops no later one. A failure
+    /// of the demand itself is still this operation's.
+    pub fn reading_ahead(&self) -> Arc<Self> {
+        self.over_the_same(self.failure.clone(), true)
+    }
     fn over_the_same(
         &self,
         failure: Arc<Mutex<Option<Arc<PortError>>>>,
@@ -500,7 +506,7 @@ impl SiblingReads for StorePorts {
     }
 
     fn guessing(&self) -> Option<Arc<CanonicalClient>> {
-        Some(self.over_the_same(self.failure.clone(), true).client())
+        Some(self.reading_ahead().client())
     }
     fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
         Ok(self

@@ -2026,20 +2026,23 @@ fn export_observes_a_later_body_failure_only_after_earlier_parts() {
         ],
     );
     // Only the shared last file is small. Damage its declared length in
-    // this scratch Store, leaving the directory and inode lookups intact.
-    let change_length = |delta: i64| {
-        let db = rusqlite::Connection::open(paths::store_file(&home, "shop")).unwrap();
-        assert_eq!(
-            db.execute(
-                "UPDATE object_location SET canonical_length=canonical_length+?1
-                 WHERE role=?2 AND canonical_length<1024",
-                rusqlite::params![delta, layerfs_content::ObjectRole::WholeFile.code()],
-            )
-            .unwrap(),
-            1
-        );
+    // this scratch Store, or lose the object, leaving the directory and
+    // inode lookups intact.
+    let role = layerfs_content::ObjectRole::WholeFile.code();
+    let small = "WHERE role=?2 AND canonical_length<1024";
+    let database = || rusqlite::Connection::open(paths::store_file(&home, "shop")).unwrap();
+    let set = |column: &str, value: &dyn rusqlite::ToSql| {
+        let sql = format!("UPDATE object_location SET {column}=?1 {small}");
+        let changed = database().execute(&sql, rusqlite::params![value, role]);
+        assert_eq!(changed.unwrap(), 1);
     };
-    change_length(1);
+    let (length, id): (i64, Vec<u8>) = database()
+        .query_row(
+            &format!("SELECT canonical_length, object_id FROM object_location {small} AND ?1"),
+            rusqlite::params![true, role],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
     let dest = parent.join("result");
     let export = |path: &str, cancel: bool| {
         let stop = layerfs_api::Stop::new();
@@ -2059,22 +2062,256 @@ fn export_observes_a_later_body_failure_only_after_earlier_parts() {
             &stop,
         )
     };
-    let damaged = export("/full", false).unwrap_err();
-    assert_ne!(damaged.code, "Stopped");
-    let short = export("/short", true).unwrap_err();
-    assert_eq!(short.code, damaged.code);
-    assert_eq!(short.message, damaged.message);
-    // With y, payload alone reaches 2 MiB. Even though y and z fit
-    // together in 128 KiB, the stop at the flush comes before z.
-    let full = export("/full", true).unwrap_err();
-    assert_eq!(full.code, "Stopped");
-    assert_eq!(full.detail.get_text("phase"), Some("export"));
-    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
-    change_length(-1);
+    let damages: [(&str, &dyn rusqlite::ToSql, &dyn rusqlite::ToSql); 2] = [
+        ("canonical_length", &(length + 1), &length),
+        ("object_id", &vec![7u8; 32], &id),
+    ];
+    for (column, damage, right) in damages {
+        set(column, damage);
+        let damaged = export("/full", false).unwrap_err();
+        assert_ne!(damaged.code, "Stopped", "{column}");
+        let short = export("/short", true).unwrap_err();
+        assert_eq!(short.code, damaged.code, "{column}");
+        assert_eq!(short.message, damaged.message, "{column}");
+        // With y, payload alone reaches 2 MiB. Even though y and z fit
+        // together in 128 KiB, the stop at the flush comes before z.
+        let full = export("/full", true).unwrap_err();
+        assert_eq!(full.code, "Stopped", "{column}");
+        assert_eq!(full.detail.get_text("phase"), Some("export"));
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        set(column, right);
+    }
     export("/full", false).unwrap();
     assert_same_tree(&source.join("full"), &dest);
     for dir in [home, source, parent] {
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+// A folder is read ahead of the entries before it, in the exported tree and
+// in the comparison. Its damage is met in its place all the same: a stop
+// asked for before it wins. It was so before the walk took windows, too.
+#[test]
+fn a_damaged_folder_refuses_after_the_entries_before_it() {
+    let home = private_home("folder-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("folder-src");
+    let parent = tempdir("folder-out");
+    let project = ("project", t("shop/app"));
+    // more than one part of files, then the folder
+    for i in 0..40 {
+        std::fs::write(source.join(format!("f{i:02}")), vec![i as u8; 64 << 10]).unwrap();
+    }
+    std::fs::create_dir(source.join("z")).unwrap();
+    std::fs::write(source.join("z/q"), "q").unwrap();
+    ok(
+        &home,
+        "project.init",
+        &[project.clone(), ("folder", t(source.to_str().unwrap()))],
+    );
+    let database = || rusqlite::Connection::open(paths::store_file(&home, "shop")).unwrap();
+    // the folders' pages, the shortest first
+    let folders = || -> Vec<Vec<u8>> {
+        let sql = "SELECT object_id FROM object_location WHERE role=?1 ORDER BY canonical_length";
+        let role = layerfs_content::ObjectRole::DirectoryLeaf.code();
+        let database = database();
+        let mut rows = database.prepare(sql).unwrap();
+        let ids = rows.query_map([role], |row| row.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    };
+    let first = folders();
+    assert_eq!(first.len(), 2);
+    ok(
+        &home,
+        "branch.fork",
+        &[project.clone(), ("name", t("work"))],
+    );
+    let work = ok(
+        &home,
+        "file.write",
+        &[
+            project.clone(),
+            ("branch", t("work")),
+            ("path", t("/z/new")),
+            ("content", t("new")),
+        ],
+    );
+    let mut second = folders();
+    second.retain(|id| !first.contains(id));
+    assert_eq!(second.len(), 1);
+    let dest = parent.join("result");
+    let named = |args: Vec<(&str, SdkValue)>| {
+        SdkValue::Map(
+            args.into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+        )
+    };
+    let export = |against: Option<&str>, cancel: bool| {
+        let stop = layerfs_api::Stop::new();
+        let mut args = vec![project.clone(), ("destination", t(dest.to_str().unwrap()))];
+        args.extend(against.map(|commit| ("build_against", t(commit))));
+        layerfs_api::call_with_stop(
+            Some(crate::root::root_of(&home)),
+            "project.export",
+            named(args),
+            &mut |event| {
+                if cancel && phase_of(&event).as_deref() == Some("export") {
+                    stop.request();
+                }
+            },
+            &stop,
+        )
+    };
+    let gone = vec![7u8; 32];
+    let set = |from: &[u8], to: &[u8]| {
+        let sql = "UPDATE object_location SET object_id=?2 WHERE object_id=?1";
+        assert_eq!(database().execute(sql, [from, to]).unwrap(), 1);
+    };
+    for (folder, against) in [(&first[0], None), (&second[0], work.get_text("commit"))] {
+        set(folder, &gone);
+        let damaged = export(against, false).unwrap_err();
+        assert_ne!(damaged.code, "Stopped", "{against:?}");
+        let stopped = export(against, true).unwrap_err();
+        assert_eq!(stopped.code, "Stopped", "{against:?}: {}", stopped.message);
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        set(&gone, folder);
+    }
+    export(work.get_text("commit"), false).unwrap();
+    for dir in [home, source, parent] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Entries of many windows: files, symlinks and folders that end together at
+/// a window's edge. Their order shows in the folders' own times and modes,
+/// which are set after their last entry.
+fn populate_windows(folder: &Path) {
+    let mut time = 1_600_000_000;
+    let mut stamp = |path: &Path| {
+        time += 1;
+        set_mtime(path, time, time % 1_000);
+    };
+    for top in 0..4 {
+        let deep = folder.join(format!("d{top}/x/y/z"));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir(folder.join(format!("d{top}/empty"))).unwrap();
+        for i in 0..17 {
+            for dir in [&deep, deep.parent().unwrap()] {
+                let file = dir.join(format!("f{i:02}"));
+                // some contents repeat, one is empty
+                std::fs::write(&file, format!("{}\n", i % 13).repeat(i * 40)).unwrap();
+                stamp(&file);
+            }
+        }
+        let link = deep.join("link");
+        std::os::unix::fs::symlink("../f03", &link).unwrap();
+        stamp(&link);
+        for dir in ["x/y/z", "x/y", "x", "empty", ""] {
+            let dir = folder.join(format!("d{top}")).join(dir);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+            stamp(&dir);
+        }
+    }
+    stamp(folder);
+}
+
+// A guard: the walk that took one folder page at a time passes it too.
+#[test]
+fn a_tree_of_many_windows_keeps_its_folders_and_build_times() {
+    let home = private_home("windows-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("windows-src");
+    let output = tempdir("windows-out");
+    let dest = output.join("tree");
+    populate_windows(&source);
+    let project = ("project", t("shop/app"));
+    ok(
+        &home,
+        "project.init",
+        &[project.clone(), ("folder", t(source.to_str().unwrap()))],
+    );
+    let export = |more: &[(&str, SdkValue)]| {
+        let mut args = vec![project.clone(), ("destination", t(dest.to_str().unwrap()))];
+        args.extend_from_slice(more);
+        ok(&home, "project.export", &args)
+    };
+    let done = export(&[]);
+    assert_same_tree(&source, &dest);
+    assert_eq!(done.get_int("file_count"), Some(4 * 34));
+    assert_eq!(done.get_int("symlink_count"), Some(4));
+    assert_eq!(done.get_int("dir_count"), Some(4 * 5));
+
+    // The comparison has other bytes in one file, the same bytes at a new
+    // time in another, and lacks a folder.
+    ok(
+        &home,
+        "branch.fork",
+        &[project.clone(), ("name", t("work"))],
+    );
+    let write = |path: &str, content: &str| {
+        ok(
+            &home,
+            "file.write",
+            &[
+                project.clone(),
+                ("branch", t("work")),
+                ("path", t(path)),
+                ("content", t(content)),
+            ],
+        );
+    };
+    let (changed, rewritten, gone) = ("d0/x/y/z/f16", "d3/x/y/f05", "d2/x");
+    let same = std::fs::read_to_string(source.join(rewritten)).unwrap();
+    write(&format!("/{changed}"), "other\n");
+    write(&format!("/{rewritten}"), "other\n");
+    write(&format!("/{rewritten}"), &same);
+    ok(
+        &home,
+        "file.rm",
+        &[
+            project.clone(),
+            ("branch", t("work")),
+            ("path", t(&format!("/{gone}"))),
+            ("recursive", SdkValue::Bool(true)),
+        ],
+    );
+    std::fs::remove_dir_all(&dest).unwrap();
+    let against = export(&[("branch", t("work"))]);
+    let time = |path: &Path| std::fs::symlink_metadata(path).unwrap().modified().unwrap();
+    let kept = time(&dest.join(rewritten));
+    assert_ne!(kept, time(&source.join(rewritten)));
+    std::fs::remove_dir_all(&dest).unwrap();
+
+    let before = std::time::SystemTime::now();
+    export(&[("build_against", t(against.get_text("commit").unwrap()))]);
+    let mut found = [0; 3];
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        assert_eq!(time(&dest.join(&folder)), time(&source.join(&folder)));
+        for entry in std::fs::read_dir(source.join(&folder)).unwrap() {
+            let path = folder.join(entry.unwrap().file_name());
+            if source.join(&path).symlink_metadata().unwrap().is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let given = time(&dest.join(&path));
+            let shown = path.display();
+            if path == Path::new(changed) || path.starts_with(gone) {
+                assert!(given >= before, "{shown} is new to the build");
+                found[0] += 1;
+            } else if path == Path::new(rewritten) {
+                assert_eq!(given, kept, "{shown} keeps the comparison's time");
+                found[1] += 1;
+            } else {
+                assert_eq!(given, time(&source.join(&path)), "{shown}");
+                found[2] += 1;
+            }
+        }
+    }
+    assert_eq!(found, [1 + 35, 1, 4 * 35 - 37]);
+    for dir in [home, source, output] {
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
