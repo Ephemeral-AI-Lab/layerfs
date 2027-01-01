@@ -236,7 +236,7 @@ is `backup test-write <bucket>`. Data audits use [`store verify` and
 | `project doctor --full`, `backup doctor --full` | exit 2: removed with no alias | [`project/doctor.rs`](../../../../api/crates/layerfs-api/src/families/project/doctor.rs), [`backup/doctor.rs`](../../../../api/crates/layerfs-api/src/families/backup/doctor.rs) |
 | Parallel machines | 4 | [`walk.rs`](../../../../control/crates/layerfs-inspect/src/doctor/walk.rs) |
 | Workspace list page | 32 rows | [`workspace.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/workspace.rs) |
-| Mount holders read | 64 rows; more is `not_checked, reason: incomplete` | [`mount_holders.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store/mount_holders.rs) |
+| Mount holders read | PostgreSQL selects outstanding mounts across the Store in one query, with a 65th row to detect overflow. Admission judges at most 64 rows; more is `not_checked, reason: incomplete` | [`mount_holders.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store/mount_holders.rs) |
 | Inspect `workspaces` | 2 permits, 6 s hard limit, 8 s caller wait; `Busy`/`Unavailable` gives `workspaces_not_listed: true` | [`tree/workspaces.rs`](../../../../control/crates/layerfs-inspect/src/tree/workspaces.rs) |
 | `tree` list | 20 entries and `<kind>_count` | [`tree/build.rs`](../../../../control/crates/layerfs-inspect/src/tree/build.rs) |
 | Low disk | under 2 GiB free: `home.disk`, `machine.disk` warnings (D10) | [`home/disk.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/home/disk.rs), [`machine/disk.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/machine/disk.rs) |
