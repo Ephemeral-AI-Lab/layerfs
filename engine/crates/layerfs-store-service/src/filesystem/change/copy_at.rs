@@ -11,7 +11,7 @@
 //! committed content object to a new inode, so the bytes are written, as a
 //! copy within the Workspace writes them.
 use super::mutation::{Mutation, Result};
-use super::recursive::exists;
+use super::recursive::{exists, remember, LinkCopies};
 use crate::filesystem::root::{self, Snap};
 use crate::filesystem::tree::visibility::{self, Visibility};
 use crate::filesystem::tree::walk::Walker;
@@ -26,7 +26,6 @@ use layerfs_content::filesystem::SymlinkTarget;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError};
 use layerfs_history::LayerStackRecord;
-use layerfs_overlay::IndexedOperationRecordScope;
 use layerfs_vfs::Operation;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -137,14 +136,7 @@ impl Mutation<'_> {
     /// hold is refused `NoSuchPath` naming it, a hidden one `Removed`. An
     /// existing `to` is refused `Exists` unless `overwrite`: a file copied
     /// onto a file is refilled in place, anything else is removed first.
-    pub fn copy_at(
-        &mut self,
-        source: &Tree,
-        from: &str,
-        to: &str,
-        index: u64,
-        overwrite: bool,
-    ) -> Result<()> {
+    pub fn copy_at(&mut self, source: &Tree, from: &str, to: &str, overwrite: bool) -> Result<()> {
         let reader = &*source.reader;
         let memo = Memo::new(reader);
         let found = visibility::checked(&memo, &source.snap, from, &source.visibility)?;
@@ -162,8 +154,8 @@ impl Mutation<'_> {
         if self.create_parents {
             self.write_parent(to)?;
         }
-        self.linking(index, |mutation, scope| {
-            mutation.place(reader, &top, to, scope)?;
+        self.linking(|mutation, links| {
+            mutation.place(reader, &top, to, links)?;
             if top.value.kind != InodeKind::Directory {
                 return Ok(());
             }
@@ -176,7 +168,7 @@ impl Mutation<'_> {
                 // this one after visibility, keeping the slash below root.
                 path.reserve_exact(growth);
                 path.replace_range(..prefix, to);
-                mutation.place(reader, &entry, &path, scope)?;
+                mutation.place(reader, &entry, &path, links)?;
             }
             Ok(())
         })
@@ -190,13 +182,13 @@ impl Mutation<'_> {
         reader: &dyn AuthenticatedObjects,
         entry: &EntryFacts,
         to: &str,
-        scope: IndexedOperationRecordScope,
+        links: &mut LinkCopies,
     ) -> Result<()> {
         let (parent, name) = self.parent(to)?;
         let kind = entry.value.kind;
         let linked = kind == InodeKind::RegularFile && entry.value.namespace_ref_count > 1;
         if linked {
-            if let Some(serial) = self.copied(scope, entry.serial)? {
+            if let Some(serial) = links.get(&entry.serial).copied() {
                 self.apply(Operation::Link {
                     serial,
                     parent,
@@ -239,7 +231,7 @@ impl Mutation<'_> {
                 offset += bytes.len() as u64;
             }
             if linked {
-                self.remember(scope, entry.serial, copied.serial)?;
+                remember(links, entry.serial, copied.serial)?;
             }
         }
         Ok(())

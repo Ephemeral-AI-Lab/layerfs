@@ -1,17 +1,17 @@
-//! Recursive mutations use bounded directory pages and SQLite-backed hardlink maps.
-use super::mutation::{failure, read_failure, Mutation, Result};
+//! Recursive mutations use bounded directory pages and a private hardlink map.
+use super::mutation::{read_failure, Mutation, Result};
 use crate::lookup as args;
 use layerfs_content::{
     filesystem::{PathName, SymlinkTarget},
     object::inode_leaf::InodeKind,
 };
-use layerfs_overlay::{
-    IndexedOperationRecordChange, IndexedOperationRecordKey, IndexedOperationRecordScope,
-    OperationRecordExpectedValue,
-};
-use layerfs_vfs::{Operation, OperationRecordApply, OverlayOperationRecords, ViewStat};
+use layerfs_vfs::{Operation, ViewStat};
+use std::collections::HashMap;
 /// One listed entry: its name, serial and kind.
 type Row = (Vec<u8>, u64, InodeKind);
+/// Source serial to copied serial for one `file cp`, in memory only for
+/// this call. Only regular files with more than one name are entered.
+pub(super) type LinkCopies = HashMap<u64, u64>;
 struct Frame {
     path: String,
     serial: u64,
@@ -149,7 +149,7 @@ impl Mutation<'_> {
     /// An existing `to` is refused `Exists` unless `overwrite`: a file
     /// copied onto a file is refilled in place, anything else is removed
     /// first.
-    pub fn copy(&mut self, from: &str, to: &str, index: u64, overwrite: bool) -> Result<()> {
+    pub fn copy(&mut self, from: &str, to: &str, overwrite: bool) -> Result<()> {
         overlap(from, to, overwrite)?;
         let existing = self.optional(to)?;
         if existing.is_some() && !overwrite {
@@ -166,8 +166,8 @@ impl Mutation<'_> {
         if self.create_parents {
             self.write_parent(to)?;
         }
-        self.linking(index, |mutation, scope| {
-            mutation.copy_one(top.serial, to, scope)?;
+        self.linking(|mutation, links| {
+            mutation.copy_one(top.serial, to, links)?;
             if top.kind != InodeKind::Directory {
                 return Ok(());
             }
@@ -192,7 +192,7 @@ impl Mutation<'_> {
                 if kind == InodeKind::RegularFile {
                     mutation.provide(serial, frame.rows.as_slice())?;
                 }
-                mutation.copy_one(serial, &target, scope)?;
+                mutation.copy_one(serial, &target, links)?;
                 if kind == InodeKind::Directory {
                     stack.push(Frame::new(source, serial));
                 }
@@ -221,90 +221,27 @@ impl Mutation<'_> {
             .provide_next(files, whole)
             .map_err(read_failure)
     }
-    /// Runs `copy` change `index` with its hardlink map: the operation
-    /// records under `scope` that map each source file's serial to its
-    /// copy's, so a second name of one file links to the same copy.
+    /// Runs `copy` with one private in-memory hardlink map for this copy:
+    /// source serial to copied serial, so a second name of one file links to
+    /// the same copy. No overlay operation or table row is acquired.
     pub(super) fn linking(
         &mut self,
-        index: u64,
-        copy: impl FnOnce(&mut Self, IndexedOperationRecordScope) -> Result<()>,
+        copy: impl FnOnce(&mut Self, &mut LinkCopies) -> Result<()>,
     ) -> Result<()> {
-        let owner = self
-            .op
-            .overlay()
-            .acquire_operation(self.workspace.route(), index + 1)
-            .map_err(args::failed)?;
-        let scope = IndexedOperationRecordScope {
-            owner,
-            file_scope: index,
-        };
-        let result = copy(self, scope);
-        // Unknown operation custody is kept rather than released or replayed.
-        if result
-            .as_ref()
-            .is_err_and(|e: &layerfs_protocol::sdk::SdkRefusal| e.code == "Unknown")
-        {
-            return result;
-        }
-        self.op
-            .overlay()
-            .release_operation(self.workspace.route(), owner)
-            .map_err(args::failed)?;
-        result
+        let mut links = LinkCopies::default();
+        copy(self, &mut links)
     }
-    /// The copy of the source file `serial` the map holds, if any.
-    pub(super) fn copied(
-        &self,
-        scope: IndexedOperationRecordScope,
-        serial: u64,
-    ) -> Result<Option<u64>> {
-        let held = (self.op.overlay())
-            .operation_record_get(scope, link_key(serial))
-            .map_err(failure)?
-            .value;
-        match held {
-            Some(bytes) => Ok(Some(u64::from_be_bytes(
-                bytes.as_slice().try_into().map_err(args::failed)?,
-            ))),
-            None => Ok(None),
-        }
-    }
-    /// Records `copy` as the copy of the source file `serial`.
-    pub(super) fn remember(
-        &self,
-        scope: IndexedOperationRecordScope,
-        serial: u64,
-        copy: u64,
-    ) -> Result<()> {
-        let change = IndexedOperationRecordChange {
-            key: link_key(serial),
-            expected: OperationRecordExpectedValue::Missing,
-            value: Some(copy.to_be_bytes().to_vec()),
-        };
-        let applied = (self.op.overlay())
-            .operation_record_apply(scope, vec![change])
-            .map_err(failure)?
-            .value;
-        match applied {
-            OperationRecordApply::Applied => Ok(()),
-            _ => Err(args::failed("copy hardlink index collision")),
-        }
-    }
-    fn copy_one(
-        &mut self,
-        serial: u64,
-        to: &str,
-        scope: IndexedOperationRecordScope,
-    ) -> Result<()> {
+    fn copy_one(&mut self, serial: u64, to: &str, links: &mut LinkCopies) -> Result<()> {
         let source = self
             .view
             .stat(self.op.overlay(), serial)
             .map_err(read_failure)?;
         let (parent, name) = self.parent(to)?;
-        if source.kind == InodeKind::RegularFile {
-            if let Some(serial) = self.copied(scope, serial)? {
+        let hardlink = source.kind == InodeKind::RegularFile && source.namespace_refs > 1;
+        if hardlink {
+            if let Some(copy) = links.get(&serial).copied() {
                 self.apply(Operation::Link {
-                    serial,
+                    serial: copy,
                     parent,
                     name,
                 })?;
@@ -348,7 +285,9 @@ impl Mutation<'_> {
                 self.write_at(copied.serial, offset, &bytes)?;
                 offset += bytes.len() as u64;
             }
-            self.remember(scope, serial, copied.serial)?;
+            if hardlink {
+                remember(links, serial, copied.serial)?;
+            }
         }
         Ok(())
     }
@@ -372,13 +311,17 @@ impl Mutation<'_> {
         }
     }
 }
-/// The hardlink map's key of the source file `serial`.
-fn link_key(serial: u64) -> IndexedOperationRecordKey {
-    let mut raw = [0; 32];
-    raw[..8].copy_from_slice(&serial.to_be_bytes());
-    IndexedOperationRecordKey {
-        kind: 0x53444b43,
-        key: raw,
+/// Records `copy` as the copy of source `serial` in the private map; a
+/// second entry for one source serial is refused, as before.
+pub(super) fn remember(links: &mut LinkCopies, serial: u64, copy: u64) -> Result<()> {
+    match links.entry(serial) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(copy);
+            Ok(())
+        }
+        std::collections::hash_map::Entry::Occupied(_) => {
+            Err(args::failed("copy hardlink index collision"))
+        }
     }
 }
 pub(super) fn exists(to: &str) -> layerfs_protocol::sdk::SdkRefusal {

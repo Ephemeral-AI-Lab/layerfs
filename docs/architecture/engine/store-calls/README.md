@@ -271,8 +271,9 @@ W5); the copy still stats each entry it copies. On PostgreSQL it first
 brings the lengths and contents of the page's files that come next
 together, one batch at a time (`BaseView::provide_next`). The copy's
 hard-link
-map lives in the private overlay's indexed operation records (kind
-`0x53444b43`), not in memory. Each change runs as short locked jobs on the
+map is a private in-memory map for the call alone: source serial to
+copied serial, holding only regular files with `namespace_ref_count` > 1
+and dropped when the copy ends, touching no overlay operation or table. Each change runs as short locked jobs on the
 private overlay; serials come from the Store's pooled reservation
 ([`store/ports.rs`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs)).
 The Commit itself is the Workspace Commit; see [Commit](../commit/README.md).
@@ -290,7 +291,7 @@ bytes read through one `FileView` per file in `READ_WINDOW` pieces.
 New files and in-place refills borrow each whole-file piece directly from
 the view. Only chunked files need a separate source buffer. A file
 with several names (`namespace_ref_count` > 1) is linked through the same
-operation-record map. The bytes stay in the Store process; the overlay has
+private per-call map. The bytes stay in the Store process; the overlay has
 no operation that binds a committed content root to a new inode, so they
 are written, and the Commit's chunking finds the content objects the Store
 already holds (identical chunks have one id) and stores none again. The

@@ -181,6 +181,157 @@ fn scenario(store: &mut Store) {
     opened.stop();
 }
 
+fn file_inodes(opened: &Opened, root: &str) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_owned()];
+    while let Some(dir) = stack.pop() {
+        for (full, kind, inode) in listed(opened, &dir) {
+            if kind == "dir" {
+                stack.push(full);
+            } else if kind == "file" {
+                out.insert(full[root.len()..].to_owned(), inode);
+            }
+        }
+    }
+    out
+}
+
+fn assert_same_hardlink_partition(src: &BTreeMap<String, i64>, dst: &BTreeMap<String, i64>) {
+    assert_eq!(src.len(), dst.len(), "file count differs");
+    let paths: Vec<&String> = src.keys().collect();
+    for (i, p) in paths.iter().enumerate() {
+        for q in &paths[i..] {
+            assert_eq!(
+                src[*p] == src[*q],
+                dst[*p] == dst[*q],
+                "hard-link relation differs between {p} and {q}"
+            );
+        }
+    }
+}
+
+fn disjoint_inodes(a: &BTreeMap<String, i64>, b: &BTreeMap<String, i64>, label: &str) {
+    let left: std::collections::BTreeSet<i64> = a.values().copied().collect();
+    for (path, inode) in b {
+        assert!(
+            !left.contains(inode),
+            "{label}: {path} shares inode {inode}"
+        );
+    }
+}
+
+fn hardlink_partition_scenario(store: &mut Store) {
+    let source = store.dir.join("source_hl");
+    std::fs::create_dir_all(source.join("tree/g1")).unwrap();
+    std::fs::create_dir_all(source.join("tree/g2/sub")).unwrap();
+    std::fs::create_dir_all(source.join("tree/singles")).unwrap();
+    std::fs::write(source.join("tree/g1/a1"), "alpha").unwrap();
+    std::fs::hard_link(source.join("tree/g1/a1"), source.join("tree/g2/sub/a2")).unwrap();
+    std::fs::hard_link(source.join("tree/g1/a1"), source.join("tree/g2/a3")).unwrap();
+    std::fs::write(source.join("tree/g1/b1"), "beta").unwrap();
+    std::fs::hard_link(source.join("tree/g1/b1"), source.join("tree/g2/b2")).unwrap();
+    std::fs::write(source.join("tree/g1/empty"), "").unwrap();
+    std::fs::hard_link(source.join("tree/g1/empty"), source.join("tree/g1/empty2")).unwrap();
+    for n in 0..120 {
+        let text = if n % 2 == 0 { "alpha" } else { "beta" };
+        std::fs::write(source.join(format!("tree/singles/f{n:03}")), text).unwrap();
+    }
+    std::os::unix::fs::symlink("a1", source.join("tree/g1/sym")).unwrap();
+
+    store.init(&source, &mut |_, _| {});
+    let opened = store.open("hl-part");
+    rt::fork_work(&opened);
+    let orig_walk = walk(&opened, "/tree");
+    let src_inodes = file_inodes(&opened, "/tree");
+    assert_eq!(src_inodes["/g1/a1"], src_inodes["/g2/sub/a2"]);
+    assert_eq!(src_inodes["/g1/a1"], src_inodes["/g2/a3"]);
+    assert_eq!(src_inodes["/g1/b1"], src_inodes["/g2/b2"]);
+    assert_eq!(src_inodes["/g1/empty"], src_inodes["/g1/empty2"]);
+    assert_ne!(src_inodes["/g1/a1"], src_inodes["/g1/b1"]);
+    assert_ne!(src_inodes["/g1/a1"], src_inodes["/g1/empty"]);
+    assert_ne!(src_inodes["/g1/a1"], src_inodes["/singles/f000"]);
+    assert_eq!(src_inodes.len(), 127, "127 file names in tree");
+    assert_eq!(
+        src_inodes
+            .values()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        123,
+        "123 distinct source inodes (3 hard-link groups + 120 single-name files)"
+    );
+
+    for to in ["/cp_one", "/cp_two"] {
+        let r = call(
+            &opened,
+            "file.cp",
+            vec![branch(), ("from", t("/tree")), ("to", t(to))],
+        );
+        assert_eq!(r.get_text("kind"), Some("Committed"), "{r:?}");
+        let got_walk = walk(&opened, to);
+        assert_eq!(got_walk, orig_walk, "walk of {to}");
+        let dst_inodes = file_inodes(&opened, to);
+        assert_same_hardlink_partition(&src_inodes, &dst_inodes);
+        disjoint_inodes(&src_inodes, &dst_inodes, "copy vs original");
+    }
+    disjoint_inodes(
+        &file_inodes(&opened, "/cp_one"),
+        &file_inodes(&opened, "/cp_two"),
+        "separate cp calls must not share map or inodes",
+    );
+
+    let r = call(
+        &opened,
+        "file.cp",
+        vec![
+            branch(),
+            ("at", t("main")),
+            ("from", t("/tree")),
+            ("to", t("/cp_at")),
+        ],
+    );
+    assert_eq!(r.get_text("kind"), Some("Committed"), "{r:?}");
+    assert_eq!(walk(&opened, "/cp_at"), orig_walk, "walk of /cp_at");
+    let at_inodes = file_inodes(&opened, "/cp_at");
+    assert_same_hardlink_partition(&src_inodes, &at_inodes);
+    disjoint_inodes(&src_inodes, &at_inodes, "at copy vs original");
+    disjoint_inodes(
+        &file_inodes(&opened, "/cp_one"),
+        &at_inodes,
+        "at copy vs cp_one",
+    );
+
+    for to in ["/solo_copy1", "/solo_copy2"] {
+        call(
+            &opened,
+            "file.cp",
+            vec![branch(), ("from", t("/tree/singles/f000")), ("to", t(to))],
+        );
+    }
+    let s1 = call(&opened, "file.stat", vec![branch(), path("/solo_copy1")]);
+    let s2 = call(&opened, "file.stat", vec![branch(), path("/solo_copy2")]);
+    assert_ne!(
+        s1.get("inode"),
+        s2.get("inode"),
+        "two copies of a single-name file must not share an inode"
+    );
+    opened.stop();
+}
+
+#[test]
+fn sqlite_file_cp_keeps_hardlink_partitions_private() {
+    let mut store = Store::sqlite("w5hlparts");
+    hardlink_partition_scenario(&mut store);
+}
+
+#[test]
+fn postgresql_file_cp_keeps_hardlink_partitions_private() {
+    let _turn = rt::postgresql_turn();
+    let Some(mut store) = Store::postgresql("w5hlpart") else {
+        return;
+    };
+    hardlink_partition_scenario(&mut store);
+}
+
 #[test]
 fn sqlite_recursive_rm_and_cp_by_page_kinds() {
     let mut store = Store::sqlite("w5-kinds-sqlite");
