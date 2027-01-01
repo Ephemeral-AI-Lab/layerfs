@@ -19,6 +19,7 @@ use layerfs_content::{
 use layerfs_history::{BranchId, BranchSnapshot, HistoryName, LayerStackId};
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
+use layerfs_storage::pack::layout::PackLane;
 use layerfs_storage::port::ObjectKey;
 use layerfs_storage::Storage;
 use layerfs_store_service::store::{checked_base, StorePorts};
@@ -427,6 +428,26 @@ fn agree(path: &Path, pack: &Pack) {
     });
 }
 
+/// The objects the Store holds in pack `id`, each with its group.
+fn pack_members(path: &Path, id: i64) -> Vec<(ObjectId, usize)> {
+    let connection =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut statement = connection
+        .prepare("SELECT object_id, group_number FROM object_location WHERE pack_id = ?1")
+        .unwrap();
+    statement
+        .query_map([id], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (id, group) = row.unwrap();
+            (ObjectId::from_bytes(&id).unwrap(), group as usize)
+        })
+        .collect()
+}
+
 #[test]
 fn every_record_form_reads_cold_through_the_ports_to_its_own_identity() {
     let (fixture, snapshot) = committed("verified-reads");
@@ -795,6 +816,62 @@ fn a_pack_byte_changed_under_an_object_is_refused_and_never_cached() {
         "the chunks before the change were kept"
     );
     assert!(!cached(&ports, changed), "the changed chunk was never kept");
+    service.close().unwrap();
+    fixture.cleanup();
+}
+
+/// One demand for every object of a chunk pack of several groups whose
+/// digest agrees with a changed byte: the changed object's identity refuses
+/// the demand, and nothing of that object reaches the cache.
+#[test]
+fn a_complete_chunk_pack_batch_is_refused_by_the_changed_objects_identity() {
+    let (fixture, snapshot) = committed("verified-chunk-pack");
+    let path = &fixture.config.path;
+    let bytes = large();
+    let chunks = chunks(path, &snapshot);
+    let changed = chunk_holding(&chunks, &bytes[CHANGED..CHANGED + 64]);
+    let pack = damage(path, &bytes[CHANGED..CHANGED + 64]);
+    agree(path, &pack);
+    let header = layerfs_storage::pack::layout::parse_header(&pack.1).unwrap();
+    assert_eq!(header.lane, PackLane::Chunk);
+    assert!(header.group_count > 1, "a pack of several groups");
+    assert!(
+        pack.1.len() > layerfs_storage::port::PACK_READ_PREFIX_BYTES,
+        "above the small-pack arm"
+    );
+    let members = pack_members(path, pack.0);
+    assert_eq!(
+        members
+            .iter()
+            .map(|(_, group)| *group)
+            .collect::<BTreeSet<_>>(),
+        (0..header.group_count).collect(),
+        "one demand for every group of the pack"
+    );
+    assert!(members.iter().any(|(id, _)| *id == changed));
+    let ids: Vec<ObjectId> = members.into_iter().map(|(id, _)| id).collect();
+
+    let service = open(&fixture, "overlay-chunk-pack.sqlite");
+    let ports = service.store.ports(snapshot.scope);
+    let before = service
+        .store
+        .cache_work()
+        .unwrap()
+        .default_verified_fallbacks;
+    assert_eq!(
+        ports.client().read_canonical_batch(&ids).unwrap_err(),
+        INTEGRITY
+    );
+    let after = service.store.cache_work().unwrap();
+    assert_eq!(after.default_verified_fallbacks, before);
+    let reader = service
+        .store
+        .reader_storage_diagnostics(0)
+        .expect("control reader opened");
+    assert_eq!(reader.whole_selected, 0);
+    assert_eq!(reader.whole_due_density, 0);
+    assert_eq!(reader.range_selected, 1);
+    assert!(!cached(&ports, changed));
     service.close().unwrap();
     fixture.cleanup();
 }

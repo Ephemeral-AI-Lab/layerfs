@@ -399,3 +399,32 @@ fn dense_payload_coverage_promotes_once_and_then_reuses_sibling_groups() {
         before.read_pack_selections
     );
 }
+
+#[test]
+fn a_complete_chunk_pack_demand_takes_its_one_range_and_rereads_from_its_units() {
+    let (metadata, objects) = chunk_fixture(1);
+    let storage = Storage::new(metadata).unwrap();
+    let reader = storage.reader().unwrap();
+    let ids: Vec<_> = objects.iter().map(FinalizedObject::id).collect();
+    let canonical = || {
+        objects
+            .iter()
+            .map(|object| object.canonical().to_vec())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(reader.read_objects(&ids).unwrap(), canonical());
+    let work = storage.diagnostics();
+    assert_eq!(work.range_selected, 1);
+    assert_eq!(work.read_pack_selections, 1);
+    assert_eq!(work.whole_selected, 0);
+    assert_eq!(work.whole_due_density, 0);
+    assert_eq!(work.range_scan_bytes, 0);
+    let (mut again, mut expected) = (ids.clone(), canonical());
+    again.reverse();
+    expected.reverse();
+    assert_eq!(reader.read_objects(&again).unwrap(), expected);
+    assert_eq!(
+        storage.diagnostics().read_pack_selections,
+        work.read_pack_selections
+    );
+}
