@@ -8,6 +8,7 @@
 // (call surface 2.0).
 //
 //   import layerfs from "@layerfs/node";
+//   // every call needs a caller: LAYERFS_CALLER, or { caller } on the call
 //   await layerfs.store.create("shop");
 //   await layerfs.project.init("shop/api", "/src/api", { on_progress: console.log });
 //   const lfs = layerfs.client({ root: "/data/lfs", scope: { project: "shop/api", folder: "/web", branch: "agent" } });

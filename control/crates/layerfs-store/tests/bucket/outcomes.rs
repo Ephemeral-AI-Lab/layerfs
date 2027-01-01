@@ -137,7 +137,10 @@ fn serve(stream: TcpStream, script: Script, log: &Log) {
             }
             return;
         }
-        std::io::copy(&mut (&mut reader).take(length), &mut std::io::sink()).unwrap();
+        if std::io::copy(&mut (&mut reader).take(length), &mut std::io::sink()).ok() != Some(length)
+        {
+            return;
+        }
         if act == Act::HangUp {
             let _ = out.shutdown(Shutdown::Both);
             return;
@@ -398,4 +401,69 @@ fn a_stop_after_the_last_body_byte_does_not_hide_the_upload() {
         1,
         "{lines:?}"
     );
+}
+
+/// A same-size edit after the first outgoing buffer. On the pieces path the
+/// edit lands in a later piece, and on multipart in a later part.
+pub(crate) fn change_tail<T>(path: &std::path::Path, work: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::AtomicBool;
+    struct Change {
+        path: PathBuf,
+        upload: AtomicBool,
+    }
+    impl Progress for Change {
+        fn begin(&self, phase: &'static str, _: Option<u64>) {
+            self.upload.store(phase == "upload", Ordering::SeqCst);
+        }
+        fn add(&self, _: u64) {
+            use std::io::{Seek, SeekFrom};
+            if self.upload.swap(false, Ordering::SeqCst) {
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.path)
+                    .unwrap();
+                out.seek(SeekFrom::End(-1)).unwrap();
+                out.write_all(b"X").unwrap();
+            }
+        }
+        fn pieces(&self, _: u64, _: u64) {}
+    }
+    progress::observe(
+        Arc::new(Change {
+            path: path.to_owned(),
+            upload: AtomicBool::new(false),
+        }),
+        work,
+    )
+}
+
+#[test]
+fn changed_body_never_completes_a_put_or_multipart_upload() {
+    use layerfs_store::backup::bucket::pieces;
+    for (tag, size) in [("put-change", MIB), ("part-change", 6 * MIB)] {
+        let path = file(tag, size);
+        let (endpoint, log) = server_logged(OK);
+        let driver = client(&endpoint, Duration::from_secs(5), 5 * MIB);
+        let error = change_tail(&path, || {
+            pieces::upload(&driver, "store", &path, &Metadata::new())
+        })
+        .unwrap_err();
+        assert!(matches!(error, RemoteError::Integrity(_)), "{error:?}");
+        let requests = log.lock().unwrap();
+        if size > 5 * MIB {
+            assert_eq!(
+                requests.iter().filter(|r| r.starts_with("DELETE ")).count(),
+                1,
+                "{requests:?}"
+            );
+            assert!(
+                !requests
+                    .iter()
+                    .any(|r| r.starts_with("POST ") && r.contains("uploadId")),
+                "{requests:?}"
+            );
+            assert!(requests.iter().any(|r| r.contains("partNumber=1")));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 }

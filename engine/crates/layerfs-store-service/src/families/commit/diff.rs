@@ -8,8 +8,8 @@
 //! compared as `pinTo` and `pinFrom` (`pinned`), so a moved Branch does not
 //! change what the pages list.
 use crate::families::args::{project, text};
-use crate::filesystem::change::run;
 use crate::filesystem::compare::diff::{self, within, Request, Within};
+use crate::filesystem::path;
 use crate::filesystem::root::{self, Snap};
 use crate::filesystem::tree::visibility::Visibility;
 use crate::filesystem::tree::walk::Walker;
@@ -18,6 +18,7 @@ use crate::history::{listing, saved::reply_cost};
 use crate::lookup::{self as args, node_text, Answer};
 use crate::store::{Store, StorePorts};
 use crate::StoreService;
+use layerfs_content::compare::memo::Memo;
 use layerfs_content::compare::{ChangeKind, PathChange};
 use layerfs_history::{LayerStackRecord, NodeId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -32,8 +33,8 @@ pub fn diff(service: &StoreService, args: &SdkValue) -> Answer {
     let store = &service.store;
     let stack = project(service, args)?;
     let (to, from) = sides(store, &stack, args)?;
-    let scope = args.get_text("path").map(run::path).transpose()?;
-    let after = args.get_text("after").map(run::path).transpose()?;
+    let scope = args.get_text("path").map(path::path).transpose()?;
+    let after = args.get_text("after").map(path::path).transpose()?;
     let request = Request {
         limit: listing::limit(args)?,
         cursor: after,
@@ -108,11 +109,12 @@ fn added(
 ) -> Result<(Vec<SdkValue>, SdkValue)> {
     let scope = request.scope.as_deref().unwrap_or("/");
     let seen = Visibility::for_snap(store, to)?;
-    let exists = root::entry(reader, &to.tree, scope)?.is_some();
-    if !exists || seen.hidden(scope).is_some() {
+    let entry = root::entry(reader, &to.tree, scope)?;
+    let Some(entry) = entry.filter(|_| seen.hidden(scope).is_none()) else {
         return Ok((Vec::new(), SdkValue::Null));
-    }
-    let mut walk = Walker::after(reader, to, scope, request.cursor.as_deref())?;
+    };
+    let mut walk = Walker::from_entry(Memo::new(reader), to, scope, entry, None)
+        .resume(request.cursor.as_deref(), false)?;
     let (mut items, mut spent, mut budget) = (
         Vec::new(),
         0usize,
@@ -124,7 +126,7 @@ fn added(
             continue;
         }
         let change = PathChange {
-            path: path.clone(),
+            path,
             kind: ChangeKind::Added,
             left: None,
             right: Some(entry),

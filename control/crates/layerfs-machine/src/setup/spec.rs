@@ -184,18 +184,6 @@ impl std::fmt::Debug for Endpoint {
     }
 }
 
-/// A Sandbox daemon's port as this host reaches it (`machine::forward`,
-/// #535 G4): Workspace calls dial `address`. `pid` is the detached
-/// `ssh -L` that carries it, if one does (`lima`); the caller
-/// records both and ends it with `machine::forward_close`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Forward {
-    /// A host loopback address.
-    pub address: SocketAddr,
-    /// The `ssh -L` process that carries the port, if one does.
-    pub pid: Option<u32>,
-}
-
 /// A started machine: its endpoint, and the lasting state to record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Running {

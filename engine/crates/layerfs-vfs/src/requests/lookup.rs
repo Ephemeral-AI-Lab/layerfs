@@ -255,16 +255,16 @@ impl Custody {
             let receipt = receipt?;
             let original = receipt.get().clone();
             let needs = match (&original.result, &original.decision) {
-                (Ok(None), Some(KernelReadDecision::Value(_))) => {
+                (Ok(()), Some(KernelReadDecision::Value(_))) => {
                     self.receipt = Some(receipt);
                     return Ok(original);
                 }
-                (Ok(None), Some(KernelReadDecision::Reacquired(_))) => return Ok(original),
-                (Ok(None), Some(KernelReadDecision::Refused { directory, .. })) => {
+                (Ok(()), Some(KernelReadDecision::Reacquired(_))) => return Ok(original),
+                (Ok(()), Some(KernelReadDecision::Refused { directory, .. })) => {
                     self.refused_directory = directory.clone().map(Into::into);
                     return Ok(original);
                 }
-                (Ok(None), Some(KernelReadDecision::Needs(needs))) if !needs.is_empty() => needs,
+                (Ok(()), Some(KernelReadDecision::Needs(needs))) if !needs.is_empty() => needs,
                 _ => {
                     self.receipt = Some(receipt);
                     return Err(Box::new(KernelReadFailure {

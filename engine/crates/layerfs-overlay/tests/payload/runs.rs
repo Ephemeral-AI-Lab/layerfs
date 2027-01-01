@@ -291,14 +291,21 @@ fn a_write_of_many_slots_replaces_every_row_of_its_last_one() {
     }
 }
 
-fn orphan_bytes(db: &Overlay, read: FileRead, base: &[u8], size: usize) -> Vec<u8> {
+fn orphan_bytes(db: &Overlay, open: OpenFile, base: &[u8], size: usize) -> Vec<u8> {
+    let mount = db.retained_kernel_mount().unwrap().unwrap();
     let mut view = Vec::new();
     while view.len() < size {
         let offset = view.len();
-        let plan = db
-            .read_file(read, offset as u64, READ_WINDOW as u32)
-            .unwrap()
+        let (_, plan) = db
+            .read_kernel_visit(
+                mount,
+                open.serial(),
+                Some(open.owner_id()),
+                offset as u64,
+                READ_WINDOW as u32,
+            )
             .unwrap();
+        let plan = plan.unwrap();
         assert_eq!(plan.size, size as u64);
         for (slot, byte) in plan.data.iter().enumerate() {
             let inherit = plan
@@ -337,7 +344,7 @@ fn an_orphan_keeps_every_byte_while_rows_of_several_cells_move_into_its_domain()
         file.write(40_000, &noise(100, 6));
         file.check();
         let size = file.expect.len() as u64;
-        let open = db.open_file(source, 1, &file.inode(size), true).unwrap();
+        let open = kernel_open_file(&db, 1, &file.inode(size), true);
         let mut removed = file.inode(size);
         removed.nlink = 0;
         let publication = db
@@ -388,17 +395,15 @@ fn an_orphan_keeps_every_byte_while_rows_of_several_cells_move_into_its_domain()
         // A cut inside a lower row, then a regrow: nothing above it returns.
         write(&mut expect, 0, &[], 300_000);
         write(&mut expect, 0, &[], 350_000);
-        let read = db.acquire_file_read(source, open, 50).unwrap();
-        assert_eq!(orphan_bytes(&db, read, &file.base, expect.len()), expect);
+        assert_eq!(orphan_bytes(&db, open, &file.base, expect.len()), expect);
         maintain(&db);
-        assert_eq!(orphan_bytes(&db, read, &file.base, expect.len()), expect);
+        assert_eq!(orphan_bytes(&db, open, &file.base, expect.len()), expect);
         let size = expect.len();
         write(&mut expect, 250_000, &noise(60_000, 9), size);
         write(&mut expect, 8_192, &noise(CELL, 10), size);
         maintain(&db);
-        assert_eq!(orphan_bytes(&db, read, &file.base, expect.len()), expect);
-        db.release_file_read(read).unwrap();
-        db.close_file(open).unwrap();
+        assert_eq!(orphan_bytes(&db, open, &file.base, expect.len()), expect);
+        kernel_close_open_file(&db, open).unwrap();
         maintain(&db);
         let left = db.resources().unwrap().counts;
         assert_eq!(

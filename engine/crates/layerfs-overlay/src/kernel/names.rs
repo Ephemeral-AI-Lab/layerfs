@@ -1,24 +1,25 @@
-//! The kernel's own names of the regular files a writeback mount references.
+//! The kernel's own names of what a mount references and is no directory.
 //!
-//! A writeback mount's drain opens each file open for writing through the
+//! What changed in the Workspace is listed by them (`namespace/places.rs`).
+//! And a writeback mount's drain opens each file open for writing through the
 //! mount by a name the kernel itself gave it: its kernel name chain.
 //! Directories keep theirs in the retained parents (`directory.rs`); for a
-//! regular file the mount records here every `(parent, name)` the kernel
-//! received it under: at LOOKUP, READDIRPLUS, CREATE, MKNOD and LINK. A
+//! file, and but for a writeback mount anything else, the mount records here
+//! every `(parent, name)` the kernel received it under: at LOOKUP, READDIRPLUS, CREATE, MKNOD and LINK. A
 //! rename moves the name, an unlink or a rename over it removes it (only
 //! that one name of a hard-linked file), and the file's last kernel
 //! reference (FORGET or reclaim) removes them all. The set follows what the
-//! kernel references, never the tree; only a writeback mount records it.
+//! kernel references, never the tree.
 //!
 //! A file starts with one packed name and promotes to an ordered set on its
 //! second distinct alias. The set belongs only to that file's kernel
 //! references and has no reverse index across files. A published binding
 //! change finds the files that held the name among the serials its own job
 //! changed or bound (an unlink and a rename over a file change the file's
-//! link count). A name that went stale another way (an installed merge
-//! rebinding it) is harmless: every walk checks the file it reaches, and
-//! invalidating a stale entry only makes the kernel look the name up again.
-use crate::{db::integer, open::OpenDisposals, KernelMount, Overlay, OverlayResult};
+//! link count). One that an installed merge moved follows right after the
+//! install. Until then no change is named, a walk checks the file it reaches,
+//! and invalidating a stale entry only makes the kernel look it up again.
+use crate::{db::integer, open::OpenDisposals, KernelMount, Overlay, OverlayError, OverlayResult};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One file's names, each as its components from the mount root.
@@ -61,7 +62,7 @@ impl FileNames {
     fn pair(first: Box<[u8]>, second: Box<[u8]>) -> Self {
         Self::Many(Box::new(BTreeSet::from([first, second])))
     }
-    fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, &[u8])> {
         let (small, many) = match self {
             Self::Small(key) => (Some(key.as_ref()), None),
             Self::Many(keys) => (None, Some(keys.as_ref())),
@@ -208,7 +209,7 @@ impl NameTable {
             self.undo.push(NameUndo::Removed(serial, key));
         }
     }
-    fn forget(&mut self, serial: u64) {
+    pub(crate) fn forget(&mut self, serial: u64) {
         if let Some(held) = self.rows.remove(&serial) {
             self.undo.push(NameUndo::Forgot(serial, held));
         }
@@ -216,17 +217,19 @@ impl NameTable {
 }
 
 impl Overlay {
-    /// Records `name` in `parent` for the regular file `serial` when `mount`
-    /// records names.
+    /// Records `name` in `parent` for `serial` of `mount`, which is no folder.
+    /// A writeback mount takes what is recorded for `regular` files alone
+    /// ([`Self::kernel_referenced_since`]).
     pub(crate) fn note_kernel_name(
         &self,
         mount: KernelMount,
-        serial: u64,
+        (serial, regular): (u64, bool),
         parent: u64,
         name: &[u8],
     ) -> OverlayResult<()> {
         let mut open = self.open.borrow_mut();
-        if open.naming.rows.get(&()) != Some(&mount.owner) {
+        open.held_mount(mount.owner).ok_or(OverlayError::Stale)?;
+        if !regular && open.naming.rows.contains_key(&()) {
             return Ok(());
         }
         integer(serial)?;
@@ -237,7 +240,7 @@ impl Overlay {
     /// A published binding of `name` in `parent` (`Some` serial, or `None`
     /// for a removed one) in a job that changed or bound `holders`: a
     /// holder other than the target loses the name, and a target with
-    /// recorded names gains it. Nothing without a mount that records names.
+    /// recorded names gains it. Nothing without a mount.
     pub(crate) fn rebind_kernel_name(
         &self,
         parent: u64,
@@ -246,7 +249,7 @@ impl Overlay {
         holders: &[u64],
     ) {
         let mut open = self.open.borrow_mut();
-        if open.naming.rows.is_empty() {
+        if open.mount.is_none() {
             return;
         }
         for &holder in holders {

@@ -7,8 +7,8 @@
 //! of every server message, and the fallback's writer transactions after
 //! the fused message are split into the tail's publication (pack,
 //! locator, value rows) and the hint transaction (`binding_hint_block`).
-//! Every step of each (`fault_proxy::steps`, a run's turn of them) is
-//! faulted, `Drop` and `HoldKill`.
+//! The listed steps of each (`fault_proxy::steps`) are faulted, `Drop` and
+//! `HoldKill`.
 //!
 //! After each faulted Commit the SAME Workspace commits again with no new
 //! change. Checked from fresh sessions:
@@ -71,7 +71,7 @@ struct Run {
     first: Verdict,
     follow: Verdict,
     follow_in_flight: bool,
-    retained_after_follow: bool,
+    broken_after_follow: bool,
     answered: Vec<CommitId>,
     /// The faulted service writer's reopens by the end of the run.
     reopens: u64,
@@ -131,7 +131,7 @@ fn run(rig: &Rig, name: &str, target: Option<(u64, Fault)>) -> Run {
     if let Verdict::Committed(id) = &follow {
         answered.push(*id);
     }
-    let retained_after_follow = workspace.has_retained();
+    let broken_after_follow = workspace.broken().is_some();
     let reopens = (service.service.opened.session_diagnostics(None))
         .unwrap()
         .unwrap()
@@ -144,7 +144,7 @@ fn run(rig: &Rig, name: &str, target: Option<(u64, Fault)>) -> Run {
         first,
         follow,
         follow_in_flight,
-        retained_after_follow,
+        broken_after_follow,
         answered,
         reopens,
     }
@@ -162,8 +162,8 @@ fn check(rig: &Rig, name: &str, run: &Run) {
     );
     assert!(!run.follow_in_flight, "{label}: follow-up refused InFlight");
     assert!(
-        !run.retained_after_follow,
-        "{label}: a Commit is still retained after the follow-up"
+        !run.broken_after_follow,
+        "{label}: the Workspace is broken after the follow-up"
     );
     assert!(
         !matches!(run.first, Verdict::PublishedThenFailed(_)),
@@ -280,15 +280,15 @@ fn clean(rig: &Rig) -> Fallback {
     found
 }
 
-/// A run's turn of the steps of the tail publication and the hint
-/// transaction, faulted once each.
+/// The listed steps of the tail publication and the hint transaction, faulted
+/// once each.
 fn sweep(tag: &str, fault: Fault) {
     let Some(rig) = rig(tag) else { return };
     let _slot = verify768::sweep_slot();
     let found = clean(&rig);
     let mut positions = steps(&found.log, fault);
     positions.retain(|n| found.tail.contains(n) || found.hints.contains(n));
-    let positions = fault_proxy::turn::this_turn(tag, positions);
+    let positions = fault_proxy::Take::Listed.of(tag, positions);
     let mut classes = std::collections::BTreeMap::<String, u64>::new();
     for n in &positions {
         let name = format!("n{n}");

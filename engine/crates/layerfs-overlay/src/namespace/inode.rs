@@ -8,6 +8,19 @@ use crate::{
     OverlayResult, Publication, StatementKind, WorkspaceState,
 };
 
+/// Encode the serials of one bounded page for SQLite's json_each.
+pub(crate) fn serials_json(serials: &[u64]) -> OverlayResult<String> {
+    let mut out = String::from("[");
+    for (index, &serial) in serials.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        out.push_str(&integer(serial)?.to_string());
+    }
+    out.push(']');
+    Ok(out)
+}
+
 pub(crate) fn kind(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<InodeKind> {
     match row.get::<_, i64>(column)? {
         1 => Ok(InodeKind::File),
@@ -16,7 +29,7 @@ pub(crate) fn kind(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<I
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
-/// The first eleven columns of a row in the column order of `INODE_LOOKUP`.
+/// The first ten columns of a row in the column order of `INODE_LOOKUP`.
 pub(crate) fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Inode> {
     Ok(Inode {
         serial: unsigned(row, 0)?,
@@ -29,7 +42,6 @@ pub(crate) fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Inode> {
         inherited_cutoff: unsigned(row, 7)?,
         born: unsigned(row, 8)?,
         entries: unsigned(row, 9)?,
-        subdirs: unsigned(row, 10)?,
     })
 }
 /// The row of one known key in the column order of `INODE_ROW`, starting at
@@ -37,9 +49,9 @@ pub(crate) fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Inode> {
 /// and not read.
 fn row_at(row: &rusqlite::Row<'_>, at: usize, key: (i64, i64)) -> rusqlite::Result<LocalRow> {
     let kind = kind(row, at)?;
-    let (entries, subdirs) = match kind {
-        InodeKind::Directory => (unsigned(row, at + 12)?, unsigned(row, at + 13)?),
-        _ => (0, 0),
+    let entries = match kind {
+        InodeKind::Directory => unsigned(row, at + 12)?,
+        _ => 0,
     };
     Ok(LocalRow {
         inode: Inode {
@@ -53,7 +65,6 @@ fn row_at(row: &rusqlite::Row<'_>, at: usize, key: (i64, i64)) -> rusqlite::Resu
             inherited_cutoff: unsigned(row, at + 6)?,
             born: unsigned(row, at + 7)?,
             entries,
-            subdirs,
         },
         gen: key.1,
         epoch: row.get(at + 8)?,
@@ -77,7 +88,7 @@ pub(crate) fn check(inode: &Inode) -> OverlayResult<()> {
         || inode.mode & !allowed != 0
         || (inode.kind == InodeKind::Symlink && inode.mode != 0o777)
         || inode.mtime_nanoseconds >= 1_000_000_000
-        || (inode.kind != InodeKind::Directory && (inode.entries != 0 || inode.subdirs != 0))
+        || (inode.kind != InodeKind::Directory && inode.entries != 0)
     {
         return Err(OverlayError::Invalid("inode metadata"));
     }
@@ -88,7 +99,6 @@ pub(crate) fn check(inode: &Inode) -> OverlayResult<()> {
         inode.inherited_cutoff,
         inode.born,
         inode.entries,
-        inode.subdirs,
     ] {
         integer(value)?;
     }
@@ -105,7 +115,7 @@ pub(crate) fn check_name(parent: u64, name: &[u8]) -> OverlayResult<i64> {
 fn row_update(held: &Inode, inode: &Inode) -> (&'static str, &'static [usize]) {
     if held.kind != inode.kind || held.born != inode.born {
         InodeRow::UPDATE
-    } else if (held.entries, held.subdirs) == (inode.entries, inode.subdirs) {
+    } else if held.entries == inode.entries {
         InodeRow::FILE
     } else if (held.mode, held.nlink, held.size) == (inode.mode, inode.nlink, inode.size) {
         InodeRow::DIRECTORY
@@ -166,11 +176,11 @@ impl Overlay {
             self.query(kind, sql::INODE_LOOKUP, &range, 32, |row| {
                 Ok(LocalRow {
                     inode: decode(row)?,
-                    gen: row.get(11)?,
-                    epoch: row.get(12)?,
-                    height: row.get(13)?,
-                    referenced: row.get(14)?,
-                    sequence: row.get(15)?,
+                    gen: row.get(10)?,
+                    epoch: row.get(11)?,
+                    height: row.get(12)?,
+                    referenced: row.get(13)?,
+                    sequence: row.get(14)?,
                 })
             })
         };
@@ -210,7 +220,7 @@ impl Overlay {
         state: &WorkspaceState,
         inode: &Inode,
     ) -> OverlayResult<(bool, Layer)> {
-        self.put_inode_domain(state, inode, false, false)
+        self.put_inode_domain(state, inode, false, false, None)
     }
     /// The same write for one inode of a compound job. `created` is a serial
     /// reserved for this job: no row of it exists, so none is read and its
@@ -225,6 +235,7 @@ impl Overlay {
         inode: &Inode,
         owned: bool,
         created: bool,
+        mode_before: Option<u16>,
     ) -> OverlayResult<(bool, Layer)> {
         let serial = integer(inode.serial)?;
         let has_orphan = self.orphan(serial)?.is_some();
@@ -244,6 +255,9 @@ impl Overlay {
             self.local_row(serial, state.active, state.installed)?
         };
         let active = held.as_ref().is_some_and(|row| row.gen == gen);
+        let lower_mode = (held.as_ref().map(|row| row.inode.mode))
+            .or(mode_before)
+            .unwrap_or(inode.mode);
         let mut write = InodeRow::INSERT;
         // A row this job inserts starts a layer over the length below it. It
         // holds no piece and has no earlier sequence.
@@ -278,6 +292,9 @@ impl Overlay {
         layer.size = inode.size;
         if !active {
             self.touched.borrow_mut().mark_inode(serial);
+            if !created && !orphan {
+                self.keep_places(inode.serial)?;
+            }
         }
         self.put_inode_row(InodeRow {
             write,
@@ -293,7 +310,6 @@ impl Overlay {
                 integer(layer.cutoff)?,
                 integer(inode.born)?,
                 integer(inode.entries)?,
-                integer(inode.subdirs)?,
                 layer.epoch,
                 layer.height,
                 // The revision this job publishes: no later row write of
@@ -302,6 +318,7 @@ impl Overlay {
                 // value again and nothing is pinned to its rows
                 // (`digest_closed`).
                 state.revision + 1,
+                i64::from(lower_mode),
             ],
         })?;
         if !orphan {
@@ -410,34 +427,38 @@ impl Overlay {
         self.keep_name(parent, name, view, layers);
         Ok(layers)
     }
-    /// Whether binding one name adds a row to the active generation, and
-    /// whether the view below that generation binds the name: an active row
-    /// has recorded it, a lower local row decides it, and otherwise the
-    /// caller's base fact does.
+    /// Whether binding one name adds a row to the active generation, and the
+    /// inode that the view below that generation binds to the name, or 0: a
+    /// lower local row decides it, and otherwise the caller's base fact does.
+    /// An active row has recorded it already and keeps it.
     pub(crate) fn name_inheritance(
         &self,
         state: &WorkspaceState,
         parent: i64,
         name: &[u8],
-        base: bool,
-    ) -> OverlayResult<(bool, bool)> {
+        base: i64,
+    ) -> OverlayResult<(bool, i64)> {
         let layers = self.name_layers(state, parent, name)?;
         // The write that follows renews this entry, also of a new name.
         self.keep_name(parent, name, (state.active.0, state.installed), layers);
         Ok(match layers.active_inherited {
-            Some(inherited) => (false, inherited),
-            None => (true, layers.lower.map_or(base, |serial| serial.is_some())),
+            Some(inherited) => (false, i64::from(inherited)),
+            None => match layers.lower {
+                Some(serial) => (true, serial.map_or(Ok(0), integer)?),
+                None => (true, base),
+            },
         })
     }
     /// Writes one name row at the active generation: a binding or a whiteout,
-    /// with the inheritance its job computed once. Nothing else inserts one.
+    /// with what the view below the generation binds to the name, or 0.
+    /// Nothing else inserts one.
     pub(crate) fn bind_name(
         &self,
         state: &WorkspaceState,
         parent: i64,
         name: &[u8],
         target: Option<i64>,
-        inherited: bool,
+        inherited: i64,
     ) -> OverlayResult<()> {
         self.touched.borrow_mut().mark_name(parent, name);
         self.execute(
@@ -446,7 +467,7 @@ impl Overlay {
             &[&parent, &name, &state.active.0, &target, &inherited],
             33 + name.len() as u64,
         )?;
-        self.renew_name(parent, name, state.active.0, Some((target, inherited)));
+        self.renew_name(parent, name, state.active.0, Some((target, inherited != 0)));
         Ok(())
     }
     /// Deletes the row of one name in one generation; returns the rows deleted.
@@ -474,7 +495,7 @@ impl Overlay {
         parent: i64,
         name: &[u8],
         target: Option<i64>,
-        base: bool,
+        base: i64,
     ) -> OverlayResult<bool> {
         let (added, inherited) = self.name_inheritance(state, parent, name, base)?;
         self.bind_name(state, parent, name, target, inherited)?;
@@ -538,7 +559,7 @@ impl Overlay {
                     parent,
                     &name.name,
                     target,
-                    name.inherited,
+                    i64::from(name.inherited) * integer(inode.serial)?,
                 )?);
             }
             if let Some(cell) = cell {

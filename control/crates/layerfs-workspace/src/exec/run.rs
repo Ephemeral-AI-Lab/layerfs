@@ -2,7 +2,7 @@
 //!
 //! `exec` runs `bash -c <command>` as the Sandbox's command identity in the
 //! Workspace directory and returns the exit code and output when it ends; the
-//! daemon is not involved. A local Sandbox
+//! daemon is consulted at admission only. A local Sandbox
 //! (`layerfs_sandbox::Sandbox::Process`) runs the same commands as
 //! processes of this kernel. Each command has an exec id, a stop handle and,
 //! on the side that keeps its Workspace's record, a record while it runs
@@ -12,21 +12,16 @@ use layerfs_home::reply::values::required;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::exec::id::ExecId;
 use layerfs_sandbox::exec::output::{Place, Spool};
-use layerfs_sandbox::lifecycle::registry::{sandbox, SandboxState};
+use layerfs_sandbox::lifecycle::registry::{sandbox, SandboxState, SESSION_END};
 use layerfs_sandbox::record::exec::{ExecRecord, Running};
 use layerfs_sandbox::route::machine::Host;
 use layerfs_sandbox::{ExecExit, ExecSlot, Stop};
 
 /// One exec as a host operation carries it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Exec<'a> {
-    /// The Workspace's path (or name).
-    pub path: Option<&'a str>,
-    /// The name its record gives it, for the command's record.
-    pub name: Option<&'a str>,
-    /// The directory a caller that keeps the Workspace's record checked
-    /// (#535 G4).
-    pub directory: Option<&'a str>,
+    /// Its Workspace's record.
+    pub record: &'a layerfs_sandbox::record::WorkspaceRecord,
     /// The bash command.
     pub command: Option<&'a str>,
     /// The folder it starts in, as a path from the Workspace's root.
@@ -37,9 +32,6 @@ pub struct Exec<'a> {
     pub stdin: Option<&'a [u8]>,
     /// Its exec id (control makes one when a caller sends none).
     pub exec_id: Option<&'a str>,
-    /// The Workspace's id, from a caller that keeps its record and the
-    /// command's (#535 G4): no record is kept on this side.
-    pub workspace: Option<&'a str>,
     /// The log tag of the call that asked for it, for the command's record.
     pub tag: Option<&'a str>,
     /// The caller of the call that asked for it, for the command's record.
@@ -129,39 +121,67 @@ pub fn checked_env(env: &[String]) -> Result<(), SdkRefusal> {
 }
 
 /// `workspace.exec(ws, command, { cwd, env, stdin })` on the Workspace at
-/// `path` (a `directory` a caller checked, and the `command`).
+/// `path`.
 ///
 /// Its result is `exit_code`, `cancelled` (a cancel ended it: exit code
 /// 128 + the signal), `output_held` (a descendant still held stdout or stderr
 /// past the post-exit drain limit), the streams (`crate::output::fields`: each inline,
 /// or null with its tail and file once past 1 MiB, both sizes), then
 /// `exec`, `stop` (`cgroup` or `group`, how a cancel ends it) and
-/// `duration_ms`. A `directory` from a caller that keeps the Workspace's
-/// record (#535 G4) is the one the command runs in; that caller keeps the
-/// command's record too.
+/// `duration_ms`.
 pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
     let begun = std::time::Instant::now();
     let state = sandbox(host)?;
     layerfs_home::log::trace::step("registry");
-    let path = required(exec.path, "path")?;
+    let path = required(exec.record.path(), "path")?;
     let command = required(exec.command, "command")?;
     checked_env(exec.env)?;
     let id = match exec.exec_id {
         Some(id) => ExecId::parse(id)?,
         None => ExecId::mint()?,
     };
-    // a caller that reaches the Sandbox's daemon directly keeps its
-    // Workspace records and sends the directory it checked there (#535 G4)
-    let (directory, workspace) = match (exec.directory, exec.workspace) {
-        (Some(directory), Some(workspace)) => (directory.to_owned(), workspace.to_owned()),
-        _ => (
-            state.directory(path)?,
-            layerfs_protocol::sdk::hex(&state.token(path)?.workspace.to_bytes()),
-        ),
-    };
+    let token = state.token_of(exec.record)?;
+    let workspace = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
+    // A record alone does not prove the Workspace is still usable. This
+    // observation asks for no other Workspace and never drains a writeback
+    // mount. Keep it valid until Running::start. A revoke must
+    // either precede the probe or see the registered command.
+    let binding = layerfs_sandbox::record::discovery::workspace_file(&state, token);
+    let admission = layerfs_home::lock::entity::try_existing(&binding, false)?
+        .ok_or_else(|| refused("Busy", "Workspace binding unavailable"))?;
+    let status = layerfs_sandbox::internal::workspace(&mut *state.controls.lend()?)
+        .status(token)
+        .map_err(|failure| state.refusal(path, failure))?;
+    let ready = status.kernel.and_then(|kernel| kernel.ready);
+    let ready = ready.ok_or_else(|| state.not_mounted(path))?;
+    if ready.directory != path {
+        return Err(refused("StaleSandbox", "mount path mismatch"));
+    }
+    let directory = ready.directory;
+    if let Some(cause) = status.broken {
+        return Err(SdkRefusal {
+            code: "Failed".to_owned(),
+            message: format!("Workspace broken: {cause}"),
+            detail: SdkValue::map([
+                (
+                    "phase",
+                    SdkValue::text(layerfs_sandbox::route::daemon::refusal::BROKEN),
+                ),
+                ("broken", SdkValue::Bool(true)),
+                ("cause", SdkValue::text(cause)),
+            ]),
+        });
+    }
     let start = start_folder(&directory, exec.cwd)?;
     // a Sandbox with no runtime is refused before any record is made
     let runtime = state.runtime()?;
+    // Reopening the Sandbox may leave an idle connection in this CLI's
+    // pool. Release it before spawn so commands waiting for each other
+    // cannot occupy every daemon slot. Workers keep their shared pool.
+    if layerfs_store::admin::open::cache::is_one_shot() {
+        let deadline = std::time::Instant::now() + SESSION_END;
+        state.controls.end_idle(deadline);
+    }
     let place = layerfs_sandbox::exec::output::folder(
         &layerfs_sandbox::backend::select::scratch(runtime),
         &workspace,
@@ -170,39 +190,30 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         folder,
         exec: id.to_string(),
     });
-    let running = match exec.workspace {
-        Some(_) => None,
-        None => {
-            // its stop handle is recorded once the command runs in it
-            let record = ExecRecord::new(&id, &workspace, (&directory, exec.name)).started_by(
-                exec.tag,
-                exec.caller,
-                command,
-            );
-            let unreached = &mut layerfs_sandbox::exec::settle::unreached;
-            Some(Running::start(
-                &state.directory,
-                &state.id,
-                &record,
-                unreached,
-            )?)
-        }
+    // its stop handle is recorded before the command runs
+    let record = ExecRecord::new(&id, &workspace, (&directory, exec.record.name())).started_by(
+        exec.tag,
+        exec.caller,
+        command,
+    );
+    let running = {
+        // No process may run on after the Workspace closed: a closing path
+        // marks it, then ends what is recorded; this records its handle, then
+        // looks for the mark (`Running::spawned`). Never the Sandbox folder's
+        // turn, which mounts hold.
+        use layerfs_sandbox::record::unmount_guard;
+        Running::start_checked(&state.directory, &state.id, &record, || {
+            if !admission.is_current(&binding)? {
+                return Err(refused("NotMounted", path));
+            }
+            unmount_guard::check_token(&state, token)
+        })?
     };
+    drop(admission);
     let mut handle: Option<Stop> = None;
-    let started = host.started.clone();
     let mut spawned = |stop: &Stop| {
         handle = Some(stop.clone());
-        // a caller that keeps the record records the handle now
-        if let Some(started) = &started {
-            let stop = layerfs_sandbox::record::exec::stop_value(stop);
-            let _ = started.send(SdkValue::map([(
-                "exec_started",
-                SdkValue::map([("stop", stop)]),
-            )]));
-        }
-        running
-            .as_ref()
-            .map_or(Ok(()), |running| running.spawned(stop))
+        running.spawned(stop)
     };
     let slot = ExecSlot {
         workspace: &workspace,
@@ -222,10 +233,7 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         .as_ref()
         .is_some_and(|stop| layerfs_sandbox::cancel::running(stop).unwrap_or(true));
     let detached = output_held || live_descendants;
-    let cancelled = match running {
-        Some(running) => running.finish(detached)?,
-        None => false,
-    };
+    let cancelled = running.finish(detached)?;
     layerfs_home::log::trace::step("exec_record_end");
     let (exit, stdout, stderr) = ran?;
     let code = exit.code;

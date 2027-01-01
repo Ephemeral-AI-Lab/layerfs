@@ -1,0 +1,11 @@
+| Case, Store, changed folders | Time, ms | CPU, ms | Peak memory, MB | Round trips |
+| --- | ---: | ---: | ---: | ---: |
+| merge, postgresql, 15 | 1,355.1 → 1,357.0 (+0%) | 50.0 → 40.0 (-20%) | 26.0 → 26.1 (+0%) | 114 → 114 (+0%) |
+| merge, postgresql, 150 | 2,905.8 → 2,922.7 (+1%) | 80.0 → 90.0 (+12%) | 25.9 → 26.0 (+0%) | 258 → 258 (+0%) |
+| merge, sqlite, 2,048 | 238.8 → 238.7 (-0%) | 230.0 → 240.0 (+4%) | 36.6 → 38.0 (+4%) |  |
+| publish, postgresql, 15 | 1,143.1 → 1,139.4 (-0%) | 30.0 → 40.0 (+33%) | 24.3 → 24.3 (+0%) | 95 → 95 (+0%) |
+| publish, postgresql, 150 | 4,040.1 → 4,049.7 (+0%) | 80.0 → 80.0 (+0%) | 24.7 → 26.5 (+7%) | 366 → 366 (+0%) |
+| publish, sqlite, 2,048 | 219.6 → 217.9 (-1%) | 220.0 → 230.0 (+5%) | 35.7 → 34.0 (-5%) |  |
+
+Same files on both builds, compared in the first pair. Took 102 s.
+The same build twice: these differences are noise. result.json is not written.

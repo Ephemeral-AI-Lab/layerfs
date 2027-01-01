@@ -88,7 +88,7 @@ daemon's Store connection (the URL as configured) and its name resolution
 | `linux-host` | this host's network namespace | out through this host (masqueraded); not this host's `127.0.0.1` |
 | `docker` on a Linux host | this host's network namespace (`--network host` worker) | as `linux-host` |
 | `docker` on macOS (Docker Desktop) | the worker container's namespace | out through the worker's bridge; not the worker's port 7070 on the container's addresses (its published port on this Mac stays reachable by `host.docker.internal`) |
-| `lima` | the VM's | out through the VM; not the VM's `127.0.0.1` (its worker, its daemons; their forwards on this Mac stay reachable by `host.lima.internal`) |
+| `lima` | the VM's | out through the VM; not the VM's `127.0.0.1` (its worker and daemons; its worker's forward on this Mac stays reachable by `host.lima.internal`) |
 | `apple-container` | the container's in its VM | out through the container; not the worker's port 7070 on the container's addresses |
 
 ```text
@@ -143,8 +143,8 @@ lists what is left; host-side forwards stay reachable (below).
 
 **Host-side forwards (owner to confirm, 2026-11-24).** Goal 5 holds for the
 machine's own addresses only. LayerFS's forwards on the host that runs the
-machine are not closed: on a Mac, lima's `ssh -L` daemon forwards and its
-worker forward, Docker Desktop's published worker port
+machine are not closed: on a Mac, lima's `ssh -L` worker forward,
+Docker Desktop's published worker port
 (`127.0.0.1::7070`) and apple-container's (`127.0.0.1:<port>:7070`) all
 listen on the Mac's `127.0.0.1`, which a command reaches through the host
 gateway name (`host.lima.internal`, `host.docker.internal`): the packet
@@ -157,7 +157,6 @@ local process: a daemon admits only its controller (a Noise handshake with
 the controller's static key, the peer key its setup authorizes, and the
 expected instance), and a worker only a client that sends its 32-byte
 secret first. Neither is readable by a command: the controller keys are in
-`sandbox/<name>/control.json` (0600) in the caller's home on the Mac or in
 the worker's root (`/layerfs/data`, outside the Sandbox's pivoted root);
 the worker's secret is `/layerfs/state/secret` (0600, root; a 0700 tmpfs in
 the Docker worker), outside it too; the daemon's own setup in the Sandbox
@@ -166,8 +165,8 @@ directory, which is bound into the root, is `config/daemon.setup` 0600 in a
 `mounts: []`; the Docker worker has its data volume, the bundle read-only
 and the state tmpfs; apple-container its data volume); and every command
 runs as a nonroot uid with no capabilities and no-new-privs. On a Linux
-host there is no such forward: the daemons and a Linux Engine's worker are
-on the host's `127.0.0.1`, which no Sandbox reaches.
+host the daemons and a Linux Engine's worker are on the host's `127.0.0.1`,
+which no Sandbox reaches.
 
 A `namespaces` Sandbox resolves names as the kernel that runs it does: the
 init stage binds that machine's `/etc/hosts` and its resolver file (above)
@@ -219,7 +218,10 @@ leaves unknown exit and storage facts `None`.
 | `delete` | kill groups if not yet, detach mounts, remove the directory | refuse while the cgroup holds a process; remove cgroup tree, directory and private root |
 | Source | [`instance/handle.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/handle.rs) | [`instance/handle.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/handle.rs) |
 
-Neither is retried. On `Drop` an owner only reaps a daemon or init it started
+The process and namespace owners share [one teardown state](../../../../control/crates/layerfs-sandbox/src/spawn/daemon.rs).
+Each records the attempt before running stop or delete. A failed stop does
+not count as a confirmed stop. A directory whose process never started can
+be deleted directly. Neither operation is retried. On `Drop` an owner only reaps a daemon or init it started
 that already exited; a running one is left for `stop`.
 
 ### Exit codes
@@ -252,7 +254,7 @@ and reports `attempted: true` on both. The exit is the root
 process's;
 descendants are not signalled when the command answers and keep running in the
 Sandbox until they exit or are ended by `workspace.cancel`,
-`workspace.unmount --force` or `sandbox.remove` (on `process`, a descendant that
+`workspace.unmount` or `sandbox.remove` (on `process`, a descendant that
 calls `setsid` leaves the command's process group and escapes `workspace.cancel`
 and Sandbox stop; because stdout and stderr pipes close at `POST_EXIT_DRAIN`, a
 background child that keeps writing without redirecting output receives
@@ -263,7 +265,7 @@ background child that keeps writing without redirecting output receives
 ```text
  <root>/<name>/                0755  one directory per Sandbox (namespaces:
                                      0700; its root shows it as /layerfs/daemon)
-   daemon/<store>/             0755  one Store daemon's folder (records layout 4)
+   daemon/<store>/             0755  one Store daemon's folder (records layout 5)
      config/daemon.setup       0600  in a 0700 dir; written once
      overlay/template.sqlite         in a 0700 dir (daemon's template)
      overlay/<namespace>.sqlite      one per mounted Workspace
@@ -362,6 +364,7 @@ environment
 | Rule | Source |
 | --- | --- |
 | Each command leads its own process group, named in `groups/<boot 32 hex>-<pid>-<start>` before anything waits on it; a group that cannot be named is killed at once. | [`instance/exec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/exec.rs) |
+| A command with an exec slot starts held: its process is first a `bash` (`bash -p -c '… read -r _ && exec "$@"'`), with the identity, folder, environment and group of the command, and waits for a line on its stdin. The caller writes it once the slot has the stop handle, and the same process becomes the command by one exec; when the caller is gone first, or the slot refuses the handle, stdin ends and it never runs. `-p` takes no function, option or start file from the environment, where a function named `read` would end the wait; `SHELLOPTS` and `BASHOPTS`, which it would not pass on, go through `/usr/bin/env`. The command is a `bash` too, so a missing one is the same error as before. | `held` in [`instance/exec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/exec.rs) |
 | A name is removed once its group has no member; a process that leaves its group (`setsid`) is followed only when named with `Sandbox::track(pid, start)`. | [`instance/groups.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/groups.rs) |
 | Groups of another boot, or whose leader id now names another start time, are never signalled. | `end`, `members` in `process/groups.rs` |
 
@@ -398,14 +401,14 @@ environment
             path, the directory's tmp/ at /layerfs/home, the runtime layer
             read-only at /layerfs/tools, a tmpfs at /layerfs/workspaces,
             this host's /etc/hosts and resolver file read-only over the
-            root's; pivot; then reaps, forever (records layout 4: it
+            root's; pivot; then reaps, forever (records layout 5: it
             starts no daemon)
    wait for <sandbox>/ready (the inner stage's host pid, which the outer
      stage writes through a descriptor of the Sandbox directory it opened
      before the pivot moved its root); read
      <sandbox>/network
 
- start_daemon (one per Store, on its first mount; records layout 4)
+ start_daemon (one per Store, on its first mount; records layout 5)
    daemon/<store>/ in the Sandbox directory: 0600 setup, overlay/, log
      (a folder no record names is an earlier start's: see below)
    helper daemon --spec <spec> --inner <pid>:<start> --config <guest>
@@ -434,10 +437,13 @@ environment
      setup (a socket), ended (a pipe), the group's folder, stdout, stderr,
      stdin (a socket; without one the command gets /dev/null)
    the outer init stage: its sender is root; clone3 CLONE_INTO_CGROUP
-     child: reads uid, gid, folder, arguments and environment on setup;
-       uid:gid, no-new-privs, the filter, exec, which closes setup;
+     child: waits on setup for uid, gid, folder, arguments and environment;
+       a setup that ends without them (the caller is gone) ends it
+   the child is in the group (cgroup.events): the slot is told its stop handle
+   what to run, on setup
+     child: uid:gid, no-new-privs, the filter, exec, which closes setup;
        or says on setup why not, and exits
-   setup closed without a word: it runs; the slot is told its stop handle
+   setup closed without a word: it runs
    stdout and stderr to the sinks, the request's bytes to stdin
    the outer init stage reaps it: its wait status and the time, on ended
 ```
@@ -451,7 +457,7 @@ environment
    tools/lib/  tools/bin/        the runtime layer, read-only (if it has one)
    daemon/                       the run folder: root only (0700)
      bin/                        the daemon's program and the helper
-     daemon/<store>/             one Store daemon's folder (records layout 4)
+     daemon/<store>/             one Store daemon's folder (records layout 5)
        config/  overlay/         its setup; template.sqlite, <namespace>.sqlite
        daemon.log
      rootfs/upper/  work/        this root's own writable layer
@@ -476,7 +482,7 @@ and unmount the daemon makes later (a Workspace's) reaches commands and
 nothing that view mounts goes back. In it an empty read-only tmpfs, root's
 0700, covers `/layerfs/daemon`; a written resolver file (Resolver, above) is
 bound at `/etc/resolv.conf` first. Every command is created in it, at no
-cost of its own. The Files [root view](inspect.md#sandboxfiles-root) reads
+cost of its own. The Files [root view](inspect.md#files) reads
 this view
 ([`helper root.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/root.rs),
 [`helper init.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/init.rs)).
@@ -485,7 +491,7 @@ this view
 | --- | --- | --- |
 | `HelperSpec` | One 0600 file of absolute paths (`root`, `sandbox`, `daemon`, `config`, `cgroup`, `lower`, `upper`, `work`), an optional `runtime=` line (the Sandbox's copy of the runtime layer), `bind=<rw\|ro>\t<host>\t<guest>` lines, `network=<pool>\t<link>` (its pool and host end name) and an optional `resolver=<file>` (the resolver file written for it). A spec without `runtime=` (written before it) still parses and reopens unchanged. No secret: the helper never reads the daemon setup. | [`instance/spec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/spec.rs) |
 | `Bind` | A sqlite Store's directory, read-write at `/layerfs/daemon/store`: the same directory, so SQLite's WAL and the writers' lock see one inode across Sandboxes and the host; none for a PostgreSQL Store. A bind's host side may not hold the runtime root or the private root, and its guest path may not hold `/layerfs/daemon`. | [`src/runtime/bind.rs`](../../../../control/crates/layerfs-sandbox/src/runtime/bind.rs), `check_bind` in [`instance/create.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/create.rs) |
-| Image | `sha256:<64 hex>`, the archive's config digest; a `docker save` archive with uncompressed layers (gzip or zstd layers refused); unpacked once per digest under `<root>/images` and shared read-only. A reopen unpacks nothing: an image gone is refused. | [`rootfs/mod.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/rootfs/mod.rs), [`src/runtime/image.rs`](../../../../control/crates/layerfs-sandbox/src/runtime/image.rs), [`namespaces/provider.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/provider.rs) |
+| Image | `sha256:<64 hex>`, the archive's config digest; a `docker save` archive with uncompressed layers (gzip or zstd layers refused); unpacked once per digest under `<root>/images` and shared read-only. A layer's whiteout (`.wh.<name>`) removes one entry of its own directory; one whose name is empty, `.` or `..` is refused and nothing is published. An image copied from Docker as a flat tar has no whiteouts: a `.wh.` name in it is an ordinary file. A reopen unpacks nothing: an image gone is refused. | [`rootfs/mod.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/rootfs/mod.rs), [`src/runtime/image.rs`](../../../../control/crates/layerfs-sandbox/src/runtime/image.rs), [`namespaces/provider.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/provider.rs) |
 | Helper | `LAYERFS_SANDBOX_HELPER`, else beside the daemon or this executable; copied into the Sandbox's `bin/`, which a reopen uses. | `namespaces/provider.rs` |
 | Runtime layer | `runtime/` beside the daemon (the sealed bundle's, R5), when it holds this architecture's loader; else none, and the daemon runs on the image's own loader and libraries as before. Copied into the Sandbox's `runtime/` (regular files of `lib/` and `bin/` only; anything else refused; the loader and programs 0755, the libraries 0644), so a bundle replaced under a running Sandbox changes nothing. The init stage binds it read-only, nosuid and nodev at `/layerfs/tools`, and starts the daemon through its loader (`--inhibit-cache --library-path /layerfs/tools/lib`) with `LAYERFS_SANDBOX_RUNTIME=/layerfs/tools` and no `LD_*` variable: the image's loader, libraries and `/etc/ld.so.cache` are never used, so an image with an older glibc, musl or no libc starts it. The image's `/etc/ld.so.preload` is still read by the loader. Its files are unmodified Debian binaries (glibc's loader and libraries, `libgcc_s`, `getent`, `bash-static`, `busybox-static`), several GPL or LGPL: the bundle's `licenses/` holds each package's copyright file and `SOURCES`, the written source offer naming every file's Debian source package, version and snapshot.debian.org page (`sandbox_runtime.sources` in `bundle.json`); `tools/linux_bundle.py sources` downloads exactly those sources to publish beside a release. The three binaries themselves link the build image's OpenSSL (`libssl-dev`) statically: its copyright file and source are in `licenses/` and `SOURCES`, and its version is in `bundle.json`'s `linked`. | `namespaces/provider.rs`, `namespaces/create.rs`, [`helper root.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/root.rs), [`helper init.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/init.rs), [`runtime.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/linux/runtime.rs) |
 | Resolver files | `RESOLVER_FILES` (`/etc/resolv.conf`, `/etc/hosts`) of the launcher's root, each bound read-only at its own path in the Sandbox root, so the Sandbox resolves names as the launcher does; in the commands' mount view, `resolv.conf` is the spec's `resolver=` file instead when the launcher's names a loopback or IPv6 server (Resolver, above), and the daemon keeps the launcher's. A mount point the image lacks is made empty, 0644, in the Sandbox's own writable layer, and one that is a link or another non-file is replaced there; an image whose `/etc` is not a plain directory (a bind through a link would leave the root before the pivot), or whose entry is a directory, keeps its own; a file the launcher lacks is not bound. They are never in a Workspace, a diff or a Commit: they land on the root's `/etc` (the image and the Sandbox's upper layer), and `HelperSpec::resolver_targets` refuses the start when the Sandbox directory or a bind would hold one | [`instance/spec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/spec.rs), [`helper root.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/root.rs) `resolver` |
@@ -493,9 +499,9 @@ this view
 | Commands | The outer init stage starts them (`run_in`, in the diagram above): it is where a command runs already, so a command is one fork of it into its group and one exec, and no process or thread waits beside it. The stage is the Sandbox's single command server, one poll loop: it starts and reaps commands one at a time, askers wait in the socket's bounded datagram queue (`net.unix.max_dgram_qlen`), and its failure is the Sandbox's, so a stage that dies alone leaves running commands without reported ends and starts no further command until its Sandbox is removed. The stage reads nothing a sender wrote: a datagram another user sent, or one without its descriptors, starts nothing, and a text that is no program ends only the process that read it. That process becomes uid:gid with no capabilities and no-new-privs, installs the filter below and execs; one that cannot, or whose group is full, says why, and the run answers it with nothing left. The stage is in no command's group, so a cancel never reaches it. The stage takes the raw wait status, so a command ended by any signal, the real-time ones from 32 to 64 included, answers 128 + that signal and ends neither the stage nor the Sandbox; where the stage gives up, its inner stage is ended with it, and a Sandbox whose stage died alone is still removed (its group is killed before it goes). A command's process starts with descriptors 0-2 only: the stage is started with its creator's other descriptors closed. A datagram whose descriptors no longer fit the stage's limit is cut by the kernel; the stage writes the reason on its setup socket and the run answers that the command did not start. A command whose asker is gone (a killed worker) runs to its end. Where the stage alone is killed, running commands go on, their runs answer a failure without a status, and the Sandbox takes no further command. In a Sandbox with the runtime layer `/layerfs/tools/bin` ends the command's `PATH`; `argv[0]` (`bash`) is looked up on it inside the Sandbox, so the image's own `bash` wins and an image with none runs the runtime's static one. That directory holds only `bash`, `busybox` (no applet links) and `getent`. | [`instance/exec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/exec.rs), [`instance/start.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/start.rs), [`helper commands.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/commands.rs) |
 | Command settings | The outer stage restores the default handling of every signal its Sandbox's creator could have changed (1 to 31 and 34 to 64; 32 and 33 are the C library's) and empties its signal mask before it starts anything, so an ignored `SIGCHLD`, `SIGINT` or `SIGHUP` of the creator reaches neither the stages nor a command: an ignored `SIGCHLD` would leave the kernel reaping commands without telling the stage. Each command's process takes the umask, nice value, CPU affinity and `RLIMIT_*` limits of the process that asked for it (the caller on a host's direct route, the worker on a docker or virtual machine), captured with the request and applied between its fork and its exec, as a command inherited from its helper's parent before; one whose process cannot take them does not start and says why. | [`instance/start.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/start.rs) `Inherited`, [`seccomp.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/seccomp.rs) `default_signals`, `set_nice`, [`helper commands.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/commands.rs), [`instance/exec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/exec.rs) |
 | Daemon stage | `helper daemon` starts one Store's daemon in a running Sandbox, as in the diagram above. Its parent is forked after `setns` into the Sandbox's PID namespace, so the inner stage adopts and reaps it (a daemon started straight from a process outside that namespace would go to the machine's PID 1). The kernel gives the daemon's id across the namespaces in one `SCM_CREDENTIALS` message; one whose id cannot be sent is killed. A daemon's end ends only it; the Sandbox's `cgroup.kill` ends them all. | [`helper daemon.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/daemon.rs), [`instance/daemon.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/daemon.rs) |
-| Dead daemon's mounts | A daemon that died leaves its Workspaces' FUSE mounts in the Sandbox's mount namespace, each answering `ENOTCONN`, where this process cannot reach them. A killed one can also stay: the kernel makes a thread of it wait for a reply only it could give, and that wait keeps its connection open. Placement's reclaim (`reclaim_daemon`) runs `helper clear --inner <pid>:<start> <point>...` before it removes the daemon's records: it enters the inner stage's mount namespace and forces each point off (`MNT_FORCE | MNT_DETACH | UMOUNT_NOFOLLOW`: its connection ends first, which frees whatever waits on it; a point that is a symbolic link is never followed; one already gone or no longer a mount is clear), then removes its folder; the commands' view, a slave, follows. Only points under `/layerfs/workspaces` are accepted. A Sandbox whose inner stage is gone took its mounts with it, and nothing is run. | [`helper clear.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/clear.rs), [`lifecycle/serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) `reclaim_daemon` |
+| Dead daemon's mounts | A daemon that died leaves its Workspaces' FUSE mounts in the Sandbox's mount namespace, each answering `ENOTCONN`, where this process cannot reach them. A killed one can also stay: the kernel makes a thread of it wait for a reply only it could give, and that wait keeps its connection open. Placement's reclaim (`reclaim_daemon`) runs `helper clear --inner <pid>:<start> <point>...` before it removes the daemon's records: it enters the inner stage's mount namespace and forces each point off (`MNT_FORCE \| MNT_DETACH \| UMOUNT_NOFOLLOW`: its connection ends first, which frees whatever waits on it; a point that is a symbolic link is never followed; one already gone or no longer a mount is clear), then removes its folder; the commands' view, a slave, follows. Only points under `/layerfs/workspaces` are accepted. A Sandbox whose inner stage is gone took its mounts with it, and nothing is run. | [`helper clear.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/clear.rs), [`lifecycle/serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) `reclaim_daemon` |
 | Unrecorded daemon folder | A start finds `daemon/<store>/` that no record names when the caller that made it crashed before saving the record. Placement starts a daemon only when no record names one, under the Sandbox's guard, so the folder is that start's: a process of the Sandbox's leaf group whose command line holds `--config` and that folder's setup path is stopped (TERM, 5 s, KILL), the folder is removed and the start goes on. One still running after KILL refuses the start and the folder stays. The `process` backend (macOS Sandboxes, the host environment on both systems) does the same at its daemon start: the start writes `daemon.process` (`<pid> <start> <boot>`, 0600) in the folder right after the spawn, so the process is found by its identity, never by a pid alone; a folder from before that write is matched by a process of this user whose arguments are exactly its start's: `--config <that folder's setup>` as the last two, or on Linux followed by `--new-session`, the one argument the daemon takes after them (`/proc` on Linux, `ps` on macOS, whose daemon takes none; a `ps` that cannot run refuses the start), so a process naming that setup with any other argument after it is left alone. Each candidate is observed first (`LocalProcess::observe`), its command line is read after that, and it counts only while that observed process still runs: a pid reused in between is never taken, and only the observed identity is signalled. | `reclaim_unrecorded` in [`instance/daemon.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/daemon.rs); [`process/instance/orphan.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/orphan.rs) |
-| Command cgroup | With an exec slot, the command is created inside `ws-<workspace>/exec-<exec>` (`clone3` with `CLONE_INTO_CGROUP`), without one inside the init stage's own (the leaf); its stop handle is told only once its exec succeeded. A command that cannot be created there never runs. No exec moves a process between groups: a write to `cgroup.procs` waits for an RCU grace period (5–28 ms after an idle spell), which every command paid before. Only the init stage joins its group, once per Sandbox. Once the command's exit is reported, the run removes its group if nothing of it runs, with one look and no wait; its Workspace's, `ws-<workspace>`, is made by the Workspace's first command and removed when the Workspace goes: at its unmount, after the Sandbox folder's guard and record lock are dropped (removing a cgroup waits on the kernel's one cgroup lock, so holding those locks across it would stall every mount, unmount and Exec of the Sandbox), or when a terminalized record leaves it (`terminalize_missing`), which also removes its command output files, so commands of one Workspace that overlap never take it from each other and one empty group is not left until the Sandbox ends. A group's `populated` drops when its last process has exited, not when it is reaped, but not in order with the parent being told: since Linux 6.19 (d245698d727a) an exiting task leaves its cgroup after `exit_notify`, at its final context switch (later on PREEMPT_RT), so that look can still count the command (650828a686's message said it leaves before `exit_notify`, which holds before 6.19 only); a child signalled with the command may also exit after it. A cancel, early or not, removes the group itself once it reports it empty, which needs no ordering. A group something still runs in (nothing cancelled it) stays and ends with its Sandbox. One known gap follows the table. | `namespaces/exec.rs`, [`instance/cgroup.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/cgroup.rs) |
+| Command cgroup | With an exec slot, the command is created inside `ws-<workspace>/exec-<exec>` (`clone3` with `CLONE_INTO_CGROUP`), without one inside the init stage's own (the leaf); its stop handle is told while its process waits there for what to run, so a caller that is gone before it recorded the handle leaves nothing running. A command that cannot be created there never runs. No exec moves a process between groups: a write to `cgroup.procs` waits for an RCU grace period (5–28 ms after an idle spell), which every command paid before. Only the init stage joins its group, once per Sandbox. Once the command's exit is reported, the run removes its group if nothing of it runs, with one look and no wait; its Workspace's, `ws-<workspace>`, is made by the Workspace's first command and removed when the Workspace goes: at its unmount, after the Sandbox folder's guard and record lock are dropped (removing a cgroup waits on the kernel's one cgroup lock, so holding those locks across it would stall every mount, unmount and Exec of the Sandbox), or when a terminalized record leaves it (`terminalize_missing`), which also removes its command output files (either kills first what is still in it: the waiting process of a stopped caller), so commands of one Workspace that overlap never take it from each other and one empty group is not left until the Sandbox ends. A group's `populated` drops when its last process has exited, not when it is reaped, but not in order with the parent being told: since Linux 6.19 (d245698d727a) an exiting task leaves its cgroup after `exit_notify`, at its final context switch (later on PREEMPT_RT), so that look can still count the command (650828a686's message said it leaves before `exit_notify`, which holds before 6.19 only); a child signalled with the command may also exit after it. A cancel, early or not, removes the group itself once it reports it empty, which needs no ordering. A group something still runs in (nothing cancelled it) stays and ends with its Sandbox. One known gap follows the table. | `namespaces/exec.rs`, [`instance/cgroup.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/cgroup.rs) |
 | Sandbox group layout | The Sandbox's group `<id>` holds no process: its init stages, daemons and commands with no exec slot are in its leaf `<id>/init`, commands with one in `ws-<workspace>/exec-<exec>`. cgroup v2's no-internal-process rule allows only such a group to enable controllers for its children, so `create` splits it before any process joins and gives `init` and each `ws-<workspace>` the memory and pids controllers it has: a Workspace's memory, processes and OOM kills can be read while a command of it runs ([`sandbox.get`](../../api/sdk/sandbox.md#sandboxget) `workspaces[].usage`; its values and peak are those of all its commands since its first one, and a group with nothing in it is omitted), and `<id>`'s own files still count everything. `ws-<workspace>` enables nothing for its command groups. No limit is ever written. | `namespaces/cgroup.rs` `create`, `split`, `leaf` |
 | End | One `cgroup.kill` on `<id>` ends everything the Sandbox started, its leaf and Workspace groups included, whatever session it left; `track` is a no-op. No signal ends a process that waits in the kernel on a killed daemon's mount: when the group still holds one after 200 ms, `helper free <cgroup folder>` runs once. It finds the mount namespaces through the threads still in the group (the init stages can be gone) and forces every LayerFS mount under `/layerfs/workspaces` off in each, but for one the machine's own namespace has too. Reopen checks the recorded init and its membership of the leaf. | `namespaces/cgroup.rs`, [`linux/host_checks.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/linux/host_checks.rs) `in_cgroup` |
 
@@ -537,9 +543,6 @@ Desktop and in this host's on a Linux Engine, and the worker's own port on
 the container's addresses is closed to them (Every `namespaces` Sandbox's
 own network, above; its port published on the Mac is not: Host-side
 forwards).
-Docker publishes ports only when a container starts, so the
-machine refuses a forward and every call goes through the worker
-([Machines: platforms](../machines/platforms.md)).
 
 A Sandbox record written by the retired docker backend (`backend` or
 `runtime` `docker`, or a started docker-machine record with no `runtime`) is

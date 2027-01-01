@@ -217,7 +217,15 @@ fn pipelined_commit_matches_single_thread() {
         ("b.txt", 0, b"beta\n"),
         ("small.txt", 0, b"changed\n"),
     ];
-    for changes in [large, small] {
+    // Cross a namespace record page, then edit two existing files in
+    // separate private scopes. Neither file may inherit the other's notes.
+    let names: Vec<_> = (0..70).map(|i| format!("many-{i:03}")).collect();
+    let mut paged: Vec<(&str, u64, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), 0, &b"x"[..]))
+        .collect();
+    paged.extend([("keep.bin", 2048, &edit[..]), ("big.bin", 8192, &edit[..])]);
+    for changes in [large, small, &paged[..]] {
         write(&piped, changes);
         write(&single, changes);
         let ours = piped.commit_captured(&options()).unwrap();

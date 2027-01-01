@@ -86,9 +86,11 @@ fn clearing_a_killed_daemons_mounts_ends_what_waits_on_them() {
     }
     let fixture = Fixture::new("stuck-clear");
     let provider = fixture.provider().unwrap();
-    let (mut env, daemon, waits) = stuck(&fixture, provider);
+    let (mut env, mut daemon, waits) = stuck(&fixture, provider);
     waits.signal(Signal::SIGKILL).unwrap();
-    daemon.process().unwrap().signal(Signal::SIGKILL).unwrap();
+    // Single-Store reclaim stops the daemon before clearing the mounts.
+    daemon.stop(0).unwrap();
+    assert!(daemon.process().unwrap().gone());
     assert!(
         !ended(waits, Duration::from_millis(500)),
         "nothing waits on the mount: the test proves nothing"

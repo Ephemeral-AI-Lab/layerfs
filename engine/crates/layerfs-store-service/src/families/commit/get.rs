@@ -1,12 +1,16 @@
-//! `commit.get`: one Commit of the project, by its id or a prefix.
-use crate::families::args::{project, text, Answer};
-use crate::{history::listing, StoreService};
+//! `commit.get`: one Commit of the project, by id, prefix or attempt.
+use crate::families::args::{invalid, project, Answer};
+use crate::history::{listing, resolve};
+use crate::StoreService;
 use layerfs_protocol::sdk::SdkValue;
 
-/// `get({ commit, branch? })`: the Commit, resolved in one read of
-/// the identity index; with `branch`, only one that Branch's history holds.
+/// Both selectors apply the same optional Branch history check.
 pub fn get(service: &StoreService, args: &SdkValue) -> Answer {
     let stack = project(service, args)?;
-    let commit = text(args, "commit")?;
-    listing::commit(&service.store, &stack, commit, args.get_text("branch"))
+    let saved = match (args.get_text("commit"), args.get_text("attempt")) {
+        (Some(id), None) => resolve::commit(&service.store, &stack, id)?,
+        (None, Some(key)) => resolve::attempt(&service.store, &stack, key)?,
+        _ => return Err(invalid("give exactly one of commit or attempt")),
+    };
+    listing::commit(&service.store, &stack, &saved, args.get_text("branch"))
 }

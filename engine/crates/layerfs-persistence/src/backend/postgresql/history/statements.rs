@@ -25,12 +25,6 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
         "gc_tuple_read" => Ok(include_str!(
             "../../../../sql/postgresql/gc/mark/tuple_read.sql"
         )),
-        "removal_totals" => Ok(include_str!(
-            "../../../../sql/postgresql/history/removal/totals.sql"
-        )),
-        "history_remove_unreachable_totals" => Ok(include_str!(
-            "../../../../sql/postgresql/gc/unreachable_removal/totals.sql"
-        )),
         // The shared closure joins each round's new nodes to every history
         // edge, so a chain of n unpublished Commits costs n scans of the edge
         // set. This text follows each new node's own row by primary key.
@@ -47,6 +41,9 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
         )),
         "gc_lock_xact_exclusive" => Ok(include_str!(
             "../../../../sql/postgresql/gc/lock_xact_exclusive.sql"
+        )),
+        "gc_mount_preview" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent/mount_preview.sql"
         )),
         "gc_advisory_holder" => Ok(include_str!(
             "../../../../sql/postgresql/gc/advisory_holder.sql"
@@ -226,9 +223,6 @@ pub(crate) fn arrays(key: &str) -> Option<&'static str> {
         )),
         "hint_blocks_of_groups" => Some(include_str!(
             "../../../../sql/postgresql/history/index/hint_blocks_of_groups.sql"
-        )),
-        "hint_blocks_recent" => Some(include_str!(
-            "../../../../sql/postgresql/history/index/hint_blocks_recent.sql"
         )),
         _ => None,
     }

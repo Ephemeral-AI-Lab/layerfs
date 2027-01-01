@@ -57,6 +57,27 @@ pub fn allocator_limits(arenas: impl std::fmt::Display) -> String {
     )
 }
 
+/// What sets glibc's limits from outside: a launcher's or the user's own.
+const SET: [&str; 4] = [
+    "GLIBC_TUNABLES",
+    "MALLOC_ARENA_MAX",
+    "MALLOC_MMAP_THRESHOLD_",
+    "MALLOC_TRIM_THRESHOLD_",
+];
+
+/// Gives this process the limits of [`allocator_limits`] but [`KEPT`], which
+/// glibc takes only from the environment. For the `layerfs` command: an import
+/// into a PostgreSQL Store runs in it, and its freed buffers were most of its
+/// peak (layerfs-project#544). Call it first in `main`: glibc allows it only
+/// while no other thread uses the allocator. It does nothing where one of
+/// [`SET`] is set, and where the allocator is not glibc's.
+pub fn limit() {
+    if SET.iter().all(|name| std::env::var_os(name).is_none()) {
+        let processors = thread::available_parallelism().map_or(1, |n| n.get());
+        super::trim::limit(processors.max(ARENAS), MAPPED, TRIMMED);
+    }
+}
+
 /// How long nothing must be noted before the heap is trimmed.
 const QUIET: Duration = Duration::from_secs(2);
 /// The longest a trim waits after the first note, however busy the process.

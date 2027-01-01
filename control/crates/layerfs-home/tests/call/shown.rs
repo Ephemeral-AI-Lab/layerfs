@@ -4,6 +4,27 @@
 use layerfs_home::reply::values::{shown, SHOWN};
 use layerfs_protocol::sdk::SdkValue;
 
+#[test]
+fn taking_a_field_preserves_its_allocation_and_the_first_match() {
+    use layerfs_home::reply::values::take_field;
+
+    let bytes = vec![1, 2, 3];
+    let address = bytes.as_ptr();
+    let mut frame = SdkValue::map([
+        ("value", SdkValue::Bytes(bytes)),
+        ("steps", SdkValue::Int(7)),
+        ("value", SdkValue::Int(8)),
+    ]);
+    assert_eq!(take_field(&mut frame, "event"), None);
+    let Some(SdkValue::Bytes(bytes)) = take_field(&mut frame, "value") else {
+        panic!("first value must be the attachment");
+    };
+    assert_eq!(bytes.as_ptr(), address);
+    assert_eq!(frame.get_int("steps"), Some(7));
+    assert_eq!(take_field(&mut frame, "value"), Some(SdkValue::Null));
+    assert_eq!(take_field(&mut SdkValue::Null, "value"), None);
+}
+
 fn names(n: usize) -> Vec<SdkValue> {
     (0..n).map(|i| SdkValue::text(format!("n{i}"))).collect()
 }

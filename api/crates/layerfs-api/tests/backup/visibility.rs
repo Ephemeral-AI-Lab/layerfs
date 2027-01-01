@@ -142,7 +142,7 @@ fn backed_up(tag: &str) -> (PathBuf, PathBuf, [u8; 32]) {
 /// A hidden path moved no head, so the link still names the heads the Store
 /// has: the install is refused `Conflict`, the Store's file and its marker
 /// stay, and the path is still hidden. A link written at the heads the
-/// Store has now, as a new backup writes it, lets the same install through,
+/// Store has now, as a new backup writes it, allows a newly admitted install,
 /// and the backup, which hid nothing, shows the path again.
 #[test]
 fn an_in_place_restore_is_refused_over_a_path_hidden_since_its_link() {
@@ -173,6 +173,10 @@ fn an_in_place_restore_is_refused_over_a_path_hidden_since_its_link() {
 
     link(&home, &heads(&file).unwrap());
     close(&home);
+    let stale = install_as(&home, "shop", Some(&record), &record, &staged).unwrap_err();
+    assert_eq!(stale.code, "Conflict");
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+    let record = StoreRecord::of(&home, "shop").unwrap();
     install_as(&home, "shop", Some(&record), &record, &staged).unwrap();
     assert!(
         !staged.exists(),
@@ -218,5 +222,44 @@ fn a_restore_under_a_new_name_takes_the_backup_as_it_was() {
         before,
         "the Store it came from keeps its marker"
     );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn an_orphan_sweep_removes_only_the_named_stores_link() {
+    let home = tempdir("orphan");
+    home::open(&home).unwrap();
+    let staging = home.join("store/.restore-dead");
+    layerfs_home::disk::private_dir(&staging).unwrap();
+    std::fs::write(staging.join("lock"), b"").unwrap();
+    let marker = staging.join("store-name");
+    std::fs::create_dir(&marker).unwrap();
+    let staged = staging.join("store.sqlite");
+    std::fs::write(&staged, b"orphan").unwrap();
+    for name in ["shop", "other"] {
+        let dir = paths::store_dir(&home, name);
+        layerfs_home::disk::private_dir(&dir).unwrap();
+        std::fs::hard_link(&staged, paths::store_file(&home, name)).unwrap();
+        std::fs::create_dir(dir.join("project")).unwrap();
+    }
+    // A read error must keep the only evidence that links the orphan to this restore.
+    let refused = call(&home, "store.create", &[("name", t("shop"))]).unwrap_err();
+    assert_eq!(refused.0, "Exists");
+    assert_eq!(std::fs::read(&staged).unwrap(), b"orphan");
+    assert!(paths::store_file(&home, "shop").exists());
+    let log = std::fs::read_to_string(paths::log_dir(&home).join("sweep.jsonl")).unwrap();
+    assert!(log
+        .lines()
+        .any(|line| line.contains("failed") && line.contains("store-name")));
+    std::fs::remove_dir(&marker).unwrap();
+    std::fs::write(&marker, b"shop").unwrap();
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    assert!(!staging.exists());
+    assert_eq!(
+        std::fs::read(paths::store_file(&home, "other")).unwrap(),
+        b"orphan"
+    );
+    assert!(paths::store_dir(&home, "other").join("project").is_dir());
+    close(&home);
     std::fs::remove_dir_all(home).unwrap();
 }

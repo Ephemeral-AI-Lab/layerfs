@@ -451,13 +451,6 @@ impl OverlayCapturedRuns for InheritedPort<'_> {
     }
 }
 impl OverlayOperationRecords for InheritedPort<'_> {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: layerfs_overlay::IndexedOperationRecordKey,
-    ) -> WorkspaceResult<layerfs_vfs::OperationRecordReply<bool>> {
-        self.client.operation_record_contains(scope, key)
-    }
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -482,14 +475,6 @@ impl OverlayOperationRecords for InheritedPort<'_> {
         changes: Vec<layerfs_overlay::IndexedOperationRecordChange>,
     ) -> WorkspaceResult<layerfs_vfs::OperationRecordReply<layerfs_vfs::OperationRecordApply>> {
         self.client.operation_record_apply(scope, changes)
-    }
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<layerfs_vfs::OperationRecordReply<Vec<[u8; 32]>>> {
-        self.client.operation_record_keys(scope, kind, excluded)
     }
     fn operation_record_keys_after(
         &self,

@@ -204,7 +204,7 @@ fn postgresql_open_costs_on_the_wire() {
         row("host create (attach + project lookup)", &wire);
         drop(attached);
 
-        // #64 option A: the caller's side of a mount of a forwarded Sandbox
+        // #64 option A: the caller's side of a mount of a Sandbox
         // before option B (and of a status still): one light-checked session
         // finds the project and the Branch (id and head) by name. Since
         // option B a mount's caller reads nothing; its daemon finds the

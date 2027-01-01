@@ -24,7 +24,7 @@ impl Kernel {
         }
         released
     }
-    fn retained_count(&self) -> usize {
+    pub(crate) fn retained_count(&self) -> usize {
         self.retained
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())

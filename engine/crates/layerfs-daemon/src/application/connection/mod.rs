@@ -1,6 +1,5 @@
-//! Authenticated control connections: the accept loop's failures, slot
-//! admission, workers and retained failure records.
+//! Authenticated control connections: accept failures, flat admission limit
+//! and worker threads.
 pub(crate) mod accept;
-pub(crate) mod retained;
 pub(crate) mod slots;
 pub(crate) mod workers;

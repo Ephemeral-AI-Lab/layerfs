@@ -5,6 +5,8 @@ mod no_start;
 mod root;
 mod settle;
 mod settle_start_stop;
+#[path = "../../../../../control/crates/layerfs-machine/tests/support/shortened.rs"]
+mod shortened;
 mod start_stop;
 mod take_down;
 mod worker_dial;

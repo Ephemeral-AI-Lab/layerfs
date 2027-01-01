@@ -11,7 +11,6 @@
 //! connections. A [`SandboxState`] is one daemon of one Sandbox.
 use crate::route::machine::Host;
 use crate::CommandIdentity;
-use crate::MountedWorkspace;
 use layerfs_home::lock::mutex::lock;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::daemon::WorkspaceToken;
@@ -19,12 +18,6 @@ use layerfs_protocol::sdk::SdkRefusal;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
-
-/// One mounted Workspace.
-pub struct Mount {
-    pub workspace: MountedWorkspace,
-    pub branch: String,
-}
 
 /// One live daemon: the daemon of Store `store` in Sandbox `id`.
 pub struct SandboxState {
@@ -35,9 +28,7 @@ pub struct SandboxState {
     pub name: String,
     /// Its Sandbox's folder, `<root>/sandbox/<id>/`.
     pub directory: PathBuf,
-    /// Its Sandbox's environment, observed where it runs; `None` for a
-    /// daemon this process reaches only through its forwarded port (#535
-    /// G4), whose environment is in its machine.
+    /// Its Sandbox's environment, observed where it runs.
     pub runtime: Option<Arc<crate::Sandbox>>,
     /// Its daemon process, observed where it runs.
     pub daemon: Option<Box<crate::Daemon>>,
@@ -45,7 +36,6 @@ pub struct SandboxState {
     pub workspaces: u32,
     pub identity: CommandIdentity,
     pub controls: crate::route::daemon::channel::pool::Controls,
-    pub mounts: Mutex<BTreeMap<String, Mount>>,
 }
 
 /// A live daemon's key: its Sandbox's folder and its Store.
@@ -78,7 +68,7 @@ pub fn forget_daemon(directory: &std::path::Path, store: &str) -> Result<(), Sdk
 /// ended the daemon this process reached and started another: a state of the
 /// earlier one says nothing of what runs, so it is forgotten and the caller
 /// reopens the daemon from its records.
-fn known(key: &DaemonKey) -> Result<Option<Arc<SandboxState>>, SdkRefusal> {
+pub(super) fn known(key: &DaemonKey) -> Result<Option<Arc<SandboxState>>, SdkRefusal> {
     let Some(state) = lock(&SANDBOXES)?.get(key).cloned() else {
         return Ok(None);
     };
@@ -148,6 +138,16 @@ pub fn sandbox(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon(host, &host.store)
 }
 
+/// State for one recovery call. Do not cache a cold reopen before its
+/// caller authenticates, or wait for a pooled connection or mount scan.
+pub fn recovery(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
+    let directory = crate::record::discovery::sandbox_dir(host)?;
+    match known(&(directory, host.store.clone()))? {
+        Some(state) => Ok(state),
+        None => crate::record::discovery::reopen_with_pool(host, &host.store, None),
+    }
+}
+
 /// The daemon of Store `store` in the Sandbox `host` names ([`sandbox`]).
 pub fn daemon(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_within(
@@ -177,20 +177,13 @@ fn daemon_within(
     }
 }
 
-/// The daemon of the call's Store in the Sandbox `host` names when it
-/// still runs ([`daemon_live`]).
-pub fn sandbox_live(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
-    daemon_live(host, &host.store)
-}
-
-/// The daemon of Store `store` in the Sandbox `host` names when it still
-/// runs: this process's state of the one recorded now ([`known`]), checked by
-/// one answer on its endpoint (`Controls::answers`, one-root §3.4a), or
-/// reopened from its records (which asks it too). A definitive answer that it is not there makes this
-/// process forget the state and reopen the daemon from its records as they
-/// are now; only their daemon, found gone too, is the refusal of
-/// `reopen::gone`. The next placement of its Store closes its Workspaces and
-/// starts another. No answer in time is `Busy` (`place::no_answer`), never gone.
+/// The daemon of Store `store` in the Sandbox `host` names when its exact
+/// recorded process is not proven gone: this process's state of the one
+/// recorded now ([`known`]), or one reopened from its records. A proven-gone
+/// process makes this process forget the state and reopen from the records,
+/// whose process check returns `reopen::gone`. The next placement of its Store
+/// closes its Workspaces and starts another. No endpoint answer participates
+/// in this judgment.
 pub fn daemon_live(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_live_within(
         host,
@@ -200,8 +193,8 @@ pub fn daemon_live(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRef
 }
 
 /// [`daemon_live`] for a read: a daemon this process has not reached yet is
-/// reopened within `wait` (its first connection and its Workspaces' status
-/// probes), so one that refuses every connection is reported in that time
+/// reopened within `wait` (its first connection), so one that refuses every
+/// connection is reported in that time
 /// rather than after the ordinary admission wait.
 pub fn daemon_live_within(
     host: &Host,
@@ -215,44 +208,14 @@ pub fn daemon_live_within(
     let Some(state) = known(&key)? else {
         return daemon_within(host, store, wait);
     };
-    let Some(daemon) = &state.daemon else {
-        // a forwarded daemon: its forward must still run (#535 G4)
-        if let Err(refusal) = crate::route::direct::live(&state) {
-            forget_state(&key, &state)?;
-            return Err(refusal);
-        }
+    if state.daemon.is_none() {
         return Ok(state);
-    };
-    if let Err(failure) = daemon.endpoint() {
-        forget_state(&key, &state)?;
-        return match failure.container_stopped() {
-            true => daemon_within(host, store, wait),
-            false => Err(crate::route::daemon::refusal::wire(failure)),
-        };
     }
-    // one look at its endpoint (one-root §3.4a), on an idle pooled
-    // connection when there is one: gone only on a definitive answer, busy
-    // (refused, kept in the table) when none came in time
-    use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
-    let heard = state.controls.answers(ANSWER_WAIT.min(wait));
-    let heard = match crate::record::discovery::daemon_record(&state.directory, &state.store) {
-        Ok(Some(value)) => crate::record::discovery::busy_or_gone(&value, heard),
-        _ => heard,
-    };
-    match heard {
-        Heard::Answered(_) => Ok(state),
-        Heard::Busy(why) => Err(crate::route::place::no_answer(
-            &state.directory,
-            &state.store,
-            &why,
-        )),
-        Heard::Unreadable => {
-            forget_state(&key, &state)?;
-            Err(crate::route::daemon::refusal::unreadable_hello())
-        }
-        // what this process held says no more than that: the records as they
-        // are now say whether a daemon of its Store runs
-        Heard::Gone(_) => {
+    match crate::record::discovery::daemon_record(&state.directory, &state.store)? {
+        Some(value) if !crate::record::discovery::process_gone(&value) => Ok(state),
+        // What this process held says no more than that: the records as they
+        // are now decide whether a daemon of its Store runs.
+        _ => {
             forget_state(&key, &state)?;
             daemon_within(host, store, wait)
         }
@@ -285,8 +248,7 @@ pub fn end_idle_sessions(within: std::time::Duration) -> usize {
 }
 
 impl SandboxState {
-    /// Its Sandbox's environment; a forwarded daemon's is its machine's,
-    /// which this process does not run (its commands go through the worker).
+    /// Its Sandbox's environment.
     pub fn runtime(&self) -> Result<&crate::Sandbox, SdkRefusal> {
         self.runtime.as_deref().ok_or_else(|| {
             refused(
@@ -299,51 +261,30 @@ impl SandboxState {
         })
     }
 
-    /// The token of the Workspace mounted at `path`.
-    pub fn token(&self, path: &str) -> Result<WorkspaceToken, SdkRefusal> {
-        crate::record::unmount_guard::check(self, path)?;
-        self.mounted(path, |mount| mount.workspace.bound.token)
+    /// The token of the mounted Workspace of `record`: `NotMounted` while an
+    /// unmount takes it, and for one whose mount gave no answer. No other
+    /// Workspace is read or asked.
+    pub fn token_of(
+        &self,
+        record: &crate::record::WorkspaceRecord,
+    ) -> Result<WorkspaceToken, SdkRefusal> {
+        let token = crate::record::discovery::token_of(record)?;
+        crate::record::unmount_guard::check_token(self, token)?;
+        Ok(token)
     }
 
-    /// The token of the Workspace at `path` after unmount admission checked it.
-    pub fn unmount_token(&self, path: &str) -> Result<WorkspaceToken, SdkRefusal> {
-        self.mounted(path, |mount| mount.workspace.bound.token)
+    /// The refusal of a call at `path`, where no Workspace is mounted.
+    pub fn not_mounted(&self, path: &str) -> SdkRefusal {
+        refused("NotMounted", format!("{}:{path} is not mounted", self.id))
     }
 
-    /// The Workspace mounted at `path`: its binding and Ready receipt.
-    pub fn workspace(&self, path: &str) -> Result<MountedWorkspace, SdkRefusal> {
-        crate::record::unmount_guard::check(self, path)?;
-        self.mounted(path, |mount| mount.workspace.clone())
-    }
-
-    /// The kernel directory of the Workspace mounted at `path`.
-    pub fn directory(&self, path: &str) -> Result<String, SdkRefusal> {
-        crate::record::unmount_guard::check(self, path)?;
-        self.mounted(path, |mount| mount.workspace.ready.directory.clone())
-    }
-
-    /// `pick` from the mount at `path`. A mount this process knows is used
-    /// while its shared record exists. Otherwise (an unknown path, or a
-    /// known one another process unmounted) the shared records are read
-    /// once, for whatever is mounted there now; the full refresh replaces
-    /// the table, so a stale entry goes with it.
-    fn mounted<T>(&self, path: &str, pick: impl Fn(&Mount) -> T) -> Result<T, SdkRefusal> {
-        let known = lock(&self.mounts)?
-            .get(path)
-            .map(|mount| (mount.workspace.bound.token, pick(mount)));
-        match known {
-            Some((token, value))
-                if crate::record::discovery::workspace_file(self, token).exists() =>
-            {
-                return Ok(value)
-            }
-            _ => {
-                crate::record::discovery::refresh(self)?;
-            }
+    /// The refusal of a question to this daemon about its Workspace at
+    /// `path` that ended in `failure`: a daemon without it says it is not
+    /// mounted.
+    pub fn refusal(&self, path: &str, failure: Box<crate::OperationFailure>) -> SdkRefusal {
+        match crate::record::discovery::absent(&failure) {
+            true => self.not_mounted(path),
+            false => crate::route::daemon::refusal::failure(failure),
         }
-        lock(&self.mounts)?
-            .get(path)
-            .map(pick)
-            .ok_or_else(|| refused("NotMounted", format!("{}:{path} is not mounted", self.id)))
     }
 }

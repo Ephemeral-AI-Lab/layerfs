@@ -12,7 +12,6 @@ use crate::record::SandboxRecord;
 use crate::route::daemon::channel::fence::Fence;
 use crate::route::daemon::channel::operator;
 use crate::route::daemon::channel::pool::{Controls, Dial};
-use crate::route::direct;
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_home::secret::keys;
@@ -23,8 +22,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The daemon's operator read model of control admission and retained
-/// connection failures.
+/// The daemon's control-capacity read model (`{ open, limit }`).
 pub const OPERATION: &str = layerfs_protocol::daemon::OPERATION;
 
 /// How long one daemon query may take: connecting, its Hello and its one
@@ -80,13 +78,9 @@ pub fn lent(controls: &Controls) -> Result<SdkValue, SdkRefusal> {
     answer
 }
 
-/// The address of a running Sandbox's daemon when its record names one to
-/// this host: a forwarded machine's forward, else the endpoint the start
-/// recorded in `control.json`. Nothing is observed or started.
+/// The endpoint a running Sandbox's start recorded in `control.json`.
+/// Nothing is observed or started.
 pub fn endpoint(home: &Path, sandbox: &SandboxRecord) -> Option<SocketAddr> {
-    if let Some(forward) = sandbox.daemon().and_then(direct::forward_of) {
-        return Some(forward);
-    }
     let keys = keys::daemon_keys(&paths::sandbox_dir(home, sandbox.name()))
         .ok()
         .flatten()?;

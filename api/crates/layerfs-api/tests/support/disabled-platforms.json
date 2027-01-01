@@ -51,11 +51,7 @@
       "daemons": [
         {
           "store": "shop",
-          "state": "started",
-          "forward": {
-            "machine": "legacy",
-            "address": "$address"
-          }
+          "state": "started"
         }
       ]
     }

@@ -3,16 +3,12 @@
 //! `<name>.1.<extension>`, replacing an older one, so a log and its
 //! rotated file together stay near twice that size.
 //!
-//! Two ways, by who holds the file. [`rotate`] renames it: for a log no
-//! process holds open, either because every writer opens, appends one line
-//! and closes (`log/*.jsonl`, `trace/calls.jsonl`), or because its one
-//! writer has not started yet. [`rotate_in_place`] copies it and then
-//! empties it: for a log other processes may still hold open for appending
-//! (a machine's `forward.log`, shared by its forwards), whose descriptors
-//! a rename would leave writing into the rotated file. Neither waits,
-//! locks or retries: a caller that shares a log with other rotators takes
-//! its own lock first.
-use std::fs::{self, OpenOptions};
+//! [`rotate`] renames a log no process holds open, either because every
+//! writer opens, appends one line and closes (`log/*.jsonl`,
+//! `trace/calls.jsonl`), or because its one writer has not started yet. It
+//! never waits, locks or retries: a caller that shares a log with other
+//! rotators takes its own lock first.
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
@@ -49,19 +45,5 @@ pub fn rotate(path: &Path, limit: u64) -> io::Result<bool> {
         return Ok(false);
     }
     fs::rename(path, rotated(path))?;
-    Ok(true)
-}
-
-/// Copies `path` to [`rotated`] when it is larger than `limit`, replacing
-/// an older rotated file, then empties `path` in place; answers whether it
-/// did. The file is never renamed, so a process that holds it open for
-/// appending keeps writing into it, at its new end. A line such a process
-/// writes between the copy and the emptying is lost.
-pub fn rotate_in_place(path: &Path, limit: u64) -> io::Result<bool> {
-    if !past(path, limit)? {
-        return Ok(false);
-    }
-    fs::copy(path, rotated(path))?;
-    OpenOptions::new().write(true).open(path)?.set_len(0)?;
     Ok(true)
 }

@@ -115,7 +115,6 @@ mod counted {
             commit(id: CommitId) -> HistoryResult<Option<CommitRecord>>;
             layer(id: LayerId) -> HistoryResult<Option<LayerRecord>>;
             commit_history(request: &CommitHistoryRequest) -> HistoryResult<PageResult<CommitRecord>>;
-            layer_history(request: &LayerHistoryRequest) -> HistoryResult<PageResult<LayerRecord>>;
             initialize_layerstack(request: &StackInitialization) -> HistoryResult<LayerStackRecord>;
             fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
             merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
@@ -213,7 +212,7 @@ fn within(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
 fn quiet_within(harness: &Harness, token: WorkspaceToken, limit: Duration) -> bool {
     let mut last = None;
     within(limit, || {
-        let work = harness.status(token).kernel.unwrap().work.unwrap();
+        let work = harness.mount_work(token);
         let now = (work.active, work.completed);
         let settled = work.active == 0 && last == Some(now);
         last = Some(now);
@@ -224,14 +223,11 @@ fn quiet_within(harness: &Harness, token: WorkspaceToken, limit: Duration) -> bo
 /// kept anything retained or terminal.
 fn engine(fx: &Fx, token: WorkspaceToken, limit: Duration) -> (bool, Option<i64>, bool) {
     let quiet = quiet_within(&fx.harness, token, limit);
-    let status = fx.harness.status(token);
     (
         quiet,
-        status.local.map(|local| local.revision),
-        status
-            .kernel
-            .and_then(|kernel| kernel.work)
-            .is_some_and(|work| work.retained == 0 && work.terminal == 0),
+        fx.harness.try_local(token).map(|local| local.revision),
+        crate::mounted::mount_work(&fx.harness.service, token)
+            .is_some_and(|work| work.terminal == 0),
     )
 }
 
@@ -323,12 +319,12 @@ impl Fx {
     fn write_transactions(&self) -> u64 {
         self.writer.diagnostics().unwrap().write_transactions
     }
-    /// One normal Unmount of a connection the test left quiet. True when it
+    /// One Unmount of a connection the test left quiet. True when it
     /// answered `Unmounted`; its answer is printed either way.
     fn unmount(&self, token: WorkspaceToken, what: &str) -> bool {
         let quiet = quiet_within(&self.harness, token, WAIT);
         let closed = self.harness.try_unmount(token);
-        let clean = matches!(&closed, Ok(done) if done.reply == Reply::Unmounted(token));
+        let clean = matches!(&closed, Ok(done) if matches!(&done.reply, Reply::ForceUnmounted(closed) if closed.token == token));
         println!(
             "PA_UNMOUNT {what}: quiet_before={quiet} unmounted={clean} answer={}",
             match &closed {

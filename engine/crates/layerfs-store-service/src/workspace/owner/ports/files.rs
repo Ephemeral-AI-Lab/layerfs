@@ -1,19 +1,8 @@
-//! Typed independently owned read windows through the real SQL owner.
+//! Typed independently owned captured read windows through the real SQL owner.
 use crate::OwnerClient;
-use layerfs_overlay::{CapturedReader, FileRead, LocalRead};
+use layerfs_overlay::{CapturedReader, LocalRead};
 use layerfs_vfs::{OverlayFileRead, WorkspaceError, WorkspaceResult};
 impl OverlayFileRead for OwnerClient {
-    fn file_read(
-        &self,
-        read: FileRead,
-        offset: u64,
-        length: u32,
-    ) -> WorkspaceResult<Option<LocalRead>> {
-        let done = self.read_job(|job_client: &crate::OwnerClient, route| {
-            job_client.file_read(route, read, offset, length)
-        })?;
-        Ok(done)
-    }
     fn captured_read(
         &self,
         reader: CapturedReader,

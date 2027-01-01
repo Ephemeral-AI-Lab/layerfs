@@ -54,7 +54,8 @@ use super::{
 };
 use crate::lookup as args;
 use layerfs_content::{
-    compare::{memo::Memo, EntryFacts},
+    compare::memo::Memo,
+    filesystem::tree::entries::EntryFacts,
     filesystem::{
         limits::MAXIMUM_PAGE_BYTES,
         name::path::PathName,
@@ -174,7 +175,7 @@ impl<'a> Level<'a> {
     }
 
     /// The path of a listed name (`None`: the walk's own path), joined as
-    /// [`layerfs_content::compare::tree::join`] joins a parent and a name.
+    /// [`layerfs_content::filesystem::tree::entries::join`] joins a parent and a name.
     fn path_of(&self, at: Option<usize>) -> String {
         let mut chain = Vec::new();
         let mut next = at;

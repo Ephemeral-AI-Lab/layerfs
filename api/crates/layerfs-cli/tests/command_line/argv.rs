@@ -41,6 +41,23 @@ fn a_word_in_another_script_is_still_passed_on_whole() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[test]
+fn workspace_unmount_is_always_destructive_and_rejects_old_flags() {
+    let home = tempdir("unmount-argv");
+    let help = run(&mut layerfs(&home, &["workspace", "unmount", "--help"]));
+    assert!(help.status.success());
+    let out = text(&help.stdout);
+    assert!(out.contains("permanently destroy"), "{out}");
+    for flag in ["--force", "--discard"] {
+        assert!(!out.contains(flag), "{out}");
+        let args = ["workspace", "unmount", "box:work", flag];
+        let result = run(&mut layerfs(&home, &args));
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(text(&result.stderr).contains(flag));
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// A command line the table can judge is judged here, before any call:
 /// a `--with` section the call does not take is exit 2; help shows a
 /// Commit message as `-m`; each accepted option is listed once.

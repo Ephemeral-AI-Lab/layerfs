@@ -47,11 +47,11 @@ pub fn history(home: &Path, events: &mut Events<'_>, request: &FileHistory) -> O
         request.cursor.as_deref(),
         request.limit,
     )?;
-    // the Store's continuation is bound to the page size it was made with
-    let size = match &page.carried {
-        Some(carried) => carried.get("size"),
-        None => SdkValue::Int(page.limit),
-    };
+    // The page size is the one this call asks for, as a `file.list` page's
+    // is. The Store's continuation is bound to its query but not to a size,
+    // so a later page may take a different one; the cursor still carries the
+    // size for an older reader.
+    let size = SdkValue::Int(page.limit);
     let mut args = Args::default();
     args.at(
         &page.text("branch").unwrap_or_default(),

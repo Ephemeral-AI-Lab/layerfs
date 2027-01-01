@@ -16,7 +16,7 @@
 //! written, never between the last body byte and the reply: a request it
 //! ends was not complete, so the server stored nothing, and a request whose
 //! body was all sent is answered by its reply (layerfs-project#224 A1).
-use crate::backup::bucket::driver::Span;
+use crate::backup::bucket::driver::{Span, UploadCheck};
 use crate::backup::bucket::error::{local, RemoteError};
 use crate::backup::s3_api::config::S3Config;
 use crate::backup::s3_api::connection::{Connection, Kept};
@@ -34,7 +34,11 @@ const BUFFER: usize = 256 * 1024;
 pub(crate) enum Body<'a> {
     Empty,
     Bytes(&'a [u8]),
-    File { file: &'a mut File, span: Span },
+    File {
+        file: &'a mut File,
+        span: Span,
+        check: Option<&'a mut UploadCheck>,
+    },
 }
 
 impl Body<'_> {
@@ -156,7 +160,7 @@ pub(crate) fn exchange(
         resolver,
     } = transport;
     let (host, port, _, tls) = config.address()?;
-    if let Body::File { file, span } = &mut body {
+    if let Body::File { file, span, .. } = &mut body {
         file.seek(SeekFrom::Start(span.offset))
             .map_err(|e| local("seek", e))?;
     }
@@ -190,7 +194,11 @@ pub(crate) fn exchange(
         Body::Bytes(bytes) => writer
             .write_all(bytes)
             .map_err(|e| uncertain(format!("send: {e}")))?,
-        Body::File { file, span } => {
+        Body::File {
+            file,
+            span,
+            mut check,
+        } => {
             let mut buffer = vec![0; BUFFER];
             let mut left = span.length;
             while left > 0 {
@@ -203,6 +211,9 @@ pub(crate) fn exchange(
                     .map_err(|e| uncertain(format!("source read mid-request: {e}")))?;
                 if n == 0 {
                     return Err(uncertain("source shrank mid-request".to_owned()));
+                }
+                if let Some(check) = &mut check {
+                    check.update(&buffer[..n])?;
                 }
                 // each write's timeout restarts when a few bytes move, so a
                 // peer that takes in a trickle is bounded per buffer instead

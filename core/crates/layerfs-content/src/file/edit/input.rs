@@ -15,11 +15,9 @@
 //! pass possible: bytes already emitted to the bounded consumer can never change.
 //!
 //! The sequence is reached only through [`EditSequence`] and its replacement bytes
-//! only through [`EditSource`]. There is no resident-first convenience sequence:
+//! only through [`IndexedEditSource`]. There is no resident-first convenience sequence:
 //! a stream that must be replayed from a bounded spool supplies its own
 //! implementation, so no type here fixes the run count into resident memory.
-
-use std::io::Read;
 
 use crate::error::{ContentError, ContentResult};
 use crate::file::FileRun;
@@ -106,33 +104,6 @@ pub trait EditSequence {
     }
 }
 
-/// Bounded byte source for replacement ranges.
-///
-/// Implementations are ordinary callers, not product hooks: an in-memory buffer,
-/// a file or a caller-owned producer all satisfy it. `read_at` must fill from
-/// `offset` and return the number of bytes written; a short read means the source
-/// ended, and a declared total that does not match the bytes actually available
-/// is reported as a failure by the operation.
-pub trait EditSource {
-    /// Declared total length of the replacement for `index`.
-    fn replacement_len(&self, index: usize) -> u64;
-
-    /// Reads replacement `index` from `offset` into `buffer`.
-    fn read_at(&self, index: usize, offset: u64, buffer: &mut [u8]) -> ContentResult<usize>;
-
-    /// Reads stable replacement data or declares a logical zero span. Data must
-    /// be nonempty and fit `output`; Zero must be nonempty and fit the declared
-    /// replacement remainder, but may exceed this byte window. End is valid only
-    /// at the declared end. Replaying an offset must describe the same bytes.
-    /// Existing byte providers keep their behavior through this default.
-    fn read_run_at(&self, index: usize, offset: u64, output: &mut [u8]) -> ContentResult<FileRun> {
-        match self.read_at(index, offset, output)? {
-            0 => Ok(FileRun::End),
-            count => Ok(FileRun::Data(count)),
-        }
-    }
-}
-
 /// Stable indexed replacement runs whose metadata and bytes can both fail.
 ///
 /// Each index names the corresponding final edit for the whole operation. Lengths
@@ -154,53 +125,18 @@ pub trait IndexedEditSource {
     ) -> ContentResult<FileRun>;
 }
 
-/// `Read` adapter over one declared replacement range.
-pub struct ReplacementReader<'a> {
-    source: &'a dyn EditSource,
+/// Refuses a replacement whose own length is not the declared one.
+pub(super) fn check_length(
+    source: &dyn IndexedEditSource,
     index: usize,
-    position: u64,
-    length: u64,
-}
-
-impl<'a> ReplacementReader<'a> {
-    /// Reader over `0..length` of replacement `index`.
-    pub fn new(source: &'a dyn EditSource, index: usize, length: u64) -> Self {
-        Self {
-            source,
-            index,
-            position: 0,
-            length,
-        }
+    declared: u64,
+) -> ContentResult<()> {
+    if source.replacement_len(index)? != declared {
+        return Err(ContentError::InvalidEdit {
+            what: "replacement length",
+        });
     }
-
-    /// Bytes not yet read.
-    pub const fn remaining(&self) -> u64 {
-        self.length - self.position
-    }
-}
-
-impl Read for ReplacementReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        let remaining = self.remaining();
-        if remaining == 0 {
-            return Ok(0);
-        }
-        let want = usize::try_from(remaining)
-            .unwrap_or(usize::MAX)
-            .min(buffer.len());
-        let read = self
-            .source
-            .read_at(self.index, self.position, &mut buffer[..want])
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
-        if read == 0 || read > want {
-            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-        }
-        self.position += read as u64;
-        Ok(read)
-    }
+    Ok(())
 }
 
 /// One planned piece of the result, in base and result order.

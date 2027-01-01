@@ -60,6 +60,7 @@ fn large_trees_of_several_phases_leave_room_for_the_later_phases() {
 }
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn a_file_call_names_its_spans_and_its_waits() {
     let fixture = Fixture::new("sdk-timing-coverage", |source| {
         std::fs::write(source.join("seed.txt"), "seed\n").unwrap();

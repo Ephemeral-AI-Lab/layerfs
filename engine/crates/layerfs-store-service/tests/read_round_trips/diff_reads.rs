@@ -161,7 +161,6 @@ fn check(mut store: Store) {
         // Listings of their own: a name no other folder has.
         std::fs::write(folder.join(format!("own{n}")), b"x").unwrap();
     }
-    rt::freeze_times(&source);
     store.init(&source, &mut |_, _| {});
     let opened = store.open("changes");
     change(&opened, "work", 1, 1);

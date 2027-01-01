@@ -18,7 +18,7 @@ use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::pages::format::CompactInodes;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::object::{AuthenticatedObjects, FinalizedConsumer};
-use crate::IndexedConstructionBacking;
+use crate::IndexedEditBacking;
 
 /// Merges ours into theirs against the base.
 ///
@@ -32,8 +32,8 @@ use crate::IndexedConstructionBacking;
 ///
 /// A merge walking theirs that meets a case only a walk of ours decides as
 /// today stops there and walks ours instead, before building anything, in
-/// records of its own kinds; the first walk's records stay in the caller's
-/// scope until its release, and its work counts in the outcome. Those cases:
+/// records of its own kinds. The first walk releases its decisions and
+/// its work counts in the outcome. Those cases:
 /// a serial one side deleted and the other changed or bound elsewhere, a
 /// folder theirs moved, and a folder or a written file at a name both sides
 /// rebound. The bounded lane never does: it walks theirs to the end.
@@ -43,7 +43,7 @@ pub fn merge_roots(
     consumer: &mut dyn FinalizedConsumer,
     input: &MergeInput<'_>,
     fresh: &mut dyn FnMut() -> ContentResult<u64>,
-    records: Option<&mut dyn IndexedConstructionBacking>,
+    records: Option<&mut dyn IndexedEditBacking>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<MergeOutcome> {
     if input.decide_from == WalkSide::Smaller && input.bound.is_some() {
@@ -105,7 +105,7 @@ pub fn merge_roots(
         None => &input.reuse_rules.expect("reuse checked").rules,
     };
     let mut resident = Resident::default();
-    let records: &mut dyn IndexedConstructionBacking = match records {
+    let records: &mut dyn IndexedEditBacking = match records {
         Some(records) => records,
         None => &mut resident,
     };
@@ -197,7 +197,7 @@ struct Walk<'w, 'a> {
     consumer: &'w mut dyn FinalizedConsumer,
     input: &'w MergeInput<'a>,
     fresh: &'w mut dyn FnMut() -> ContentResult<u64>,
-    records: &'w mut dyn IndexedConstructionBacking,
+    records: &'w mut dyn IndexedEditBacking,
     rules: &'w Rules,
     timing: &'w TimingScope<'w, Active>,
 }
@@ -246,6 +246,7 @@ impl Walk<'_, '_> {
             settling: settle::Settling::new(&spill),
         };
         if !ctx.run(timing)? {
+            spill.release_decisions(true)?;
             // The stopped walk's work is part of the merge's.
             outcome.decided += ctx.decided;
             outcome.work.add(std::mem::take(&mut ctx.work));

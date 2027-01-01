@@ -49,6 +49,9 @@ impl StreamedRowSource for StreamedFilesystemInput<'_> {
     fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>> {
         self.rows.inodes()
     }
+    fn retire_inodes_through(&self, serial: u64) -> ContentResult<()> {
+        self.rows.retire_inodes_through(serial)
+    }
     fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>> {
         self.rows.new_inodes()
     }

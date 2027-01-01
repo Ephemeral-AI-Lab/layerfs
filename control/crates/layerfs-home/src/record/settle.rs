@@ -1,29 +1,10 @@
-//! The one settle core (stopfix J1): how a call that takes an entity's
-//! record turns a dead operation's `op` into `last_op`, for every entity
-//! (a Store, a project, a machine, a Sandbox). Each entity says only how to
-//! read and write its record and what its truth decides ([`Entity`]); the
-//! order, the locks and the rules live here, once:
+//! Shared machine and Sandbox recovery. Store and project maintenance
+//! decide and apply their own outcomes. They share decision vocabulary
+//! and refusal details with this module.
 //!
-//! 1. read the record without a lock; no `op`, or a live owner: done;
-//! 2. `decide`, outside every lock. It writes no record: what it may write
-//!    is only forward work its truth needs, right whatever is decided and
-//!    safe to repeat (a `project.init`'s decide forks a missing `main` in
-//!    the Store and discards the Init's staged copy: here, or on a worker
-//!    in the same `project.settle` call that reads the truth).
-//!    [`Decision::Live`] and [`Decision::CannotTell`] keep the `op` and
-//!    refuse (S3), except that a [`Reach::Records`] caller (a lease or a
-//!    mount) keeps a `CannotTell` for the next write call, since a dead
-//!    `op` blocks nothing;
-//! 3. under the locks the entity names ([`Hold`]), once: when the record is
-//!    the one `decide` read and still holds that `op`, the decision is
-//!    written; when the record changed with that `op` still in it the call
-//!    is refused `Conflict` (no second decision, no loop); when another call
-//!    settled that `op` meanwhile, the current record is answered. Records
-//!    other than the entity's own that the write touches (a restore's
-//!    project entries) are read by `apply`, under these locks, never taken
-//!    from `decide`, so [`Entity::same`] needs to compare only the entity's
-//!    record;
-//! 4. every failure to write reaches the caller (S4).
+//! Read once, decide outside locks, then compare the full record under
+//! the locks named by the entity. Keep live or unresolved operations.
+//! Never replay a decision on a changed record. Report any write failure.
 use crate::lock::{entity::EntityLock, home};
 use crate::record::intent::Op;
 use crate::reply::outcome::refused;

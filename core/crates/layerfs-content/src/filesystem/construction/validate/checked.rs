@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{ContentError, ContentResult};
-use crate::filesystem::construction::input::view::{OperationInput, ResidentInput};
+use crate::filesystem::construction::input::view::OperationInput;
 use crate::filesystem::construction::input::{check_operation_input, PreparedRows};
 use crate::filesystem::construction::serial_state::SerialState;
 use crate::filesystem::name::identity::InodeScope;
@@ -136,13 +136,13 @@ pub(crate) fn charge_site(
 /// in validation first. Resident containers - the base-record memo and each
 /// topology map - keep the conservative per-entry rate, because those hold real
 /// decoded records. Neither bounds the work a walk examines.
-fn resident_limit(input: &dyn OperationInput) -> usize {
+fn resident_limit(input: &OperationInput<'_>) -> usize {
     usize::try_from(input.resources().ordering_bytes / 1024).unwrap_or(usize::MAX)
 }
 
 /// The declared-total allowance: one ordering slot per serial, the same figure
 /// as `FilesystemResources::maximum_touched_serials`.
-fn declared_limit(input: &dyn OperationInput) -> usize {
+fn declared_limit(input: &OperationInput<'_>) -> usize {
     input.resources().maximum_touched_serials()
 }
 /// Serial demands one allocator-precondition wave may make.
@@ -223,7 +223,7 @@ pub fn check<'a>(
     input: &'a dyn PreparedRows,
     work: &mut ValidationWork,
 ) -> ContentResult<CheckedInput<'a>> {
-    let view = ResidentInput::new(input);
+    let view = OperationInput::Resident(input);
     let topology = check_operation(reader, &view, &SerialState::new(None), work)?;
     Ok(CheckedInput { input, topology })
 }
@@ -231,7 +231,7 @@ pub fn check<'a>(
 /// Checks one operation and returns the base state it was checked against.
 pub(crate) fn check_operation(
     reader: &dyn AuthenticatedObjects,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     serial: &SerialState<'_>,
     work: &mut ValidationWork,
 ) -> ContentResult<FilesystemTopology> {
@@ -537,7 +537,7 @@ pub(crate) fn charge_directory(work: &mut ValidationWork, directory: DirectoryRe
 
 fn check_new_identities(
     reader: &dyn AuthenticatedObjects,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     topology: FilesystemTopology,
     work: &mut ValidationWork,
 ) -> ContentResult<Option<(u64, u64)>> {
@@ -582,7 +582,7 @@ fn check_new_identities(
 }
 
 /// The root's kind and identity. Classification refused every name that binds it.
-fn check_root_invariants(input: &dyn OperationInput) -> ContentResult<()> {
+fn check_root_invariants(input: &OperationInput<'_>) -> ContentResult<()> {
     let root_serial = input.root_serial();
     if input.base().is_none() {
         let value = input

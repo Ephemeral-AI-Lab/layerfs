@@ -151,11 +151,10 @@ fn filtered_changes_name_a_surviving_hard_link_in_the_selected_subtree() {
         );
         assert!(filtered(&harness, &ready.directory, "/unrelated", paged).is_empty());
     }
-    let Reply::Dirty(report) = harness.try_unmount_kept(ready.token).unwrap().reply else {
-        panic!("changed Workspace accepted normal unmount");
-    };
-    assert_eq!(report.paths, ["/outside"]);
-    assert!(!report.truncated);
+    assert_eq!(
+        filtered(&harness, &ready.directory, "/", false),
+        [entry("/outside", "modified")]
+    );
     // A new name outside the scope must not swallow the in-scope inode row;
     // a removed in-scope alias is reported separately from the surviving one.
     fs::hard_link(root.join("outside"), root.join("another")).unwrap();

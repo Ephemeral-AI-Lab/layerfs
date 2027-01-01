@@ -74,6 +74,23 @@ impl AuthenticatedObjects for Store {
     }
 }
 impl layerfs_vfs::FileLengths for Store {
+    fn sibling_lengths(
+        &self,
+        ids: &[ObjectId],
+        requested: ObjectId,
+    ) -> layerfs_vfs::WorkspaceResult<Vec<Option<u64>>> {
+        self.length_batches.fetch_add(1, Ordering::Relaxed);
+        let lengths = self.lengths.lock().unwrap();
+        ids.iter()
+            .map(|id| {
+                let length = lengths.get(id).copied();
+                if *id == requested && length.is_none() {
+                    return Err(ContentError::MissingObject.into());
+                }
+                Ok(length)
+            })
+            .collect()
+    }
     fn file_length(&self, id: ObjectId) -> layerfs_vfs::WorkspaceResult<u64> {
         self.length_demands.fetch_add(1, Ordering::Relaxed);
         self.lengths

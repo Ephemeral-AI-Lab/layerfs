@@ -67,7 +67,6 @@ pub(crate) fn create(
         inherited_cutoff: 0,
         born: eval.rows.active().number() as u64,
         entries: 0,
-        subdirs: 0,
     };
     // A symlink target is at most one cell and never changes after creation.
     let cell = (fresh.kind == InodeKind::Symlink).then(|| {
@@ -92,14 +91,12 @@ pub(crate) fn create(
         created: Some(fresh.serial),
         detached: None,
         moved_directory: None,
-        inodes: vec![
-            inode.clone(),
-            touched(&directory, now, Some(fresh.kind), None)?,
-        ],
+        inodes: vec![inode.clone(), touched(&directory, now, true, false)?],
         directory_entries: vec![bind(parent, name, fresh.serial)],
         cell,
         write: None,
         claims: None,
+        mode_before: None,
         predecessor: None,
     };
     Ok(Some((changes, inode)))
@@ -135,15 +132,12 @@ pub(crate) fn link(
         created: None,
         detached: None,
         moved_directory: None,
-        // Linking a file or symlink gains no directory.
-        inodes: vec![
-            file.clone(),
-            touched(&directory, now, Some(file.kind), None)?,
-        ],
+        inodes: vec![file.clone(), touched(&directory, now, true, false)?],
         directory_entries: vec![bind(parent, name, serial)],
         cell: None,
         write: None,
         claims: None,
+        mode_before: None,
         predecessor: None,
     };
     Ok(Some((changes, file)))

@@ -58,6 +58,19 @@ pub const CLOCK: Stamp = (i64::MAX, 0);
 /// The Branch history page size the rig asks for; the control window is 32.
 pub const HISTORY: u16 = 32;
 
+/// The Store of `fixture` as the product opens it.
+fn opened(fixture: &installed::Fixture) -> Arc<Store> {
+    open_store(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        4, // three mounted Workspaces plus an independent root verifier
+        2 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap()
+}
+
 pub struct Rig {
     pub fixture: installed::Fixture,
     /// The one Store handle of the test: opened once, never sealed or reopened.
@@ -89,20 +102,25 @@ impl Rig {
         profile: layerfs_overlay::ProfileConfig,
         build: impl Fn(&Path) + 'static,
     ) -> Self {
-        Self::served(label, build, |store, directory, branch| {
+        Self::served(label, build, opened, |store, directory, branch| {
             Harness::with_profile(store, directory, branch, profile)
         })
     }
     /// The standard base tree under a harness whose teardown waits end after
     /// `drain_wait`.
     pub fn with_drain_wait(label: &str, drain_wait: Duration) -> Self {
-        Self::served(label, base_tree, |store, directory, branch| {
+        Self::served(label, base_tree, opened, |store, directory, branch| {
             Harness::with_drain_wait(store, directory, branch, drain_wait)
         })
+    }
+    /// The standard base tree over the Store that `open` opens.
+    pub fn over(label: &str, open: impl FnOnce(&installed::Fixture) -> Arc<Store>) -> Self {
+        Self::served(label, base_tree, open, Harness::new)
     }
     fn served(
         label: &str,
         build: impl Fn(&Path) + 'static,
+        open: impl FnOnce(&installed::Fixture) -> Arc<Store>,
         harness: impl FnOnce(Arc<Store>, &Path, BranchId) -> Harness,
     ) -> Self {
         let started = SystemTime::now()
@@ -117,15 +135,7 @@ impl Rig {
             base = Some(model.flat());
             names
         });
-        let store = open_store(
-            fixture.config.clone(),
-            installed::BINDING,
-            installed::CURSOR,
-            4, // three mounted Workspaces plus an independent root verifier
-            2 * 1024 * 1024,
-            ReservationBlocks::default(),
-        )
-        .unwrap();
+        let store = open(&fixture);
         let harness = harness(store.clone(), &fixture.directory, fixture.branch);
         Self {
             fixture,
@@ -158,7 +168,11 @@ impl Rig {
             .unwrap_or_else(|failure| panic!("{what}: {failure:?}"));
         receipt(&done, what);
         match &done.reply {
-            Reply::Committed(CommitOutcome::Committed { record, .. }) => (**record).clone(),
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { record, .. },
+                merged: None,
+                folded: false,
+            } => (**record).clone(),
             other => panic!("{what}: {other:?}"),
         }
     }
@@ -177,7 +191,11 @@ impl Rig {
             assert_eq!(commit.saved, Default::default(), "{what}");
         }
         match &done.reply {
-            Reply::Committed(CommitOutcome::UpToDate { head, root }) => (*head, *root),
+            Reply::Committed {
+                outcome: CommitOutcome::UpToDate { head, root },
+                merged: None,
+                folded: false,
+            } => (*head, *root),
             other => panic!("{what}: {other:?}"),
         }
     }
@@ -192,11 +210,13 @@ impl Rig {
             .service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-                branch: self.harness.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(self.harness.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
         let token = match &bound.reply {
-            Reply::Bound { token, binding } => {
+            Reply::Mounted { token, binding, .. } => {
                 assert_eq!(
                     binding.effective_root, root,
                     "a fresh bind selects the published root"
@@ -210,8 +230,11 @@ impl Rig {
         let flat = model::canonical(operation.client(), root);
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
-        let closed = self.harness.try_unmount(token).unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(token));
+        let closed = self.harness.release(token).unwrap();
+        assert!(matches!(
+            closed.reply,
+            Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+        ));
         flat
     }
     /// The newest `HISTORY` records of the Branch's Commit ancestry, head
@@ -263,13 +286,7 @@ impl Rig {
     /// drain; returns the drain receipt text.
     pub fn unmount(&self, ready: &ReadyMount) -> String {
         until("connection quiescent", || {
-            let work = self
-                .harness
-                .status(ready.token)
-                .kernel
-                .unwrap()
-                .work
-                .unwrap();
+            let work = self.harness.mount_work(ready.token);
             work.active == 0
         });
         format!("{:?}", self.harness.unmount(ready).kernel)
@@ -513,15 +530,9 @@ pub fn assert_kernel(expected: &Flat, table: &Kernel, what: &str) {
             }
             DIRECTORY => {
                 directories += 1;
-                // R7 update, 2026-10-09: this pinned the projected 2 for
-                // every directory. The count is exact now: 2 plus the
-                // child directories, as a kernel filesystem reports it.
+                // Every live directory reports st_nlink == 1.
                 let children = below.get(name).copied().unwrap_or(0);
-                assert_eq!(
-                    stat.nlink,
-                    2 + children,
-                    "{what}: directory count of {path:?}"
-                );
+                assert_eq!(stat.nlink, 1, "{what}: directory link count of {path:?}");
                 nested += usize::from(children != 0);
             }
             _ => {

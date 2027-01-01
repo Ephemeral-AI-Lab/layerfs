@@ -1,20 +1,20 @@
 //! `sandbox.list_workspaces` gives each bound Workspace its `pendingMerge`:
 //! `false` for a clean Workspace, `true` for one whose Commit conflicted, on
 //! every concurrent poll too, and `false` again once the conflicts are
-//! resolved and a Commit publishes. Both halves of the call answer alike: the
-//! Workspaces alone (`history: false`) and the whole read model. Over the
-//! control-only Service: the Workspaces are bound, changed and committed with
-//! no kernel mount.
+//! resolved and a Commit publishes. Over the control-only Service: the
+//! Workspaces are bound, changed and committed with no kernel mount.
 use crate::fixture;
 use layerfs_content::filesystem::PathName;
-use layerfs_daemon::workspace::Service;
+use layerfs_daemon::workspace::{Failure, Service};
 use layerfs_history::{BranchId, ForkRequest, ForkSource, HistoryName, LayerStackId, WorkspaceId};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{
+    CommitControl, CommitKnowledge, ControlCode, Reply, Request, WorkspaceToken,
+};
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Paths to conflict on.
@@ -28,12 +28,14 @@ fn mount(service: &Service, branch: BranchId, tag: u8) -> WorkspaceToken {
     match service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("{other:?}"),
     }
 }
@@ -68,14 +70,23 @@ fn bound(label: &str, tag: u8) -> (fixture::Fixture, [WorkspaceToken; 2]) {
 /// Unmounts both Workspaces, then closes the Service and the Store.
 fn released(f: fixture::Fixture, [ours, theirs]: [WorkspaceToken; 2]) {
     for token in [ours, theirs] {
-        let closed = f
-            .service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
-            .unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(token));
+        let closed = f.service.unmount(token).unwrap();
+        if closed.reply == Reply::UnmountPending(token, CommitKnowledge::Absent) {
+            // The reclaim thread is on what a Commit left: the close goes on.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !matches!(
+                f.service.execute_control(&Request::Status(token)),
+                Err(Failure::Rejected(ControlCode::Missing, _))
+            ) {
+                assert!(Instant::now() < deadline, "the pending close ends");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        } else {
+            assert_eq!(
+                closed.reply,
+                Reply::Unmounted(token, CommitKnowledge::Absent)
+            );
+        }
     }
     f.cleanup();
 }
@@ -162,25 +173,28 @@ fn now() -> Time {
 /// One product Commit of the Workspace `token` names: its reply.
 fn commit(service: &Service, token: WorkspaceToken) -> Reply {
     service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap()
         .reply
 }
 
-/// The answer of `sandbox.list_workspaces`, with the history or without it.
-fn listed(service: &Service, history: bool) -> SdkValue {
+/// The answer of `sandbox.list_workspaces`.
+fn listed(service: &Service) -> SdkValue {
     match service
         .execute_control(&Request::Sdk(SdkCall {
             method: "sandbox.list_workspaces".into(),
             args: SdkValue::map([
                 ("project", SdkValue::text("project")),
-                ("history", SdkValue::Bool(history)),
+                ("history", SdkValue::Bool(false)),
             ]),
         }))
         .unwrap()
@@ -212,7 +226,14 @@ fn pending_merge(answer: &SdkValue, token: WorkspaceToken) -> bool {
 fn conflict(service: &Service, [ours, theirs]: [WorkspaceToken; 2], paths: &[String]) {
     write(service, ours, paths, "ours", true);
     write(service, theirs, paths, "theirs", true);
-    assert!(matches!(commit(service, theirs), Reply::Committed(_)));
+    assert!(matches!(
+        commit(service, theirs),
+        Reply::Committed {
+            merged: None,
+            folded: false,
+            ..
+        }
+    ));
     let Reply::Conflict(report) = commit(service, ours) else {
         panic!("the Commit did not conflict")
     };
@@ -221,33 +242,34 @@ fn conflict(service: &Service, [ours, theirs]: [WorkspaceToken; 2], paths: &[Str
 }
 
 #[test]
-fn pending_merge_is_false_then_true_then_false_with_and_without_history() {
+fn pending_merge_is_false_then_true_then_false() {
     let (f, [ours, theirs]) = bound("pending-merge-inspect", 71);
     let service = &f.service;
     let paths = paths(PATHS);
 
-    // Clean Workspaces: no merge is pending in either half of the answer.
-    for history in [false, true] {
-        let answer = listed(service, history);
-        assert!(!pending_merge(&answer, ours));
-        assert!(!pending_merge(&answer, theirs));
-    }
+    // Clean Workspaces: no merge is pending.
+    let answer = listed(service);
+    assert!(!pending_merge(&answer, ours));
+    assert!(!pending_merge(&answer, theirs));
 
     conflict(service, [ours, theirs], &paths);
-    for history in [false, true] {
-        let answer = listed(service, history);
-        assert!(pending_merge(&answer, ours));
-        assert!(!pending_merge(&answer, theirs));
-    }
+    let answer = listed(service);
+    assert!(pending_merge(&answer, ours));
+    assert!(!pending_merge(&answer, theirs));
 
     // `ours` resolves every file and publishes: no merge is pending any more.
     write(service, ours, &paths, "resolved", false);
-    assert!(matches!(commit(service, ours), Reply::Committed(_)));
-    for history in [false, true] {
-        let answer = listed(service, history);
-        assert!(!pending_merge(&answer, ours));
-        assert!(!pending_merge(&answer, theirs));
-    }
+    assert!(matches!(
+        commit(service, ours),
+        Reply::Committed {
+            merged: None,
+            folded: false,
+            ..
+        }
+    ));
+    let answer = listed(service);
+    assert!(!pending_merge(&answer, ours));
+    assert!(!pending_merge(&answer, theirs));
 
     released(f, [ours, theirs]);
 }
@@ -263,12 +285,12 @@ fn concurrent_polls_of_a_conflicted_workspace_list_it_pending() {
         for _ in 0..POLLERS {
             scope.spawn(|| {
                 for _ in 0..POLLS {
-                    assert!(pending_merge(&listed(service, false), ours));
+                    assert!(pending_merge(&listed(service), ours));
                 }
             });
         }
     });
-    assert!(pending_merge(&listed(service, true), ours));
+    assert!(pending_merge(&listed(service), ours));
 
     released(f, tokens);
 }

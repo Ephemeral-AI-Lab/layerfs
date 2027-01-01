@@ -45,7 +45,7 @@ use crate::adversary;
 use crate::verify_sizes as sizes;
 
 use adversary::{text_bytes, Kind, Op};
-use sizes::{noise, one_file_seed, run, tiny, Cell, Rng, Stores};
+use sizes::{noise, one_file_seed, run, tiny, Cell, Rng, Stores, Take};
 
 const KIB: usize = 1024;
 
@@ -347,13 +347,27 @@ fn delta_rewrite_cells() -> Vec<Cell> {
 #[test]
 fn seeded_delta_rewrite_sqlite() {
     let (seed, cells) = (zero_padded_seed(), delta_rewrite_cells());
-    run(Kind::Sqlite, "bytes6", &seed, &cells, Stores::PerCell);
+    run(
+        Kind::Sqlite,
+        "bytes6",
+        &seed,
+        &cells,
+        Stores::PerCell,
+        Take::Whole,
+    );
 }
 
 #[test]
 fn seeded_delta_rewrite_postgresql() {
     let (seed, cells) = (zero_padded_seed(), delta_rewrite_cells());
-    run(Kind::Postgres, "bytes6", &seed, &cells, Stores::PerCell);
+    run(
+        Kind::Postgres,
+        "bytes6",
+        &seed,
+        &cells,
+        Stores::PerCell,
+        Take::Whole,
+    );
 }
 
 #[test]
@@ -364,6 +378,7 @@ fn zero_padded_sqlite() {
         &one_file_seed(),
         &zero_padded_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -375,6 +390,7 @@ fn zero_padded_postgresql() {
         &one_file_seed(),
         &zero_padded_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -386,6 +402,7 @@ fn cutoff_and_pack_limit_sqlite() {
         &one_file_seed(),
         &cutoff_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -397,6 +414,7 @@ fn cutoff_and_pack_limit_postgresql() {
         &one_file_seed(),
         &cutoff_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -408,6 +426,7 @@ fn four_mib_publications_sqlite() {
         &one_file_seed(),
         &four_mib_cells(Kind::Sqlite),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -419,6 +438,7 @@ fn four_mib_publications_postgresql() {
         &one_file_seed(),
         &four_mib_cells(Kind::Postgres),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -430,6 +450,7 @@ fn sixteen_mib_publications_sqlite() {
         &one_file_seed(),
         &sixteen_mib_cells(Kind::Sqlite),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -441,6 +462,7 @@ fn sixteen_mib_publications_postgresql() {
         &one_file_seed(),
         &sixteen_mib_cells(Kind::Postgres),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -452,6 +474,7 @@ fn seeded_mixes_sqlite() {
         &one_file_seed(),
         &mixed_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -463,5 +486,6 @@ fn seeded_mixes_postgresql() {
         &one_file_seed(),
         &mixed_cells(),
         Stores::PerCell,
+        Take::Listed,
     );
 }

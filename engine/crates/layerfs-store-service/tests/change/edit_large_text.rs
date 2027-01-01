@@ -310,3 +310,61 @@ fn large_files_that_are_not_text_are_binary() {
     holds(&fixture, "/whole.txt", &expected);
     fixture.cleanup();
 }
+
+#[test]
+fn new_text_longer_than_one_write_window() {
+    // Past one write window (256 KiB), so the new text is written in pieces.
+    let n = layerfs_overlay::WRITE_WINDOW + 44 * 1024;
+    let (a, b, c) = ("a".repeat(n), "b".repeat(n), "c".repeat(n - 7));
+    let fixture = Fixture::new("edit-long-new-text", |source| {
+        fs::write(source.join("a.txt"), "head\ntoken\ntail\n").unwrap();
+        fs::write(source.join("b.txt"), "head\ntoken\ntail\n").unwrap();
+        2
+    });
+    fixture.fork("feat");
+    // Longer, the same length and shorter.
+    assert_eq!(edit(&fixture, "/a.txt", "token", &a, false), Ok(1));
+    holds(&fixture, "/a.txt", &format!("head\n{a}\ntail\n"));
+    assert_eq!(edit(&fixture, "/a.txt", &a, &b, false), Ok(1));
+    holds(&fixture, "/a.txt", &format!("head\n{b}\ntail\n"));
+    assert_eq!(edit(&fixture, "/a.txt", &b, &c, false), Ok(1));
+    holds(&fixture, "/a.txt", &format!("head\n{c}\ntail\n"));
+    // Through file.apply.
+    let changes = SdkValue::List(vec![SdkValue::map([
+        ("op", t("edit")),
+        ("path", t("/b.txt")),
+        ("oldText", t("token")),
+        ("newText", t(&a)),
+    ])]);
+    let reply = fixture.call(
+        "file.apply",
+        vec![("branch", t("feat")), ("changes", changes)],
+    );
+    assert_eq!(reply.get_text("kind"), Some("Committed"));
+    holds(&fixture, "/b.txt", &format!("head\n{a}\ntail\n"));
+    fixture.cleanup();
+}
+
+#[test]
+fn new_text_at_the_edges_of_a_write_window() {
+    // One window exactly, one byte past it, and two windows, the last with
+    // a character across the first window's edge.
+    let w = layerfs_overlay::WRITE_WINDOW;
+    let lengths = [w, w + 1, 2 * w];
+    let fixture = Fixture::new("edit-window-edges", |source| {
+        for n in 0..lengths.len() {
+            fs::write(source.join(format!("{n}.txt")), "head\ntoken\ntail\n").unwrap();
+        }
+        lengths.len()
+    });
+    fixture.fork("feat");
+    for (n, length) in lengths.into_iter().enumerate() {
+        let new = "漢".repeat(length / 3) + &"z".repeat(length % 3);
+        assert_eq!(new.len(), length);
+        let path = format!("/{n}.txt");
+        assert_eq!(edit(&fixture, &path, "token", &new, false), Ok(1));
+        holds(&fixture, &path, &format!("head\n{new}\ntail\n"));
+    }
+    assert!(!"漢".repeat(2 * w / 3).is_char_boundary(w));
+    fixture.cleanup();
+}

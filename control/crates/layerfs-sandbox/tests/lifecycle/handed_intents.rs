@@ -55,7 +55,7 @@ fn an_item_whose_ids_do_not_decode_says_so() {
     let record = SandboxRecord::from_record(
         "sb",
         SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("daemons", SdkValue::List(vec![daemon])),
         ]),
     );

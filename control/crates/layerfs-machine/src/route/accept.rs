@@ -11,22 +11,8 @@ pub struct Served {
     pub requests: u64,
 }
 
-/// The name of an `accept` failure that says nothing about the listener:
-/// the process or the system is out of descriptors, buffers or memory, or
-/// the peer gave up before it was accepted. `None` for every other failure
-/// (`EBADF`, `EINVAL`, `ENOTSOCK`: the listener is not one), which ends
-/// the worker's accept loop.
-pub fn passing(error: &std::io::Error) -> Option<&'static str> {
-    match error.raw_os_error()? {
-        libc::EMFILE => Some("EMFILE"),
-        libc::ENFILE => Some("ENFILE"),
-        libc::ENOBUFS => Some("ENOBUFS"),
-        libc::ENOMEM => Some("ENOMEM"),
-        libc::ECONNABORTED => Some("ECONNABORTED"),
-        libc::EINTR => Some("EINTR"),
-        _ => None,
-    }
-}
+/// The guest worker in layerfs-api reaches the OS policy through machine.
+pub use layerfs_os::accept::passing;
 
 /// When each kind of failure was last logged, and how many of it were not.
 pub struct Limited {

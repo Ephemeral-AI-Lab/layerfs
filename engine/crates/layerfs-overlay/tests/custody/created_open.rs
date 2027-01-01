@@ -12,7 +12,7 @@ fn create_open(prepare: bool) -> [OpenStateCounts; 2] {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([187; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let request = 1_u64;
     let effect = KernelEffect::Open {
         serial: FILE,
@@ -44,9 +44,10 @@ fn create_open(prepare: bool) -> [OpenStateCounts; 2] {
         .unwrap();
     db.reply_attempted(applied.publication).unwrap();
     let held = db.resources().unwrap().open;
-    db.close_file(applied.file.expect("the reply opens the file"))
+    let file = applied.file.expect("the reply opens the file");
+    db.kernel_close_file(mount, file.serial(), file.owner_id())
         .unwrap();
-    db.kernel_forget(mount, FILE, 1).unwrap();
+    db.kernel_forget_owner(mount, FILE, 1, None).unwrap();
     let left = db.resources().unwrap().open;
     db.close().unwrap();
     [held, left]

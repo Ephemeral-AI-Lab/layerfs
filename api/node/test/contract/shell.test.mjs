@@ -13,10 +13,14 @@ import { fileURLToPath } from "node:url";
 import { client, table, LayerFSError } from "../../src/index.js";
 import { decode } from "../../src/values.js";
 import { refusalOf } from "./refusal.mjs";
+import { buildFolder, command } from "./build_fixture.mjs";
 
-const root = fileURLToPath(new URL("../../../../", import.meta.url));
-const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target");
-const command = join(target, "debug", "layerfs");
+// the command runs from a build folder this test holds: a `bin/` with the
+// built command and a sealed-shape `bundle/linux-<arch>/` beside it, so
+// `home doctor` answers the same for the package and the command wherever
+// the repository sits (#1660)
+const build = buildFolder(command);
+process.env.LAYERFS_BUILD = build.folder;
 
 const temp = (tag) => {
   const dir = mkdtempSync(join(tmpdir(), `layerfs-shell-${tag}-`));
@@ -152,3 +156,6 @@ test("a live Store gives the same answers both ways", { skip: !existsSync(comman
   rmSync(home, { recursive: true, force: true });
   rmSync(folder, { recursive: true, force: true });
 });
+
+// the build folder this test made is removed last
+process.on("exit", build.close);

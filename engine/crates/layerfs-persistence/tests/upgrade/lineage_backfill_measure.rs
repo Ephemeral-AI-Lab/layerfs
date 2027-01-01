@@ -24,7 +24,7 @@ fn open(path: &str, binding: &[u8]) -> f64 {
 }
 
 #[test]
-#[ignore]
+#[ignore = "measures a copy of a Store: LAYERFS_353_STORE and _BINDING"]
 fn backfill_on_a_store_copy() {
     let path = std::env::var("LAYERFS_353_STORE").expect("LAYERFS_353_STORE");
     let hex = std::env::var("LAYERFS_353_BINDING").expect("LAYERFS_353_BINDING");

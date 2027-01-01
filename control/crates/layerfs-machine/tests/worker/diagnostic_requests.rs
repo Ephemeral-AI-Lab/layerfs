@@ -16,6 +16,32 @@ fn server(
     events: bool,
     lost: bool,
 ) -> (Endpoint, std::thread::JoinHandle<String>) {
+    serve(move |socket| {
+        std::thread::sleep(delay);
+        if lost {
+            return;
+        }
+        if events {
+            let _ = write_frame(socket, &SdkValue::map([("event", t("observation"))]));
+        }
+        let _ = write_frame(socket, &SdkValue::map([("value", t("done"))]));
+    })
+}
+
+fn serve(
+    respond: impl FnOnce(&mut TcpStream) + Send + 'static,
+) -> (Endpoint, std::thread::JoinHandle<String>) {
+    accept(move |socket| {
+        let request = read_frame(socket).unwrap().unwrap();
+        let op = request.get_text("op").unwrap().to_owned();
+        respond(socket);
+        op
+    })
+}
+
+fn accept<T: Send + 'static>(
+    receive: impl FnOnce(&mut TcpStream) -> T + Send + 'static,
+) -> (Endpoint, std::thread::JoinHandle<T>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -50,17 +76,7 @@ fn server(
             .to_frame(),
         )
         .unwrap();
-        let request = read_frame(&mut socket).unwrap().unwrap();
-        let op = request.get_text("op").unwrap().to_owned();
-        std::thread::sleep(delay);
-        if lost {
-            return op;
-        }
-        if events {
-            let _ = write_frame(&mut socket, &SdkValue::map([("event", t("observation"))]));
-        }
-        let _ = write_frame(&mut socket, &SdkValue::map([("value", t("done"))]));
-        op
+        receive(&mut socket)
     });
     (
         Endpoint {
@@ -70,6 +86,23 @@ fn server(
         thread,
     )
 }
+
+#[test]
+fn disconnect_during_a_large_request_does_not_allow_resend() {
+    use std::io::Read;
+    let (endpoint, server) = accept(|socket| {
+        // Close after consuming some payload but before the entire frame.
+        let mut prefix = [0; 4096];
+        socket.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix[4000..], &[7; 96]);
+    });
+    let args = SdkValue::map([("bytes", SdkValue::Bytes(vec![7; 8 << 20]))]);
+    let outcome = layerfs_machine::route::attempt(&endpoint, "store.file", args, &mut |_| {})
+        .expect("the request reached the worker");
+    assert_eq!(outcome.unwrap_err().code, "Unknown");
+    server.join().unwrap();
+}
+
 #[test]
 fn full_store_audit_can_outlive_hello_deadline_and_stream_bounded_observations() {
     let (endpoint, server) = server(Duration::from_millis(100), true, false);
@@ -194,4 +227,46 @@ fn shut_down_writes(local: SocketAddr, peer: SocketAddr) {
         }
     }
     panic!("no socket from {local} to {peer}");
+}
+
+#[test]
+fn verify_sends_one_cancel_after_the_frame_and_reads_the_partial_reply() {
+    use std::io::Read;
+    for preset in [false, true] {
+        let (endpoint, server) = serve(|socket| {
+            write_frame(socket, &SdkValue::map([("event", t("working"))])).unwrap();
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [1]);
+            write_frame(socket, &SdkValue::map([("value", t("partial"))])).unwrap();
+            assert_eq!(socket.read(&mut byte).unwrap(), 0);
+        });
+        let flag = AtomicBool::new(preset);
+        let worker =
+            diagnostic_connect(&endpoint, Instant::now() + Duration::from_secs(2)).unwrap();
+        let reply = worker
+            .verify_store(SdkValue::Null, &flag, &mut |event| {
+                assert_eq!(event, t("working"));
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reply, t("partial"));
+        assert_eq!(server.join().unwrap(), "store.diagnose");
+    }
+}
+
+#[test]
+fn verify_releases_the_watcher_when_the_event_handler_unwinds() {
+    let (endpoint, server) = server(Duration::ZERO, true, false);
+    let worker = diagnostic_connect(&endpoint, Instant::now() + Duration::from_secs(2)).unwrap();
+    let mut observed = false;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = worker.verify_store(SdkValue::Null, &AtomicBool::new(false), &mut |_| {
+            observed = true;
+            panic!("fixture event handler");
+        });
+    }));
+    assert!(observed && result.is_err());
+    assert_eq!(server.join().unwrap(), "store.diagnose");
 }

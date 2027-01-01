@@ -148,6 +148,8 @@ const POSTGRESQL: &[Pin] = &[
     },
 ];
 
+// layerfs-project#471: a write asks first whether its own label is live, one
+// statement more.
 // The Commit scenarios, measured by [`commit_scenarios`]. A real Commit's
 // whiteout step (`materialize_commit`) reads the bound node's serial and the
 // project's markers on the control reader. Before #768's mount change
@@ -210,13 +212,13 @@ const POSTGRESQL: &[Pin] = &[
 const SQLITE_COMMIT: &[Pin] = &[
     Pin {
         scenario: "commit.first",
-        writer: [0, 0, 34, 5],
+        writer: [0, 0, 35, 5],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
     Pin {
         scenario: "commit.second",
-        writer: [0, 0, 16, 1],
+        writer: [0, 0, 17, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -385,7 +387,7 @@ const SQLITE_CYCLE: &[Pin] = &[
     },
     Pin {
         scenario: "cycle.commit",
-        writer: [0, 0, 34, 5],
+        writer: [0, 0, 35, 5],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -553,6 +555,10 @@ fn sqlite_merge_commit_validates_through_the_reader() {
 fn postgresql_merge_commit_validates_through_the_reader() {
     if let Some(measured) = on_postgresql("postgresql-merge", "merge", merge_scenarios) {
         check_merge("postgresql", &measured);
+        // Writer, control and Workspace reader trips, including prepares.
+        let trips = |m: &Measured| m.counts.map(|counts| counts[1]);
+        assert_eq!(trips(&measured[0]), [52, 4, 4], "commit.merge");
+        assert_eq!(trips(&measured[1]), [2, 0, 0], "commit.after_merge");
     }
 }
 

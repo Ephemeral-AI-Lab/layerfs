@@ -1,10 +1,9 @@
 //! Whether a directory is on a local, disk-backed filesystem: the check a
 //! SQLite Store's directory passes before it is opened (the Store service's
-//! kernel guard), and the one a merge's spill directory passes before any
-//! merge spills there (`merge_spill.rs`: never tmpfs, never RAM).
+//! kernel guard) and the one a Save's pack cache folder must pass.
 use std::path::Path;
 
-/// Filesystems that hold a Store or a merge's spill: ext4, xfs and btrfs.
+/// Filesystems that hold a Store or a Save's pack cache: ext4, xfs and btrfs.
 #[cfg(target_os = "linux")]
 const LOCAL: [(nix::sys::statfs::FsType, &str); 3] = [
     (nix::sys::statfs::EXT4_SUPER_MAGIC, "ext4"),

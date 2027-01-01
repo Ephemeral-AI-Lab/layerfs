@@ -12,10 +12,8 @@ use crate::oracle;
 use crate::producer;
 use common::{file, metadata, name, Fixture, Store};
 use harness::Bench;
-use layerfs_content::compare::{
-    pages::DifferenceWork,
-    tree::{inode_changes, TreeTable},
-};
+use layerfs_content::compare::{pages::DifferenceWork, tree::inode_changes};
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::{
     build_filesystem, scope_for_seed, DirectoryUpdate, FilesystemInput, FilesystemObjects,
     FilesystemResources, InodeUpdate,

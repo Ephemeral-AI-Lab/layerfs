@@ -28,11 +28,11 @@ const result = {
   commit: "01".repeat(33), root: "02".repeat(32),
 };
 const progress = [
-  { phase: "prepare", done: null, total: null },
-  { phase: "export", done: 0, total: null },
-  { phase: "export", done: 4, total: null },
-  { phase: "export", done: 9, total: null },
-  { phase: "finalize", done: 9, total: null },
+  { phase: "prepare", done: null, total: 9 },
+  { phase: "export", done: 0, total: 9 },
+  { phase: "export", done: 4, total: 9 },
+  { phase: "export", done: 9, total: 9 },
+  { phase: "finalize", done: 9, total: 9 },
 ];
 let calls = [];
 let answer = { value: result };
@@ -104,7 +104,13 @@ function checkProgress(events, exported) {
     const next = ["prepare", "export", "finalize"].indexOf(event.phase);
     assert.ok(next >= phase && next >= 0, JSON.stringify(event));
     phase = next;
-    assert.equal(event.total, null);
+    // 2.0: the export knows its byte total from prepare on, and `done`
+    // counts the bytes written so far. The total is the export's own
+    // byte count (`exported.size`, the answer's `size`): the same on
+    // every event, and the one the last `done` reaches. Pinning it to
+    // the answer — not to a shape — is what makes the check fail when
+    // a stub or a product reports a total that is not the export's.
+    assert.equal(event.total, exported.size, JSON.stringify(event));
     if (event.phase === "prepare") {
       assert.equal(event.done, null);
     } else {
@@ -286,7 +292,7 @@ test("CLI export help and parser: two positionals, branch/progress, no commit", 
     assert.equal(help.status, 0, help.stderr);
     assert.match(help.stdout, /project export <project> <destination>/);
     // 2.0 usage: an option value is a short word (`[--branch B] [--at C]`)
-    assert.match(help.stdout, /\[--branch B\] \[--at C\] \[--build-against C\] \[--progress\]/);
+    assert.match(help.stdout, /\[--branch B\] \[--at C\] \[--path P\] \[--build-against C\] \[--progress\]/);
     assert.doesNotMatch(help.stdout, /--commit/);
     for (const words of [["project", "export", "shop/api"],
       ["project", "export", "shop/api", "/exports/api", "--commit", "abc"],

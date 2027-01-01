@@ -155,7 +155,12 @@ impl Settings {
     /// holder's barrier waits for this write (see [`lane_barrier`]).
     pub(crate) fn in_lane(&self) -> String {
         let (class, key) = barrier_key(&self.schema);
-        format!("; SELECT pg_advisory_xact_lock_shared({class}, {key})")
+        // A nested write can meet an independent digest writer even while
+        // this thread holds the lane. Bound the wait in the same BEGIN batch.
+        format!(
+            "; SET LOCAL lock_timeout TO {}; SELECT pg_advisory_xact_lock_shared({class}, {key})",
+            self.lock_timeout_ms
+        )
     }
 
     /// The held publication lane: one open transaction owning the lane row.

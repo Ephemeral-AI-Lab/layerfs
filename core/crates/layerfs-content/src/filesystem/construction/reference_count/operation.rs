@@ -23,7 +23,7 @@ pub(crate) struct OperationReducer<'s, 'p, 'r, 'b> {
 impl<'s, 'p, 'r, 'b> OperationReducer<'s, 'p, 'r, 'b> {
     pub fn new(
         state: &'s SerialState<'p>,
-        input: &'s dyn OperationInput,
+        input: &'s OperationInput<'s>,
         dropped: &'s dyn DroppedParents,
         backing: Option<&'r mut (dyn OrderingBacking + 'b)>,
     ) -> Self {

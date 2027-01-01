@@ -36,12 +36,15 @@
 //! writes under `/sys/fs/fuse/connections` or reads another connection.
 #![cfg(target_os = "linux")]
 use crate::fusectl;
+use crate::support::{
+    assert_drained, brief, exited, quiet, reap, row, session, within, Checks, Mounted, WAIT,
+};
 #[allow(dead_code)]
 #[path = "../support/gate/held_writer.rs"]
 mod held_writer;
 #[allow(dead_code)]
 #[path = "../support/gate/history_boundary.rs"]
-mod history_boundary;
+pub(super) mod history_boundary;
 use crate::history_gate;
 use crate::installed;
 use crate::model;
@@ -53,14 +56,14 @@ use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
 use layerfs_daemon::{
     bootstrap::open_store,
     store::{CommitError, CommitPhase, ReleasedOwner, Store, StoreReader},
-    workspace::{Failure, Service, Success},
+    workspace::{Failure, Service},
 };
+use layerfs_fuse::session::SessionObserver;
 use layerfs_history::{CommitOutcome, HistoryCatalog, HistoryError, WorkspaceId};
-use layerfs_overlay::CleanupState;
-use layerfs_persistence::SqliteHandles;
+use layerfs_persistence::{PostgresHandles, PostgresSelection, SqliteHandles, StoreSelection};
 use layerfs_protocol::daemon::{
-    AbortDisposition, Activity, CommitKnowledge, ControlCode, DetachDisposition, ForcedCleanup,
-    ForcedOutcome, MountPhase, MountWork, Reply, Request, TeardownCustody, WorkspaceToken,
+    AbortDisposition, Activity, CommitKnowledge, ControlCode, ForceUnmounted, ForcedCleanup, Reply,
+    Request, WorkspaceToken,
 };
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
 use model::{assert_same, Flat, Model};
@@ -68,19 +71,16 @@ use mounted::{mount_entry, Harness, COMMAND};
 use rig::{base_tree, bash_in, host, passed, root};
 use std::{
     cell::Cell,
-    fmt::Debug,
     fs,
     io::Read,
     os::unix::process::CommandExt,
     path::Path,
-    process::{Child, Command as Process, ExitStatus, Stdio},
+    process::{Command as Process, ExitStatus, Stdio},
     sync::{atomic::AtomicBool, Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-/// Every bounded readiness or completion observation of the test.
-const WAIT: Duration = Duration::from_secs(5);
 /// How long a held Commit thread stays held if nothing releases it.
 const LIMIT: Duration = Duration::from_secs(20);
 /// Ordinary changes of several kinds, run with the mount as the working
@@ -98,83 +98,6 @@ rm -f spare/gone.txt
 /// The file an external process writes while the mount must still serve.
 const SERVED: &str = "served-meanwhile.txt";
 
-fn within(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !condition() {
-        assert!(
-            Instant::now() < deadline,
-            "bounded observation expired: {what}"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
-}
-/// A bounded description of an original value for an evidence line.
-fn brief(value: &impl Debug) -> String {
-    let mut text = format!("{value:?}");
-    let mut end = text.len().min(700);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    text
-}
-/// Product expectations that did not hold. Reported after every hold is
-/// released and every mount is gone, so a deviation leaves its whole evidence.
-#[derive(Default)]
-struct Checks(Vec<String>);
-impl Checks {
-    fn that(&mut self, holds: bool, what: impl FnOnce() -> String) {
-        if !holds {
-            let what = what();
-            println!("FORCED_DEVIATION {what}");
-            self.0.push(what);
-        }
-    }
-    fn done(self, name: &str) {
-        assert!(
-            self.0.is_empty(),
-            "{name}: {} product expectations did not hold: {:#?}",
-            self.0.len(),
-            self.0
-        );
-    }
-}
-/// Never leaves a kernel mount behind: if the test unwinds, one lazy
-/// umount(8) launched and reaped by the test detaches what is still there.
-struct Mounted(String);
-impl Drop for Mounted {
-    fn drop(&mut self) {
-        if mount_entry(&self.0).is_some() {
-            let done = Process::new("umount").arg("-l").arg(&self.0).output();
-            println!(
-                "FORCED_GUARD lazy umount of {} by the test: {:?}",
-                self.0,
-                done.map(|output| output.status)
-            );
-        }
-    }
-}
-/// The child's exit status, or `None` if it has not exited within `wait`.
-fn exited(child: &mut Child, wait: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
-            _ => return None,
-        }
-    }
-}
-/// A process that did not end within its bound: kill, then a bounded reap.
-fn reap(child: &mut Child, what: &str) {
-    let _ = child.kill();
-    if exited(child, Duration::from_secs(3)).is_none() {
-        println!(
-            "FORCED_GUARD {what} (pid {}) was killed and is not reaped",
-            child.id()
-        );
-    }
-}
 /// Real `bash -c` of the command identity with the mount as its working
 /// directory, launched by plain exec and registered with nothing. Its exit
 /// status and standard output, or `None` if it did not end within `WAIT`; it
@@ -203,19 +126,6 @@ fn bash(directory: &Path, script: &str) -> Option<(ExitStatus, Vec<u8>)> {
         .unwrap();
     Some((status, output))
 }
-/// This mount namespace's whole mount-table row of `directory`.
-fn row(directory: &str) -> Option<String> {
-    let table = fs::read_to_string("/proc/self/mountinfo").unwrap();
-    table
-        .lines()
-        .rev()
-        .find(|line| {
-            line.split_once(" - ")
-                .is_some_and(|(before, _)| before.split(' ').nth(4) == Some(directory))
-        })
-        .map(str::to_owned)
-}
-
 /// One installed Normal Store, opened once and kept open, and one real
 /// kernel serving assembly over it: `Harness::new`, as `rig::Rig` uses it.
 struct Fx {
@@ -242,7 +152,9 @@ impl Fx {
     }
     /// The Store as `rig::Rig` opens it.
     fn plain(label: &str) -> Self {
-        let fixture = Self::fixture(label);
+        Self::open_fixture(Self::fixture(label))
+    }
+    fn open_fixture(fixture: installed::Fixture) -> Self {
         let store = open_store(
             fixture.config.clone(),
             installed::BINDING,
@@ -261,7 +173,12 @@ impl Fx {
         label: &str,
         history: impl FnOnce(Arc<SqliteHandles>, &Path) -> Arc<dyn HistoryCatalog>,
     ) -> Self {
-        let fixture = Self::fixture(label);
+        Self::wrapped_fixture(Self::fixture(label), history)
+    }
+    fn wrapped_fixture(
+        fixture: installed::Fixture,
+        history: impl FnOnce(Arc<SqliteHandles>, &Path) -> Arc<dyn HistoryCatalog>,
+    ) -> Self {
         let config = || fixture.config.clone();
         let handles = Arc::new(
             SqliteHandles::open_writable(config(), installed::BINDING, installed::CURSOR).unwrap(),
@@ -296,21 +213,6 @@ impl Fx {
         );
         Self::over(fixture, store)
     }
-    fn status_work(&self, token: WorkspaceToken) -> MountWork {
-        self.harness.status(token).kernel.unwrap().work.unwrap()
-    }
-    /// Two consecutive observations with nothing received or admitted and no
-    /// request completed in between. A readiness wait before one attempt.
-    fn quiet(&self, token: WorkspaceToken) {
-        let mut last = None;
-        within("connection quiescent", || {
-            let now = self.status_work(token);
-            let settled = now.active == 0 && last == Some(now.completed);
-            last = Some(now.completed);
-            thread::sleep(Duration::from_millis(10));
-            settled
-        });
-    }
     /// The Branch's current root, which must be `root`, walked completely
     /// through a fresh bind of a new Workspace that is closed again. Reads
     /// the Store only: no mount and no Workspace of the test is consulted.
@@ -322,11 +224,13 @@ impl Fx {
             .service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-                branch: self.harness.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(self.harness.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
         let token = match &bound.reply {
-            Reply::Bound { token, binding } => {
+            Reply::Mounted { token, binding, .. } => {
                 assert_eq!(
                     binding.effective_root, root,
                     "a fresh bind selects the published root"
@@ -340,8 +244,11 @@ impl Fx {
         let flat = model::canonical(operation.client(), root);
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
-        let closed = self.harness.try_unmount(token).unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(token));
+        let closed = self.harness.release(token).unwrap();
+        assert!(matches!(
+            closed.reply,
+            Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+        ));
         flat
     }
     /// `clean`: no mount and no retained session remains, so the serving
@@ -389,59 +296,34 @@ fn serves(mount: &Path, readme: &[u8], what: &str) -> Result<(), String> {
         other => Err(format!("{SERVED}: {other:?}")),
     }
 }
-/// What one forced unmount ended as.
-enum Ended {
-    Unmounted(Box<ForcedOutcome>, Box<Success>),
-    /// Stopped after an effect; the registry keeps the exact owner.
-    Retained(Box<TeardownCustody>),
-}
-/// One forced terminal unmount, attempted once.
-fn force(harness: &Harness, token: WorkspaceToken, relinquish_unknown: bool) -> Ended {
-    match harness.try_force(token, relinquish_unknown) {
-        Ok(done) => match &done.reply {
-            Reply::ForceUnmounted(closed) => {
-                assert_eq!(closed.token, token);
-                Ended::Unmounted(Box::new(closed.outcome.clone()), Box::new(done))
-            }
-            other => panic!("forced unmount replied {other:?}"),
-        },
-        Err(Failure::Retained(custody)) => Ended::Retained(custody),
-        Err(other) => panic!("forced unmount: {}", brief(&other)),
-    }
-}
-/// A forced unmount that must complete; its receipt is printed.
 fn forced(
     name: &str,
     harness: &Harness,
     token: WorkspaceToken,
-    relinquish_unknown: bool,
-) -> (ForcedOutcome, Box<Success>) {
-    match force(harness, token, relinquish_unknown) {
-        Ended::Unmounted(outcome, done) => {
-            println!("{name} outcome={outcome:?}");
-
-            (*outcome, done)
-        }
-        Ended::Retained(custody) => panic!("{name}: the forced unmount stopped: {custody:?}"),
-    }
-}
-/// A refusal of forced admission: its code and phase, with no completion and
-/// no connection evidence, so no engine job and no connection step was made.
-fn refused(result: Result<Success, Failure>, what: &str) -> (ControlCode, &'static str, bool) {
-    match result {
-        Err(Failure::Kernel(refusal)) => (refusal.code, refusal.phase, refusal.evidence.is_none()),
-        other => panic!("{what}: {}", brief(&other)),
-    }
-}
-/// The abort was written, the one detach succeeded and the drain is whole.
-fn completed(outcome: &ForcedOutcome, done: &Success) -> bool {
-    let work = outcome.work;
-    outcome.facts.abort == AbortDisposition::Written
-        && outcome.facts.detach == DetachDisposition::Detached
-        && outcome.cleanup != ForcedCleanup::Unobserved
-        && done.observation_failure.is_none()
-        && (work.active, work.retained) == (0, 0)
-        && work.loops_joined == work.loops_configured
+) -> (ForceUnmounted, SessionObserver) {
+    let observer = session(harness, token);
+    let revoked = harness
+        .service
+        .execute_control(&Request::RevokeForUnmount(token))
+        .unwrap();
+    let Reply::Revoked(generation, ticket) = revoked.reply else {
+        panic!("expected revocation");
+    };
+    assert_eq!(generation, token);
+    let done = harness
+        .service
+        .execute_control(&Request::DetachRevoked(token, ticket))
+        .unwrap_or_else(|failure| panic!("forced unmount: {}", brief(&failure)));
+    let Reply::ForceUnmounted(closed) = done.reply else {
+        panic!("forced unmount replied {:?}", done.reply);
+    };
+    println!("{name} outcome={closed:?}");
+    assert_eq!(closed.token, token);
+    assert_eq!(closed.abort, AbortDisposition::Written);
+    assert_eq!(closed.cleanup, ForcedCleanup::Held);
+    assert!(done.kernel.is_none() && done.observation_failure.is_none());
+    assert!(observer.is_detached());
+    (*closed, observer)
 }
 /// Independent kernel observations of a completed teardown, and routing.
 fn departed(
@@ -453,17 +335,7 @@ fn departed(
     assert!(mount_entry(directory).is_none());
     assert!(!Path::new(directory).exists());
     within("own connection directory removed", || !connection.exists());
-    for request in [
-        Request::ForceUnmount {
-            token,
-            relinquish_unknown: true,
-        },
-        Request::Unmount(layerfs_protocol::daemon::UnmountControl {
-            token,
-            discard: true,
-        }),
-        Request::Status(token),
-    ] {
+    for request in [Request::RevokeForUnmount(token), Request::Status(token)] {
         assert!(
             matches!(
                 harness.service.execute_control(&request),
@@ -579,13 +451,16 @@ fn commit(
     gate: Option<Arc<Gate>>,
 ) -> JoinHandle<Finished> {
     thread::spawn(move || {
-        let request = Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        });
+        let request = Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        );
         let result = match gate {
             Some(gate) => service.execute(&request, move |_, _, snapshot| {
                 gate.hold();
@@ -596,7 +471,11 @@ fn commit(
         match result {
             Ok(done) => Finished {
                 outcome: match &done.reply {
-                    Reply::Committed(outcome) => Ok(outcome.clone()),
+                    Reply::Committed {
+                        outcome,
+                        merged: None,
+                        folded: false,
+                    } => Ok(outcome.clone()),
                     other => Err(format!("{other:?}")),
                 },
                 released: done
@@ -620,11 +499,9 @@ fn commit(
     })
 }
 
-/// FP-32, active producer: while a Commit is held at `point`, Force is
-/// refused Busy before any effect, the mount keeps serving, and the Commit
-/// then ends with its own outcome. `point` absent holds a caller constructor
-/// before the Save finishes.
-fn busy_while_a_commit_is_held(name: &'static str, label: &str, point: Option<Point>) {
+/// An admitted Commit keeps its capture, never its mount. The History
+/// gates are inside an authorized dispatch, so either may publish late.
+fn detach_while_a_commit_is_held(name: &'static str, label: &str, point: Option<Point>) {
     fusectl::mount();
     let (fx, hold, gate) = match point {
         None => {
@@ -645,10 +522,20 @@ fn busy_while_a_commit_is_held(name: &'static str, label: &str, point: Option<Po
             (fx, Hold::History(side.expect("gate")), None)
         }
     };
+    check_detach(name, point, fx, hold, gate, None);
+}
+
+fn check_detach(
+    name: &str,
+    point: Option<Point>,
+    fx: Fx,
+    hold: Hold,
+    gate: Option<Arc<Gate>>,
+    postgres: Option<&PostgresSelection>,
+) {
     let ready = fx.harness.mount(1);
     let _guard = Mounted(ready.directory.clone());
     let token = ready.token;
-    let mut checks = Checks::default();
     assert!(ready.receipt.abort_bound, "{:?}", ready.receipt);
     let connection = fusectl::own(&ready);
     let mount = root(&ready).to_path_buf();
@@ -667,71 +554,21 @@ fn busy_while_a_commit_is_held(name: &'static str, label: &str, point: Option<Po
     if point.is_none() {
         fs::write(mount.join("README.md"), &readme).unwrap();
     }
-    fx.quiet(token);
+    quiet(&fx.harness, token);
     let bound = fx.harness.status(token);
     assert_eq!(bound.activity, Activity::Idle);
-    let before_row = row(&ready.directory).expect("mount row");
-
+    assert!(row(&ready.directory).is_some());
     let running = commit(fx.harness.service.clone(), token, gate);
     assert!(hold.entered(), "{name}: the Commit did not reach its hold");
     let during = fx.harness.status(token);
-    let mut refusals = Vec::new();
-    for relinquish_unknown in [false, true] {
-        let refusal = refused(fx.harness.try_force(token, relinquish_unknown), name);
-        checks.that(
-            refusal == (ControlCode::Busy, "force:admission", true),
-            || {
-                format!(
-                    "{name}: Force (relinquish_unknown={relinquish_unknown}) answered {refusal:?}"
-                )
-            },
-        );
-        refusals.push(refusal);
-    }
-    // No effect: the same serving connection, activity and epoch, the same
-    // mount row and the test's own connection entry.
-    let after = fx.harness.status(token);
-    let kernel_block = after.kernel.as_ref().unwrap();
-    let after_row = row(&ready.directory);
-    checks.that(
-        during.activity == Activity::Committing
-            && after.activity == Activity::Committing
-            && after.epoch == during.epoch
-            && kernel_block.phase == MountPhase::Ready
-            && !kernel_block.detached
-            && kernel_block.work.is_some_and(|work| work.terminal == 0)
-            && after_row.as_deref() == Some(before_row.as_str())
-            && connection.exists(),
-        || {
-            format!(
-                "{name}: the refused Force had an effect: activity {:?} -> {:?}, epoch {} -> {}, phase {:?}, row {after_row:?}, own connection {}",
-                during.activity,
-                after.activity,
-                during.epoch,
-                after.epoch,
-                kernel_block.phase,
-                connection.exists()
-            )
-        },
-    );
-    let served = serves(&mount, &readme, "during the hold");
-    checks.that(served.is_ok(), || {
-        format!("{name}: the mount did not serve during the hold: {served:?}")
-    });
-    let held = !hold.expired() && !running.is_finished();
-    checks.that(held, || {
-        format!("{name}: the Commit was not held throughout")
-    });
-    println!(
-        "{name} held: activity={:?} force_refusals={refusals:?} epoch_unchanged={} kernel_phase={:?} mount_row=unchanged:{} own_connection={} minor={} mount_serves={served:?} commit_still_held={held}",
-        after.activity,
-        after.epoch == during.epoch,
-        kernel_block.phase,
-        after_row.as_deref() == Some(before_row.as_str()),
-        connection.exists(),
-        connection.minor
-    );
-
+    assert_eq!(during.activity, Activity::Committing);
+    serves(&mount, &readme, "during the hold").unwrap();
+    let (outcome, observer) = forced(name, &fx.harness, token);
+    assert_eq!(fx.harness.service.workspaces(), Some(1));
+    assert!(!hold.expired() && !running.is_finished());
+    assert_eq!(outcome.commit, CommitKnowledge::Unknown);
+    assert!(row(&ready.directory).is_none());
+    assert!(fx.harness.service.operation(token).is_err());
     hold.release();
     within("the Commit ended after its release", || {
         running.is_finished()
@@ -742,97 +579,52 @@ fn busy_while_a_commit_is_held(name: &'static str, label: &str, point: Option<Po
         brief(&ended.outcome),
         ended.released
     );
-    fx.quiet(token);
-    let idle = fx.harness.status(token);
-    match (&tree, &ended.outcome) {
-        // The caller constructor returned the bound root.
-        (None, Ok(CommitOutcome::UpToDate { head, root })) => checks.that(
-            *head == bound.binding.branch.head_commit && *root == bound.binding.effective_root,
-            || {
-                format!(
-                    "{name}: UpToDate names another head or root: {:?}",
-                    ended.outcome
-                )
-            },
-        ),
-        // The product Commit published exactly the tree captured before it.
-        (Some(tree), Ok(CommitOutcome::Committed { record, .. })) => {
-            checks.that(
-                record.parent == bound.binding.branch.head_commit
-                    && record.root != bound.binding.effective_root
-                    && ended.released == Some(true)
-                    && idle.binding.effective_root == record.root
-                    && idle.binding.branch.head_commit == Some(record.id),
-                || {
-                    format!(
-                        "{name}: the Commit's own outcome: {record:?}, owners released {:?}, bound root {:?}",
-                        ended.released, idle.binding.effective_root
-                    )
-                },
-            );
-            let published = fx.published(record.root);
-            assert_same(
-                tree,
-                &published,
-                &format!("{name}: the Commit's root, fresh bind"),
-            );
-            println!(
-                "{name} published: parent={:?} paths={} oracle=fresh_bind held_write_absent={}",
-                record.parent,
-                published.len(),
-                !published.contains_key(SERVED.as_bytes())
-            );
-        }
-        (_, other) => checks.that(false, || {
-            format!("{name}: the Commit did not end with its own outcome: {other:?}")
-        }),
-    }
-    // The write made during the hold is a later mutation: still served.
-    let kept = fs::read(mount.join(SERVED));
-    checks.that(
-        idle.activity == Activity::Idle
-            && idle.published.is_none()
-            && kept
-                .as_ref()
-                .is_ok_and(|bytes| bytes == b"during the hold\n"),
-        || {
-            format!(
-                "{name}: after the Commit: activity {:?}, published {:?}, the held write {kept:?}",
-                idle.activity, idle.published
-            )
-        },
-    );
-
-    // The same Workspace is forced once its Commit has ended.
-    let (outcome, done) = forced(name, &fx.harness, token, false);
-    checks.that(
-        completed(&outcome, &done) && outcome.facts.commit == CommitKnowledge::Absent,
-        || format!("{name}: Force after the Commit ended: {outcome:?}"),
-    );
     departed(&fx.harness, &ready.directory, &connection, token);
-    println!(
-        "{name} after: activity_before_force={:?} force=ForceUnmounted abort={:?} detach={:?} commit={:?} cleanup={:?} mount_row=None token=Missing deviations={}",
-        idle.activity,
-        outcome.facts.abort,
-        outcome.facts.detach,
-        outcome.facts.commit,
-        outcome.cleanup,
-        checks.0.len()
-    );
-    drop(done);
+    assert_drained(&observer);
+    let observed = match postgres {
+        Some(selection) => {
+            PostgresHandles::open_read_only(selection, installed::BINDING, installed::CURSOR)
+                .unwrap()
+                .history
+                .branch_snapshot(fx.harness.branch)
+        }
+        None => SqliteHandles::open_read_only(
+            fx.fixture.config.clone(),
+            installed::BINDING,
+            installed::CURSOR,
+        )
+        .unwrap()
+        .history
+        .branch_snapshot(fx.harness.branch),
+    }
+    .unwrap()
+    .unwrap();
+    if let Some(tree) = tree {
+        let published = fx.published(observed.effective_root);
+        assert_same(&tree, &published, name);
+        assert!(!published.contains_key(SERVED.as_bytes()));
+        if let Ok(CommitOutcome::Committed { record, .. }) = ended.outcome {
+            assert_eq!(record.root, observed.effective_root);
+            assert_eq!(record.parent, bound.binding.branch.head_commit);
+        }
+    } else {
+        assert_eq!(
+            observed.branch.head_commit,
+            bound.binding.branch.head_commit
+        );
+    }
     drop(hold);
     fx.finish(true);
-    checks.done(name);
 }
 
 #[test]
-fn fp32_force_is_busy_while_a_commit_is_held_before_save_finish() {
-    busy_while_a_commit_is_held("FP-32 before Save finish", "fp32-construct", None);
+fn fp32_force_detaches_while_a_commit_is_held_before_save_finish() {
+    detach_while_a_commit_is_held("FP-32 before Save finish", "fp32-construct", None);
 }
 
 #[test]
-fn fp32_force_is_busy_while_a_commit_is_held_before_publication() {
-    busy_while_a_commit_is_held(
+fn fp32_force_detaches_while_a_commit_is_held_before_publication() {
+    detach_while_a_commit_is_held(
         "FP-32 before publication",
         "fp32-publication",
         Some(Point::BeforePublication),
@@ -840,12 +632,166 @@ fn fp32_force_is_busy_while_a_commit_is_held_before_publication() {
 }
 
 #[test]
-fn fp32_force_is_busy_while_a_commit_is_held_before_its_local_install() {
-    busy_while_a_commit_is_held(
+fn fp32_force_detaches_while_a_commit_is_held_before_its_local_install() {
+    detach_while_a_commit_is_held(
         "FP-32 before install",
         "fp32-install",
         Some(Point::BeforeInstall),
     );
+}
+
+/// Crash the process that owns the Store, overlay and FUSE service. The
+/// parent never opens the child's overlay or resumes its Workspace.
+#[test]
+fn daemon_death_after_detach_preserves_only_published_changes() {
+    check_detached_death(None);
+}
+
+fn check_detached_death(postgres_url: Option<&str>) {
+    use layerfs_persistence::CompactRequest;
+    use std::os::unix::process::ExitStatusExt;
+
+    const CHILD: &str = "LAYERFS_TEST_DETACHED_COMMIT_POINT";
+    if let Ok(stage) = std::env::var(CHILD) {
+        let point = match stage.as_str() {
+            "before" => Point::BeforePublication,
+            "after" => Point::BeforeInstall,
+            _ => panic!("unexpected stage"),
+        };
+        let (fx, hold) = if let Some(url) = postgres_url {
+            let schema = std::env::var("LAYERFS_TEST_DEATH_SCHEMA").unwrap();
+            let selection = PostgresSelection::new(url, &schema);
+            let handles =
+                PostgresHandles::open_writable(&selection, installed::BINDING, installed::CURSOR)
+                    .unwrap();
+            let fixture = installed::Fixture::new(0, "pg-death-child");
+            postgres::gated_fixture(fixture, &selection, handles, point)
+        } else {
+            let mut fixture = Fx::fixture("death-child");
+            fixture.config.path = std::env::temp_dir().join("store/store.sqlite");
+            let mut side = None;
+            let fx = Fx::wrapped_fixture(fixture, |handles, _| {
+                let (catalog, hold) = history_gate::gated(handles, point, LIMIT);
+                side = Some(hold);
+                Arc::new(catalog)
+            });
+            (fx, side.unwrap())
+        };
+        let (case, _guard) = Custody::start(fx);
+        let harness = &case.fx.harness;
+        let running = commit(harness.service.clone(), case.token, None);
+        assert!(hold.entered(WAIT));
+        let (outcome, observer) = forced(&stage, harness, case.token);
+        assert_drained(&observer);
+        assert_eq!(outcome.commit, CommitKnowledge::Unknown);
+        assert!(row(&case.directory).is_none());
+        assert!(!running.is_finished() && !hold.expired());
+        fs::write(std::env::temp_dir().join("detached"), []).unwrap();
+        thread::sleep(WAIT);
+        panic!("parent did not kill the detached service");
+    }
+
+    for stage in ["before", "after"] {
+        let mut command = Process::new(std::env::current_exe().unwrap());
+        let (fixture, pg) = if let Some(url) = postgres_url {
+            let (fixture, selection, handles) =
+                postgres::pg_fixture(url, &format!("death_{stage}"));
+            drop(handles);
+            command.env("LAYERFS_TEST_DEATH_SCHEMA", &selection.schema);
+            (fixture, Some(selection))
+        } else {
+            (Fx::fixture("death-parent"), None)
+        };
+        let mut child = command
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, stage)
+            .env("TMPDIR", &fixture.directory)
+            .spawn()
+            .unwrap();
+        let marker = fixture.directory.join("detached");
+        within("service detached with Commit held", || {
+            assert!(child.try_wait().unwrap().is_none());
+            marker.exists()
+        });
+        let compact = |op| {
+            SqliteHandles::open_writable(
+                fixture.config.clone(),
+                installed::BINDING,
+                installed::CURSOR,
+            )
+            .unwrap()
+            .compact(&CompactRequest {
+                op_id: [op; 16],
+                ..CompactRequest::default()
+            })
+        };
+        // SQLite must refuse a swap while the old file is still open.
+        // A PostgreSQL session fences the swap only during publication.
+        let live = pg.is_none().then(|| compact(50));
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        let fx = if let Some(selection) = pg {
+            let handles =
+                PostgresHandles::open_writable(&selection, installed::BINDING, installed::CURSOR)
+                    .unwrap();
+            let result = handles.compact(&CompactRequest {
+                op_id: [51; 16],
+                ..CompactRequest::default()
+            });
+            handles.close();
+            result.unwrap();
+            let store = open_store(
+                StoreSelection::Postgres(selection),
+                installed::BINDING,
+                installed::CURSOR,
+                2,
+                2 * 1024 * 1024,
+                ReservationBlocks::default(),
+            )
+            .unwrap();
+            Fx::over(fixture, store)
+        } else {
+            let live = live.unwrap();
+            assert!(
+                matches!(
+                    live,
+                    Err(HistoryError::Busy
+                        | HistoryError::Conflict("Store sidecar remains after seal"))
+                ),
+                "{live:?}"
+            );
+            compact(51).unwrap();
+            Fx::open_fixture(fixture)
+        };
+        let ready = fx.harness.mount(2);
+        let guard = Mounted(ready.directory.clone());
+        let mount = root(&ready);
+        let model = fx.fixture.directory.join("expected");
+        fs::create_dir(&model).unwrap();
+        base_tree(&model);
+        if stage == "after" {
+            let changed = Process::new("bash")
+                .current_dir(&model)
+                .args(["-c", CHANGES])
+                .output()
+                .unwrap();
+            passed(&changed, "published tree");
+        }
+        let mut expected = host(&model);
+        let mut actual = host(mount);
+        // Independent model construction and kernel writes use different clocks.
+        for node in expected.values_mut().chain(actual.values_mut()) {
+            node.mtime = (0, 0);
+        }
+        assert_same(&expected, &actual, stage);
+        fx.harness.unmount(&ready);
+        drop(guard);
+        fx.finish(true);
+    }
 }
 
 /// What a custody case has when its Commit is about to be attempted.
@@ -854,7 +800,6 @@ struct Custody {
     token: WorkspaceToken,
     directory: String,
     connection: fusectl::Connection,
-    readme: Vec<u8>,
 }
 impl Custody {
     /// The mount's guard is returned second so that it is dropped first.
@@ -868,8 +813,7 @@ impl Custody {
             &bash_in(COMMAND, mount, CHANGES),
             "changes by externally launched bash",
         );
-        let readme = fs::read(mount.join("README.md")).unwrap();
-        fx.quiet(ready.token);
+        quiet(&fx.harness, ready.token);
         assert_eq!(fx.harness.status(ready.token).activity, Activity::Idle);
         (
             Self {
@@ -877,7 +821,6 @@ impl Custody {
                 token: ready.token,
                 directory: ready.directory,
                 connection,
-                readme,
             },
             guard,
         )
@@ -888,15 +831,167 @@ impl Custody {
         let state = client
             .observe_cleanup(None, self.token.namespace, self.token.workspace.to_bytes())
             .unwrap();
-        format!("{state:?}")
+        if state { "gone" } else { "held" }.to_string()
     }
 }
 
-/// FP-32, unknown History custody (as F3): without the flag Force is refused
-/// Unknown before any effect; with it the Workspace is closed, the receipt
-/// still says Unknown and the engine custody stays held.
 #[test]
-fn fp32_unknown_commit_custody_is_forced_only_when_relinquished_and_stays_unknown() {
+fn publication_before_retry_revoke_survives_fuse_detach() {
+    published_retry(false);
+}
+
+#[test]
+fn publication_between_retry_exchanges_survives_fuse_detach() {
+    published_retry(true);
+}
+
+fn published_retry(stage_first: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePath(String);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            std::env::set_var("PATH", &self.0);
+        }
+    }
+
+    let fixture = Fx::fixture(if stage_first {
+        "late-retry-staged"
+    } else {
+        "late-retry-before"
+    });
+    let handles = Arc::new(
+        SqliteHandles::open_writable(
+            fixture.config.clone(),
+            installed::BINDING,
+            installed::CURSOR,
+        )
+        .unwrap(),
+    );
+    let writer: Arc<dyn PackPersistence> = handles.storage.clone();
+    let (catalog, hold) = history_gate::gated(handles, Point::BeforeInstall, LIMIT);
+    let history: Arc<dyn HistoryCatalog> = Arc::new(catalog);
+    let reader_config = fixture.config.clone();
+    let factory: layerfs_daemon::store::ReaderFactory = Arc::new(move |_| {
+        let read = SqliteHandles::open_read_only(
+            reader_config.clone(),
+            installed::BINDING,
+            installed::CURSOR,
+        )
+        .unwrap();
+        Ok(StoreReader::new(
+            Storage::new(read.storage).unwrap(),
+            Arc::new(read.history),
+        ))
+    });
+    let control = factory(0).unwrap();
+    let store = Arc::new(
+        Store::new(
+            writer,
+            history,
+            control,
+            factory,
+            2 * 1024 * 1024,
+            ReservationBlocks::default(),
+            16,
+        )
+        .unwrap(),
+    );
+
+    let bin_dir = fixture.directory.join("helper-bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let marker = fixture.directory.join("fail-detach.flag");
+    let helper = bin_dir.join("fusermount3");
+    let script = format!(
+        "#!/bin/sh\nif [ -e \"{}\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"-uz\" ] || [ \"$a\" = \"-u\" ]; then\n      echo \"fusermount3: simulated detach failure\" >&2\n      exit 1\n    fi\n  done\nfi\nexec /usr/bin/fusermount3 \"$@\"\n",
+        marker.display()
+    );
+    fs::write(&helper, script).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let restore_path = RestorePath(std::env::var("PATH").unwrap_or_default());
+    std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), restore_path.0));
+
+    let harness = Harness::with_mounting(
+        store.clone(),
+        &fixture.directory,
+        fixture.branch,
+        (
+            nix::unistd::Uid::effective().as_raw(),
+            nix::unistd::Gid::effective().as_raw(),
+        ),
+        layerfs_fuse::mount::Mounting::User,
+    );
+    let ready = harness.mount(1);
+    let _guard = Mounted(ready.directory.clone());
+    let token = ready.token;
+    fs::write(root(&ready).join("retry-publish.txt"), b"published").unwrap();
+    fs::write(&marker, b"1").unwrap();
+
+    let hold = Hold::History(hold);
+    let running = commit(harness.service.clone(), token, None);
+    assert!(hold.entered());
+
+    let call = |req| harness.service.execute_control(&req).unwrap().reply;
+    assert_eq!(
+        call(Request::RevokeForUnmount(token)),
+        Reply::Revoked(token, 1)
+    );
+    let first = harness
+        .service
+        .execute_control(&Request::DetachRevoked(token, 1));
+    fs::remove_file(&marker).unwrap();
+    assert!(
+        matches!(
+            &first,
+            Err(Failure::Kernel(k))
+                if k.code == ControlCode::Failed && k.phase == "unmount:still_mounted"
+        ),
+        "expected unmount:still_mounted on first detach, got {first:?}"
+    );
+    assert_eq!(
+        harness.status(token).broken.as_deref(),
+        Some(layerfs_protocol::daemon::DETACH_RETRYABLE)
+    );
+
+    let revoke = || {
+        assert_eq!(
+            call(Request::RevokeForUnmount(token)),
+            Reply::Revoked(token, 2)
+        )
+    };
+    if stage_first {
+        revoke();
+    }
+    assert!(!hold.expired() && !running.is_finished());
+    hold.release();
+    running.join().unwrap();
+    let published = harness.status(token).published.expect("known publication");
+    if !stage_first {
+        revoke();
+    }
+    let Reply::ForceUnmounted(done) = call(Request::DetachRevoked(token, 2)) else {
+        panic!("expected a detached receipt");
+    };
+    // `Busy` until the last user of its file is gone, which is after its entry
+    within("retry cleanup", || {
+        matches!(
+            harness.service.execute_control(&Request::Status(token)),
+            Err(Failure::Rejected(ControlCode::Missing, _))
+        )
+    });
+    assert!(mount_entry(&ready.directory).is_none());
+    assert!(!Path::new(&ready.directory).exists());
+    drop(restore_path);
+    harness.stop();
+    drop(store);
+    fixture.cleanup();
+    assert_eq!(done.commit, CommitKnowledge::Published(Box::new(published)));
+}
+
+/// The broken mount can be forced without changing an unknown result.
+#[test]
+fn fp32_force_of_a_broken_mount_preserves_unknown_publication() {
     let name = "FP-32 unknown custody";
     fusectl::mount();
     let (case, _guard) = Custody::start(Fx::wrapped("fp32-unknown", |handles, database| {
@@ -933,68 +1028,29 @@ fn fp32_unknown_commit_custody_is_forced_only_when_relinquished_and_stays_unknow
     let candidate = failure.intent.as_ref().map(|intent| intent.candidate_root);
     // Dropped before any Force: a kept failure can hold Lifecycle credits.
     drop(failure);
-    fx.quiet(token);
+    quiet(&fx.harness, token);
     let kept = fx.harness.status(token);
     assert_eq!(kept.activity, Activity::Uncertain);
     assert!(kept.published.is_none());
-    let kept_row = row(&case.directory).expect("mount row");
-
-    // Without the flag: refused before any effect.
-    let refusal = refused(fx.harness.try_force(token, false), name);
-    let after = fx.harness.status(token);
-    let kernel_block = after.kernel.as_ref().unwrap();
-    let after_row = row(&case.directory);
-    checks.that(
-        refusal == (ControlCode::Unknown, "force:custody", true),
-        || format!("{name}: Force without the flag answered {refusal:?}"),
-    );
-    checks.that(
-        after.activity == Activity::Uncertain
-            && after.epoch == kept.epoch
-            && after.published.is_none()
-            && kernel_block.phase == MountPhase::Ready
-            && !kernel_block.detached
-            && after_row.as_deref() == Some(kept_row.as_str())
-            && case.connection.exists(),
-        || {
-            format!(
-                "{name}: the refused Force had an effect: activity {:?}, epoch {} -> {}, phase {:?}, row {after_row:?}",
-                after.activity, kept.epoch, after.epoch, kernel_block.phase
-            )
-        },
-    );
-    let served = serves(
-        Path::new(&case.directory),
-        &case.readme,
-        "after the refusal",
-    );
-    checks.that(served.is_ok(), || {
-        format!("{name}: the mount did not serve after the refusal: {served:?}")
+    assert!(kept.broken.is_some());
+    let (outcome, observer) = forced(name, &fx.harness, token);
+    checks.that(outcome.commit == CommitKnowledge::Unknown, || {
+        format!("{name}: Force on broken mount: {outcome:?}")
     });
-    println!(
-        "{name} without_flag: refusal={refusal:?} activity={:?} epoch_unchanged={} kernel_phase={:?} mount_row=unchanged:{} own_connection={} mount_serves={served:?}",
-        after.activity,
-        after.epoch == kept.epoch,
-        kernel_block.phase,
-        after_row.as_deref() == Some(kept_row.as_str()),
-        case.connection.exists()
-    );
-
-    // With the flag: closed, still Unknown, the engine custody still held.
-    fx.quiet(token);
-    let (outcome, done) = forced(name, &fx.harness, token, true);
-    checks.that(
-        completed(&outcome, &done)
-            && outcome.facts.commit == CommitKnowledge::Unknown
-            && outcome.cleanup == ForcedCleanup::Held,
-        || format!("{name}: Force with relinquish_unknown: {outcome:?}"),
+    let backing = fx
+        .fixture
+        .directory
+        .join(format!("{}.sqlite", token.namespace));
+    within(
+        "closed namespace released after unknown publication",
+        || fx.harness.service.workspaces() == Some(0) && !backing.try_exists().unwrap(),
     );
     departed(&fx.harness, &case.directory, &case.connection, token);
-    // The Force reply above observed the closed namespace Held while its
-    // connection was open. After relinquishment the closed backing is disposed;
-    // the original unknown Commit result remains retained independently.
+    assert_drained(&observer);
+    // The detach acknowledgement preceded cleanup. The Commit result
+    // remains unknown even after disposal of the closed namespace.
     let engine = case.cleanup();
-    checks.that(engine == format!("{:?}", CleanupState::Gone), || {
+    checks.that(engine == "gone", || {
         format!("{name}: the engine reports the closed namespace {engine}")
     });
     // The receipt is not settled by a read: an independent session of the
@@ -1017,15 +1073,15 @@ fn fp32_unknown_commit_custody_is_forced_only_when_relinquished_and_stays_unknow
         "{name}: staging: the lost acknowledgement's publication happened"
     );
     println!(
-        "{name} with_flag: force=ForceUnmounted abort={:?} detach={:?} commit={:?} cleanup={:?} fenced={} engine_cleanup_state={engine} independent_session_root=candidate receipt_settled_by_read=false mount_row=None token=Missing deviations={}",
-        outcome.facts.abort,
-        outcome.facts.detach,
-        outcome.facts.commit,
+        "{name} broken: force=ForceUnmounted abort={:?} commit={:?} cleanup={:?} engine_cleanup_state={engine} independent_session_root=candidate receipt_settled_by_read=false mount_row=None token=Missing deviations={}",
+        outcome.abort,
+        outcome.commit,
         outcome.cleanup,
-        outcome.facts.fenced,
         checks.0.len()
     );
-    drop(done);
     case.fx.finish(true);
     checks.done(name);
 }
+
+#[path = "forced_postgres.rs"]
+mod postgres;

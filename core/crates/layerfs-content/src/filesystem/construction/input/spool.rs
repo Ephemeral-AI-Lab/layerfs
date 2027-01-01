@@ -51,11 +51,10 @@ pub struct RowSpool {
     written: [usize; 3],
     bytes: u64,
     capacity: u64,
-    sealed: bool,
     /// Highest key written in each kind's run. A run is searched by slot, so a
     /// key that does not rise would make a later binary search answer the wrong
     /// row; the invariant is enforced where the row is written.
-    last: [u64; 4],
+    last: [u64; 3],
 }
 
 impl RowSpool {
@@ -101,8 +100,7 @@ impl RowSpool {
             written: [0; 3],
             bytes: table,
             capacity,
-            sealed: false,
-            last: [0; 4],
+            last: [0; 3],
         })
     }
 
@@ -231,7 +229,6 @@ impl RowSpool {
             return Err(ContentError::InvalidRecord("prepared row count"));
         }
         self.file.flush().map_err(|_| ContentError::Io)?;
-        self.sealed = true;
         Ok(())
     }
 
@@ -270,9 +267,8 @@ impl RowSpool {
             offset: word(8),
             bytes: word(16),
             records: u32::from_be_bytes(record[24..28].try_into().unwrap()),
-            kind: record[28],
         };
-        if slot.kind != kind || slot.offset + slot.bytes > self.bytes {
+        if record[28] != kind || slot.offset + slot.bytes > self.bytes {
             return Err(ContentError::InvalidRecord("row slot"));
         }
         Ok(Some(slot))
@@ -337,8 +333,8 @@ impl RowSpool {
         Ok(InodeUpdate { serial, value })
     }
 
-    /// The slot of one key in a kind's run, by binary search over the run.
-    fn find(&self, kind: u8, key: u64) -> ContentResult<Option<Slot>> {
+    /// The position and slot of one key in a kind's run, by binary search over the run.
+    fn find(&self, kind: u8, key: u64) -> ContentResult<Option<(usize, Slot)>> {
         let (_, count) = self.run(kind);
         let mut low = 0_usize;
         let mut high = count;
@@ -350,7 +346,7 @@ impl RowSpool {
             match slot.key.cmp(&key) {
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
-                std::cmp::Ordering::Equal => return Ok(Some(slot)),
+                std::cmp::Ordering::Equal => return Ok(Some((middle, slot))),
             }
         }
         Ok(None)
@@ -368,42 +364,28 @@ impl RowSource for RowSpool {
         self.new_rows
     }
     fn directories(&self) -> ContentResult<Box<dyn DirectoryRowSource + '_>> {
-        Ok(Box::new(SpoolDirectories { spool: self, at: 0 }))
+        Ok(Box::new(SpoolRows { spool: self, at: 0 }))
     }
     fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>> {
-        Ok(Box::new(SpoolInodes { spool: self, at: 0 }))
+        Ok(Box::new(SpoolRows { spool: self, at: 0 }))
     }
     fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>> {
-        Ok(Box::new(SpoolSerials { spool: self, at: 0 }))
+        Ok(Box::new(SpoolRows { spool: self, at: 0 }))
     }
     fn directory_for(&self, parent: u64) -> ContentResult<Option<DirectoryUpdate>> {
         match self.find(KIND_DIRECTORY, parent)? {
-            Some(slot) => Ok(Some(self.directory(&slot)?)),
+            Some((_, slot)) => Ok(Some(self.directory(&slot)?)),
             None => Ok(None),
         }
     }
     fn value_for(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
         match self.find(KIND_INODE, serial)? {
-            Some(slot) => Ok(Some(self.inode(&slot)?.value)),
+            Some((_, slot)) => Ok(Some(self.inode(&slot)?.value)),
             None => Ok(None),
         }
     }
     fn new_position(&self, serial: u64) -> ContentResult<Option<usize>> {
-        let (_, count) = self.run(KIND_SERIAL);
-        let mut low = 0_usize;
-        let mut high = count;
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let slot = self
-                .slot(KIND_SERIAL, middle)?
-                .ok_or(ContentError::InvalidRecord("row slot"))?;
-            match slot.key.cmp(&serial) {
-                std::cmp::Ordering::Less => low = middle + 1,
-                std::cmp::Ordering::Greater => high = middle,
-                std::cmp::Ordering::Equal => return Ok(Some(middle)),
-            }
-        }
-        Ok(None)
+        Ok(self.find(KIND_SERIAL, serial)?.map(|(index, _)| index))
     }
 }
 
@@ -422,61 +404,44 @@ struct Slot {
     offset: u64,
     bytes: u64,
     records: u32,
-    kind: u8,
 }
 
-struct SpoolDirectories<'a> {
+struct SpoolRows<'a> {
     spool: &'a RowSpool,
     at: usize,
 }
 
-impl DirectoryRowSource for SpoolDirectories<'_> {
+impl SpoolRows<'_> {
+    fn next_slot(&mut self, kind: u8) -> ContentResult<Option<Slot>> {
+        let slot = self.spool.slot(kind, self.at)?;
+        if slot.is_some() {
+            self.at += 1;
+        }
+        Ok(slot)
+    }
+}
+
+impl DirectoryRowSource for SpoolRows<'_> {
     fn next_row(&mut self) -> ContentResult<Option<DirectoryUpdate>> {
-        match self.spool.slot(KIND_DIRECTORY, self.at)? {
-            Some(slot) => {
-                self.at += 1;
-                Ok(Some(self.spool.directory(&slot)?))
-            }
-            None => Ok(None),
-        }
+        self.next_slot(KIND_DIRECTORY)?
+            .map(|slot| self.spool.directory(&slot))
+            .transpose()
     }
 }
 
-struct SpoolInodes<'a> {
-    spool: &'a RowSpool,
-    at: usize,
-}
-
-impl InodeRowSource for SpoolInodes<'_> {
+impl InodeRowSource for SpoolRows<'_> {
     fn next_row(&mut self) -> ContentResult<Option<InodeUpdate>> {
-        match self.spool.slot(KIND_INODE, self.at)? {
-            Some(slot) => {
-                self.at += 1;
-                Ok(Some(self.spool.inode(&slot)?))
-            }
-            None => Ok(None),
-        }
+        self.next_slot(KIND_INODE)?
+            .map(|slot| self.spool.inode(&slot))
+            .transpose()
     }
 }
 
-struct SpoolSerials<'a> {
-    spool: &'a RowSpool,
-    at: usize,
-}
-
-impl SerialRowSource for SpoolSerials<'_> {
+impl SerialRowSource for SpoolRows<'_> {
     fn next_row(&mut self) -> ContentResult<Option<u64>> {
-        match self.spool.slot(KIND_SERIAL, self.at)? {
-            Some(slot) => {
-                self.at += 1;
-                Ok(Some(slot.key))
-            }
-            None => Ok(None),
-        }
+        Ok(self.next_slot(KIND_SERIAL)?.map(|slot| slot.key))
     }
 }
-
-impl RowSpool {}
 
 /// A bounded reader over one decoded payload.
 struct PayloadReader<'a> {

@@ -4,7 +4,8 @@
 > [`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0), source-only)
 > and for [2.0.1](../../release-notes/2.0.1/README.md), which has the same
 > calls, without the output streaming of `workspace exec` (`--stream`; `stream`,
-> `stdout` and `stderr` in Node).
+> `stdout` and `stderr` in Node). [2.0.2](../../release-notes/2.0.2/README.md#compatibility)
+> changes a few answers and options; its record lists them.
 
 This manual describes what is implemented on `main` (LayerFS 2.0, promoted
 from `layerfs_v2_0_0` on 2026-12-02 by #869) with the 2.0 call surface (branch `call-surface-2-0`; the frozen specification is

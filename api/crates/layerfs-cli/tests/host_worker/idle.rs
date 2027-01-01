@@ -1,6 +1,6 @@
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
 //! Idle exit, with the worker's idle limit shortened: under management
-//! polling (about 8 s) and with callers waiting at the mark (about 11 s).
+//! polling (about 5 s) and with callers waiting at the mark (about 7 s).
 
 use crate::fixture;
 use crate::proof;
@@ -12,7 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
 /// The idle limit of the workers here.
-const IDLE: Duration = Duration::from_secs(6);
+const IDLE: Duration = Duration::from_secs(4);
 
 fn start(home: &Fixture) -> fixture::Worker {
     home.start_with("LAYERFS_TEST_HOST_WORKER_IDLE_MS", IDLE.as_millis() as u64)
@@ -22,6 +22,7 @@ fn start(home: &Fixture) -> fixture::Worker {
 fn a_worker_is_shipped_with_a_sixty_second_idle_limit() {
     assert_eq!(server::IDLE, Duration::from_secs(60));
     assert_eq!(server::IDLE_CHECK, Duration::from_secs(5));
+    assert_eq!(server::INGRESS, Duration::from_secs(5));
 }
 
 #[test]
@@ -39,7 +40,7 @@ fn management_polling_does_not_keep_an_idle_worker_alive() {
         std::thread::sleep(Duration::from_millis(300));
     }
     // well under a new idle limit after the last ping
-    assert!(worker.wait(Duration::from_secs(4)).success());
+    assert!(worker.wait(Duration::from_secs(3)).success());
     assert!(began.elapsed() >= IDLE);
     assert!(!home.paths.socket.exists());
 }
@@ -49,12 +50,12 @@ fn connections_waiting_at_the_idle_mark_keep_the_worker_accepting() {
     // Ordinary connections that are accepted but not yet admitted span the
     // idle mark, so the worker must not drain under them.
     let home = proof::create();
-    let began = Instant::now();
     let mut worker = start(&home);
     home.ping();
+    let began = Instant::now();
     std::thread::sleep(IDLE / 2);
     let mut waiting = VecDeque::new();
-    while began.elapsed() < Duration::from_secs(9) {
+    while began.elapsed() < IDLE + Duration::from_secs(2) {
         waiting.push_back(home.dial(false));
         if waiting.len() > 3 {
             waiting.pop_front();

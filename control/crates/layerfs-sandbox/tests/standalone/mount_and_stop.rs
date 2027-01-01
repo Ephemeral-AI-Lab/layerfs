@@ -77,7 +77,7 @@ fn a_host_mount_on_its_way_holds_a_stop_in_its_own_process() {
     })
     .unwrap();
     close_idle(Duration::ZERO);
-    let entry = r#"{"v":1,"layout":4,"name":"host","id":"host","machine":"HOST_MACHINE","daemons":[{"store":"shop","state":"starting"}]}"#;
+    let entry = r#"{"v":1,"layout":5,"name":"host","id":"host","machine":"HOST_MACHINE","daemons":[{"store":"shop","state":"starting"}]}"#;
     write_record(
         &paths::sandbox_record(&home, HOST_ENVIRONMENT),
         &parse(&entry.replace("HOST_MACHINE", HOST_MACHINE)).unwrap(),

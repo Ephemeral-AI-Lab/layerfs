@@ -1,7 +1,6 @@
 //! Explicit per-control numeric observations of existing counters only.
 pub(crate) use super::schema::{commit_parts, namespace_values, save_values, storage_values};
 
-use super::super::connection::slots::SlotClass;
 use super::super::Application;
 use crate::workspace::{Failure, Success};
 use layerfs_protocol::daemon::{Call, ControlCode, Request};
@@ -146,7 +145,7 @@ pub(super) type Observed = (
     Option<SdkValue>,
 );
 impl Application {
-    pub(crate) fn observed_control(&self, call: &Call, slot: usize, class: SlotClass) -> Observed {
+    pub(crate) fn observed_control(&self, call: &Call, slot: usize, reserved: bool) -> Observed {
         let operation = match call.request.without_observation() {
             Ok(operation) => operation,
             Err(_) => {
@@ -195,7 +194,7 @@ impl Application {
         let saves_before = saves.as_ref().map(|store| store.save_counters());
         let observed_before = observing.elapsed();
         let recording = traced.then(crate::telemetry::Recording::start);
-        let outcome = self.control_operation(operation, class);
+        let outcome = self.control_operation(operation, reserved);
         let reports = recording.map(crate::telemetry::Recording::finish);
         let observed_after = std::time::Instant::now();
         let sql = sessions
@@ -211,7 +210,7 @@ impl Application {
         #[cfg(target_os = "linux")]
         let fuse = observer
             .as_ref()
-            .filter(|_| *traced && matches!(operation, Request::Status(_) | Request::Unmount(_)))
+            .filter(|_| *traced && matches!(operation, Request::Status(_)))
             .map(|observer| crate::telemetry::fuse(&observer.facts().opcodes));
         #[cfg(not(target_os = "linux"))]
         let fuse = None;
@@ -376,28 +375,20 @@ impl Application {
         Some(read(opened))
     }
 }
+/// Retired codes include 1 (bind-only Mount), 9 (Attach), Locate (10),
+/// older Mount/Attach forms (16–19, 21) and 31 (ReleaseUnattached).
 fn operation_code(operation: &Request) -> u64 {
     match operation {
-        Request::Mount { .. } => 1,
-        Request::Commit(_) => 2,
+        Request::Mount { .. } => 33,
+        Request::Commit(_, _) => 2,
         Request::Status(_) => 3,
-        Request::Unmount(_) => 4,
-        Request::Fork(_) => 5,
-        Request::History(_) => 6,
-        Request::Branches { .. } => 14,
         Request::Hello(_) => 7,
         Request::EndSession => 8,
-        Request::Attach(_) => 9,
-        Request::AttachNamed { .. } => 18,
-        Request::Locate(_) => 10,
-        Request::ForceUnmount { .. } => 11,
+        Request::DetachRevoked(_, _) => 29,
+        Request::RevokeForUnmount(_) => 30,
+        Request::ResumeRelease(_) => 32,
         Request::Observed { .. } => 12,
-        Request::Cleanup(_) => 13,
         Request::Sdk(_) => 15,
-        Request::MountNamed { .. } => 16,
-        Request::MountPlaced { .. } => 17,
-        Request::MountNamedPlaced { .. } => 18,
-        Request::AttachWith { .. } => 19,
         Request::Drain(_) => 20,
     }
 }

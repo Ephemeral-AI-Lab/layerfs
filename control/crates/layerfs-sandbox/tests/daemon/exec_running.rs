@@ -7,8 +7,7 @@
 use layerfs_home::disk::write_entity;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::exec::id::ExecId;
-use layerfs_sandbox::exec::settle::unreached;
-use layerfs_sandbox::record::exec::{self, program, running, ExecRecord, Route, Running};
+use layerfs_sandbox::record::exec::{self, program, running, ExecRecord, Running};
 use std::path::PathBuf;
 
 fn folder(name: &str) -> PathBuf {
@@ -107,16 +106,15 @@ fn running_lists_the_commands_whose_owner_still_runs() {
     assert_eq!(running(&dir), Some(Vec::new()), "no record folder yet");
 
     // two commands this process owns, in two Workspaces, and their order
-    let start = |id: &str, workspace: &str, started: i64, route: Route| {
+    let start = |id: &str, workspace: &str, started: i64| {
         let id = ExecId::parse(id).unwrap();
         let mut made =
             ExecRecord::new(&id, workspace, ("/w", None)).started_by(Some("t"), None, "sleep 20");
         made.started = started;
-        made.route = route;
-        Running::start(&dir, "s1", &made, &mut unreached).unwrap()
+        Running::start(&dir, "s1", &made).unwrap()
     };
-    let later = start("e-later", "aa", 2_000, Route::Local);
-    let first = start("e-first", "bb", 1_000, Route::Machine("lima".into()));
+    let later = start("e-later", "aa", 2_000);
+    let first = start("e-first", "bb", 1_000);
 
     // stale records: an owner that never was, and this process's id with
     // another start time (a reused id)

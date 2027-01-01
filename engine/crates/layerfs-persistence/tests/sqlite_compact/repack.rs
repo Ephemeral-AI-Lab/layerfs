@@ -1000,8 +1000,8 @@ fn the_working_tables_live_in_the_visited_scratch_and_count_as_temp_bytes() {
         ..CompactRequest::default()
     });
     assert!(halted.is_err());
-    let staged = artifact(&stopped_path, ".compact");
-    let scratch_path = artifact(&stopped_path, ".compact-visited");
+    let staged = crate::artifacts::staged_target(&stopped_path);
+    let scratch_path = crate::artifacts::staged_visited(&stopped_path);
     let scratch = rusqlite::Connection::open(&scratch_path).unwrap();
     let count = |sql: &str| -> i64 { scratch.query_row(sql, [], |row| row.get(0)).unwrap() };
     assert_eq!(
@@ -1094,7 +1094,7 @@ fn verification_reads_the_staged_packs_back_and_matches_their_locators() {
         ..CompactRequest::default()
     });
     assert!(halted.is_err());
-    let staged = artifact(&path, ".compact");
+    let staged = crate::artifacts::staged_target(&path);
     let good = rusqlite::Connection::open(&staged).unwrap();
     let packs = rewritten(&good, &fixture.packs);
     drop(good);
@@ -1201,7 +1201,7 @@ fn the_pass_by_pack_finds_a_locator_whose_pack_the_file_does_not_hold() {
         ..CompactRequest::default()
     });
     assert!(halted.is_err());
-    let staged = artifact(&path, ".compact");
+    let staged = crate::artifacts::staged_target(&path);
     let good = rusqlite::Connection::open(&staged).unwrap();
     let packs = rewritten(&good, &fixture.packs);
     let (first, last): (i64, i64) = good

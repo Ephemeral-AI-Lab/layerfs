@@ -11,7 +11,7 @@ and the record kept. Add `--caller <caller>` to every call.
 2. **Prune what the next build will not reuse**, before any commit: after
    the commit, the deletion is what gets recorded.
 3. **Commit or discard.** `workspace status <ws>` shows what is left. Commit
-   what a later step starts from; unmount the rest with `--discard`.
+   what a later step starts from; unmount the rest.
 4. **Remove your files in the Sandbox's shared `$HOME`**
    (`$HOME/<task>.log`, `$HOME/<task>/`) with an `exec` in your last mount,
    **then unmount your own Workspaces.** An overlay keeps its peak size on

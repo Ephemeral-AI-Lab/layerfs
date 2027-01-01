@@ -21,7 +21,7 @@ The `backup` calls: connect r2 or S3-endpoint buckets, list the Store files on t
     v
  restore <bucket> <file> <store>     (bucket -> sqlite Store on the host machine) -- link saved
     v
- doctor <bucket> [--full]            (record, key, reach, one listing; --full writes)
+ doctor <bucket>                     (record, key, reach, one listing)
  disconnect <bucket>                 (forget bucket, key and links; files stay)
 ```
 
@@ -33,6 +33,7 @@ The `backup` calls: connect r2 or S3-endpoint buckets, list the Store files on t
 | [`backup.create`](#backupcreate) | `{ file, size }` | `admin` |
 | [`backup.restore`](#backuprestore) | `{ ok }` + `projects` | `admin` |
 | [`backup.doctor`](#backupdoctor) | the doctor report | `admin` |
+| [`backup.test_write`](#backuptest_write) | `{ ok, ... }` write probe | `admin` |
 
 A bucket is an r2 or S3-endpoint bucket and prefix, recorded by name in
 `backup/<name>/record.json`; each Store keeps one link per bucket in its
@@ -41,7 +42,14 @@ record (its file, heads, last transfer and last attempt, as
 with its provider, URL and key id (never the secret), are read with
 [`home get --with tree --detail`](home.md#homeget). An object is
 `<prefix>/<file>/store.sqlite` (whole, or a manifest) plus its pieces.
-LayerFS never deletes a bucket object. A folder scope refuses every
+LayerFS attempts to delete bucket objects in two places only: after an
+upload, a create deletes the pieces an earlier, larger upload of that file
+left past its own, until the first one missing, and a failed delete does
+not fail the create
+([`bucket/pieces.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/pieces.rs));
+[`backup.test_write`](#backuptest_write), on a versioned bucket, deletes
+the version of the probe it wrote, or names it in `retained`. It never
+creates or deletes a bucket, and `disconnect` deletes nothing in it. A folder scope refuses every
 `backup` call.
 
 ### backup.connect
@@ -57,8 +65,8 @@ Node    await layerfs.backup.connect(name, url, { access_key, secret_key })
 | --- | --- | --- |
 | `name` | name | the bucket's name in this home |
 | `url` | text | the bucket's address: `r2://...`, or an S3 endpoint `http(s)://<host:port>/<bucket>/<prefix>` |
-| `access_key` option | text | the key's id; required; required |
-| `secret_key` option | content | the key's secret; required; the shell reads it from stdin with --key-stdin; required; shell `--key-stdin` |
+| `access_key` option | text | the key's id; required |
+| `secret_key` option | content | the key's secret; required; the shell reads it from stdin with `--key-stdin` |
 
 | Answer | Keys |
 | --- | --- |
@@ -203,11 +211,16 @@ to overwrite a copy this home did not last write there
 A Store unchanged since its link last moved that file (its heads, history
 and the paths its projects hide, are the link's, the rule a restore uses
 to replace a Store) is not sent again when the bucket still holds that copy,
-written by this home and with the link's sha256: the create stats the
-object once, records no `op`, sends no progress and answers
+written by this home with the Store's binding and the link's sha256, heads
+and logical length. The layout must agree with the provider's limits.
+A whole object's length must match the file. For pieces the object holds
+the bounded manifest. These checks use the metadata from a single stat.
+They cannot detect changed bytes under identical metadata and length.
+The create records no `op`, sends no progress and answers
 `unchanged: true` with `outcome: "unchanged"` and the link's copy
-(#1240). Anything else, a recorded `sending`, a failed transfer the link records
-(`attempt`) or a failed create's `last_op` included, backs up as below; a failed stat is the call's answer. A
+(#1240). A recorded `sending` or failed transfer (`attempt`) on the link
+requires the full backup path. A Store-wide `last_op` alone does not.
+A failed stat is the call's answer. A
 `store upgrade` moves no head: a create after an upgrade alone answers
 `unchanged`, and a restore brings that copy to the latest format.
 `--file` defaults to the Store's name: `[A-Za-z0-9._-]`, at most 128, no
@@ -219,17 +232,30 @@ total}`: `check` (the bucket holds what this home expects), `snapshot`
 bytes), `hash`, `upload` (bytes); at most one byte update per 250 ms, each
 phase's exact last count before the next starts
 ([`jobs/progress.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/progress.rs)).
-The stage is removed afterwards; a staged snapshot or local staging file a
-failed or killed `backup.create` left past `check` is settled through
-`settle` (`backup_staged` in the Store record's `leftovers`, alongside
-`backup_staging` in `home leftovers`) and cleaned lazily by the next
-`backup.create`, `store.move` or `store.remove`. Before its first upload request the
+The upload hash and size must match the staged snapshot on either machine.
+The provider verifies the outgoing buffers against that hash before it
+finishes a PUT, completes a multipart upload or renames a local file.
+For a segmented Store, the initial pass also hashes each piece. The provider
+checks each piece before publishing the manifest, whose body has its own
+digest. A failed replacement can leave numbered pieces from different
+attempts. Downloads still check each piece and the complete Store.
+
+The stage is removed afterwards. A staged snapshot or local staging file a
+failed or killed `backup.create` left past `check` stays in
+the fixed staging slots. The next `backup.create` clears them under
+`backup.lock`. A move sweeps host slots and worker retirement removes
+its folder. Older `backup_staged` entries still name their original machine. Before its first upload request the
 link names the copy it is about to send (`sending`), so a backup killed,
 or whose answer is lost, after its upload replaced the bucket's copy
-leaves that copy known: the next `backup create` replaces it instead of
-refusing `Conflict`. A failure leaves the link as it
-was, apart from a `sending` the create already wrote, and writes what was
-tried to its `attempt`. The long form is `file,
+leaves that copy known. On a later explicit create, the last stat before
+upload can identify the pending copy by digest. A conflicting writer or
+Store binding still prevents replacement. The create records the observed
+copy as `last` alongside its new `sending` in one write. This preserves
+both possible outcomes if the new reply is lost too. The observed time
+is the object's modification time, or null if unknown. A known digest
+from either field permits replacing a legacy copy. Incomplete evidence
+leaves heads and logical size unknown and cannot qualify for unchanged.
+A failed transfer records an `attempt`. The long form is `file,
 size, unchanged, outcome, store, bucket, object, sha256, heads_sha256`.
 
 | Refusal | When |
@@ -238,11 +264,11 @@ size, unchanged, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Busy` | a move or remove runs on the Store, or another backup of it runs in this home |
 | `Exists` | another home wrote the object |
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
-| `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
+| `Failed` | the snapshot, a piece read or the upload failed; the staged size or digest changed before or during upload |
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `upload`, or `committed: true` if interrupted on post-upload Store lock wait, settling `op` into `last_op { outcome: "stopped" }` while preserving `sending`; `where` is the Store's machine) |
 | `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
 | any code, `detail.committed: true` | the upload committed but the create's end could not be written: `backup <file> is in bucket <bucket> as <object>, but its end was not written: …`, with `detail.file` and `detail.object` (the backup is in the bucket) |
-| `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call that takes its record for an operation, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
+| `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any legacy `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call that takes its record for an operation, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
 
 ### backup.restore
 
@@ -270,36 +296,40 @@ Node    await layerfs.backup.restore(bucket, file, store, { on_progress })
 Reads `file` from the bucket into the sqlite Store `store` on this computer:
 a new Store (`outcome` `created`), or a replacement for an idle Store on
 the host machine unchanged, in history and in the paths its projects hide,
-since its last backup or restore through this bucket
-(`outcome` `replaced`), held as the Store's `op` (`restore`). Replacing an
+since its last backup or restore through this bucket, when `file` holds all
+that the Store does (`outcome` `replaced`), held as the Store's `op` (`restore`). Replacing an
 existing Store hands off any idle host worker lease via `handoff` (`store.close`
 allowing `backup.restore`) and settles the Store lease before checking `replaceable`
 and cleaning `restore_staging`. If
 `store/<name>/` already exists, the kernel guard runs before anything is
 staged and again under the home lock before the install. Progress phases:
 `check`, `download` (bytes), `verify` (the bytes open as a Store),
-`install`. On an overwrite restore, `op` advances to `install` as `load` enters
-`install` before acquiring the home lock, and home/Store lock waits wake
-cooperatively on stop. `projects` lists the projects the restored file holds (the first
+`install`. Replacement persists `install` once, with the verified file identity
+before emitting install progress and taking the home lock. Home and Store lock waits wake cooperatively on stop.
+`projects` lists the projects the restored file holds (the first
 20); each project's record is rebuilt as `project init` writes it, and
 records of projects it lacks are removed
 ([`record/restored.rs`](../../../../control/crates/layerfs-store/src/data/project/record/restored.rs)).
-It writes only after a complete, checked download, and the install is one
-rename (for an existing Store) or hard link plus record write (for a new Store)
-under the home lock, recording `op` (`restore`, `install`, `op.args.staged`
-holding `(dev, ino)` plus the link metadata) before `install` and writing
+After a complete, verified download the home lock protects publication.
+For a new name, restore hard-links the file without overwriting a destination,
+writes project records, then publishes the Store record with the bucket link.
+A lost reply grants no overwrite permission. A retry that finds an existing
+Store must pass the replacement checks, including history coverage. Replacement
+records `op` (`restore`, `install`, `op.args.staged` holding `(dev, ino)` and
+link metadata), rechecks the binding, operation and link and runs `replaceable`
+under the Store lock before renaming the file. It then writes the
 project records before `ended::finished` drops `op`, clears any prior `last_op` for `backup.restore`, and sets the link (or returns `Stopped` with `committed: true` if interrupted while waiting on the Store lock after install, settling `op` into `last_op { outcome: "stopped" }` and writing the link via `intent::end_refusal`, or retiring `op` in-process if the Store lock stays held so the Store immediately reads `ready` and the next call that takes the record for an operation settles it via `settle::touch` into `last_op`). `restore::settle`
-compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (falling back
-to heads comparison on older records): before install (`!op.uncertain()`, absent target file, or mismatched `staged`) it drops `op` and writes
+compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (older records without this
+identity cannot establish a rename from heads): before install (`!op.uncertain()`, absent target file, or mismatched `staged`) it drops `op` and writes
 `attempt` (`"stopped in phase <phase>"` when stopped or resolved not installed
 via `op.args.staged` / absent target file, or `"its outcome is not known: its process ended in phase <phase>"`
 when `Unknown` before `install` or when a legacy record lacking `op.args.staged`
 cannot prove an `uncertain` `install` did not happen), and after install it rebuilds project records from the local Store's
 catalog (`projects_in_diagnostic`), writes the link from `op.args` (keeping any
 previous link on legacy records without transfer metadata) and drops
-`op`, recording `restore_staging` in `leftovers` for the next `backup.restore`
-or maintenance call (`store.move`, `store.remove`) to clean via `sweep`, which
-also removes what a new-Store restore killed between `hard_link` and
+`op`. The next `backup.restore` sweeps ended staging folders by their locks,
+and `store.remove` checks those naming its Store even without a legacy
+`restore_staging` entry. The sweep also removes what a new-Store restore killed between `hard_link` and
 `record.write` left: its project records, then the link and the folder
 ([`jobs/restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs)).
 A restore holds the lock of its staging folder until it ends, and
@@ -307,18 +337,56 @@ A restore holds the lock of its staging folder until it ends, and
 
 The heads a link records cover the paths its projects hide. A link recorded
 without them matches a Store whose projects hide nothing (a hidden path is
-never unhidden) and no Store that hides a path: back it up again first.
+never unhidden) and no Store that hides a path: restore the file under a new
+name.
+
+A file that lacks something the Store holds never replaces it: a project, a
+Branch, Commits of a Branch, a removal of either, or a hidden path. That is an
+older file, a bucket's file rolled back to an earlier version, or one that went
+another way since. A file that goes on from the Store, such as a newer backup
+from another computer, replaces it, and what that computer removed or hid
+since is then removed or hidden here too. The comparison runs after the
+download and before anything is replaced
+([`jobs/restore_lost.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore_lost.rs)).
+To go back on purpose, restore the file under a new name. No refusal says to
+back the Store up first: under the file's own name that would replace the file.
+
+Some files are refused though nothing would be missed: one whose Branch a
+`commit --force` moved off the Store's head; one from which a removed project
+or Branch was also collected (`store compact`) on another computer; one that
+hides a path this Store hides too, but hid it at an earlier point; one with a
+new Branch under a name this Store removed; and, when this Store was compacted
+since, one with a new project or Branch that the Store cannot tell from one it
+removed and collected (the message says it "may have removed it"), and one that
+removed a Branch whose head here is not a Commit made on it.
+
+Some removals can come back unseen, because a compaction forgets what was
+removed and compactions are only counted: what only this Store removed and
+collected returns from a file whose Store was compacted at least as often as
+this one since the two were one. A Branch it removed and collected also returns
+when the file has newer Commits on it, or when this Store made a new Branch of
+that name and has no Commit on it yet.
+
+A Branch is known by its project and its name. When both computers made one of
+the same name and the other removed its own, this Store's is removed too if it
+has no Commit of its own and the Store was not compacted since. In all these
+cases the file holds every Commit of this Store's Branches.
+
+A Store of an older format than this build's cannot be compared: a different
+file over it is `Failed`. The message says how to upgrade the Store, and the
+`fix` restores the file under a new name.
 
 | Refusal | When |
 | --- | --- |
 | `Unsupported` | the Store to replace is not on the host machine (move it there first); `store/<name>/` exists and is not a private `0700` folder of this user |
 | `InUse` | a process holds the Store, a Sandbox of it is recorded (the next field `sandboxes` names them; when no process holds it the `fix` removes them, as `store.move`'s), or its `-wal`/`-shm` exists |
-| `Conflict` | the Store changed since its last transfer through this bucket (a path hidden since included), has no link, or was replaced during the download |
+| `Conflict` | the Store changed since its last transfer through this bucket (a path hidden since included), has no link, or was replaced during the download; or `file` lacks what the Store holds (the message names the first 5 losses). The `fix` restores the file under a new name when a free one fits; a Store that changed during the download has none |
 | `Exists` | a Store of that name was made during the download |
-| `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `install` / `rename`, or `committed: true` if interrupted on post-install Store lock wait, settling `op` into `last_op { outcome: "stopped" }` and writing the link or retiring `op` in-process if the lock stays held; `where` is the Store's machine or target in-process host machine) |
-| `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
+| `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `install` / `rename`, or `committed: true` after the new Store record appears or during the post-replacement Store lock wait. Only replacement needs recovery, settling `op` into `last_op { outcome: "stopped" }` and writing the link or retiring `op` in-process if the lock stays held; `where` is the Store's machine or target in-process host machine) |
+| `Busy` | another writer held the Store when the two were compared; nothing was replaced |
+| `Failed` | the download or its checks failed; the Store and the file could not be compared, as when the Store is of an older format (the message says how to upgrade it); the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
 | `Unavailable` | the OS refused to start the thread of the download: the transfer did not start, and nothing was downloaded |
-| any code, `detail.committed: true` | the Store was installed but its records were not all written: `Store <name> was replaced` (or `created`) `by the restore, but its records were not all written: …`; the restore is left uncertain for the next call to settle, and only when that write fails too does `detail.settle` say the record still names it |
+| record failure, `detail.committed: true` | the Store was installed but its records were not all written: `Store <name> was replaced` `by the restore, but its records were not all written: …`; the restore is left uncertain for the next call to settle, and only when that write fails too does `detail.settle` say the record still names it |
 
 ### backup.doctor
 

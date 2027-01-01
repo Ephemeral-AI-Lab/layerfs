@@ -25,8 +25,10 @@ use crate::{ExecRequest, RuntimeError, WireFailure};
 use std::{
     ffi::OsStr,
     io::{self, Read, Write},
+    net::Shutdown,
     os::fd::AsFd,
     os::unix::fs::OpenOptionsExt,
+    os::unix::net::UnixStream,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
 };
@@ -62,10 +64,10 @@ impl Sandbox {
     /// sink's error. With a `slot`, the command is created in a group of its
     /// own (`ws-<workspace>/exec-<exec>`, its stop handle), which holds
     /// nothing else: a cancel ends only the command, and the init stage says
-    /// how it ended. The slot is told the stop handle only once the command
-    /// runs in its group; a slot that refuses it (a cancel came first) has
-    /// the command ended at once. No process or thread of this side is
-    /// started for it.
+    /// how it ended. The slot is told the stop handle once the command's
+    /// process is in its group and before it is told what to run; a slot
+    /// that refuses it (a cancel came first) has the process ended at once.
+    /// No process or thread of this side is started for it.
     pub fn run_in(
         &self,
         request: &ExecRequest,
@@ -73,7 +75,7 @@ impl Sandbox {
         stdout: &mut (dyn Write + Send),
         stderr: &mut (dyn Write + Send),
     ) -> Result<ExecExit, Box<WireFailure>> {
-        check(request).map_err(|cause| self.failure(cause))?;
+        request.check().map_err(|cause| self.failure(cause))?;
         if self.init.is_none() {
             return Err(self.invalid("running command admission"));
         }
@@ -96,25 +98,17 @@ impl Sandbox {
         outcome
     }
 
-    /// The stop handle of command `exec` of Workspace `workspace`: its
-    /// group follows from this Sandbox's and the two ids, so whoever holds
-    /// the command keeps no table of them.
-    pub fn exec_stop(&self, workspace: &str, exec: &str) -> Option<Stop> {
-        (stop::component(workspace) && stop::component(exec)).then(|| Stop::Cgroup {
-            path: cgroup::exec_path(&self.cgroup, workspace, exec),
-        })
-    }
-
     /// Forgets the commands of Workspace `workspace`, which is gone: their
     /// group ([`cgroup::remove_workspace`]).
-    pub fn forget_workspace(&self, workspace: &str) {
-        if stop::component(workspace) {
-            cgroup::remove_workspace(&self.cgroup, workspace);
+    pub fn forget_workspace(&self, workspace: &str) -> std::io::Result<()> {
+        if !stop::component(workspace) {
+            return Err(std::io::Error::other("invalid Workspace id"));
         }
+        cgroup::remove_workspace(&self.cgroup, workspace)
     }
 
     /// The group of the command `slot` names, made new. The slot is told
-    /// it only once the command runs in it ([`Sandbox::start_in`]).
+    /// it only once the command's process is in it ([`Sandbox::start_in`]).
     fn exec_group(&self, slot: &ExecSlot<'_>) -> Result<PathBuf, Box<WireFailure>> {
         if !stop::component(slot.workspace) || !stop::component(slot.exec) {
             return Err(self.failure(RuntimeError::Protocol("exec group names")));
@@ -125,7 +119,7 @@ impl Sandbox {
     }
 
     /// Has the init stage start `request` in group `group` and waits for its
-    /// end; `slot` is told the group once the command runs in it. This
+    /// end; `slot` is told the group before the command runs in it. This
     /// side's ends of the streams are ready before it is asked, so nothing
     /// is left to fail between the command's start and its wait.
     fn start_in(
@@ -156,6 +150,14 @@ impl Sandbox {
                 io::ErrorKind::ConnectionRefused => self.invalid(NO_STATUS),
                 _ => self.io(error),
             })?;
+        // it is in its group and waits for what to run: told before that, the
+        // slot's record can stop it, and one whose asker dies here ends itself
+        let refused = match slot {
+            Some(slot) if held.created(group).map_err(|error| self.io(error))? => {
+                told(group, slot, &held.setup)
+            }
+            _ => None,
+        };
         let why = held.run(&program);
         trace::mark("exec.start");
         let Held {
@@ -172,7 +174,6 @@ impl Sandbox {
             let why = format!("namespaces exec: the command did not start: {why}");
             return Err(self.io(io::Error::other(why)));
         }
-        let refused = slot.and_then(|slot| told(group, slot));
         let driven = streams::drive(
             end,
             (Some(out), Some(err)),
@@ -258,11 +259,13 @@ impl Sandbox {
     }
 }
 
-/// Tells `slot` the stop handle of its command, which runs in group `path`.
-/// A slot that refuses it as interrupted (a cancel came first) has the
-/// command ended at once with the kill and runs on to its exit, which then
-/// reports the signal; any other refusal ends it too and is returned.
-fn told(path: &Path, slot: ExecSlot<'_>) -> Option<io::Error> {
+/// Tells `slot` the stop handle of its command, whose process waits in group
+/// `path`. A slot that refuses it as interrupted (a cancel came first) has
+/// the process ended at once with the kill and runs on to its exit, which
+/// then reports the signal; any other refusal ends it too and is returned.
+/// Either way nothing is sent on `setup` any more: one the kill did not reach
+/// ends with it and never runs.
+fn told(path: &Path, slot: ExecSlot<'_>, setup: &UnixStream) -> Option<io::Error> {
     let handle = Stop::Cgroup {
         path: path.to_path_buf(),
     };
@@ -270,24 +273,6 @@ fn told(path: &Path, slot: ExecSlot<'_>) -> Option<io::Error> {
     // the cancel was answered as SIGKILL: no SIGTERM first, which a
     // default disposition makes fatal at once and reports as 143
     let _ = stop::kill(&handle);
+    let _ = setup.shutdown(Shutdown::Write);
     (error.kind() != io::ErrorKind::Interrupted).then_some(error)
-}
-
-/// The Engine's own checks of an ordinary command.
-fn check(request: &ExecRequest) -> Result<(), RuntimeError> {
-    request.identity.check()?;
-    if request.arguments.is_empty()
-        || request.arguments[0].is_empty()
-        || !Path::new(&request.directory).is_absolute()
-        || (request.arguments.iter())
-            .chain(&request.environment)
-            .chain(std::iter::once(&request.directory))
-            .any(|v| v.as_bytes().contains(&0))
-    {
-        return Err(RuntimeError::Protocol("ordinary command fields"));
-    }
-    if (request.environment.iter()).any(|v| !v.contains('=') || v.starts_with('=')) {
-        return Err(RuntimeError::Protocol("ordinary environment field"));
-    }
-    Ok(())
 }

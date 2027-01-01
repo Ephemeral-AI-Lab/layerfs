@@ -88,6 +88,12 @@ fn peer_fixture() {
         return;
     };
     let role = std::env::var(CHILD_ROLE).unwrap();
+    if role == "remove-client" {
+        fs::write(home.join("ready-remove-client"), b"").unwrap();
+        call(&home, "store.remove", &[("store", STORE)]).unwrap();
+        fs::write(home.join("removed"), b"").unwrap();
+        return;
+    }
     let mut lease = Some(lease::hold(&home, STORE).unwrap());
     let ready = home.join(format!("ready-{role}"));
     let end = Instant::now() + Duration::from_secs(20);
@@ -175,6 +181,16 @@ fn peer_fixture() {
                     ]);
                     worker::write_host_frame(&stream, &reply, HOST_MAX_REPLY, deadline).unwrap();
                     continue;
+                }
+                if role == "paused" {
+                    wait_for(&home.join("release"));
+                    continue;
+                }
+                if role == "draining" {
+                    wait_for(&home.join("drain"));
+                    drop(lease.take());
+                    fs::write(home.join("released"), b"").unwrap();
+                    wait_for(&home.join("ack"));
                 }
                 if role == "lost" {
                     continue;
@@ -308,6 +324,64 @@ fn a_foreign_lease_blocks_maintenance_and_is_named() {
 }
 
 #[test]
+fn arrivals_cannot_reopen_a_store_in_the_close_acknowledgment_gap() {
+    let fixture = new_home();
+    let home = &fixture.paths.home;
+    let _worker = ProofChild::start(home, "draining");
+    let _caller = ProofChild::start(home, "remove-client");
+    wait_for(&home.join("one-close"));
+    let refused = || {
+        for _ in 0..16 {
+            assert_eq!(lease::hold(home, STORE).err().unwrap().code, "Busy");
+        }
+    };
+    refused();
+    fs::write(home.join("drain"), b"").unwrap();
+    wait_for(&home.join("released"));
+    // No reader or worker lock remains. The caller still owns its turn.
+    refused();
+    fs::write(home.join("ack"), b"").unwrap();
+    wait_for(&home.join("removed"));
+    assert!(!paths::store_record(home, STORE).exists());
+    assert_eq!(lease::hold(home, STORE).err().unwrap().code, "NoSuchStore");
+    assert!(!paths::store_dir(home, STORE).exists());
+}
+
+#[test]
+fn a_dead_caller_cannot_release_its_workers_store() {
+    let fixture = new_home();
+    let home = &fixture.paths.home;
+    let worker = ProofChild::start(home, "paused");
+    let caller = ProofChild::start(home, "remove-client");
+    wait_for(&home.join("one-close"));
+    drop(caller);
+    let path = home.join(format!("store/.{STORE}.users.lock"));
+    let exclusive = || layerfs_home::lock::entity::try_current(&path, true).unwrap();
+    assert!(exclusive().is_none());
+    drop(worker);
+    assert!(exclusive().is_some());
+    call(home, "store.remove", &[("store", STORE)]).unwrap();
+    assert!(!paths::store_record(home, STORE).exists());
+}
+
+#[test]
+fn removal_checks_a_foreign_users_lock_even_without_its_pid_file() {
+    let fixture = new_home();
+    let home = &fixture.paths.home;
+    let peer = ProofChild::start(home, "foreign");
+    let pid = paths::lease_dir(home, STORE).join(peer.0.id().to_string());
+    fs::remove_file(pid).unwrap();
+    for op in ["store.remove", "store.upgrade"] {
+        let error = call(home, op, &[("store", STORE)]).unwrap_err();
+        assert_eq!(error.code, "InUse", "{op}: {error:?}");
+        assert!(paths::store_file(home, STORE).is_file());
+        assert_eq!(active_intent(home), SdkValue::Null);
+    }
+    drop(peer);
+    call(home, "store.remove", &[("store", STORE)]).unwrap();
+}
+
+#[test]
 fn a_lost_close_stays_fenced_until_release_is_verified_without_replay() {
     let home = new_home();
     let home = &home.paths.home;
@@ -331,6 +405,36 @@ fn a_lost_close_stays_fenced_until_release_is_verified_without_replay() {
         fs::read_to_string(home.join("one-close")).unwrap(),
         original
     );
+}
+
+#[test]
+fn a_lost_close_blocks_other_maintenance_without_replay() {
+    let home = new_home();
+    let home = &home.paths.home;
+    let peer = ProofChild::start(home, "lost");
+    let request = &[("store", STORE)];
+    assert_eq!(
+        call(home, "store.remove", request).unwrap_err().code,
+        "Unknown"
+    );
+    let fence = active_intent(home);
+    // An old or partially written lease has no start time. Its live
+    // PID still prevents clearing the close or sending it a second time.
+    let path = paths::lease_dir(home, STORE).join(peer.0.id().to_string());
+    fs::write(path, b"0\n").unwrap();
+    for op in ["store.compact", "store.upgrade"] {
+        let refusal = call(home, op, request).unwrap_err();
+        assert_eq!(refusal.code, "InUse");
+        assert_eq!(
+            refusal.detail.get("worker").and_then(|v| v.get_int("pid")),
+            Some(i64::from(peer.0.id()))
+        );
+        assert_eq!(active_intent(home), fence);
+    }
+    drop(peer);
+    call(home, "store.compact", request).unwrap();
+    assert_eq!(active_intent(home), SdkValue::Null);
+    assert!(paths::store_file(home, STORE).is_file());
 }
 
 #[test]

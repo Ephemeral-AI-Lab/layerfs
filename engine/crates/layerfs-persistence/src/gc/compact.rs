@@ -8,8 +8,10 @@ use crate::KeptWaste;
 use layerfs_content::ObjectId;
 use std::path::Path;
 
-/// The phases a SQLite compaction passes, in order (§11): a run that crashes
-/// leaves its record at the phase it reached.
+/// Progress phases of a SQLite compaction, in order. Progress events, elapsed
+/// metrics and `CompactStatus::phases` still report them, and a legacy record's
+/// phase reads back from this set; a new run's `.compact-op` instead keeps the
+/// invariant `phase=compact`, which external readers see as coarse `mark`.
 pub const SQLITE_COMPACT_PHASES: [&str; 5] = ["mark", "build", "verify", "install", "cleanup"];
 
 /// The PostgreSQL §8 compaction phases, in order: Phase M mark, Phase A
@@ -28,7 +30,8 @@ pub struct CompactStatus {
     pub id: String,
     /// The call that owns it: `store.compact`.
     pub name: &'static str,
-    /// The phase the run recorded.
+    /// The reported phase: coarse `mark` for a run that saves no step, or a
+    /// legacy record's recorded phase.
     pub phase: String,
     /// When the run started, in Unix milliseconds.
     pub started: i64,
@@ -38,6 +41,11 @@ pub struct CompactStatus {
     pub state: &'static str,
     /// The backend's phases, in order, for a progress view.
     pub phases: &'static [&'static str],
+}
+
+/// §3 uses one mark's totals. Each backend supplies the waste it can reclaim.
+pub fn rebuild_pays(stored: u64, dead: u64) -> bool {
+    stored > 0 && dead.saturating_mul(10) >= stored
 }
 
 /// Which §3 path a compaction took.
@@ -86,7 +94,7 @@ pub enum CompactFailpoint {
     /// the retained rows are copied: the state a crash inside the bulk load
     /// leaves.
     DuringCopy,
-    /// After the fresh `<store>.compact` is built, indexed and switched to WAL.
+    /// After the fresh staged file is built, indexed and switched to WAL.
     AfterBuild,
     /// The fresh Store's first write meets a bounded filesystem (ENOSPC).
     CapacityAtBuild,
@@ -119,32 +127,6 @@ pub enum CompactFailpoint {
     StopBeforeSeal,
 }
 
-impl CompactFailpoint {
-    /// The phase the sidecar records for this stop point.
-    pub(crate) const fn phase(self) -> &'static str {
-        match self {
-            Self::BeforeSeal | Self::BeforeSealRead | Self::AfterSeal | Self::StopBeforeSeal => {
-                "mark"
-            }
-            Self::BeforeCopy
-            | Self::BeforeLoad
-            | Self::DuringCopy
-            | Self::AfterBuild
-            | Self::CapacityAtBuild
-            | Self::AfterWalSwitch => "build",
-            Self::DuringVerify | Self::AfterVerify | Self::BeforeInstall => "verify",
-            Self::DuringRename | Self::AfterInstall => "install",
-            // §11: the settle is its own `cleanup` phase, so a crash after the
-            // install and before the op is settled reads `cleanup`.
-            Self::DuringSettle => "cleanup",
-            Self::PostgresAfterMark => "mark",
-            Self::PostgresAfterBuild => "build",
-            Self::PostgresAfterSwap => "swap",
-            Self::PostgresAfterCleanup => "cleanup",
-        }
-    }
-}
-
 /// Reports whether a recorded owner is provably a live process of the
 /// caller's kernel: `(pid, kernel start time, boot id, PID namespace)`. The
 /// caller's platform process facts answer it, because the engine layer holds
@@ -168,11 +150,8 @@ pub struct CompactRequest {
     pub owner_pid_start: Option<u64>,
     /// The owner's kernel boot id (the lease's third field).
     pub owner_pid_boot: Option<u128>,
-    /// How this call proves a recorded owner is still live: the engine reads
-    /// the owner a `<store>.compact-op` leftover names and asks this before
-    /// adopting it (§9), so a run that released the writer lane but has not
-    /// settled keeps its state. `None` keeps the dead-owner adoption path for
-    /// a caller that records no owner facts.
+    /// Process evidence for legacy records. For new SQLite records the
+    /// engine checks the marker lock even when a caller supplies no PID.
     pub owner_live: Option<OwnerLiveness>,
     /// A test-only stop point; production callers leave it `None`.
     pub failpoint: Option<CompactFailpoint>,
@@ -335,4 +314,90 @@ pub struct CompactReceipt {
     pub estimate: bool,
     /// One `zeroReason` per zero report field.
     pub zero_reasons: Vec<CompactZeroReason>,
+}
+
+/// Measured inputs for a new or resumed §11 receipt.
+pub struct ReceiptFacts {
+    /// Mark only or rebuild.
+    pub path: CompactPath,
+    /// Generation at the mark.
+    pub generation_before: u64,
+    /// Generation after install or swap.
+    pub generation_after: u64,
+    /// Both marks resolve all references, so the bound is already refined.
+    pub dead_bytes: u64,
+    /// Distinct canonical bytes collected.
+    pub logical_discarded: u64,
+    /// SQLite free pages in bytes. PostgreSQL replaces relations in place.
+    pub sqlite_reusable: Option<u64>,
+    /// Measured reduction in file or relation size.
+    pub physical_shrink: u64,
+    /// Waste still present in the retained set.
+    pub kept_waste: CompactKeptWaste,
+    /// Peak temporary space.
+    pub peak_temp_bytes: u64,
+    /// Artifacts left after settlement.
+    pub residue: CompactResidue,
+    /// Stored bytes at the mark.
+    pub total_stored: u64,
+    /// History rows at the mark or replay.
+    pub history_rows: u64,
+}
+
+/// Assemble the report in wire order, including the reasons for zero values.
+pub fn receipt(f: ReceiptFacts) -> CompactReceipt {
+    let mut zero_reasons = Vec::new();
+    let mut explain = |field, reason| zero_reasons.push(CompactZeroReason { field, reason });
+    if f.dead_bytes == 0 {
+        let reason = if f.total_stored == 0 {
+            "empty-store"
+        } else {
+            "no-waste"
+        };
+        explain("deadBytesBound", reason);
+        explain("deadBytesRefined", reason);
+    }
+    if f.logical_discarded == 0 {
+        let reason = match (f.history_rows, f.path) {
+            (0, _) => "no-history",
+            (_, CompactPath::None) => "none-path",
+            (_, CompactPath::Rebuild) => "no-waste",
+        };
+        explain("logicalDiscarded", reason);
+    }
+    if f.physical_shrink == 0 {
+        let reason = match f.path {
+            CompactPath::None => "none-path",
+            CompactPath::Rebuild if f.dead_bytes == 0 => "no-waste",
+            CompactPath::Rebuild => "no-shrink",
+        };
+        explain("physicalShrink", reason);
+    }
+    match (f.sqlite_reusable, f.path) {
+        (None, _) => explain("backendReusable", "postgresql-in-place"),
+        (Some(0), CompactPath::None) => explain("backendReusable", "none-path"),
+        (Some(0), CompactPath::Rebuild) => explain("backendReusable", "no-free-pages"),
+        (Some(_), _) => {}
+    }
+    if f.kept_waste.is_empty() {
+        explain("keptWaste", "no-waste");
+    }
+    if f.peak_temp_bytes == 0 {
+        explain("peakTempBytes", "none-path");
+    }
+    CompactReceipt {
+        path: f.path,
+        generation_before: f.generation_before,
+        generation_after: f.generation_after,
+        dead_bytes_bound: f.dead_bytes,
+        dead_bytes_refined: f.dead_bytes,
+        logical_discarded: f.logical_discarded,
+        backend_reusable: f.sqlite_reusable.unwrap_or(0),
+        physical_shrink: f.physical_shrink,
+        kept_waste: f.kept_waste,
+        peak_temp_bytes: f.peak_temp_bytes,
+        residue: f.residue,
+        estimate: true,
+        zero_reasons,
+    }
 }

@@ -13,10 +13,11 @@ use super::names::{Listing, Mode, PathSlot};
 use super::places::each_key;
 use super::settle::{Place, LOST_FROM, LOST_INTO};
 use super::walk::{is_directory, listing, Change, Ctx};
-use crate::compare::tree::{binding_changes, join, same_value, EntryFacts};
+use crate::compare::tree::{binding_changes, same_value};
 use crate::compare::DifferenceWork;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
+use crate::filesystem::tree::entries::{join, EntryFacts};
 use crate::merge::decide::entries::{split, BASE};
 use crate::merge::plan::codec::{put_entry, Cursor};
 use crate::merge::plan::spill::{
@@ -70,20 +71,18 @@ impl Ctx<'_, '_> {
     }
 
     /// Gives each entry one side deleted and the other changed its place when
-    /// the result keeps it. Returns the files, for [`Self::contents`].
-    pub(super) fn deleted(&mut self, files: Run) -> ContentResult<Run> {
+    /// the result keeps it. Reuse this run until [`Self::contents`] consumes it.
+    pub(super) fn deleted(&mut self, files: Run) -> ContentResult<()> {
         each_key(self.spill, LEFT, |key| {
             let (place, b, kept) = self.left(key)?;
             self.deleted_folder(place, b, kept)
         })?;
-        let mut again = RunWriter::new(self.spill);
-        let mut entries = RunReader::new(files);
+        let mut entries = RunReader::new(files, false);
         while let Some(bytes) = entries.next(self.spill)? {
-            let (place, b, kept) = read_deleted(&bytes)?;
+            let (place, b, kept) = read_deleted(bytes)?;
             self.deleted_file(place, b, kept)?;
-            again.push(self.spill, &bytes)?;
         }
-        again.finish(self.spill)
+        Ok(())
     }
 
     fn deleted_folder(
@@ -268,9 +267,9 @@ impl Ctx<'_, '_> {
             self.kept_names(place, b, kept)
         })?;
         let mut whole = RunWriter::new(self.spill);
-        let mut entries = RunReader::new(files);
+        let mut entries = RunReader::new(files, true);
         while let Some(bytes) = entries.next(self.spill)? {
-            let (place, b, kept) = read_deleted(&bytes)?;
+            let (place, b, kept) = read_deleted(bytes)?;
             let home = self.file_home(place, kept)?;
             let path = join(&self.path(self.side(place), home.0)?, &home.1);
             if self.held(kept.serial)? == Some(place) {
@@ -280,7 +279,7 @@ impl Ctx<'_, '_> {
                 && place == Place::From
                 && self.marked(REVIVE_ALL, kept.serial)?
             {
-                whole.push(self.spill, &bytes)?;
+                whole.push(self.spill, bytes)?;
             }
             let linked = kept.value.namespace_ref_count > 1 && place == Place::From;
             if linked && self.held(kept.serial)? == Some(place) {
@@ -519,9 +518,9 @@ impl Ctx<'_, '_> {
     /// deleted it: each is decided as an edit against a deletion, where one of
     /// its names is written.
     pub(super) fn whole_files(&mut self, whole: Run) -> ContentResult<()> {
-        let mut entries = RunReader::new(whole);
+        let mut entries = RunReader::new(whole, true);
         while let Some(bytes) = entries.next(self.spill)? {
-            let (_, b, f) = read_deleted(&bytes)?;
+            let (_, b, f) = read_deleted(bytes)?;
             if !self.marked(BOUND, f.serial)?
                 || self.plan.given(f.serial)?
                 || self.held(f.serial)? == Some(Place::From)

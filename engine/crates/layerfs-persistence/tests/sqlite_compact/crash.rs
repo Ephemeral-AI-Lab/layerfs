@@ -2,15 +2,18 @@
 //!
 //! Each case aborts at one named failpoint, reopens the Store and asserts the
 //! documented crash state: wholly old at `G` or wholly new at `G + 1`, the
-//! exact artifact set, the live objects still readable, the admission record
-//! and the op/phase/uncertain `store.status` projection. It then runs the next
-//! `store.compact` and asserts it settles (installed) or rebuilds (pre-install)
-//! and leaves a clean Store: no intent and no `kept_node` row from either the
-//! recorded run or the `none` recovery's rolled-back mark.
+//! per-run `.lfs-rebuild-*` artifact set, raw invariant `phase=compact`, the
+//! live objects still readable, the admission record and the coarse `mark`
+//! `store.status` projection. It then runs the next `store.compact` and asserts
+//! it settles (installed) or rebuilds (pre-install) and leaves a clean Store:
+//! no scratch, marker, intent or `kept_node` row from either run.
 //!
 //! The expectations below are backend-neutral data; a PostgreSQL harness can
 //! reuse the same table with its own failpoints and its own artifact set.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
+mod restart;
+
+use crate::artifacts;
 use crate::support;
 
 use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectId, ObjectRole};
@@ -29,9 +32,9 @@ use support::Temp;
 
 const BINDING: &[u8] = b"sqlite-compact-crash-binding";
 
-/// One crash point: the failpoint, the phase `store.status` must show, whether
-/// the rebuild is already installed at `G + 1`, and which staged artifacts the
-/// crash leaves beside the Store.
+/// One crash point: the failpoint, the coarse `mark` phase `store.status` shows
+/// for `phase=compact`, whether the rebuild is already installed at `G + 1`, and
+/// which staged artifacts the crash leaves beside the Store.
 #[derive(Clone, Copy, Debug)]
 struct Case {
     failpoint: CompactFailpoint,
@@ -325,27 +328,74 @@ fn assert_no_sidecars(store: &Path, case: Case) {
 /// Asserts the operation record and the artifact set the failpoint leaves
 /// beside the live Store, before any handle reopens it.
 fn assert_crash_state(case: Case, store: &Path, before: u64, op: [u8; 16]) {
-    // `store.status` (T10.1) projects the recorded operation, its phase and
-    // its uncertain outcome; the engine reads them from the op record.
+    // `store.status` (T10.1) projects the recorded operation as coarse `mark`
+    // for invariant `phase=compact`; legacy phases never appear on new runs.
+    let op_hex = artifacts::hex(&op);
+    let before_text = before.to_string();
+    artifacts::assert_raw_phase_compact(store);
+    let text = artifacts::read_op_text(store);
+    assert_eq!(
+        artifacts::op_field(&text, "op_id"),
+        Some(op_hex.as_str()),
+        "recorded op id at {case:?}"
+    );
+    assert_eq!(
+        artifacts::op_field(&text, "generation"),
+        Some(before_text.as_str()),
+        "recorded generation at {case:?}"
+    );
+    assert_eq!(
+        artifacts::op_field(&text, "returned"),
+        None,
+        "new runs never persist a returned flag at {case:?}"
+    );
     let status = compact_op_status(store).expect("the op record remains");
     assert_eq!(status.op_id, op);
     assert_eq!(status.generation, i64::try_from(before).unwrap());
-    assert_eq!(status.phase, case.phase, "phase at {case:?}");
+    assert_eq!(status.phase, case.phase, "coarse phase at {case:?}");
+    assert!(status.returned, "the marker lock is free at {case:?}");
     assert!(
         status.uncertain,
         "an unfinished run is uncertain at {case:?}"
     );
-
-    // The exact artifact set the point leaves beside the live Store.
     assert_eq!(
-        compact_path(store).exists(),
-        case.target,
-        "staged Store at {case:?}"
+        status.status(true).state,
+        "unresolved",
+        "unlocked marker is a leftover even with a live PID at {case:?}"
+    );
+
+    // Exact per-run `.lfs-rebuild-*` scratch set beside the Store, and never a
+    // legacy fixed `.compact` / `.compact-visited` name from a new run.
+    let (targets, visits) = artifacts::scratch_main(store);
+    assert_eq!(
+        targets.len(),
+        usize::from(case.target),
+        "staged Store count at {case:?}"
     );
     assert_eq!(
-        visited_path(store).exists(),
-        case.visited,
-        "visited scratch at {case:?}"
+        visits.len(),
+        usize::from(case.visited),
+        "visited scratch count at {case:?}"
+    );
+    let scope = artifacts::scope(store, catalog_id().as_slice());
+    for path in targets.iter().chain(visits.iter()) {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.contains(&format!("-{op_hex}-")),
+            "scratch names op: {name}"
+        );
+        assert!(
+            name.starts_with(&format!(".lfs-rebuild-{scope}-")),
+            "scratch names scope: {name}"
+        );
+    }
+    assert!(
+        !compact_path(store).exists(),
+        "no legacy .compact at {case:?}"
+    );
+    assert!(
+        !visited_path(store).exists(),
+        "no legacy .compact-visited at {case:?}"
     );
     assert!(op_path(store).exists(), "op record at {case:?}");
     if case.live_sidecars {
@@ -367,7 +417,9 @@ fn assert_crash_state(case: Case, store: &Path, before: u64, op: [u8; 16]) {
     } else {
         assert_no_sidecars(store, case);
     }
-    assert_no_sidecars(&compact_path(store), case);
+    for target in &targets {
+        assert_no_sidecars(target, case);
+    }
 }
 
 /// The fixtures one crash case needs to prove its recovery.
@@ -440,27 +492,33 @@ fn assert_recovery(recovery: Recovery<'_>) {
         "retained history readable at {case:?}"
     );
 
-    // A crash during the copy can tear the staged file. The next run must
-    // remove the recorded set instead of trusting it.
+    // A crash during the copy can tear the staged file and leave its sidecar.
+    // The next run must remove the recorded run's scratch instead of trusting it.
     if case.failpoint == CompactFailpoint::DuringCopy {
-        let target = compact_path(store);
+        let (targets, _) = artifacts::scratch_main(store);
+        let target = &targets[0];
         std::fs::OpenOptions::new()
             .write(true)
-            .open(&target)
+            .open(target)
             .unwrap()
             .set_len(17)
             .unwrap();
-        std::fs::write(with_suffix(&target, "-journal"), b"torn copy journal").unwrap();
+        std::fs::write(with_suffix(target, "-journal"), b"torn copy journal").unwrap();
     }
-    // A crash partway through settle can leave a subset of the recorded set.
-    // Put one back to prove the next run removes the whole set.
+    // A crash partway through settle or an earlier settlement can leave new
+    // scratch orphans (and sidecars whose `.db` is already gone) of this
+    // catalog. Recovery removes them all before running.
     if case.failpoint == CompactFailpoint::DuringSettle {
-        std::fs::write(
-            with_suffix(&compact_path(store), "-journal"),
-            b"partial settle",
-        )
-        .unwrap();
-        std::fs::write(visited_path(store), b"partial settle").unwrap();
+        let scope = artifacts::scope(store, catalog_id().as_slice());
+        let old_op = artifacts::hex(&[99u8; 16]);
+        let orphan_visit =
+            artifacts::scratch_name(store, &scope, &old_op, &"ab".repeat(16), "visited");
+        std::fs::write(&orphan_visit, b"partial settle visited").unwrap();
+        let orphan_journal = with_suffix(
+            &artifacts::scratch_name(store, &scope, &old_op, &"cd".repeat(16), "db"),
+            "-journal",
+        );
+        std::fs::write(&orphan_journal, b"partial settle journal").unwrap();
     }
 
     // The next run judges the leftover and reaches a clean state: a rebuild
@@ -509,8 +567,18 @@ fn assert_recovery(recovery: Recovery<'_>) {
     );
 
     assert!(compact_op_status(store).is_none(), "op settled at {case:?}");
-    assert!(!compact_path(store).exists(), "target removed at {case:?}");
-    assert!(!visited_path(store).exists(), "visited removed at {case:?}");
+    assert!(
+        artifacts::rebuild_entries(store).is_empty(),
+        "all .lfs-rebuild-* scratch and sidecars removed at {case:?}"
+    );
+    assert!(
+        !compact_path(store).exists(),
+        "legacy target absent at {case:?}"
+    );
+    assert!(
+        !visited_path(store).exists(),
+        "legacy visited absent at {case:?}"
+    );
     assert!(!op_path(store).exists(), "op removed at {case:?}");
     assert_no_sidecars(store, case);
 
@@ -610,7 +678,7 @@ crash_at!(
 crash_at!(
     crash_before_copy,
     CompactFailpoint::BeforeCopy,
-    "build",
+    "mark",
     false,
     false,
     true
@@ -618,7 +686,7 @@ crash_at!(
 crash_at!(
     crash_during_copy,
     CompactFailpoint::DuringCopy,
-    "build",
+    "mark",
     false,
     true,
     true
@@ -626,7 +694,7 @@ crash_at!(
 crash_at!(
     crash_after_build,
     CompactFailpoint::AfterBuild,
-    "build",
+    "mark",
     false,
     true,
     true
@@ -634,7 +702,7 @@ crash_at!(
 crash_at!(
     crash_after_wal_switch,
     CompactFailpoint::AfterWalSwitch,
-    "build",
+    "mark",
     false,
     true,
     true
@@ -642,7 +710,7 @@ crash_at!(
 crash_at!(
     crash_during_verify,
     CompactFailpoint::DuringVerify,
-    "verify",
+    "mark",
     false,
     true,
     true
@@ -650,7 +718,7 @@ crash_at!(
 crash_at!(
     crash_after_verify,
     CompactFailpoint::AfterVerify,
-    "verify",
+    "mark",
     false,
     true,
     true
@@ -658,7 +726,7 @@ crash_at!(
 crash_at!(
     crash_before_install,
     CompactFailpoint::BeforeInstall,
-    "verify",
+    "mark",
     false,
     true,
     true
@@ -666,7 +734,7 @@ crash_at!(
 crash_at!(
     crash_during_rename,
     CompactFailpoint::DuringRename,
-    "install",
+    "mark",
     true,
     false,
     true
@@ -674,7 +742,7 @@ crash_at!(
 crash_at!(
     crash_after_install,
     CompactFailpoint::AfterInstall,
-    "install",
+    "mark",
     true,
     false,
     true
@@ -682,7 +750,7 @@ crash_at!(
 crash_at!(
     crash_during_settle,
     CompactFailpoint::DuringSettle,
-    "cleanup",
+    "mark",
     true,
     false,
     false
@@ -926,7 +994,7 @@ mod real_process {
     sigkill_at!(
         sigkill_during_copy,
         CompactFailpoint::BeforeLoad,
-        "build",
+        "mark",
         false,
         false,
         true,
@@ -937,7 +1005,7 @@ mod real_process {
     sigkill_at!(
         sigkill_during_verify,
         CompactFailpoint::DuringVerify,
-        "verify",
+        "mark",
         false,
         true,
         true,
@@ -946,7 +1014,7 @@ mod real_process {
     sigkill_at!(
         sigkill_during_rename,
         CompactFailpoint::DuringRename,
-        "install",
+        "mark",
         true,
         false,
         true,
@@ -956,7 +1024,7 @@ mod real_process {
     sigkill_at!(
         sigkill_after_build,
         CompactFailpoint::AfterBuild,
-        "build",
+        "mark",
         false,
         true,
         true,
@@ -965,7 +1033,7 @@ mod real_process {
     sigkill_at!(
         sigkill_before_install,
         CompactFailpoint::BeforeInstall,
-        "verify",
+        "mark",
         false,
         true,
         true,
@@ -974,7 +1042,7 @@ mod real_process {
     sigkill_at!(
         sigkill_after_install,
         CompactFailpoint::AfterInstall,
-        "install",
+        "mark",
         true,
         false,
         true,
@@ -983,7 +1051,7 @@ mod real_process {
     sigkill_at!(
         sigkill_during_settle,
         CompactFailpoint::DuringSettle,
-        "cleanup",
+        "mark",
         true,
         false,
         false,

@@ -20,18 +20,16 @@
 //!
 //! Rows: a sqlite Store's come from its shallow cut, read where its file is
 //! (the whole Store, one bounded read), and only this home's holders are
-//! previewed, once per Branch. A PostgreSQL Store has no Store-wide read,
-//! so its projects' Branches are previewed one by one on one open service
-//! (`repair_mount_holders::repair_at`, the call's own Store side), until
-//! 64 holders or the budget's end. The doctor changes no row.
+//! previewed, once per Branch. PostgreSQL reads at most 65 outstanding
+//! mounts across the Store, including one overflow row. The doctor changes no row.
 use super::MOUNT_HOLDERS;
 use crate::doctor::probe::Probe;
 use crate::doctor::remedy::{Remedy, Safety, Step};
 use crate::doctor::verdict::{Reason, Status, Verdict};
-use layerfs_history::{HistoryCatalog, Liveness, PlaceAuthority, PlaceView};
+use layerfs_history::{Liveness, PlaceAuthority, PlaceView};
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use layerfs_store::admin::maintenance::repair_mount_holders::preview_catalog;
+use layerfs_store::admin::maintenance::repair_mount_holders::preview_mounts;
 use layerfs_store::admin::open::args::OpenArgs;
 use layerfs_store::admin::record::store::StoreRecord;
 use layerfs_store::admin::route::place_view;
@@ -122,18 +120,17 @@ pub(super) fn sqlite(probe: &Probe<'_>, record: &StoreRecord, rows: Option<&SdkV
     judge(record.name(), &holders)
 }
 
-/// The holders of PostgreSQL Store `record`: every Branch of its listed
-/// projects previewed on one open service.
+/// Read the Store's mounts under the probe deadline, independent of Branch count.
 pub(super) fn postgresql(probe: &Probe<'_>, record: &StoreRecord) -> Verdict {
     let open = match OpenArgs::of_record(probe.home, record.name(), record) {
         Ok(open) => open,
         Err(refusal) => return refused(&refusal),
     };
-    let catalog = match layerfs_store::backend::postgresql::diagnostic::catalog_before(
+    let store = match layerfs_store::backend::postgresql::diagnostic::catalog_before(
         record,
         probe.deadline,
     ) {
-        Ok(handles) => handles.history,
+        Ok(handles) => handles,
         Err(_) if probe.expired() => {
             return unjudged(
                 Reason::Timeout,
@@ -142,18 +139,11 @@ pub(super) fn postgresql(probe: &Probe<'_>, record: &StoreRecord) -> Verdict {
         }
         Err(refusal) => return refused(&refusal),
     };
-    let rows = match place_view::scoped(&open, || walk(probe, &catalog)) {
-        Ok(Walked::All(rows)) => rows,
-        Ok(Walked::Incomplete) => return incomplete(),
-        Ok(Walked::Truncated) => {
-            return unjudged(
-                Reason::Incomplete,
-                "a Branch preview has unread intent rows",
-            )
-        }
-        Ok(Walked::Stopped(reason)) => {
-            return unjudged(reason, "the mount-holder read stopped before finishing")
-        }
+    if let Some(reason) = stopped(probe) {
+        return unjudged(reason, "the mount-holder read stopped before finishing");
+    }
+    let page = match place_view::scoped(&open, || preview_mounts(&store, LIMIT as u32)) {
+        Ok(page) => page,
         Err(_) if probe.expired() => {
             return unjudged(
                 Reason::Timeout,
@@ -163,7 +153,15 @@ pub(super) fn postgresql(probe: &Probe<'_>, record: &StoreRecord) -> Verdict {
         Err(refusal) => return refused(&refusal),
     };
     let view = place_view::from_home(probe.home).unwrap_or_default();
-    let holders: Vec<Holder> = (rows.into_iter())
+    if let Some(reason) = stopped(probe) {
+        return unjudged(reason, "the mount-holder read stopped before finishing");
+    }
+    if page.get_text("next").is_some() {
+        return incomplete();
+    }
+    let holders: Vec<Holder> = items(&page)
+        .iter()
+        .cloned()
         .map(|row| Holder {
             owned: owns(&view, &row),
             ended: ended(&view, &row),
@@ -172,63 +170,6 @@ pub(super) fn postgresql(probe: &Probe<'_>, record: &StoreRecord) -> Verdict {
         })
         .collect();
     judge(record.name(), &holders)
-}
-
-/// How a walk of a PostgreSQL Store's Branches ended.
-enum Walked {
-    /// Every Branch read: its mount holders, judged.
-    All(Vec<SdkValue>),
-    /// More than [`LIMIT`] holders.
-    Incomplete,
-    /// A Branch preview has more pages than were inspected.
-    Truncated,
-    /// The walk was cancelled or its budget ended first.
-    Stopped(Reason),
-}
-
-fn walk(probe: &Probe<'_>, catalog: &dyn HistoryCatalog) -> Result<Walked, SdkRefusal> {
-    use layerfs_home::reply::outcome::failed;
-    let projects = layerfs_project::store::projects(catalog).map_err(failed)?;
-    let mut rows = Vec::new();
-    for project in projects {
-        let mut after: Option<String> = None;
-        loop {
-            if let Some(reason) = stopped(probe) {
-                return Ok(Walked::Stopped(reason));
-            }
-            let branches = catalog
-                .branches_from(
-                    project.id,
-                    after.as_deref().unwrap_or(""),
-                    after.is_none(),
-                    PAGE as u16,
-                )
-                .map_err(failed)?;
-            for branch in &branches {
-                if let Some(reason) = stopped(probe) {
-                    return Ok(Walked::Stopped(reason));
-                }
-                let preview = preview_catalog(catalog, branch.id, PAGE)?;
-                let mounts = items(&preview)
-                    .iter()
-                    .filter(|row| row.get_text("kind") == Some("mount"));
-                rows.extend(mounts.cloned());
-                if preview.get_text("next").is_some() {
-                    return Ok(Walked::Truncated);
-                }
-                if rows.len() > LIMIT {
-                    return Ok(Walked::Incomplete);
-                }
-            }
-            if branches.len() < PAGE as usize {
-                break;
-            }
-            after = branches
-                .last()
-                .map(|branch| branch.name.as_str().to_owned());
-        }
-    }
-    Ok(Walked::All(rows))
 }
 
 fn stopped(probe: &Probe<'_>) -> Option<Reason> {

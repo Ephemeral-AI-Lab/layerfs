@@ -12,6 +12,12 @@ fn refused(status: &str) -> StorageError {
 #[test]
 fn only_a_definite_capacity_refusal_counts() {
     assert!(refused("Capacity").is_capacity_refusal());
+    assert!(
+        refused("Capacity: private construction records cannot fit within 64 bytes")
+            .is_capacity_refusal()
+    );
+    assert!(!refused("CapacityUnknown").is_capacity_refusal());
+    assert!(!refused("Failed: Capacity").is_capacity_refusal());
     assert!(!refused("ReadOnly").is_capacity_refusal());
     assert!(!StorageError::from(PersistenceError::Uncertain).is_capacity_refusal());
     assert!(!StorageError::from(PersistenceError::Busy).is_capacity_refusal());

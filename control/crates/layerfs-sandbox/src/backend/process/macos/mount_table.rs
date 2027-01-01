@@ -89,22 +89,13 @@ pub(crate) fn force_unmount(point: &Path) -> io::Result<()> {
     });
     let mut output = Vec::new();
     let deadline = Instant::now() + UNMOUNT_WAIT;
-    let status = loop {
+    let status = layerfs_os::process::wait(deadline, Duration::from_millis(5), || {
         unmount_output(&mut stderr, &mut output);
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Ok(None) => {
-                break Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "umount exceeded 60s",
-                ))
-            }
-            Err(error) => break Err(error),
-        }
-    };
+        child.try_wait()
+    })
+    .and_then(|result| {
+        result.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "umount exceeded 60s"))
+    });
     let status = match status {
         Ok(status) => status,
         Err(error) => {
@@ -114,16 +105,12 @@ pub(crate) fn force_unmount(point: &Path) -> io::Result<()> {
                 Err(error) => format!("killing it failed: {error}"),
             };
             let deadline = Instant::now() + REAP_WAIT;
-            let reaped = loop {
+            let reaped = layerfs_os::process::wait(deadline, Duration::from_millis(5), || {
                 unmount_output(&mut stderr, &mut output);
-                match child.try_wait() {
-                    Ok(Some(status)) => break Some(status),
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Ok(None) | Err(_) => break None,
-                }
-            };
+                child.try_wait()
+            })
+            .ok()
+            .flatten();
             let disposition = match reaped {
                 Some(status) => {
                     RETAINED.record(pid, status);

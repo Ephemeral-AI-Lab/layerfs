@@ -1,9 +1,9 @@
 //! One docker-archive: its `manifest.json`, the digest it names its config by,
 //! and its layers, unpacked into the tree bottom first.
 use super::{
-    layers::{apply, directory_times},
+    layers::{apply, directory_times, place},
     refuse,
-    tar::{path_of, Kind, Tape, Time},
+    tar::{path_of, Entry, Kind, Tape, Time},
     PATH_MAX,
 };
 use crate::{json::Json, Image, RuntimeError};
@@ -75,6 +75,7 @@ pub(super) fn unpack(archive: &Path, image: &Image, root: &Path) -> Result<(), R
             blob,
             &layer.display().to_string(),
             root,
+            apply,
             &mut times,
         )?;
     }
@@ -82,8 +83,9 @@ pub(super) fn unpack(archive: &Path, image: &Image, root: &Path) -> Result<(), R
 }
 
 /// Unpacks one flat root filesystem tar (`docker export`'s output) into
-/// `root` with the same entry rules as a layer, then gives each directory
-/// the time its entry carries.
+/// `root` with the same entry rules as a layer, except that nothing is below
+/// it to hide, so a `.wh.` name is an ordinary file's. Then gives each
+/// directory the time its entry carries.
 pub(super) fn unpack_flat(tar: &Path, root: &Path) -> Result<(), RuntimeError> {
     let size = open(tar)?.metadata()?.len();
     let mut times = BTreeMap::new();
@@ -92,6 +94,7 @@ pub(super) fn unpack_flat(tar: &Path, root: &Path) -> Result<(), RuntimeError> {
         Blob { offset: 0, size },
         "the flat image tar",
         root,
+        place,
         &mut times,
     )?;
     directory_times(root, &times)
@@ -560,13 +563,16 @@ fn read_blob(archive: &Path, blob: Blob, max: usize) -> Result<Vec<u8>, RuntimeE
     Ok(bytes)
 }
 
-/// Applies one layer, whose bytes are the `size` at `blob`, keeping each
-/// directory entry's time in `times` (a later entry's replaces an earlier's).
+/// Extracts one tar, whose bytes are the `size` at `blob`, giving each entry
+/// to `write` ([`apply`] for a layer, [`place`] for a flat tar) and keeping
+/// each directory entry's time in `times` (a later entry's replaces an
+/// earlier's).
 fn extract_layer(
     archive: &Path,
     blob: Blob,
     name: &str,
     root: &Path,
+    write: fn(&Path, &Entry, &mut dyn Read) -> Result<(), RuntimeError>,
     times: &mut BTreeMap<PathBuf, Time>,
 ) -> Result<(), RuntimeError> {
     let mut file = open(archive)?;
@@ -593,7 +599,7 @@ fn extract_layer(
     });
     while let Some(entry) = tape.next()? {
         let mut data = (&mut tape).take(entry.size);
-        apply(root, &entry, &mut data)?;
+        write(root, &entry, &mut data)?;
         if entry.kind == Kind::Directory {
             times.insert(entry.path, entry.mtime);
         }

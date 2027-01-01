@@ -4,10 +4,10 @@
 
 use super::settle::{leaves, left, number, Place, Round, DECIDED};
 use super::walk::{is_directory, listing, Ctx};
-use crate::compare::tree::{join, list_directory, EntryFacts};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::directory::read::lookup;
+use crate::filesystem::tree::entries::{join, list_directory, EntryFacts};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::merge::decide::entries::{BASE, OURS, THEIRS};
 use crate::merge::plan::spill::{SpillStack, DROP};

@@ -1,6 +1,6 @@
 //! `file.glob`: one page of the paths a pattern matches.
 use super::list::positional;
-use super::read::{items, pin, run, take, text, Page};
+use super::read::{run, text, Page};
 use super::requests::FileSearch;
 use crate::admin::route::methods::Args;
 use layerfs_home::reply::events::Events;
@@ -122,23 +122,5 @@ pub fn glob(home: &Path, events: &mut Events<'_>, request: &FileSearch) -> Outco
         }
     }
     let value = run(home, events, &request.project, "file.glob", args)?;
-    let row = |row: &SdkValue| {
-        SdkValue::map([
-            ("path", take(row, "path")),
-            ("type", take(row, "type")),
-            ("inode", take(row, "inode")),
-        ])
-    };
-    let next_place = match take(&value, "nextAfterPath") {
-        SdkValue::Null => take(&value, "nextPagePos"),
-        after => after,
-    };
-    Ok(SdkValue::map([
-        ("items", items(&value, row)),
-        ("next_cursor", page.next(next_place, pin(&value))),
-        ("commit", pin(&value)),
-        ("root", take(&value, "root")),
-        ("path", take(&value, "path")),
-        ("skipped_hidden", take(&value, "removed_count")),
-    ]))
+    super::list::entries(&page, value, "nextAfterPath")
 }

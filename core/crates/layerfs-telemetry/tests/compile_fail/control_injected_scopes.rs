@@ -30,8 +30,6 @@ fn main() -> Result<(), DomainError> {
             save(root.child("storage.save")).map(|written| written + bytes)
         },
     );
-    let mut sink = Vec::new();
-    report.write_json(&mut sink).expect("json");
-    report.write_text(&mut sink).expect("text");
+    assert!(report.has_root());
     Ok(())
 }

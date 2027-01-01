@@ -46,7 +46,7 @@ diagram leaves those edges out.
 | [Compare and merge](compare-and-merge/README.md) | `layerfs-content` `compare/`, `merge/` | Diffing two trees or files, and three-way merges with conflict markers, `.lww` and merge units. |
 | [Physical storage](physical-storage/README.md) | `layerfs-storage` | How objects become records in immutable packs: Saves, reads, delta encoding and the persistence ports. |
 | [History](history/README.md) | `layerfs-history` | LayerStacks, Branches, Commits and Layers, the history catalog contract and inode-serial allocation. |
-| [Telemetry](telemetry/README.md) | `layerfs-telemetry` | Bounded parent/child timing trees, waits, and optional platform sampling and output. |
+| [Telemetry](telemetry/README.md) | `layerfs-telemetry` | Bounded parent/child timing trees and waits. |
 
 ## Which root you hold
 
@@ -95,7 +95,7 @@ filesystem or authority the caller intends.
 | --- | --- |
 | Binding rules for code in this layer | [core guide](../../../core/AGENTS.md) |
 | Repository rules (one attempt, no retry, production LOC, test ceilings) | [repository guide](../../../AGENTS.md) |
-| Dependency direction `core < engine < api`, checked by a guard | [`tools/check_product_boundary.py`](../../../tools/check_product_boundary.py) |
+| Dependency direction `core < engine < control < api`, checked by a guard | [`tools/check_product_boundary.py`](../../../tools/check_product_boundary.py) |
 | No core crate opens a database, pack file, socket or mount | Each topic's Invariants table |
 
 These pages explain the design; they do not replace those rules.

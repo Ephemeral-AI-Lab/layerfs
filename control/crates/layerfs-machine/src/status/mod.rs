@@ -8,3 +8,6 @@ pub(crate) mod live;
 pub mod state;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod worker;
+
+#[cfg(feature = "machine")]
+pub use live::PROBE;

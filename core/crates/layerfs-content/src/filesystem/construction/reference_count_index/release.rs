@@ -8,7 +8,7 @@ use crate::filesystem::tree::directory::read::{list_after, DirectoryReadWork};
 use crate::filesystem::tree::inode::read::{lookup_many, InodeReadWork, InodeTable};
 use crate::filesystem::tree::pages::finish::{empty_directory_root, DirectoryRoot};
 use crate::object::inode_leaf::{InodeKind, InodeValue};
-use crate::{ConstructionRecordChange, ContentError, ContentResult, ObjectId};
+use crate::{ContentError, ContentResult, EditRecordChange, ObjectId};
 
 /// Zero rows one seed job queues: a work item and a node each, inside the 64
 /// changes of one guarded job.
@@ -48,7 +48,7 @@ pub(crate) fn release(
     // Membership was sealed for the complete seed pass. New rows, including
     // lower serials, are now allowed; the later final pass starts from None.
     loop {
-        let keys = reducer.state.first_keys(wire::WORK)?;
+        let keys = reducer.state.keys_after(wire::WORK, None)?;
         let ordinals = keys
             .into_iter()
             .map(wire::serial)
@@ -161,7 +161,7 @@ impl Frontier {
     fn queue(
         &mut self,
         reducer: &IndexedReducer<'_, '_>,
-        queued: &mut Vec<ConstructionRecordChange>,
+        queued: &mut Vec<EditRecordChange>,
         tail: u64,
     ) -> ContentResult<()> {
         if queued.is_empty() {
@@ -389,7 +389,7 @@ impl Frontier {
         serial: u64,
         base: InodeValue,
         counts: (u64, u64),
-        changes: &mut Vec<ConstructionRecordChange>,
+        changes: &mut Vec<EditRecordChange>,
     ) -> ContentResult<u64> {
         if counts.1 != 0 || reducer.last_value(serial, base, None)?.kind != InodeKind::Directory {
             return Ok(self.tail);

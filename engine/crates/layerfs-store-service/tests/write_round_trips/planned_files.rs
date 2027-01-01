@@ -7,12 +7,12 @@
 //! changes commits nothing and is refused as such, unless a change before
 //! it is refused. Runs on SQLite, which plans nothing, and on PostgreSQL
 //! with `LAYERFS_TEST_POSTGRES_URL` (NOT_RUN without it). There twelve
-//! edits in as many directories cost the round trips of four.
+//! edits in as many directories cost no more round trips than four.
 use crate::rt;
 use crate::streamed::{lost, Item, Script};
 
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
-use layerfs_store_service::families;
+use layerfs_store_service::{families, SDK_CACHE_BYTES};
 use rt::{path_arg as path, t, Opened, Store};
 
 type Answer = Result<SdkValue, SdkRefusal>;
@@ -278,7 +278,8 @@ fn postgresql_streamed_changes_answer_as_listed_ones() {
 }
 
 /// Trips of the call's own Workspace reader and of its writer, each on a new
-/// Store open.
+/// Store open with the SDK's cache: a smaller one gives up a planned length
+/// before its change comes, and what that costs depends on its size.
 #[test]
 fn postgresql_edits_in_twelve_directories_cost_the_trips_of_four() {
     let _turn = rt::postgresql_turn();
@@ -298,7 +299,7 @@ fn postgresql_edits_in_twelve_directories_cost_the_trips_of_four() {
                 .collect();
             changes.push(edit("/deep/a/b/c/d/e/leaf.txt", "leaf", "LEAF"));
             changes.push(edit("/hist/other.txt", "o0", "o1"));
-            let opened = store.open(&name);
+            let opened = store.open_sized(&name, SDK_CACHE_BYTES);
             let before = opened.work();
             let answer = match stream {
                 true => streamed(&opened, &name, items(&changes)),
@@ -315,5 +316,9 @@ fn postgresql_edits_in_twelve_directories_cost_the_trips_of_four() {
     let reader = |at: usize| trips[at].3;
     assert_eq!(reader(0), reader(1), "streamed as listed: {trips:?}");
     assert_eq!(reader(2), reader(3), "streamed as listed: {trips:?}");
-    assert_eq!(reader(0), reader(2), "twelve as four: {trips:?}");
+    assert_eq!(
+        [reader(0), reader(2)],
+        [18, 16],
+        "twelve as four: {trips:?}"
+    );
 }

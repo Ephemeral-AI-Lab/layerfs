@@ -9,4 +9,4 @@ pub(crate) use adapter::ADAPTER;
 pub(crate) use lifecycle::{create, remove};
 pub(crate) use lifecycle::{start, stop};
 pub(crate) use profile::PROFILE;
-pub(crate) use status::{daemon_forward, guest, status};
+pub(crate) use status::{guest, status};

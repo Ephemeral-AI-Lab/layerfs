@@ -9,25 +9,20 @@ mod prune;
 mod status;
 mod update;
 
-use crate::dispatch::Calls;
-
-/// Its calls, in the order help lists them.
-pub(crate) fn calls() -> Calls {
-    &[
-        status::list::CALL,
-        status::get::CALL,
-        status::images::CALL,
-        load_image::CALL,
-        prune::CALL,
-        status::stats::CALL,
-        status::files::CALL,
-        status::log::CALL,
-        lifecycle::start::CALL,
-        lifecycle::stop::CALL,
-        lifecycle::create::CALL,
-        lifecycle::remove::CALL,
-        update::CALL,
-        status::tree::CALL,
-        status::doctor::CALL,
-    ]
+calls! {
+    status::list::CALL => Direct, Immediate;
+    status::get::CALL => Direct, Immediate;
+    status::images::CALL => Direct, Immediate;
+    load_image::CALL => Direct, Immediate;
+    prune::CALL => Direct, Immediate;
+    status::stats::CALL => Direct, Immediate;
+    status::files::CALL => Direct, Immediate;
+    status::log::CALL => Direct, Immediate;
+    lifecycle::start::CALL => Direct, Immediate;
+    lifecycle::stop::CALL => Direct, Immediate;
+    lifecycle::create::CALL => Direct, Immediate;
+    lifecycle::remove::CALL => Direct, Immediate;
+    update::CALL => Direct, Immediate;
+    status::tree::CALL => Direct, Immediate;
+    status::doctor::CALL => Direct, Cancellable;
 }

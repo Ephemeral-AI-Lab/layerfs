@@ -70,6 +70,19 @@ fn pages(
         let Some(SdkValue::List(found)) = page.get("items") else {
             panic!("{method} answers items: {page:?}");
         };
+        let key = match method {
+            "file.list" => Some(("nextAfterName", "name")),
+            "file.glob" => Some(("nextAfterPath", "path")),
+            _ => None,
+        };
+        if let Some((cursor, field)) = key {
+            let expected = if page.get_bool("hasMore") {
+                found.last().unwrap().get(field).unwrap()
+            } else {
+                &SdkValue::Null
+            };
+            assert_eq!(page.get(cursor), Some(expected), "{method} page {pages}");
+        }
         items.extend(found.iter().cloned());
         if !page.get_bool("hasMore") {
             return (items, pages);

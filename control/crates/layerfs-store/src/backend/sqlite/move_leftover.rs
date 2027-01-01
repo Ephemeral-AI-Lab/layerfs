@@ -9,16 +9,15 @@
 
 use crate::admin::record::intent;
 use crate::admin::record::leftovers;
-use crate::admin::record::settle::{self, Decided, Kind, Settled};
+use crate::admin::record::settle::{self, Kind};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::Related;
 use layerfs_home::disk::now_ms;
-use layerfs_home::record::intent::{self as op, Op, Standing};
-use layerfs_home::record::settle::Decision;
+use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, with_fix};
 use layerfs_machine::record::machine::MachineRecord;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -38,20 +37,31 @@ pub struct Leftover {
     pub on: String,
 }
 
-/// Decides a dead owner's `store.move` intent from the Store record's
-/// `machine` truth without byte I/O (#225 R2): the source still named is
-/// `Before`, the target named is `After`; a record naming neither cannot
-/// tell.
-pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
-    let cleared = record.clone().without(op::FIELD);
-    let (Some(from), Some(to), Ok(machine)) = (
-        op.args().get_text("from"),
-        op.args().get_text("to"),
-        record.machine(),
-    ) else {
-        return Ok(Decision::Before(Settled::kept(&cleared)));
+/// Only a move still on its source can imply a new residue. Publication
+/// already records the old copy. An unknown route cannot authorize cleanup.
+pub(crate) fn residue(record: &StoreRecord, op: &Op) -> Result<Option<settle::Leftover>> {
+    let Ok(machine) = record.machine() else {
+        return Err(settle::busy(
+            record.name(),
+            op,
+            "its record does not identify the active machine",
+        ));
     };
-    let at = now_ms();
+    // A legacy marker with no arguments settles as stopped without
+    // authorizing any cleanup. Preserve a present but unreadable route.
+    if op.to_record().get("args").is_none() {
+        return Ok(None);
+    }
+    let (from, to) = match (op.args().get_text("from"), op.args().get_text("to")) {
+        (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() && from != to => (from, to),
+        _ => {
+            return Err(settle::busy(
+                record.name(),
+                op,
+                "its record does not identify both sides of the move",
+            ));
+        }
+    };
     if machine == from {
         let kind = if matches!(op.phase(), "send" | "verify") {
             Some(Kind::Partial)
@@ -66,46 +76,21 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
         } else {
             None
         };
-        let left = kind
-            .map(|kind| settle::Leftover {
-                kind,
-                on: to.to_owned(),
-                by: op.id().to_owned(),
-                at,
-            })
-            .into_iter()
-            .collect();
-        return Ok(Decision::Before(Settled {
-            record: cleared,
-            left,
-            projects: None,
+        return Ok(kind.map(|kind| settle::Leftover {
+            kind,
+            on: to.to_owned(),
+            by: op.id().to_owned(),
+            at: now_ms(),
         }));
     }
     if machine == to {
-        let unretired = record
-            .field("last_transfer")
-            .is_some_and(|last| last.get("retired") == Some(&SdkValue::Bool(false)));
-        let left = if unretired {
-            vec![settle::Leftover {
-                kind: Kind::StoreCopy,
-                on: from.to_owned(),
-                by: op.id().to_owned(),
-                at,
-            }]
-        } else {
-            Vec::new()
-        };
-        return Ok(Decision::After(Settled {
-            record: cleared,
-            left,
-            projects: None,
-        }));
+        return Ok(None);
     }
-    Ok(Decision::CannotTell(settle::busy(
+    Err(settle::busy(
         record.name(),
         op,
         &format!("its record names machine {machine}, neither {from} nor {to}"),
-    )))
+    ))
 }
 
 fn push_unique(found: &mut Vec<Leftover>, item: Leftover) {
@@ -124,10 +109,7 @@ pub fn leftover(record: &StoreRecord) -> Vec<Leftover> {
         return Vec::new();
     };
     let op = record.op();
-    if op
-        .as_ref()
-        .is_some_and(|op| op.standing() == Standing::Running)
-    {
+    if op.as_ref().is_some_and(Op::owner_alive) {
         return Vec::new();
     }
     let mut found = Vec::new();
@@ -135,22 +117,17 @@ pub fn leftover(record: &StoreRecord) -> Vec<Leftover> {
         .as_ref()
         .filter(|op| intent::is_move(op.name()) && op.phase() != intent::WORKER_CLOSE)
     {
-        if let (Some(from), Some(to), Ok(Decision::Before(settled) | Decision::After(settled))) = (
+        if let (Some(from), Some(to), Ok(Some(item))) = (
             op.args().get_text("from"),
             op.args().get_text("to"),
-            settle(record, op),
+            residue(record, op),
         ) {
-            for item in settled.left {
-                push_unique(
-                    &mut found,
-                    Leftover {
-                        call: intent::MOVE.to_owned(),
-                        from: from.to_owned(),
-                        to: to.to_owned(),
-                        on: item.on,
-                    },
-                );
-            }
+            found.push(Leftover {
+                call: intent::MOVE.to_owned(),
+                from: from.to_owned(),
+                to: to.to_owned(),
+                on: item.on,
+            });
         }
     }
     collect_recorded(record, &machine, &mut found);
@@ -158,100 +135,24 @@ pub fn leftover(record: &StoreRecord) -> Vec<Leftover> {
 }
 
 fn collect_recorded(record: &StoreRecord, machine: &str, found: &mut Vec<Leftover>) {
-    let unretired_entry = unretired(record, machine);
-    for item in settle::leftovers(record) {
-        match item.kind {
-            Kind::StoreCopy => {
-                if let Some(unret) = unretired_entry.as_ref().filter(|u| u.on == item.on) {
-                    push_unique(found, unret.clone());
-                    continue;
-                }
-            }
-            Kind::Partial => {}
-            Kind::BackupStaged | Kind::RestoreStaging | Kind::Compaction | Kind::InitStaged => {
-                continue;
-            }
+    for item in leftovers::pending_cleanups(record) {
+        if !matches!(item.kind, Kind::StoreCopy | Kind::Partial) || item.on == machine {
+            continue;
         }
-        let from = if item.on != machine {
-            machine.to_owned()
+        let (from, to) = if leftovers::was_source(record, &item) {
+            (item.on.clone(), machine.to_owned())
         } else {
-            here().unwrap_or(machine).to_owned()
+            (machine.to_owned(), item.on.clone())
         };
         push_unique(
             found,
             Leftover {
                 call: intent::MOVE.to_owned(),
                 from,
-                to: item.on.clone(),
+                to,
                 on: item.on,
             },
         );
-    }
-    if let Some(unret) = unretired_entry {
-        push_unique(found, unret);
-    }
-    if let Some(part) = partial(record, machine) {
-        push_unique(found, part);
-    }
-}
-
-/// A `last_transfer` that did not retire its source's copy: the record names
-/// the Store's new machine, and the copy is on the other side.
-fn unretired(record: &StoreRecord, machine: &str) -> Option<Leftover> {
-    let last = record.field("last_transfer")?;
-    if last.get("retired") != Some(&SdkValue::Bool(false)) {
-        return None;
-    }
-    let side = |field| last.get_text(field).map(str::to_owned);
-    let (from, to) = (side("from")?, side("to")?);
-    (machine == to).then(|| Leftover {
-        call: intent::MOVE.to_owned(),
-        on: from.clone(),
-        from,
-        to,
-    })
-}
-
-/// A move to a machine that failed certain at `send`, `verify` or `install` left a
-/// partial copy on its target and dropped the intent that named it
-/// (`leftovers` recorded it).
-fn partial(record: &StoreRecord, machine: &str) -> Option<Leftover> {
-    let on = match record.field("incoming_on") {
-        Some(SdkValue::Text(on)) => on.clone(),
-        _ => return None,
-    };
-    let from = here()?;
-    (on != machine).then(|| Leftover {
-        call: intent::MOVE.to_owned(),
-        from: from.to_owned(),
-        to: on.clone(),
-        on,
-    })
-}
-
-/// The machine a move from the machine whose calls run in this process
-/// ([`here`]) may have left a partial copy
-/// (`store.sqlite.incoming`) on: its target, read from the move's intent while
-/// the record holds one, else from `leftovers` (`partial`) or legacy `incoming_on`.
-pub fn partial_on(record: &StoreRecord) -> Option<String> {
-    let sent = record
-        .op()
-        .filter(|op| intent::is_move(op.name()))
-        .filter(|op| here().is_some_and(|here| op.args().get_text("from") == Some(here)))
-        .filter(|op| !matches!(op.phase(), "check" | "snapshot"))
-        .and_then(|op| op.args().get_text("to").map(str::to_owned));
-    if sent.is_some() {
-        return sent;
-    }
-    if let Some(item) = settle::leftovers(record)
-        .into_iter()
-        .find(|item| item.kind == Kind::Partial && Some(item.on.as_str()) != here())
-    {
-        return Some(item.on);
-    }
-    match record.field("incoming_on") {
-        Some(SdkValue::Text(machine)) => Some(machine.clone()),
-        _ => None,
     }
 }
 
@@ -262,27 +163,27 @@ pub fn resolve(home: &Path, name: &str, related: Related, stop: Option<&AtomicBo
 }
 
 /// Under the Store's lock: drops `op` while it is still the operation `id`,
-/// clears any leftover recorded by `id` (and legacy `incoming_on`), and marks
-/// a `last_transfer` not yet retired as retired. The source's copy is gone
+/// clears the source copy recorded by `id` and a matching legacy
+/// `incoming_on`. Transfer history stays immutable. The source's copy is gone
 /// when this runs, so a stop does not end it: the lock is waited for as any
 /// record write waits, bounded (S2, B4).
-pub fn retired(home: &Path, name: &str, id: &str) -> Result<()> {
+pub fn retired(home: &Path, name: &str, held: &Op) -> Result<()> {
     let _store = store::lock(home, name)?;
     let mut now = StoreRecord::of(home, name)?;
-    if now.op().is_some_and(|held| held.id() == id) {
-        now = now.finish_op(intent::MOVE);
-    } else {
-        now = now.clear_last_op_for(intent::MOVE);
+    let id = held.id();
+    if now.field(op::FIELD) != Some(held.to_record()) {
+        return Err(refused("Conflict", "move ownership changed"));
     }
-    now = settle::remove_leftover(now, id);
-    // the copy this call cleared or replaced is no longer on that machine
-    if now.field("incoming_on").is_some() {
-        now = now.without("incoming_on");
-    }
-    if let Some(last) = now.field("last_transfer").cloned() {
-        if last.get("retired") == Some(&SdkValue::Bool(false)) {
-            let last = layerfs_home::disk::with_field(last, "retired", SdkValue::Bool(true));
-            now = now.with("last_transfer", last);
+    let from = held
+        .args()
+        .get_text("from")
+        .ok_or_else(|| refused("Conflict", "the source of the retiring move is missing"))?;
+    now = settle::remove_leftover(now.finish_op(intent::MOVE), from, id);
+    // Only this move's target was installed. A different legacy address
+    // still names a possible partial belonging to an earlier move.
+    if let Some(on) = now.text("incoming_on") {
+        if held.args().get_text("to") == Some(on) && now.sqlite_machine() == Some(on) {
+            now = now.without("incoming_on");
         }
     }
     now.write(home)

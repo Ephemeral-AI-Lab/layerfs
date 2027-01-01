@@ -22,10 +22,10 @@ use crate::admin::route::executor::Worker;
 use crate::admin::stage::stage;
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::data::project::frame::CopyCounts;
+use crate::Result;
 use layerfs_content::filesystem::name::symlink::SymlinkTarget;
-use layerfs_content::PathName;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, stopped};
+use layerfs_home::reply::outcome::{failed, invalid_input, refused, stopped};
 use layerfs_project::SourceRefusal;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::ffi::{OsStr, OsString};
@@ -34,8 +34,6 @@ use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The smallest file piece worth a part's remaining room; less starts the
 /// next part.
@@ -101,12 +99,6 @@ pub fn log_left(home: &Path, left: &Left<'_>, message: &str) {
     );
 }
 
-/// A fresh copy id: 16 hex digits.
-pub fn new_id() -> Result<String> {
-    let bytes = layerfs_home::record::token::random()?;
-    Ok(layerfs_protocol::sdk::hex(&bytes[..8]))
-}
-
 /// Where copy `id` may stay on `machine` after an uncertain end.
 pub fn left(machine: &str, id: &str) -> String {
     format!("incoming/init-{id} under machine {machine}'s worker root")
@@ -135,7 +127,7 @@ struct Level {
 }
 
 fn io(path: &Path, error: std::io::Error) -> SdkRefusal {
-    refused("Failed", format!("{}: {error}", path.display()))
+    failed(format_args!("{}: {error}", path.display()))
 }
 
 fn children(path: &Path) -> Result<Vec<OsString>> {
@@ -148,10 +140,10 @@ fn children(path: &Path) -> Result<Vec<OsString>> {
 
 /// The refusal Init gives for `path` of project `project`.
 fn refusal(project: &str, path: &Path, reason: &dyn std::fmt::Display) -> SdkRefusal {
-    refused(
-        "InvalidInput",
-        format!("adding {project} refused {}: {reason}", path.display()),
-    )
+    invalid_input(format!(
+        "adding {project} refused {}: {reason}",
+        path.display()
+    ))
 }
 
 /// Init's portable-mode rule: `mask` is the bits the kind may carry.
@@ -169,10 +161,10 @@ fn portable(project: &str, path: &Path, meta: &Metadata, mask: u32) -> Result<()
 /// The folder as the caller sees it: an existing directory, not a link.
 pub fn root(folder: &Path) -> Result<Metadata> {
     let not = |what: &str| {
-        refused(
-            "InvalidInput",
-            format!("the folder {} {what} on this host", folder.display()),
-        )
+        invalid_input(format!(
+            "the folder {} {what} on this host",
+            folder.display()
+        ))
     };
     match fs::symlink_metadata(folder) {
         Ok(meta) if meta.is_dir() => Ok(meta),
@@ -205,7 +197,7 @@ fn walk(folder: &Path, project: &str, visit: &mut Visitor<'_>) -> Result<()> {
         }
         rel.extend_from_slice(name.as_bytes());
         let path = folder.join(OsStr::from_bytes(&rel));
-        PathName::from_bytes(name.as_bytes()).map_err(|e| refusal(project, &path, &e))?;
+        SourceRefusal::check_name(name.as_bytes()).map_err(|e| refusal(project, &path, &e))?;
         let meta = fs::symlink_metadata(&path).map_err(|e| io(&path, e))?;
         let kind = meta.file_type();
         if kind.is_symlink() {
@@ -226,8 +218,7 @@ fn walk(folder: &Path, project: &str, visit: &mut Visitor<'_>) -> Result<()> {
             portable(project, &path, &meta, 0o777)?;
             visit(&rel, &path, Visit::File(&meta))?;
         } else {
-            let why = "a socket, FIFO or device file; Init takes regular files, directories and symbolic links";
-            return Err(refusal(project, &path, &why));
+            return Err(refusal(project, &path, &SourceRefusal::Special));
         }
     }
     Ok(())
@@ -287,10 +278,9 @@ pub fn room(worker: &mut Worker, copy: &Copy<'_>, total: u64) -> Result<()> {
     let there = worker.call("store.file", stat, &mut |_| {})?;
     let machine = copy.machine;
     let Some(free) = there.get_int("free") else {
-        return Err(refused(
-            "Failed",
-            format!("machine {machine}'s worker answered no free disk"),
-        ));
+        return Err(failed(format_args!(
+            "machine {machine}'s worker answered no free disk"
+        )));
     };
     let headroom = crate::backend::sqlite::move_phases::HEADROOM.max(total / 10);
     let needed = total.saturating_add(headroom);

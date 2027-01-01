@@ -13,9 +13,7 @@ use layerfs_storage::{
     Storage,
 };
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{
-    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
-};
+use support::pg::fault_proxy::{assert_reached, flight, steps, Fault, FaultProxy, Take, Window};
 use support::pg::{project, url, Schema};
 
 const BINDING: &[u8] = b"captured-save-fault";
@@ -223,7 +221,7 @@ fn sweep(tag: &str, fault: Fault) {
         "captured_save_clean_messages {}",
         flight(&clean.messages.log)
     );
-    for at in this_turn(tag, steps(&clean.messages.log, fault)) {
+    for at in Take::Whole.of(tag, steps(&clean.messages.log, fault)) {
         sample(
             &schema,
             control,

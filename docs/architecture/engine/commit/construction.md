@@ -17,6 +17,7 @@ How one captured generation becomes one canonical filesystem root in the Commit'
        acquire_captured_reader, acquire_operation      (two owner jobs)
        ConstructPool::construct(save, Staging{save.sink()}, |objects, sink|
            CapturedNamespace::new(workspace, overlay, reader, owner)
+               .with_notes(private notes)
                .with_digests(StoreDigests)          (Store construct pool)
                .construct(policy, capacities, objects, sink))
        classify(result, first original cause)
@@ -51,7 +52,6 @@ Commit acquires them, one capture at a time, so it is unique.
   5 seal     CONTEXT record with totals
   6 update   Cursor over sealed records -> Content
              update_filesystem_streamed_backed -> new FilesystemRootId
-  7 counts   remember_constructed_counts (cache fill only)
 ```
 
 | Inode row | Value built | Content entry point | Source |
@@ -215,9 +215,12 @@ For a captured Commit whose sealed headers and values exceed one record
 job, the sorted inode merge observes each changed serial's
 original and final canonical values. That includes link-count changes,
 fresh values and removals released with a dropped directory. It records
-the same file roots and signed weights as the inode-table difference.
-Full windows of 1,024 weighted roots occupy 48 KiB each in the existing
-operation record scope. Its partial window is resident, together with
+the file roots and signed weights from the inode-table difference.
+Adjacent equal roots of the same sign share a length request if their
+combined link count fits in 64 bits.
+Each full window holds a one-byte tag and 1,024 digests. The payload is
+32 KiB when every weight is +1 and 48 KiB when it includes explicit signed
+weights. The partial window is resident, together with
 the existing bounded changed-directory hints. The count reads one
 window at a time.
 
@@ -237,11 +240,12 @@ as the canonical directory merge consumes it. The final inode merge checks
 each contributing parent's rebuilt root against its surviving directory
 value. A parent with a final tombstone contributes no binding hints. A mismatched proof fails the capture. If a final inode replaces a
 directory listing without an observed directory merge, Commit uses the
-canonical binding comparison for that root pair. The operation owner keeps the provisional and certified records in
-its existing Overlay database until reclamation.
+canonical binding comparison for that root pair. The producer proves the blocks in place and reuses the same rows
+for the final hint reader. If a removed directory contributed a binding,
+the existing canonical comparison supplies the hints for this root pair.
 
 One record holds at most 64 events and 17,408 bytes of encoded payload.
-A binding uses 17 bytes plus the full name in each stream. A provisional
+A binding uses 17 bytes plus the full name. An
 end-of-parent marker uses 41 bytes. The reader checks order across records
 and carries one write batch of at most 4,096 hints. An indexed keyset
 read holds up to 64 record blocks and 64 KiB of encoded bytes. Writes group
@@ -256,15 +260,13 @@ in their existing custody.
 
 ### Base directory reads (#810 F3)
 
-Step 6 rewrites every changed base directory from its stored root page, and
-step 7 reads the new root page of each remembered directory. Neither reads
-one page at a time:
+Step 6 rewrites every changed base directory from its stored root page,
+without reading one page at a time:
 
 | Read | Grouping | Bound | Source |
 | --- | --- | --- | --- |
 | Base root pages the update rewrites | Content's directories phase takes rows a window of whole base-read batches at a time (`batch × max(1, 256 / batch)`; 256 at the default batch 32). One inode demand per level resolves the existing parents of the window; the base roots of its rewritten directories are then read in row order in grouped demands of at most `PAGES_AHEAD` = 256 ids, and each row decodes the page handed to it (`Engine::fetched_root`) instead of a point read | 256 pages of at most 8,192 bytes (2 MiB) and one window of rows; deeper pages of a large directory are still read as the merge reaches them | [`directory/read_ahead.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/directory/read_ahead.rs), [`operation.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/operation.rs), [`pages/finish.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/finish.rs) |
 | Chains of a grouped demand's stored objects | The Save's read (`Save::read_objects`) locates the chains of the stored objects of a demand of more than one a level at a time, one locate per level for all of them (`read::prefetch::chains`, as the Store's own reads do), before rebuilding each object. Where the Store's reads page (hints trusted, and batched group reads as on PostgreSQL, or known chains) it pages them as they do (#272 P1b): by physical place, one `read_groups` of at most 2 MiB per page, each pack planned as its acquisition would be (PostgreSQL takes packs up to 256 KiB whole, so the Save's later demands find them cached), that page's chains walked and its objects rebuilt before the next page is read, so a page's packs cost one trip instead of one each. Once the rest of a demand is compact inode rows alone, it pages nothing and keeps the one prefetch. When several paged objects fail, the Save's remembered failure is the first in physical order; objects not paged fail in demand order, as before | The Save's pack cache | [`save/provider.rs`](../../../../core/crates/layerfs-storage/src/save/provider.rs) |
-| Remembered directories' new root pages (step 7) | One grouped demand (`directory::root_shapes`) | `REMEMBERED_DIRECTORIES` = 256 pages | [`base/link_counts.rs`](../../../../engine/crates/layerfs-vfs/src/base/link_counts.rs) |
 
 A grouped demand runs once. On failure it returns the provider's original
 error at the group's first row and ends construction before history
@@ -286,7 +288,7 @@ each pack's result. A missing or malformed pack named only by a chain hint
 can invalidate that hint. The same failure on a pack named by an
 authoritative locator, or an error of the whole query, ends the read.
 The reads preserve the resulting roots and stored objects. `commit_batched_directories.rs` pins the counts and
-`commit_fault/directories.rs` faults every step of a grouped read
+`commit_fault/directories.rs` faults the steps (every one with `--all-steps`) of a grouped read
 ([Demonstration](README.md#demonstration)).
 
 Backed validation reads the existing parent inodes of up to 128 streamed
@@ -316,15 +318,15 @@ Project Init.
 ## Records (`namespace/records.rs`, `cursor.rs`)
 
 ```text
- operation_record scope (owner = OperationOwner, file_scope = 0)
+ private namespace index (file_scope = 0)
  key = kind (u32) .. serial (u64, big-endian)  -> key order = serial order
  +---------------------+-------------------------------------------+
  | CONTEXT 0x434E_0000 | reader identity, base, totals, sealed     |
  | HEADER  0x434E_0001 | parent serial -> changed-name count       |
- | VALUE   0x434E_0002 | serial -> dense rank if fresh, then the   |
+ | VALUE   0x434E_0002 | serial -> dense rank if fresh and the     |
  |                     | typed final inode value                   |
  +---------------------+-------------------------------------------+
- each changed file: same owner, file_scope = its serial
+ each changed file: temporary index, file_scope = its serial
 ```
 
 | Rule | Value | Source |
@@ -335,10 +337,30 @@ Project Init.
 | Second attempt in the same scope | Refused by the existing `CONTEXT` record | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
 | Digest lookups | `FILE_DIGEST_WINDOW` = 1,024: one `file_roots` and one `record_file_digests` call per captured inode page | [`digests.rs`](../../../../engine/crates/layerfs-vfs/src/ports/digests.rs) |
 
-Records live in the Workspace's overlay file as operation records
-([Overlay](../overlay/README.md)). No namespace-sized collection is held in
-memory; Content's own filesystem state uses the same scope through `Backing`
-([`records.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/records.rs)).
+The private VALUE codec uses 57 bytes for an inline inode with one link.
+Bit 6 in the tag marks the rank in place of the known link count. The decoder
+restores the count and the 16 zero padding bytes before canonical validation.
+Other values keep the full 73 bytes followed by the rank. Zero stands for an
+existing inode and a positive rank starts at one. Stored inode leaves are unchanged.
+
+The captured reader still pages sealed input from the Workspace. The
+producer owns the namespace index, and Content uses the same index through
+`Backing` ([records.rs](../../../../engine/crates/layerfs-vfs/src/construction/namespace/records.rs)).
+While namespace writes pause, one changed file may use the remaining
+part of the 100 MiB index budget. Its records are released before the
+next file. A full window of consecutive inode requests shares one ordered
+read when the values are present. During the final inode merge, each joined
+window first resolves fresh ranks, dropped parents and base records. Its last
+serial then permits the private index to reclaim complete VALUE pages through
+that key in batches. The iterator can hold later rows. A final sweep releases
+both the remaining values and headers, keeping CONTEXT for the attempt. The remaining notes move to the accounting
+and hint readers only for the matching roots. A moved head releases it before Merge starts.
+The Overlay owner still governs capture and release. Construction never
+sends its private notes to that owner. Standalone VFS callers can still
+supply an Overlay-backed scope for `CapturedFileEdits::prepare` and
+`CapturedNamespace::new`. The single-threaded reference test exercises
+that contract. Every Store Commit supplies `with_notes` unconditionally.
+New files stream complete runs without building an edit index.
 
 ## Outcome (`outcome.rs`)
 

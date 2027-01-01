@@ -94,10 +94,12 @@ fn always_live(
 /// `settle_leftover` judges a recorded in-flight run.
 fn write_busy_op_record(path: &Path, generation: u64) {
     let zeros = "00".repeat(32);
+    let id = layerfs_history::CatalogId::derive(BINDING).unwrap();
+    let catalog = layerfs_content::object::hex::hex(id.as_slice());
     let text = format!(
         "version=1\nop_id=00112233445566778899aabbccddeeff\ngeneration={generation}\n\
 phase=mark\nstarted_ms=1\nowner_pid=\nowner_pid_start=\nowner_pid_boot=\n\
-catalog_id=0102030405060708090a0b0c0d0e0f10\nnext_history_serial=1\nnext_pack_id=1\n\
+catalog_id={catalog}\nnext_history_serial=1\nnext_pack_id=1\n\
 next_ordinal=1\nmark_serial=0\nmark_pack_id=1\nmark_digest={zeros}\nmark_totals=0,0,0,0\n\
 mark_stamp=0\nhistory_rows=0\nlive_heads_digest={zeros}\n"
     );

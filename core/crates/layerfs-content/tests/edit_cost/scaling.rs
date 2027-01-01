@@ -2,7 +2,8 @@
 //! the file: counts only, no timing.
 use crate::support;
 use layerfs_content::file::EditCounters;
-use layerfs_content::{apply_edits, ConstructionPolicy, Edit, EditRequest};
+use layerfs_content::{ConstructionPolicy, Edit};
+use support::edits::{apply_edits, EditRequest};
 use support::{
     build_file, disabled_scope,
     edits::{Edits, Parts},

@@ -3,6 +3,7 @@
 //! Entry module: declarations only.
 
 pub(crate) mod entries;
+pub mod marked;
 pub mod markers;
 pub(crate) mod metadata;
 pub mod text;

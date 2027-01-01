@@ -38,6 +38,7 @@ fn look_up_all(mount: &std::path::Path) -> u64 {
 }
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn rss_after_20k_lookups_writeback_vs_default() {
     let started = Instant::now();
     let rig = rig::Rig::built("wb2-memory", wide_tree);

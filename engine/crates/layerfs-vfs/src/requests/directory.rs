@@ -396,21 +396,14 @@ impl DirectoryBatch {
             return;
         };
         // Each handle's kind and name go with it: a directory's name is its
-        // retained parent name, a regular file's the one a writeback mount
-        // records (none is copied for a mount that records none).
-        let naming = offer.records_names();
+        // retained parent name, and any other's is recorded.
         let entries: Vec<(u64, bool, bool, Vec<u8>)> = self.batch.entries[..accepted]
             .iter()
             .filter(|entry| entry.stat.is_some())
             .map(|entry| {
                 let directory = entry.kind == InodeKind::Directory;
                 let regular = entry.kind == InodeKind::RegularFile;
-                let name = if directory || (regular && naming) {
-                    entry.name.to_vec()
-                } else {
-                    Vec::new()
-                };
-                (entry.serial, directory, regular, name)
+                (entry.serial, directory, regular, entry.name.to_vec())
             })
             .collect();
         offer.adopt(entries);

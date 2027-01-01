@@ -45,7 +45,6 @@ impl Companions {
             metadata: file.metadata,
             namespace_refs: 1,
             logical_len: file.len as u64,
-            subdirs: 0,
         }
     }
     /// Adds `file` to the index, the slot and byte counts and the eviction

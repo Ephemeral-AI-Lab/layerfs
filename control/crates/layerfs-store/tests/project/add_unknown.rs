@@ -214,3 +214,28 @@ fn a_definite_history_cause_in_uncertain_keeps_its_code() {
     assert_eq!(entity.get_text("kind"), Some("store"));
     assert_eq!(entity.get_text("name"), Some("store"));
 }
+
+/// A source entry the host could not read is named and takes the project's
+/// entry away, as a refused one does; a failure of the Store's own files keeps
+/// the entry for diagnosis.
+#[test]
+fn only_an_unreadable_source_entry_takes_the_project_s_entry_away() {
+    let denied = || std::io::Error::from_raw_os_error(13);
+    let entry = std::env::temp_dir().join(format!("layerfs-add-unreadable-{}", std::process::id()));
+    std::fs::create_dir_all(&entry).unwrap();
+    let own = InitError::Project(ProjectError::Io(denied()));
+    let refusal = add_failure(own, Some(&entry), "shop", "store");
+    assert_eq!(refusal.code, "Failed");
+    assert!(entry.is_dir(), "{refusal:?}");
+    let source = InitError::Project(ProjectError::Unreadable {
+        path: "/src/secret".into(),
+        error: denied(),
+    });
+    let refusal = add_failure(source, Some(&entry), "shop", "store");
+    assert_eq!(refusal.code, "Failed");
+    assert_eq!(
+        refusal.message,
+        "/src/secret: Permission denied (os error 13)"
+    );
+    assert!(!entry.exists());
+}

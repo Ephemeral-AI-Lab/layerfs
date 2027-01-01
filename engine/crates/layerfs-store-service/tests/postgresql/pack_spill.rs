@@ -57,7 +57,7 @@ fn file(family: usize, version: u8) -> Vec<u8> {
 }
 
 /// One Commit of every family's two versions on a new Store in `schema`,
-/// with a merge spill folder or none; answers the Save's own-pack counts.
+/// with a local pack cache folder or none; answers the Save's own-pack counts.
 /// `None` when the spill folder asked for is refused.
 fn committed(url: &str, schema: &str, dir: &Path, spill_folder: bool) -> Option<OwnPacksProfile> {
     let selection = PostgresSelection::new(url, schema);

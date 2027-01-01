@@ -293,10 +293,10 @@ impl KernelReadVisit {
                 })
             };
             let (decision, result) = match recovered {
-                Ok(Some(owner)) => (Some(KernelReadDecision::Reacquired(owner)), Ok(None)),
+                Ok(Some(owner)) => (Some(KernelReadDecision::Reacquired(owner)), Ok(())),
                 Ok(None) => (
                     Some(KernelReadDecision::Needs(vec![Need::LiveLeaf(serial)])),
-                    Ok(None),
+                    Ok(()),
                 ),
                 Err(error) => (None, Err(error)),
             };

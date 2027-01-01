@@ -314,11 +314,12 @@ fn a_live_owner_is_read_while_a_begin_waits_for_another_sessions_lane() {
     .unwrap();
     let (read, second) = std::thread::scope(|scope| {
         let (held, holding) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
         let history = &other.history;
         let lane = scope.spawn(move || {
             let lane = history.publish_lane().expect("publication lane");
             held.send(()).ok();
-            std::thread::sleep(Duration::from_secs(2));
+            let _ = released.recv_timeout(Duration::from_secs(2));
             drop(lane);
         });
         holding
@@ -329,6 +330,7 @@ fn a_live_owner_is_read_while_a_begin_waits_for_another_sessions_lane() {
         // Setup, not a threshold: lets the second begin reach the lane wait.
         std::thread::sleep(Duration::from_millis(300));
         let read = handles.acquisition.work(owner);
+        release.send(()).ok();
         lane.join().expect("lane holder");
         (read, waiting.join().expect("waiting begin"))
     });

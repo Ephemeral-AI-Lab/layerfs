@@ -82,7 +82,7 @@ use crate::object::{AuthenticatedObjects, ObjectId};
 /// Proves the effective tree this operation's placements produce.
 pub(super) fn check_effective_tree(
     reader: &dyn AuthenticatedObjects,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     topology: &FilesystemTopology,
     records: &mut TopologyRecords<'_, '_>,
     work: &mut ValidationWork,
@@ -125,7 +125,7 @@ enum Step {
 
 struct Proof<'a, 'r, 's, 'b> {
     reader: &'a dyn AuthenticatedObjects,
-    input: &'a dyn OperationInput,
+    input: &'a OperationInput<'a>,
     table: Option<InodeTable>,
     root: u64,
     records: &'r mut TopologyRecords<'s, 'b>,

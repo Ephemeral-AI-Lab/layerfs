@@ -68,6 +68,12 @@ pub trait StreamedRowSource {
     ) -> ContentResult<DirectoryChangeLookup>;
     /// Opens an ordered pass over the typed inode values.
     fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>>;
+    /// The final indexed update has finished all value and fresh-rank reads
+    /// through this serial, inclusive. Only a private, single-use source may
+    /// reclaim that prefix. The cursor can already hold later values.
+    fn retire_inodes_through(&self, _serial: u64) -> ContentResult<()> {
+        Ok(())
+    }
     /// Opens an ordered pass over the fresh serials.
     fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>>;
     /// The exact typed value supplied for this serial, when one was supplied.

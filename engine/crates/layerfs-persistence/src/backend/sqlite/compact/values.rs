@@ -14,7 +14,7 @@
 //! `store_policy.next_ordinal` is copied unchanged, so no ordinal is reused.
 //!
 //! [`plan`] writes the read ordinals, as runs, to the mark's visited scratch
-//! (`<store>.compact-visited`, table `live_ordinal`), where [`LIVE_BLOCK`]
+//! (the run's `.lfs-rebuild-*.visited` scratch, table `live_ordinal`), where [`LIVE_BLOCK`]
 //! looks each block up with one key seek. [`verify`] reads the staged file
 //! back and requires every read ordinal to be inside a staged block.
 

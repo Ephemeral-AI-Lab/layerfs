@@ -28,9 +28,7 @@ use layerfs_storage::{
     StoragePolicy,
 };
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{
-    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
-};
+use support::pg::fault_proxy::{assert_reached, flight, steps, Fault, FaultProxy, Take, Window};
 use support::{pg, Temp};
 
 const BINDING: &[u8] = b"acquisition-reads-818";
@@ -577,7 +575,7 @@ fn sample(
     (messages, answer)
 }
 
-fn sweep(tag: &str, fault: Fault) {
+fn sweep(tag: &str, fault: Fault, take: Take) {
     let Some(url) = pg::url() else { return };
     let (proxy, proxied_url) = FaultProxy::start(&url);
     let schema = pg::Schema::new(url, tag);
@@ -588,7 +586,7 @@ fn sweep(tag: &str, fault: Fault) {
         let clean = sample(&schema, &proxy, &proxied_url, kind, None, None);
         assert!(clean.0.seen > 0);
         eprintln!("read_clean {kind} messages {}", flight(&clean.0.log));
-        for at in this_turn(tag, steps(&clean.0.log, fault)) {
+        for at in take.of(tag, steps(&clean.0.log, fault)) {
             sample(
                 &schema,
                 &proxy,
@@ -603,10 +601,10 @@ fn sweep(tag: &str, fault: Fault) {
 
 #[test]
 fn reads_drop_at_every_message() {
-    sweep("i3a_read_drop", Fault::Drop);
+    sweep("i3a_read_drop", Fault::Drop, Take::Whole);
 }
 
 #[test]
 fn reads_kill_at_every_message() {
-    sweep("i3a_read_kill", Fault::HoldKill);
+    sweep("i3a_read_kill", Fault::HoldKill, Take::Listed);
 }

@@ -289,7 +289,7 @@ Source: [wave exact reuse](../../core/crates/layerfs-storage/src/save/prepare/wa
 The current payload delta mechanism uses Zstandard compression with a prior raw
 payload supplied as a **prefix**. A PREFIX record carries a base identity and a
 frame dependent on that base. It is not a stored list of filesystem edits, an
-XOR delta, or a byte-range patch script produced by `apply_edits`.
+XOR delta, or a byte-range patch script produced by an edit.
 
 ```text
   base canonical object              new canonical object
@@ -352,7 +352,7 @@ chunk the base payload covering its byte range:
 | --- | --- | --- |
 | Localized edit of a file the base holds (#352 F-005) | the same file's base mapping, through the edit's `Aligner` | [edit apply](../../core/crates/layerfs-content/src/file/edit/apply.rs) |
 | Workspace Commit of a fresh file that a rename put in place of another (#352 F-063), or that took a path where the base held a file (#88) | the replaced file, through the same `Aligner`, via `construct_runs_with_predecessor` | [run constructor](../../core/crates/layerfs-content/src/file/construction/runs.rs), [captured file](../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
-| `construct_bytes_with_predecessor` with a caller's base | the supplied root, positionally | [byte constructor](../../core/crates/layerfs-content/src/file/construction/bytes.rs) |
+| `construct_bytes_with_predecessor` with a caller's base | none; the supplied root is the base of a whole-file result only | [byte constructor](../../core/crates/layerfs-content/src/file/construction/bytes.rs) |
 
 The F-063 route exists because git, editors and package managers save by
 writing a new file and renaming it over the old one: the result is a new
@@ -605,7 +605,7 @@ Source: [chain resolver](../../core/crates/layerfs-storage/src/encoding/delta/re
 
 ## 7. Localized edits versus fresh CDC construction
 
-`apply_edits` works from a canonical base root and a stable checked edit sequence.
+`apply_indexed_edits_view` works from an open view of a canonical base root and a stable checked edit sequence.
 For chunked files, it can preserve untouched extents, scan replacement bytes into
 new structure, and rebuild the required boundaries. It does not need to rerun CDC
 across every unchanged byte solely to reconstruct a whole file.
@@ -691,9 +691,9 @@ let outcome = save.finish()?;
 
 This is a call-sequence illustration, with checked `storage`, stable `source`,
 `scope`, imports, and error conversion supplied by the application.
-`construct_stream` has no predecessor argument. For predecessor-aware byte
-construction use `construct_bytes_with_predecessor` and its checked
-`PredecessorBase`; for localized changes use `apply_edits`. Do not add a predecessor
+`construct_stream` has no predecessor argument. For predecessor-aware
+construction use `construct_runs_with_predecessor` and its checked
+`PredecessorBase`; for localized changes use `apply_indexed_edits_view`. Do not add a predecessor
 argument to a nonexistent stream API or assume fresh streams create chunk hints.
 
 - Keep canonical construction policy compatible with the persisted Store.

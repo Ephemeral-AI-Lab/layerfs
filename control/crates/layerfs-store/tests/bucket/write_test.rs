@@ -247,13 +247,19 @@ fn a_get_using_its_entire_window_still_allows_owned_cleanup() {
     use layerfs_store::backup::bucket::write_test::{run, STEP_WINDOW};
     use layerfs_store::backup::s3_api::S3Client;
 
+    assert_eq!(STEP_WINDOW, Duration::from_secs(10));
+    const STEP: Duration = Duration::from_secs(2);
+    let name = "write_test::a_get_using_its_entire_window_still_allows_owned_cleanup";
+    if !crate::shortened::shortened(name, &[("LAYERFS_TEST_BUCKET_STEP_MS", 2_000)]) {
+        return;
+    }
     let f = Fixture::new(Mode {
         stall_get: true,
-        get_stall: Some(STEP_WINDOW + Duration::from_millis(200)),
+        get_stall: Some(STEP + Duration::from_millis(200)),
         ..Mode::default()
     });
     let mut config = f.server.config();
-    config.io_timeout = STEP_WINDOW + Duration::from_secs(2);
+    config.io_timeout = STEP + Duration::from_secs(2);
     let client = S3Client::new(config).unwrap();
     let report = run(&client, None).unwrap();
     assert_ne!(step(&report, "get").as_deref(), Some("ok"));
