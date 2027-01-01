@@ -23,11 +23,11 @@ use layerfs_telemetry::timer::Timing;
 
 mod support;
 
-use support::{Edits, Parts};
+use support::{apply_edits, EditRequest, Edits, Parts};
 
 use layerfs_content::{
-    apply_edits, construct_bytes, AuthenticatedObjects, ConstructionPolicy, ContentResult, Edit,
-    EditRequest, FinalizedConsumer, FinalizedObject, ObjectId,
+    construct_bytes, AuthenticatedObjects, ConstructionPolicy, ContentResult, Edit,
+    FinalizedConsumer, FinalizedObject, ObjectId,
 };
 
 /// Live requested bytes, and the high-water mark since the last reset.

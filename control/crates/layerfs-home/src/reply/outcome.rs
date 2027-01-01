@@ -9,6 +9,18 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 /// What one operation answers.
 pub type Outcome = Result<SdkValue, SdkRefusal>;
 
+/// `outcome` with `change` made to what it shows: the answer, or the
+/// refusal's detail.
+pub fn on_either(outcome: Outcome, change: impl FnOnce(SdkValue) -> SdkValue) -> Outcome {
+    match outcome {
+        Ok(answer) => Ok(change(answer)),
+        Err(refusal) => Err(SdkRefusal {
+            detail: change(refusal.detail),
+            ..refusal
+        }),
+    }
+}
+
 /// A refusal with a stable code.
 pub fn refused(code: &str, message: impl Into<String>) -> SdkRefusal {
     SdkRefusal {
@@ -16,6 +28,46 @@ pub fn refused(code: &str, message: impl Into<String>) -> SdkRefusal {
         message: message.into(),
         detail: SdkValue::Null,
     }
+}
+
+/// The supplied arguments are invalid.
+pub fn invalid_input(message: impl Into<String>) -> SdkRefusal {
+    refused("InvalidInput", message)
+}
+
+/// A required service or resource is unavailable.
+pub fn unavailable(message: impl Into<String>) -> SdkRefusal {
+    refused("Unavailable", message)
+}
+
+/// The request conflicts with current state.
+pub fn conflict(message: impl Into<String>) -> SdkRefusal {
+    refused("Conflict", message)
+}
+
+/// This operation is unsupported here.
+pub fn unsupported(message: impl Into<String>) -> SdkRefusal {
+    refused("Unsupported", message)
+}
+
+/// An existing holder prevents the operation.
+pub fn in_use(message: impl Into<String>) -> SdkRefusal {
+    refused("InUse", message)
+}
+
+/// There is contention for the requested resource.
+pub fn busy(message: impl Into<String>) -> SdkRefusal {
+    refused("Busy", message)
+}
+
+/// The named resource was not found.
+pub fn not_found(message: impl Into<String>) -> SdkRefusal {
+    refused("NotFound", message)
+}
+
+/// The named resource already exists.
+pub fn exists(message: impl Into<String>) -> SdkRefusal {
+    refused("Exists", message)
 }
 
 /// A failure that has no SDK code of its own, in the error's own words

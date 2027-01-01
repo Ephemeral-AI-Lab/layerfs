@@ -1,10 +1,7 @@
 //! Additive forced-teardown records: dispositions, Commit knowledge and receipt.
 use crate::{
+    daemon::history::{outcome, put_outcome, put_token, token},
     daemon::WorkspaceToken,
-    daemon::{
-        history::{outcome, put_outcome, put_token, token},
-        mount::{put_work, work, MountWork},
-    },
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
@@ -20,13 +17,6 @@ pub enum AbortDisposition {
     /// The write returned an error; nothing further was attempted.
     Failed = 3,
 }
-/// Wire evidence on completed forced teardown. Tags 1, 3 and 4 are retired.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum DetachDisposition {
-    /// Kernel detach is known.
-    Detached = 2,
-}
 /// Commit custody copied at forced admission; never settled by a later read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommitKnowledge {
@@ -37,53 +27,30 @@ pub enum CommitKnowledge {
     /// Original unknown custody, explicitly relinquished and still unknown.
     Unknown,
 }
-/// Effects of one admitted forced teardown, as far as each was established.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ForcedFacts {
-    /// The abort write.
-    pub abort: AbortDisposition,
-    /// Confirmation that the kernel mount was detached.
-    pub detach: DetachDisposition,
-    /// Commit knowledge at admission.
-    pub commit: CommitKnowledge,
-    /// Terminal replies made to requests fenced before their attempt.
-    pub fenced: u64,
-}
 /// Engine cleanup state of the closed namespace, observed once.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum ForcedCleanup {
-    /// A retained owner still holds the closed namespace; no cleanup is queued.
+    /// The closed namespace's file is not deleted yet: a retained owner holds
+    /// it or its deletion is pending.
     Held = 1,
-    /// Physical cleanup is queued with the owner.
-    Queued = 2,
     /// No local row remains.
-    Gone = 3,
+    Gone = 2,
     /// The one observation failed; no state is claimed.
-    Unobserved = 4,
+    Unobserved = 3,
 }
-/// Bounded result of a completed forced teardown.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ForcedOutcome {
-    /// Abort, detach, Commit knowledge and terminal replies.
-    pub facts: ForcedFacts,
-    /// Maintained counters observed at the end of the teardown.
-    pub work: MountWork,
-    /// Cleanup state after logical Close.
-    pub cleanup: ForcedCleanup,
-}
-/// Original acknowledgement of a forced terminal close.
+/// Original acknowledgement of a forced terminal close: what the teardown
+/// established. Its counters travel in the observation records, not here.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForceUnmounted {
     /// Exact incarnation that was closed.
     pub token: WorkspaceToken,
-    /// What the teardown established.
-    pub outcome: ForcedOutcome,
-}
-fn put_facts(out: &mut Writer, value: &ForcedFacts) -> Result<(), ControlError> {
-    out.put(&[value.abort as u8, value.detach as u8])?;
-    put_knowledge(out, &value.commit)?;
-    out.put(&value.fenced.to_be_bytes())
+    /// The abort write.
+    pub abort: AbortDisposition,
+    /// Commit knowledge at admission.
+    pub commit: CommitKnowledge,
+    /// Cleanup state after logical Close.
+    pub cleanup: ForcedCleanup,
 }
 pub(crate) fn put_knowledge(out: &mut Writer, value: &CommitKnowledge) -> Result<(), ControlError> {
     match value {
@@ -104,48 +71,31 @@ pub(crate) fn knowledge(input: &mut Reader<'_>) -> Result<CommitKnowledge, Contr
         _ => Err(ControlError("Commit knowledge")),
     }
 }
-fn facts(input: &mut Reader<'_>) -> Result<ForcedFacts, ControlError> {
+pub(crate) fn put_forced(out: &mut Writer, value: &ForceUnmounted) -> Result<(), ControlError> {
+    put_token(out, value.token)?;
+    out.byte(value.abort as u8)?;
+    put_knowledge(out, &value.commit)?;
+    out.byte(value.cleanup as u8)
+}
+pub(crate) fn forced(input: &mut Reader<'_>) -> Result<ForceUnmounted, ControlError> {
+    let token = token(input)?;
     let abort = match input.byte()? {
         1 => AbortDisposition::Written,
         2 => AbortDisposition::Short,
         3 => AbortDisposition::Failed,
         _ => return Err(ControlError("abort disposition")),
     };
-    let detach = match input.byte()? {
-        2 => DetachDisposition::Detached,
-        _ => return Err(ControlError("detach disposition")),
-    };
     let commit = knowledge(input)?;
-    Ok(ForcedFacts {
-        abort,
-        detach,
-        commit,
-        fenced: u64::from_be_bytes(input.array()?),
-    })
-}
-pub(crate) fn put_forced(out: &mut Writer, value: &ForceUnmounted) -> Result<(), ControlError> {
-    put_token(out, value.token)?;
-    put_facts(out, &value.outcome.facts)?;
-    put_work(out, &value.outcome.work)?;
-    out.byte(value.outcome.cleanup as u8)
-}
-pub(crate) fn forced(input: &mut Reader<'_>) -> Result<ForceUnmounted, ControlError> {
-    let token = token(input)?;
-    let facts = facts(input)?;
-    let work = work(input)?;
     let cleanup = match input.byte()? {
         1 => ForcedCleanup::Held,
-        2 => ForcedCleanup::Queued,
-        3 => ForcedCleanup::Gone,
-        4 => ForcedCleanup::Unobserved,
+        2 => ForcedCleanup::Gone,
+        3 => ForcedCleanup::Unobserved,
         _ => return Err(ControlError("forced cleanup")),
     };
     Ok(ForceUnmounted {
         token,
-        outcome: ForcedOutcome {
-            facts,
-            work,
-            cleanup,
-        },
+        abort,
+        commit,
+        cleanup,
     })
 }

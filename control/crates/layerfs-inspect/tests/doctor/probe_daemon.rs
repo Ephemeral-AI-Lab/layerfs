@@ -313,8 +313,6 @@ pub(crate) mod fake {
         let reply = Reply::Hello(DaemonStatus {
             instance: [fake.instance; 32],
             phase: fake.phase,
-            overlay_sqlite: Some("fixture-sqlite".into()),
-            store_sqlite: Some("fixture-sqlite".into()),
             store_session: fake.session,
             build: layerfs_protocol::daemon::DaemonBuild {
                 stamp: "unknown".to_owned(),

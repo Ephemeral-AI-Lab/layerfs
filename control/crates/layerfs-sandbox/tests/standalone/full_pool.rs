@@ -11,11 +11,14 @@
 //! The daemon is the actual executable with an installed Store. Each `Dial`
 //! stands for one caller process.
 #![cfg(target_os = "linux")]
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[path = "../support/daemon_binary.rs"]
 mod daemon_binary;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_history::{CommitOutcome, WorkspaceId};
 use layerfs_protocol::daemon::{HelloRequest, Reply, Request, WorkspaceToken, OPERATION};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -24,6 +27,7 @@ use layerfs_protocol::{
     provision::daemon_setup::{DaemonLimits, DaemonSetup},
     DaemonStore, KernelRoute,
 };
+use layerfs_sandbox::backend::confined::mounts;
 use layerfs_sandbox::internal::{workspace, Control};
 use layerfs_sandbox::route::daemon::channel::operator;
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
@@ -31,7 +35,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,11 +49,19 @@ const WAIT: Duration = Duration::from_secs(20);
 /// How long a caller that is to get none waits.
 const SHORT: Duration = Duration::from_millis(300);
 
-struct Process(Child);
+struct Process(Child, Option<PathBuf>);
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        // Even a lost Attach reply must not leave the fixture mounted.
+        if let Some(home) = &self.1 {
+            for mount in mounts().unwrap_or_default().into_iter().rev() {
+                if mount.point.starts_with(home) && mount.fs.starts_with("fuse") {
+                    let _ = nix::mount::umount2(&mount.point, nix::mount::MntFlags::MNT_DETACH);
+                }
+            }
+        }
     }
 }
 
@@ -61,10 +75,10 @@ struct Daemon {
 
 impl Daemon {
     fn start(label: &str) -> Self {
-        Self::with_slots(label, SLOTS)
+        Self::launch(label, SLOTS, KernelRoute::Nfs)
     }
 
-    fn with_slots(label: &str, slots: u16) -> Self {
+    fn launch(label: &str, slots: u16, route: KernelRoute) -> Self {
         let fixture = support::Fixture::new(label, None);
         fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o700)).unwrap();
         let within = |name: &str| fixture.directory.join(name).to_str().unwrap().to_owned();
@@ -72,8 +86,7 @@ impl Daemon {
             listen: "127.0.0.1:0".into(),
             private_key: support::SERVER_PRIVATE,
             control_peer: duplex::public_key(&support::CLIENT_PRIVATE).unwrap(),
-            // nothing is mounted: this route needs no device and no root
-            route: KernelRoute::Nfs,
+            route,
             overlay: within("overlay/overlay.sqlite"),
             mounts: within("mounts"),
             command_uid: 65534,
@@ -81,10 +94,8 @@ impl Daemon {
             limits: DaemonLimits {
                 connections: slots,
                 handshake_ms: 5_000,
-                idle_ttl_ms: 60_000,
-                request_deadline_ms: 60_000,
                 cache_bytes: 1024 * 1024,
-                namespaces: 8,
+                namespaces: if route == KernelRoute::Fuse { 1 } else { 8 },
                 pager_kib: 1024,
                 serial_low_water: 0,
             },
@@ -98,15 +109,21 @@ impl Daemon {
         fs::write(&config, setup.encode().unwrap()).unwrap();
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
         let log = File::create(fixture.directory.join("daemon.stderr")).unwrap();
+        let mut command = Command::new(daemon_binary::path());
+        command
+            .arg("--config")
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(log));
+        if route == KernelRoute::Nfs {
+            command
+                .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
+                .env("LAYERFS_NFS_FORCE", "/usr/bin/true");
+        }
         let mut process = Process(
-            Command::new(daemon_binary::path())
-                .arg("--config")
-                .arg(&config)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::from(log))
-                .spawn()
-                .unwrap(),
+            command.spawn().unwrap(),
+            (route == KernelRoute::Fuse).then(|| fixture.directory.join("mounts")),
         );
         let stdout = process.0.stdout.take().unwrap();
         let (send, receive) = mpsc::sync_channel(1);
@@ -322,14 +339,57 @@ fn a_daemon_that_dies_ends_the_wait() {
     daemon.stop();
 }
 
+/// Ends the busy threads of a scope however it is left: a panic too.
+struct Ends<'a>(&'a AtomicBool);
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn recovery_reaches_revocation_while_pool_and_daemon_are_full() {
+    saturated_recovery("full-pool-revoke", KernelRoute::Nfs);
+}
+
+fn mounted_at(path: &str) -> bool {
+    mounts().unwrap().iter().any(|m| m.point == Path::new(path))
+}
+
+#[test]
+fn recovery_detaches_live_fuse_while_pool_and_daemon_are_full() {
+    // The daemon restricts access to its device. Never use the host's.
+    if !nix::unistd::Uid::effective().is_root() || !support::private_fuse() {
+        eprintln!("NOT_RUN: needs root and a private /dev/fuse: run_tests.py default --mount");
+        return;
+    }
+    support::shared_control();
+    saturated_recovery("full-pool-fuse", KernelRoute::Fuse);
+}
+
+fn saturated_recovery(label: &str, route: KernelRoute) {
+    use layerfs_protocol::daemon::ControlCode;
     use layerfs_sandbox::lifecycle::serve::DAEMON_CONNECTIONS;
     use layerfs_sandbox::route::daemon::channel::pool::CONNECTIONS;
 
-    let daemon = Daemon::with_slots("full-pool-revoke", DAEMON_CONNECTIONS);
+    let daemon = Daemon::launch(label, DAEMON_CONNECTIONS, route);
+    let token = daemon.token;
     let controls = Controls::new(None, daemon.dial.clone());
-    let lent: Vec<_> = (0..CONNECTIONS).map(|_| controls.lend().unwrap()).collect();
+    let directory = (route == KernelRoute::Fuse).then(|| {
+        let mut lease = controls.lend().unwrap();
+        let ready = workspace(&mut lease)
+            .status(token)
+            .unwrap()
+            .kernel
+            .and_then(|k| k.ready)
+            .expect("mounted at Mount time");
+        assert!(mounted_at(&ready.directory));
+        let file = Path::new(&ready.directory).join("dirty.txt");
+        fs::write(&file, b"discard me").unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"discard me");
+        ready.directory
+    });
+    let mut lent: Vec<_> = (0..CONNECTIONS).map(|_| controls.lend().unwrap()).collect();
     let held: Vec<_> = (CONNECTIONS..usize::from(DAEMON_CONNECTIONS))
         .map(|_| daemon.dial.open_waiting(WAIT).unwrap())
         .collect();
@@ -346,9 +406,13 @@ fn recovery_reaches_revocation_while_pool_and_daemon_are_full() {
     let model = operator::call(&mut probe, OPERATION, SdkValue::Null).unwrap();
     assert_eq!(model.get_int("open"), Some(32));
     assert_eq!(model.get_int("limit"), Some(32));
+    // Only the daemon's close says that the slot is free again.
+    assert!(probe.call(Request::EndSession).is_err());
     drop((probe, fence));
 
-    let token = daemon.token;
+    if directory.is_none() {
+        repeated_dials(&controls, token);
+    }
     let ticket = controls
         .dial()
         .recovery(WAIT, |control| workspace(control).revoke_for_unmount(token))
@@ -361,12 +425,78 @@ fn recovery_reaches_revocation_while_pool_and_daemon_are_full() {
         })
         .unwrap()
         .unwrap();
-    assert!(
-        matches!(reply, Reply::UnmountPending(id, _) if id == token),
-        "{reply:?}"
-    );
+    if let Some(directory) = directory {
+        assert!(
+            matches!(&reply, Reply::ForceUnmounted(done)
+                if done.token == token && done.cleanup == layerfs_protocol::daemon::ForcedCleanup::Held),
+            "{reply:?}"
+        );
+        assert!(!mounted_at(&directory), "still mounted: {directory}");
+
+        // The reserved slot is reusable while all ordinary slots remain held.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let status = controls
+                .dial()
+                .recovery(WAIT, |control| control.call(Request::Status(token)))
+                .unwrap()
+                .unwrap();
+            match status {
+                Reply::Refused(r) if r.code == ControlCode::Missing => break,
+                Reply::Refused(r) if r.code == ControlCode::Busy => {}
+                Reply::Status(s) if s.broken.is_some() => {}
+                other => panic!("expected retirement after detach: {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "cleanup did not finish");
+            thread::yield_now();
+        }
+        // Reuse one client lease and the daemon's sole Workspace slot.
+        drop(lent.pop().unwrap());
+        let mut lease = controls.lend_within(WAIT).unwrap();
+        let mut api = workspace(&mut lease);
+        let next = api
+            .bind(
+                WorkspaceId::from_authority([89; 32]).unwrap(),
+                daemon.fixture.project.branch.branch.id,
+            )
+            .unwrap();
+        assert_ne!(next.token.namespace, token.namespace);
+        assert_eq!(api.status(next.token).unwrap().token, next.token);
+    } else {
+        assert!(
+            matches!(reply, Reply::ForceUnmounted(ref done) if done.token == token),
+            "{reply:?}"
+        );
+    }
     drop((lent, held));
     daemon.stop();
+}
+
+fn repeated_dials(controls: &Controls, token: WorkspaceToken) {
+    // An unmount asks for the slot twice, the second time at once. On busy
+    // CPUs a daemon that closes first is seen with its slot still taken.
+    let dialing = AtomicBool::new(true);
+    let refused = thread::scope(|scope| {
+        let _ends = Ends(&dialing);
+        for _ in 0..thread::available_parallelism().unwrap().get() {
+            scope.spawn(|| {
+                while dialing.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        let dial = || (controls.dial()).recovery(WAIT, |c| workspace(c).status(token));
+        (0..100)
+            .filter(|_| match dial() {
+                Ok(status) => status.is_err(),
+                Err(refusal) => {
+                    not_attempted(&refusal);
+                    true
+                }
+            })
+            .count()
+    });
+    assert_eq!(refused, 0, "of 100 dials, each right after a close");
 }
 
 #[test]

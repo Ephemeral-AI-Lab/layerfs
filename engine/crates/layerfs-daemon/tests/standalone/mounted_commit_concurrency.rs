@@ -22,7 +22,8 @@
 //! - Counts taken "before the call" and "after the return" of a Commit bracket
 //!   it from outside. Counts labelled "inside" come from a second thread whose
 //!   owner snapshot lies between two Status replies that both said
-//!   `Committing` in one control epoch.
+//!   `Committing` with the same binding, published result and broken state,
+//!   and between two equal doctor generations, so no control epoch moved.
 //! - The stage of a Commit is read from the engine's state row by a
 //!   read-only owner job of the test that waits, bounded, for a Lifecycle
 //!   slot: no capture yet, a capture retained, or the base root already
@@ -56,6 +57,7 @@ mod mounted;
 #[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
+use crate::mounted::MountWork;
 use history_gate::{Hold, Point};
 use layerfs_daemon::{
     store::{Store, StoreReader},
@@ -65,7 +67,7 @@ use layerfs_daemon::{
 use layerfs_history::{CommitOutcome, CommitRecord};
 use layerfs_persistence::SqliteHandles;
 use layerfs_protocol::daemon::{
-    Activity, MountWork, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+    Activity, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_storage::{ReservationBlocks, Storage};
 use layerfs_vfs::Route;
@@ -419,7 +421,7 @@ fn engine(owner: &OwnerClient, route: Route) -> Option<(bool, [u8; 32])> {
     Some((done.captured.is_some(), done.base_root))
 }
 fn work(rig: &Rig, token: WorkspaceToken) -> MountWork {
-    rig.harness.status(token).kernel.unwrap().work.unwrap()
+    rig.harness.mount_work(token)
 }
 fn completed(before: &OwnerWork, after: &OwnerWork) -> [u64; 3] {
     std::array::from_fn(|class| after.jobs[class] - before.jobs[class])
@@ -491,8 +493,8 @@ fn stalled(rig: &Rig, token: WorkspaceToken, what: &str) -> ! {
     thread::spawn(move || {
         let _ = sender.send(status(&service, token).map(|status| {
             format!(
-                "activity={:?} epoch={} local={:?} kernel={:?}",
-                status.activity, status.epoch, status.local, status.kernel
+                "activity={:?} local={:?} kernel={:?}",
+                status.activity, status.local, status.kernel
             )
         }));
     });
@@ -526,13 +528,16 @@ fn start(rig: &Rig, token: WorkspaceToken, what: &str) -> Running {
                 message: None,
                 expected: None,
             },
+            None,
         )) {
             Ok(done) => {
                 receipt(&done, &label);
                 match &done.reply {
-                    Reply::Committed(CommitOutcome::Committed { record, .. }) => {
-                        Ok((**record).clone())
-                    }
+                    Reply::Committed {
+                        outcome: CommitOutcome::Committed { record, .. },
+                        merged: None,
+                        folded: false,
+                    } => Ok((**record).clone()),
                     other => Err(brief(other)),
                 }
             }
@@ -675,7 +680,7 @@ fn r6_1_twenty_four_processes_read_and_write_through_three_commits() {
         let (current, peaks) = (current.clone(), peaks.clone());
         Sampler::start(Duration::from_millis(2), move || {
             let commit = current.load(Ordering::SeqCst);
-            let Some(now) = status(&service, token).and_then(|status| status.kernel?.work) else {
+            let Some(now) = crate::mounted::mount_work(&service, token) else {
                 return;
             };
             // Counted for a Commit only if it was still the current one
@@ -722,14 +727,13 @@ fn r6_1_twenty_four_processes_read_and_write_through_three_commits() {
         let now = made();
         let peak = peaks.lock().unwrap()[number];
         println!(
-            "{what}: returned=true alive={alive} files_before_call={files} files_after_return={now} mount_completed=+{} mount_served=+{} owner_completed {} filesystem_only=+{} samples_while_current={} max_active={} mount_retained={}",
+            "{what}: returned=true alive={alive} files_before_call={files} files_after_return={now} mount_completed=+{} mount_served=+{} owner_completed {} filesystem_only=+{} samples_while_current={} max_active={}",
             after_work.completed - before_work.completed,
             after_work.served - before_work.served,
             classes(completed(&before, &after)),
             filesystem_only(completed(&before, &after)),
             peak.samples,
-            peak.active,
-            after_work.retained
+            peak.active
         );
         assert_eq!(record.parent, parent, "{what}: parent is the previous head");
         assert_eq!(alive, PROCESSES, "{what}: every process is still running");
@@ -737,7 +741,7 @@ fn r6_1_twenty_four_processes_read_and_write_through_three_commits() {
             now > files,
             "{what}: no file was created between its call and its return ({files} then {now})"
         );
-        assert_eq!((after_work.retained, after_work.terminal), (0, 0), "{what}");
+        assert_eq!(after_work.terminal, 0, "{what}");
         parent = Some(record.id);
         files = now;
     }
@@ -784,12 +788,11 @@ fn r6_1_twenty_four_processes_read_and_write_through_three_commits() {
     }
     let last = work(&rig, ready.token);
     println!(
-        "R6-1 mounted: no stall observed. processes={PROCESSES} commits=3 exits_zero={} reads={} writes={} mount_completed={} mount_retained={}",
+        "R6-1 mounted: no stall observed. processes={PROCESSES} commits=3 exits_zero={} reads={} writes={} mount_completed={}",
         reports.len(),
         reports.iter().map(|(reads, _)| reads).sum::<usize>(),
         reports.iter().map(|(_, writes)| writes).sum::<usize>(),
-        last.completed,
-        last.retained
+        last.completed
     );
     unmount(&rig, &ready);
     rig.finish();
@@ -900,6 +903,9 @@ fn r6_2_a_commit_against_twenty_writers_holds_an_exact_prefix_of_each() {
                     }
                 })
             };
+            let Some(generation) = mounted::doctor_generation(&service) else {
+                return;
+            };
             let Some(first) = committing(&service) else {
                 return;
             };
@@ -911,7 +917,18 @@ fn r6_2_a_commit_against_twenty_writers_holds_an_exact_prefix_of_each() {
             let Some(second) = committing(&service) else {
                 return;
             };
-            if first.epoch != second.epoch {
+            let same = (
+                first.activity,
+                &first.binding,
+                &first.published,
+                &first.broken,
+            ) == (
+                second.activity,
+                &second.binding,
+                &second.published,
+                &second.broken,
+            );
+            if !same || mounted::doctor_generation(&service).as_ref() != Some(&generation) {
                 return;
             }
             let mut inside = inside.lock().unwrap();
@@ -1006,7 +1023,7 @@ fn r6_2_a_commit_against_twenty_writers_holds_an_exact_prefix_of_each() {
         at_return.iter().all(|count| *count < CAP),
         "{what}: the Commit outlasted a writer's whole sequence of {CAP} files, so it was not under twenty writers to its end: {at_return:?}"
     );
-    assert_eq!((after_work.retained, after_work.terminal), (0, 0));
+    assert_eq!(after_work.terminal, 0);
 
     let reported: Vec<usize> = writers
         .iter_mut()
@@ -1198,9 +1215,17 @@ fn r6_3_a_commit_on_one_workspace_while_its_sibling_writes() {
         let record = returned(&rig, a.token, label, running);
         panic!("{what}: A's Commit was not held: {}", brief(&record));
     }
+    // A's four Status facts; B writes meanwhile, so the registry-wide doctor
+    // generation is not compared, and equal facts do not claim an unmoved
+    // epoch.
     let in_a = || {
         let status = rig.harness.status(a.token);
-        (status.activity, status.epoch)
+        (
+            status.activity,
+            status.binding,
+            status.published,
+            status.broken,
+        )
     };
     let committing = in_a();
     assert_eq!(committing.0, Activity::Committing);
@@ -1221,7 +1246,7 @@ fn r6_3_a_commit_on_one_workspace_while_its_sibling_writes() {
     );
     assert_eq!(record_a.parent, original);
     assert!(alive, "B's writer ended by itself");
-    assert_eq!((b_return.retained, b_return.terminal), (0, 0));
+    assert_eq!(b_return.terminal, 0);
     let made_b = writer.release();
     assert_eq!(made_b.len(), 1);
     let n = made_b[0];
@@ -1337,7 +1362,7 @@ fn r6_6_finite_arrivals_on_two_workspaces_both_finish() {
         let service = rig.harness.service.clone();
         let (token_a, token_b, together) = (a.token, b.token, together.clone());
         Sampler::start(Duration::from_millis(1), move || {
-            let count = |token| Some(status(&service, token)?.kernel?.work?.completed);
+            let count = |token| Some(crate::mounted::mount_work(&service, token)?.completed);
             let (Some(a), Some(b)) = (count(token_a), count(token_b)) else {
                 return;
             };
@@ -1405,11 +1430,9 @@ fn r6_6_finite_arrivals_on_two_workspaces_both_finish() {
         b_after.served - b_before.served
     );
     println!(
-        "{what}: jobs=+{} by class {} a_retained={} b_retained={}",
+        "{what}: jobs=+{} by class {}",
         after.jobs.iter().sum::<u64>() - before.jobs.iter().sum::<u64>(),
-        classes(delta),
-        a_after.retained,
-        b_after.retained
+        classes(delta)
     );
     // Both finished (every process reported its whole sequence above), and
     // each mount completed at least one request per write or operation.
@@ -1431,14 +1454,9 @@ fn r6_6_finite_arrivals_on_two_workspaces_both_finish() {
         );
     }
     assert_eq!(
-        (
-            a_after.retained,
-            b_after.retained,
-            a_after.terminal,
-            b_after.terminal
-        ),
-        (0, 0, 0, 0),
-        "{what}: nothing is retained"
+        (a_after.terminal, b_after.terminal),
+        (0, 0),
+        "{what}: nothing is terminal"
     );
     assert!(
         both_advanced >= 1,
@@ -1604,7 +1622,7 @@ fn readers_on_two_workspaces_read_exact_bytes_while_one_is_written() {
         let service = rig.harness.service.clone();
         let (token_a, token_b, together) = (a.token, b.token, together.clone());
         Sampler::start(Duration::from_millis(1), move || {
-            let count = |token| Some(status(&service, token)?.kernel?.work?.completed);
+            let count = |token| Some(crate::mounted::mount_work(&service, token)?.completed);
             let (Some(a), Some(b)) = (count(token_a), count(token_b)) else {
                 return;
             };
@@ -1661,11 +1679,9 @@ fn readers_on_two_workspaces_read_exact_bytes_while_one_is_written() {
         b_after.served - b_before.served
     );
     println!(
-        "{what}: jobs=+{} by class {} a_retained={} b_retained={}",
+        "{what}: jobs=+{} by class {}",
         after.jobs.iter().sum::<u64>() - before.jobs.iter().sum::<u64>(),
-        classes(delta),
-        a_after.retained,
-        b_after.retained
+        classes(delta)
     );
     assert!(
         a_after.completed - a_before.completed >= 3 * turns,
@@ -1676,14 +1692,9 @@ fn readers_on_two_workspaces_read_exact_bytes_while_one_is_written() {
         "{what}: B's completed requests are below its turns and writes"
     );
     assert_eq!(
-        (
-            a_after.retained,
-            b_after.retained,
-            a_after.terminal,
-            b_after.terminal
-        ),
-        (0, 0, 0, 0),
-        "{what}: nothing is retained"
+        (a_after.terminal, b_after.terminal),
+        (0, 0),
+        "{what}: nothing is terminal"
     );
     assert!(
         both_advanced >= 1,

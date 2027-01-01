@@ -189,7 +189,7 @@ fn postgres_warm_mounted_commit_round_trips() {
         let write = Instant::now();
         fs::write(root(&ready).join(path), format!("iteration {i}")).unwrap();
         let write_us = write.elapsed().as_micros();
-        fx.quiet(token);
+        quiet(&fx.harness, token);
         let before = trips();
         let start = Instant::now();
         let ended = commit(fx.harness.service.clone(), token, None)

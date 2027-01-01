@@ -177,14 +177,7 @@ fn charge(found: &NodeRemovals) -> usize {
 fn removals(read: Result<NodeRemovals, Arc<PortError>>) -> Result<NodeRemovals, RemovalError> {
     match read {
         Ok(found) => Ok(found),
-        Err(error)
-            if matches!(
-                error.as_ref(),
-                PortError::History(HistoryError::Unsupported(_))
-            ) =>
-        {
-            Ok(None)
-        }
+        Err(error) if crate::filesystem::tree::visibility::unsupported(&error) => Ok(None),
         Err(error) => Err(RemovalError::Ports(error)),
     }
 }

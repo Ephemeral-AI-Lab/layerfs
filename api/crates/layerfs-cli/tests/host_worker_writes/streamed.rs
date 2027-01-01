@@ -558,6 +558,7 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
         assert_eq!(refusal.get_text("message"), Some(message), "{input}");
     }
     // a refused change is named by its index, with the index in its detail
+    let routed_before = routed(path);
     let out = run(br#"[{"op":"write","path":"/q.txt","content":{"base64":"not base64!"}}]"#);
     assert_eq!(out.status.code(), Some(125));
     let refusal = json::parse(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
@@ -569,6 +570,8 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
         refusal.get("detail").and_then(|d| d.get_int("index")),
         Some(0)
     );
+    assert_eq!(routed(path), routed_before + 1);
+
     // An incomplete final group must not truncate /hello or publish earlier changes.
     let head = || {
         ok(path, &["branch", "get", "shop/api", "work"], b"")

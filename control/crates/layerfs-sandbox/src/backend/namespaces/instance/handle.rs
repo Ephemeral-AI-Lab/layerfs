@@ -11,37 +11,17 @@ use super::{
     paths::Paths,
 };
 use crate::spawn::search_path::search_path;
+use crate::spawn::Teardown;
 use crate::{ContainerId, RuntimeError, WireFailure};
 use crate::{LocalRecord, NamespaceRecord, SandboxRecord};
 use layerfs_os::process::{LocalProcess, Retained};
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::OpenOptionsExt,
+    fs, io,
     path::Path,
     process::{Child, Command, Stdio},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
-
-/// The recorded process facts of a Sandbox, as a live process to check.
-pub(crate) fn process(record: &LocalRecord) -> LocalProcess {
-    LocalProcess {
-        pid: record.pid,
-        start: record.start_time,
-        boot: record.boot,
-    }
-}
-
-/// The facts a record carries into a reopen: the init stages it saw, its
-/// labels and the image its root is an overlay of.
-pub(crate) struct Recorded {
-    pub(crate) init: LocalProcess,
-    pub(crate) inner: Option<LocalProcess>,
-    pub(crate) labels: Vec<(String, String)>,
-    pub(crate) image: ImageRoot,
-    pub(crate) network: Option<String>,
-}
 
 /// Pause between two looks at a killed init process.
 const PAUSE: Duration = Duration::from_millis(20);
@@ -75,10 +55,7 @@ pub struct Sandbox {
     /// Its network, `<host end> <guest address>/31`: read from the file its
     /// init stage wrote, or from its record after a reopen.
     pub(super) network: Option<String>,
-    pub(super) stop_attempted: bool,
-    pub(super) stopped: bool,
-    pub(super) delete_attempted: bool,
-    pub(super) deleted: bool,
+    teardown: Teardown,
 }
 
 impl Sandbox {
@@ -103,65 +80,51 @@ impl Sandbox {
             init: None,
             inner: None,
             network: None,
-            stop_attempted: false,
-            stopped: false,
-            delete_attempted: false,
-            deleted: false,
+            teardown: Teardown::Open,
         }
     }
 
-    /// Reopens a recorded Sandbox whose init stage still runs: the same
-    /// process (id, start time and boot), in its own cgroup's leaf, holding a
-    /// network namespace of its own. It starts nothing. An init stage on the machine's network (an earlier build's
-    /// Sandbox) is the stopped state, whose fix is its removal.
-    pub(crate) fn reopen(
-        paths: Paths,
-        cgroup: std::path::PathBuf,
+    /// Reconstruct the original owner once. A confirmed stop only admits
+    /// cleanup. Otherwise verify the running init, cgroup and private network.
+    pub(crate) fn restore(
         id: ContainerId,
-        helper: std::path::PathBuf,
-        recorded: Recorded,
+        paths: Paths,
+        image: ImageRoot,
+        record: &NamespaceRecord,
+        stopped: bool,
     ) -> Result<Self, Box<WireFailure>> {
-        let Recorded {
-            init,
-            inner,
-            labels,
+        let local = record.local();
+        let init = local.process();
+        let helper = paths.helper.clone();
+        let mut owner = Self::unstarted(
+            id,
+            paths,
+            cgroup::path(&id),
+            local.labels.clone(),
+            helper,
             image,
-            network,
-        } = recorded;
-        let mut owner = Self::unstarted(id, paths, cgroup, labels, helper, image);
+        );
         owner.init = Some(init);
-        owner.inner = inner;
-        owner.network = network;
+        owner.inner = record.inner.map(|(pid, start)| LocalProcess {
+            pid,
+            start,
+            boot: init.boot,
+        });
+        owner.network = record.network.clone();
+        if stopped {
+            owner.teardown = Teardown::Stopped;
+            return Ok(owner);
+        }
         if !owner.paths.local.directory.is_absolute() {
             return Err(owner.invalid("saved namespaces Sandbox"));
         }
         let grouped = host_checks::in_cgroup(init.pid, &cgroup::leaf(&owner.cgroup));
         let private = crate::network::private(init.pid).unwrap_or(false);
         if !init.alive() || !grouped || !private {
-            let mut failure = owner.invalid(crate::runtime::STOPPED);
-            failure.observed_container = Some(owner.id);
-            return Err(failure);
+            return Err(WireFailure::stopped(owner.id));
         }
         owner.live()?;
         Ok(owner)
-    }
-
-    /// A recorded Sandbox whose init stage is gone
-    /// ([`WireFailure::container_stopped`]): only its one Delete is admitted.
-    pub(crate) fn stopped(
-        paths: Paths,
-        cgroup: std::path::PathBuf,
-        id: ContainerId,
-        helper: std::path::PathBuf,
-        recorded: Recorded,
-    ) -> Self {
-        let mut owner = Self::unstarted(id, paths, cgroup, recorded.labels, helper, recorded.image);
-        owner.init = Some(recorded.init);
-        owner.inner = recorded.inner;
-        owner.network = recorded.network;
-        owner.stop_attempted = true;
-        owner.stopped = true;
-        owner
     }
 
     /// Its identity: random at create, recorded, never an Engine's.
@@ -218,15 +181,7 @@ impl Sandbox {
 
     /// The facts its record keeps, for reopening this exact Sandbox later.
     pub fn local_record(&self) -> Option<LocalRecord> {
-        let init = self.process()?;
-        Some(LocalRecord {
-            name: self.directory().file_name()?.to_str()?.to_owned(),
-            pid: init.pid,
-            start_time: init.start,
-            boot: init.boot,
-            port: 0,
-            labels: self.labels().to_vec(),
-        })
+        LocalRecord::capture(self.directory(), self.process()?, 0, &self.labels)
     }
 
     /// Its record, naming this backend so another one never reopens it, and
@@ -248,14 +203,12 @@ impl Sandbox {
         let Some(init) = self.init else {
             return Err(self.invalid("running Sandbox admission"));
         };
-        if self.stop_attempted || self.delete_attempted {
+        if self.teardown != Teardown::Open {
             return Err(self.invalid("running Sandbox admission"));
         }
         self.reap();
         if !init.alive() {
-            let mut failure = self.invalid(crate::runtime::STOPPED);
-            failure.observed_container = Some(self.id);
-            return Err(failure);
+            return Err(WireFailure::stopped(self.id));
         }
         Ok(())
     }
@@ -265,12 +218,12 @@ impl Sandbox {
     /// included, and no graceful drain exists to wait for. A Sandbox whose
     /// init stage already ended is the same stopped state.
     pub fn stop(&mut self, timeout_seconds: u16) -> Result<(), Box<WireFailure>> {
-        if self.stop_attempted || self.delete_attempted {
+        if self.teardown != Teardown::Open {
             return Err(self.invalid("original namespaces Stop admission"));
         }
-        self.stop_attempted = true;
+        self.teardown = Teardown::StopAttempted;
         self.end_group(timeout_seconds)?;
-        self.stopped = true;
+        self.teardown = Teardown::Stopped;
         Ok(())
     }
 
@@ -349,10 +302,10 @@ impl Sandbox {
     /// Sandbox's own namespaces and is gone with them. The shared Store is
     /// outside the directory and is never touched.
     pub fn delete(&mut self) -> Result<(), Box<WireFailure>> {
-        if self.delete_attempted || (self.init.is_some() && !self.stopped) {
+        if !self.teardown.can_delete(self.init.is_some()) {
             return Err(self.invalid("original namespaces Delete admission; known stop required"));
         }
-        self.delete_attempted = true;
+        self.teardown = Teardown::DeleteAttempted;
         self.remove_group()?;
         match fs::remove_dir_all(self.directory()) {
             Ok(()) => {}
@@ -365,14 +318,13 @@ impl Sandbox {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(self.io(error)),
         }
-        self.deleted = true;
         Ok(())
     }
 
     /// Removes its cgroup once, after a known stop, keeping its directory
     /// and private root. A group that still holds a process is refused.
     pub fn release(&mut self) -> Result<(), Box<WireFailure>> {
-        if self.delete_attempted || (self.init.is_some() && !self.stopped) {
+        if !self.teardown.can_delete(self.init.is_some()) {
             return Err(self.invalid("namespaces cgroup release admission; known stop required"));
         }
         self.remove_group()
@@ -402,30 +354,10 @@ impl Sandbox {
     /// Its init stages' output's last `lines` lines, keeping only the final
     /// `cap` bytes. Read-only and never retried.
     pub fn log_tail(&self, lines: u16, cap: usize) -> Result<Vec<u8>, Box<WireFailure>> {
-        if self.delete_attempted {
+        if self.teardown == Teardown::DeleteAttempted {
             return Err(self.invalid("log read before Delete"));
         }
-        let read = || -> io::Result<Vec<u8>> {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-                .open(&self.paths.local.log)?;
-            let length = file.metadata()?.len();
-            // a line is rarely longer than this; the window bounds the read
-            let window = (cap as u64).saturating_mul(4).max(64 * 1024);
-            file.seek(SeekFrom::Start(length.saturating_sub(window)))?;
-            let mut bytes = Vec::new();
-            file.take(window).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        let bytes = read().map_err(|error| self.io(error))?;
-        let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-        let start = (body.iter().enumerate().rev())
-            .filter(|(_, b)| **b == b'\n')
-            .nth(usize::from(lines).saturating_sub(1))
-            .map_or(0, |(i, _)| i + 1);
-        let tail = &bytes[start..];
-        Ok(tail[tail.len().saturating_sub(cap)..].to_vec())
+        crate::spawn::log_tail(&self.paths.local.log, lines, cap).map_err(|error| self.io(error))
     }
 
     /// Nothing to name: `cgroup.kill` owns every process the Sandbox started,
@@ -437,15 +369,7 @@ impl Sandbox {
     /// Reaps the init stage this process started, if it exited. True when no
     /// init stage this process started is left unreaped.
     pub(crate) fn reap(&self) -> bool {
-        let mut child = self.child.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(started) = child.as_mut() else {
-            return true;
-        };
-        let reaped = matches!(started.try_wait(), Ok(Some(_)));
-        if reaped {
-            *child = None;
-        }
-        reaped
+        crate::spawn::reap(&self.child)
     }
 
     pub(super) fn invalid(&self, message: &'static str) -> Box<WireFailure> {
@@ -457,18 +381,7 @@ impl Sandbox {
     }
 
     pub(super) fn failure(&self, cause: RuntimeError) -> Box<WireFailure> {
-        Box::new(WireFailure {
-            attempted: false,
-            sent_bytes: 0,
-            request_header_bytes: 0,
-            sent_body_bytes: 0,
-            pending_request: Default::default(),
-            status: None,
-            cause,
-            fence_error: None,
-            observed_container: None,
-            requested_container: Some(self.id),
-        })
+        WireFailure::requested(self.id, cause)
     }
 }
 

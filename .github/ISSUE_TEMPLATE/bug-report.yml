@@ -22,8 +22,8 @@ body:
   - type: textarea
     id: summary
     attributes:
-      label: Summary
-      description: What goes wrong, in one or two sentences.
+      label: What goes wrong
+      description: "One or two sentences for someone who never saw this code: who does what, and what they get."
     validations:
       required: true
   - type: textarea
@@ -46,6 +46,11 @@ body:
       description: "Expected: what LayerFS should do. Actual: what it did."
     validations:
       required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "Proposal: before and after"
+      description: Only when you know the cause. A BEFORE and AFTER diagram, from guides/diagrams.md of the skill; the pull request uses it again.
   - type: textarea
     id: ai
     attributes:

@@ -5,7 +5,6 @@ use super::op::{
     artifact_paths, hex, op_path, op_temporary_path, remove_op_record, sidecars, stop_at,
     with_suffix, InstalledReport, RunOp,
 };
-use super::receipt::receipt;
 use super::types::{db_error, io_error, MarkTuple};
 use super::verify::{file_tuple, open_immutable};
 use crate::backend::seam::Param;
@@ -15,7 +14,8 @@ use crate::backend::sqlite::lifecycle::seal::SealedFacts;
 use crate::backend::sqlite::session::connection::Session;
 use crate::gc::admission::intents::OwnerView;
 use crate::gc::compact::{
-    CompactFailpoint, CompactPath, CompactReceipt, CompactRequest, CompactResidue, OwnerLiveness,
+    receipt, CompactFailpoint, CompactPath, CompactReceipt, CompactRequest, CompactResidue,
+    OwnerLiveness, ReceiptFacts,
 };
 use crate::gc::metrics::RunMetrics;
 use layerfs_history::error::{HistoryError, HistoryResult, OpConflict};
@@ -317,20 +317,20 @@ pub(crate) fn abort_run(
 impl InstalledReport {
     /// Successful install and G + 1 replay answer the same measured totals.
     pub(crate) fn receipt(self, before: u64, rows: u64, residue: CompactResidue) -> CompactReceipt {
-        receipt(
-            CompactPath::Rebuild,
-            before,
-            before.saturating_add(1),
-            self.dead_bytes,
-            self.logical_discarded,
-            self.backend_reusable,
-            self.physical_shrink,
-            self.kept_waste,
-            self.peak_temp,
+        receipt(ReceiptFacts {
+            path: CompactPath::Rebuild,
+            generation_before: before,
+            generation_after: before.saturating_add(1),
+            dead_bytes: self.dead_bytes,
+            logical_discarded: self.logical_discarded,
+            sqlite_reusable: Some(self.backend_reusable),
+            physical_shrink: self.physical_shrink,
+            kept_waste: self.kept_waste,
+            peak_temp_bytes: self.peak_temp,
             residue,
-            self.total_stored,
-            rows,
-        )
+            total_stored: self.total_stored,
+            history_rows: rows,
+        })
     }
 }
 

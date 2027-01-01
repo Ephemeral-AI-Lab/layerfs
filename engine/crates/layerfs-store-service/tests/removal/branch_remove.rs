@@ -148,7 +148,7 @@ fn a_removed_branch_is_hidden_and_holds_its_name() {
 }
 
 #[test]
-fn a_concurrent_remove_reports_busy_with_the_retire_phase() {
+fn a_retire_row_from_an_older_client_still_reports_busy() {
     let fixture = Fixture::new("branch-remove-busy", |source| {
         fs::write(source.join("a.txt"), b"a\n").unwrap();
         1
@@ -156,11 +156,10 @@ fn a_concurrent_remove_reports_busy_with_the_retire_phase() {
     fixture.fork("gone");
     let stack = project(&fixture);
     let branch = lookup::branch(&fixture.service.store, &stack, "gone").expect("Branch gone");
-    // The row `branch.remove` takes before it writes its marker: its own
-    // retire-phase intent, registered in a separate write transaction so a
-    // concurrent remove can observe it. Pinning the same builder's row makes
-    // this test deterministic.
-    let holder = gc_admission::branch_removal(&stack, &branch);
+    let (runtime, boot) = gc_admission::owner_tokens("legacy-retire");
+    let holder = gc_admission::branch_removal(&stack, &branch)
+        .owned(Some(&runtime), Some(&boot))
+        .with_phase(Some("retire"));
     let catalog = fixture.service.store.history();
     catalog
         .gc_register(&holder)
@@ -189,8 +188,6 @@ fn a_concurrent_remove_reports_busy_with_the_retire_phase() {
     assert!(!listed[0].uncertain);
 
     catalog.gc_release(&holder.op_id).expect("release");
-    // A successful remove registers its own retire intent and releases it, so
-    // it leaves no admission row behind.
     branch_remove::remove(&fixture.service.store, &stack, "gone").expect("remove after release");
     assert!(catalog
         .gc_intents(
@@ -202,12 +199,8 @@ fn a_concurrent_remove_reports_busy_with_the_retire_phase() {
     fixture.cleanup();
 }
 
-/// The registration is exposed before the marker: a trigger on
-/// `branch_retired` records the live removal intent inside the marker
-/// transaction. On the parent commit no such row exists at that point, so the
-/// concurrent remove that F43-2 describes can never be `Busy`.
 #[test]
-fn a_remove_registers_its_retire_intent_before_the_marker() {
+fn a_remove_never_inserts_a_retire_intent() {
     let fixture = Fixture::new("branch-remove-register", |source| {
         fs::write(source.join("a.txt"), b"a\n").unwrap();
         1
@@ -220,29 +213,16 @@ fn a_remove_registers_its_retire_intent_before_the_marker() {
     let connection = rusqlite::Connection::open(&fixture.host.config.path).unwrap();
     connection
         .execute_batch(
-            "CREATE TABLE test_retire_seen (op_id BLOB NOT NULL, phase TEXT);
-             CREATE TRIGGER test_retire_seen_marker AFTER INSERT ON branch_retired
+            "CREATE TRIGGER reject_retire BEFORE INSERT ON gc_intent
+             WHEN NEW.kind = 'removal' AND NEW.scope_kind = 'branch'
              BEGIN
-                 INSERT INTO test_retire_seen (op_id, phase)
-                 SELECT op_id, phase FROM gc_intent
-                 WHERE kind = 'removal' AND scope_kind = 'branch'
-                   AND scope_id = NEW.branch_id;
+                 SELECT RAISE(ABORT, 'unexpected retire intent');
              END;",
         )
         .unwrap();
     drop(connection);
 
     branch_remove::remove(&fixture.service.store, &stack, "gone").expect("remove");
-
-    let connection = rusqlite::Connection::open(&fixture.host.config.path).unwrap();
-    let (op_id, phase): (Vec<u8>, String) = connection
-        .query_row("SELECT op_id, phase FROM test_retire_seen", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .expect("the marker transaction saw the retire intent");
-    assert_eq!(op_id.len(), 16);
-    assert_eq!(phase, "retire");
-    // The call released the intent after the marker.
     assert!(catalog
         .gc_intents(
             layerfs_history::records::GcScopeKind::Branch,
@@ -250,5 +230,26 @@ fn a_remove_registers_its_retire_intent_before_the_marker() {
         )
         .expect("intents")
         .is_empty());
+    fixture.cleanup();
+}
+
+#[test]
+fn a_detached_branch_cannot_be_removed_even_if_its_epoch_survives() {
+    let fixture = Fixture::new("branch-remove-detached", |source| {
+        fs::write(source.join("a.txt"), b"a\n").unwrap();
+        1
+    });
+    fixture.fork("work");
+    let stack = project(&fixture);
+    let db = rusqlite::Connection::open(&fixture.host.config.path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM layer_stack;")
+        .unwrap();
+    let error = branch_remove::remove(&fixture.service.store, &stack, "work").unwrap_err();
+    assert_eq!(error.code, "NotFound", "{error:?}");
+    let markers: i64 = db
+        .query_row("SELECT count(*) FROM branch_retired", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(markers, 0);
+    drop(db);
     fixture.cleanup();
 }

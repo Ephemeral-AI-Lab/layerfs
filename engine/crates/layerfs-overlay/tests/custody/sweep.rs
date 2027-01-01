@@ -172,8 +172,66 @@ fn deleted_open_file_changes_across_commits_and_sweeps_to_baseline() {
     db.close().unwrap();
     db.revoke_kernel_mount(mount).unwrap();
     maintain(&db);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert_eq!(
+        db.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Revoked
+    );
     db.close_database().unwrap();
+}
+
+#[test]
+fn shrink_keeps_rewritten_cells_and_pieces_on_the_same_layer() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([205; 32]).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    let content = noise(1 << 20, 7);
+    let mut file = committed(&db, source, &content);
+    let write_pair = |file: &mut crate::support::fixture::File<'_>, index: u64, salt: u8| {
+        let at = index * 8192;
+        let from = at + u64::from(salt) * 4096;
+        file.write_claimed(
+            at,
+            part(&content, from, 4096),
+            claims(None, &[(at, 4096, from)]),
+        );
+        file.write(at + 4096, &pattern(4096, salt));
+    };
+    for index in 0..80 {
+        write_pair(&mut file, index, 1);
+    }
+    file.resize(0);
+    // New rows split both descending scans into disjoint runs. Older rows
+    // at the intervening offsets must remain hidden after extending again.
+    for index in [2, 64] {
+        write_pair(&mut file, index, 3);
+    }
+    file.check();
+    let (pieces, cells) = rows(&db, ());
+    assert!(pieces > 64 && cells > 14);
+    let mut cursor = MaintenanceCursor::default();
+    for _ in 0..128 {
+        let Some(step) = db.maintain(cursor).unwrap() else {
+            break;
+        };
+        assert!(step.work.rows <= 64);
+        assert!(step.work.data_bytes <= 65_536);
+        cursor = step.cursor;
+    }
+    assert_eq!(db.resources().unwrap().counts.maintenance_targets, 0);
+    assert_eq!(rows(&db, ()), (2, 2));
+    file.check();
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
 }
 
 #[test]

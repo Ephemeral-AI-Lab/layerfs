@@ -1,14 +1,11 @@
 //! Per-mount kernel serving configuration, and the exact owners an entry keeps.
 use super::super::kernel::KernelConfig;
-use layerfs_fuse::{
-    session::{KernelSession, SessionFacts, SessionObserver},
-    DispatchError, MountRequests,
-};
-use layerfs_overlay::KernelMount;
-use layerfs_protocol::daemon::{MountReceipt, MountWork, ReadyMount, WorkspaceToken};
-use std::fmt;
+use layerfs_fuse::session::{KernelSession, SessionObserver};
+use layerfs_protocol::daemon::{MountReceipt, ReadyMount, WorkspaceToken};
+use layerfs_protocol::provision::daemon_setup::KernelRoute;
 
 /// Kernel serving for every mount of this daemon; each mount has its own receive loops.
+#[derive(Debug)]
 pub struct KernelServing {
     /// What every mount of this daemon attaches with.
     pub(super) config: KernelConfig,
@@ -20,18 +17,8 @@ impl KernelServing {
     pub fn start(config: KernelConfig) -> Result<Self, std::io::Error> {
         Ok(Self { config })
     }
-    pub(super) fn register(&self, mount: KernelMount) -> Result<MountRequests, DispatchError> {
-        Ok(MountRequests::new(mount))
-    }
     pub fn config(&self) -> &KernelConfig {
         &self.config
-    }
-}
-impl fmt::Debug for KernelServing {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KernelServing")
-            .field("config", &self.config)
-            .finish()
     }
 }
 /// The receipt and observer remain in the registry for the life of this
@@ -42,7 +29,7 @@ pub(crate) struct Attached {
     pub observer: SessionObserver,
 }
 impl Attached {
-    pub(super) fn new(session: KernelSession, ready: Option<ReadyMount>) -> Self {
+    pub(in crate::workspace) fn new(session: KernelSession, ready: Option<ReadyMount>) -> Self {
         Self {
             observer: session.observer(),
             session: Some(session),
@@ -50,35 +37,12 @@ impl Attached {
         }
     }
 }
-fn narrow(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-pub(crate) fn work(facts: &SessionFacts) -> MountWork {
-    let lane = facts.work.unwrap_or_default();
-    let count = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
-    let (configured, entered, exited, joined) = facts.loops.map_or((0, 0, 0, 0), |loops| {
-        (loops.configured, loops.entered, loops.exited, loops.joined)
-    });
-    MountWork {
-        loops_configured: count(configured),
-        loops_entered: count(entered),
-        loops_exited: count(exited),
-        loops_joined: count(joined),
-        active: narrow(lane.active),
-        retained: narrow(lane.retained),
-        completed: lane.completed,
-        served: facts.opcodes.served,
-        inline: facts.opcodes.inline,
-        refused: facts.opcodes.refused,
-        terminal: facts.opcodes.terminal,
-        forget_units: facts.opcodes.forget_units,
-    }
-}
 /// Built only from a serving session: negotiation and mount entry are present.
 pub(super) fn ready(
     token: WorkspaceToken,
     directory: String,
     session: &KernelSession,
+    mounting: layerfs_fuse::mount::Mounting,
 ) -> Option<ReadyMount> {
     let negotiation = session.negotiation()?;
     let entry = session.entry()?;
@@ -88,6 +52,10 @@ pub(super) fn ready(
         token,
         directory,
         receipt: MountReceipt {
+            route: match mounting {
+                layerfs_fuse::mount::Mounting::Direct => KernelRoute::Fuse,
+                layerfs_fuse::mount::Mounting::User => KernelRoute::FuseUser,
+            },
             mount: facts.mount.owner_id(),
             root: facts.mount.root_serial(),
             mount_id: entry.id,

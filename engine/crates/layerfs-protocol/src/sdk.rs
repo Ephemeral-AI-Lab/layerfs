@@ -464,6 +464,11 @@ pub fn node_text(node: NodeId) -> String {
     hex(node.as_slice())
 }
 
+/// The node whose full identity `text` is ([`node_text`]).
+pub fn node(text: &str) -> Option<NodeId> {
+    NodeId::from_slice(&unhex(text)?).ok()
+}
+
 /// A short label for marker lines: the tag and the six bytes after it, the
 /// first 14 characters of the identity, so the label is a prefix that
 /// `commit.get` and every `--at` accept.

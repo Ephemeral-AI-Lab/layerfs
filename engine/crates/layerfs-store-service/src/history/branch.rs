@@ -22,9 +22,9 @@ use layerfs_content::{
     },
 };
 use layerfs_history::{
-    AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitHistoryRequest, CommitId,
-    CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryError, LayerId,
-    LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, Relation, MAXIMUM_PAGE_RECORDS,
+    AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitId, CommitMeta,
+    CommitVia, ForkRequest, ForkSource, HistoryCatalog, HistoryError, LayerId, LayerStackRecord,
+    MergeCommit, MergeHead, MergeSide, NodeId, Relation,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_vfs::InodeSerials;
@@ -138,94 +138,6 @@ pub fn fork(
     ]))
 }
 
-/// A Branch's Commits, newest first, each as `project` shows it: one page of
-/// `limit` from `pos`, or strictly after `after` (keyset resume, avoiding
-/// O(N^2) rescanning). Each item is charged its encoded size against the
-/// `budget` bytes the answer leaves its items.
-pub fn list_commits(
-    store: &Arc<Store>,
-    branch: &layerfs_history::BranchRecord,
-    (limit, pos): (usize, u64),
-    after: Option<layerfs_history::CommitId>,
-    budget: usize,
-    project: impl Fn(&CommitRecord) -> SdkValue,
-) -> Answer {
-    let (start_commit, effective_pos) = match after {
-        Some(after_id) => {
-            let record = store
-                .published(|h| h.commit(after_id))
-                .map_err(args::published)?
-                .ok_or_else(|| {
-                    args::refuse("NoSuchCommit", "Commit does not exist", SdkValue::Null)
-                })?;
-            if record.stack != branch.stack {
-                return Err(args::refuse(
-                    "NoSuchCommit",
-                    "Commit is not in this project",
-                    SdkValue::Null,
-                ));
-            }
-            (record.parent, 0)
-        }
-        None => (branch.head_commit, pos),
-    };
-    let (mut cursor, mut seen, mut items, mut spent, mut more) = (None, 0u64, Vec::new(), 0, false);
-    let mut last_commit: Option<layerfs_history::CommitId> = None;
-    if start_commit.is_some() {
-        'pages: loop {
-            let page = store
-                .history()
-                .commit_history(&CommitHistoryRequest {
-                    branch: branch.id,
-                    start: start_commit,
-                    cursor,
-                    limit: MAXIMUM_PAGE_RECORDS,
-                })
-                .map_err(history)?;
-            for record in page.records {
-                if seen < effective_pos {
-                    seen += 1;
-                    continue;
-                }
-                if items.len() == limit {
-                    more = true;
-                    break 'pages;
-                }
-                let item = project(&record);
-                let cost = crate::filesystem::facts::value_bytes(&item) + 1;
-                if !args::admit(items.len(), limit, spent, cost, budget, || {
-                    format!("Commit {}", hex(record.id.as_slice()))
-                })? {
-                    more = true;
-                    break 'pages;
-                }
-                spent += cost;
-                last_commit = Some(record.id);
-                items.push(item);
-            }
-            match page.continuation {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-    }
-    // A keyed page continues by `nextAfter` alone: its position is not a count.
-    let next = args::next_page(pos, items.len(), more && after.is_none());
-    let next_after = if more {
-        last_commit
-            .map(|id| SdkValue::text(node_text(NodeId::Commit(id))))
-            .unwrap_or(SdkValue::Null)
-    } else {
-        SdkValue::Null
-    };
-    Ok(SdkValue::map([
-        ("items", SdkValue::List(items)),
-        ("hasMore", SdkValue::Bool(more)),
-        ("nextPagePos", next),
-        ("nextAfter", next_after),
-    ]))
-}
-
 /// What one merge is asked: `right` merged into `left` (Branch names or
 /// main), the result written to `into` when it names a new Branch, else to
 /// `left` itself; `expected` (a Commit id or prefix) must be `left`'s head.
@@ -260,7 +172,9 @@ pub fn merge(store: &Arc<Store>, stack: &LayerStackRecord, request: &Merge<'_>) 
         Some(name),
     )?;
     let moving = Cell::new(false);
-    let merged = merge_inner(store, stack, request, &moving);
+    let held = admission.held()?;
+    let publisher = held.as_deref().unwrap_or(store.history());
+    let merged = merge_inner(store, stack, request, publisher, &moving);
     // Only the write that moves the head can have an unknown outcome.
     let value = merged.map_err(|error| match moving.get() {
         true => error,
@@ -270,11 +184,13 @@ pub fn merge(store: &Arc<Store>, stack: &LayerStackRecord, request: &Merge<'_>) 
     Ok(value)
 }
 
-/// `moving` is set before the one write that moves a head.
+/// `moving` is set before the one write that moves a head, which goes through
+/// `publisher`.
 fn merge_inner(
     store: &Arc<Store>,
     stack: &LayerStackRecord,
     merge: &Merge<'_>,
+    publisher: &dyn HistoryCatalog,
     moving: &Cell<bool>,
 ) -> Answer {
     let (left, right, message, units) = (merge.left, merge.right, merge.message, merge.units);
@@ -334,8 +250,8 @@ fn merge_inner(
     let write = |request: &BranchMergeRequest| {
         moving.set(true);
         match existing {
-            true => catalog.merge_into_branch(request),
-            false => catalog.merge_branch(request),
+            true => publisher.merge_into_branch(request),
+            false => publisher.merge_branch(request),
         }
     };
     let reuse = |node, base, unchanged| -> Answer {
@@ -578,32 +494,18 @@ fn merge_inner(
     store.note_save(&saved);
     // Counted over finished, reference-closed objects, as a Commit counts.
     let reader = storage.reader_after_save().map_err(args::failed)?;
-    // File lengths from the Store catalogue a window at a time, as a Commit
-    // counts them, never from each changed file's root (#364).
-    let mut refused = None;
-    let logical = layerfs_content::filesystem::construction::statistics::logical_size_after_with(
-        &reader,
-        left_root,
-        merged_root,
-        known,
-        &mut |roots| {
-            reader.file_lengths(roots).map_err(|error| {
-                refused = Some(error);
-                layerfs_content::ContentError::OutputRejected
-            })
-        },
-    )
-    .map_err(|error| match refused.take() {
-        Some(error) => args::storage_failure(error),
-        None => args::walk_failure(reader.take_failure(), error),
-    })?;
-    crate::store::record_new_bindings(&reader, catalog, Some(left_root), merged_root).map_err(
-        |error| match error {
-            CommitError::History(error) => history(error),
-            CommitError::Content { error, .. } => args::walk_failure(reader.take_failure(), error),
-            error => args::failed(format!("{error:?}")),
-        },
-    )?;
+    // File lengths come from the Store catalogue a window at a time, never from
+    // each changed file's root (#364).
+    let failure = |error| match error {
+        CommitError::History(error) => history(error),
+        CommitError::Storage(error) => args::storage_failure(error),
+        CommitError::Content { error, .. } => args::walk_failure(reader.take_failure(), error),
+        error => args::failed(format!("{error:?}")),
+    };
+    let (logical, directories) =
+        crate::store::changes::between(&reader, left_root, merged_root, known).map_err(failure)?;
+    crate::workspace::commit::hints::record_directory_bindings(&reader, catalog, &directories)
+        .map_err(failure)?;
     reader.leave();
     let base = match (left_side, right_side, rn) {
         (MergeSide::Main, _, _) => match ln {
@@ -726,7 +628,9 @@ pub fn publish(
         )?;
         let root = publication_root(store, stack, commit)
             .map_err(|error| args::before("publication", error))?;
-        let result = catalog.add_layer_with_root(&request, root.0);
+        let held = admission.held()?;
+        let publisher = held.as_deref().unwrap_or(catalog);
+        let result = publisher.add_layer_with_root(&request, root.0);
         if result.is_ok() {
             admission.release()?;
         }
@@ -747,7 +651,7 @@ pub fn publish(
             // is empty and there is more, as `overwrote_count` says.
             let (overwrote, more) = match layer.overwrote_count {
                 0 => (Vec::new(), false),
-                _ => overwritten(store, layer.id, 0, 50).unwrap_or((Vec::new(), true)),
+                _ => overwritten(store, layer.id).unwrap_or((Vec::new(), true)),
             };
             SdkValue::map([
                 ("kind", SdkValue::text("Added")),
@@ -840,28 +744,17 @@ fn up_to_date(layer: LayerId) -> SdkValue {
     ])
 }
 
-/// Up to `limit` Layers `layer` overwrote after `position`, newest first, and
-/// whether more follow.
-pub(crate) fn overwritten(
-    store: &Arc<Store>,
-    layer: LayerId,
-    position: u64,
-    limit: usize,
-) -> Result<(Vec<SdkValue>, bool), SdkRefusal> {
-    let mut items = Vec::new();
-    loop {
-        let want = (limit + 1 - items.len()).min(usize::from(MAXIMUM_PAGE_RECORDS));
-        let page = store
-            .history()
-            .overwritten(layer, position + items.len() as u64, want as u16)
-            .map_err(history)?;
-        let done = page.len() < want;
-        items.extend(page.iter().map(|id| SdkValue::text(hex(id.as_slice()))));
-        if done || items.len() > limit {
-            break;
-        }
-    }
-    let more = items.len() > limit;
-    items.truncate(limit);
-    Ok((items, more))
+/// The Layers a publication's answer names of those it overwrote, at most.
+const OVERWROTE: usize = 50;
+
+/// The newest [`OVERWROTE`] Layers `layer` overwrote, and whether more follow.
+fn overwritten(store: &Arc<Store>, layer: LayerId) -> Result<(Vec<SdkValue>, bool), SdkRefusal> {
+    let mut layers = store
+        .history()
+        .overwritten(layer, 0, OVERWROTE as u16 + 1)
+        .map_err(history)?;
+    let more = layers.len() > OVERWROTE;
+    layers.truncate(OVERWROTE);
+    let names = layers.iter().map(|id| SdkValue::text(hex(id.as_slice())));
+    Ok((names.collect(), more))
 }

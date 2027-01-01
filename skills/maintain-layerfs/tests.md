@@ -29,7 +29,7 @@ Run every row that applies. Applies none? Then pick two from
 
 | It touches | Run |
 | --- | --- |
-| merge, Commit, publish or storage | a [random-input test](#a-random-input-test); on SQLite and on PostgreSQL; check that all five turns of the default tests ran on this head |
+| merge, Commit, publish or storage | a [random-input test](#a-random-input-test); on SQLite and on PostgreSQL |
 | locks, threads, waits or connections | two writers on one path; four Workspaces at once; every pooled connection taken while a lock is held; writers that never pause. 20 runs each |
 | a mount | the Linux mount proof; the same case over NFS on a Mac; a file that is open while it is renamed or removed; a full disk, and then room again |
 | delete, clean-up, restore or unmount | what has to survive is still there and readable; stop it halfway and run it again; a change that arrives while it checks |

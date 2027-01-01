@@ -56,8 +56,6 @@ fn daemon_reports_unreachable_postgres_store_without_pack_persistence_debug_text
         limits: DaemonLimits {
             connections: 4,
             handshake_ms: 2000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 1024 * 1024,
             namespaces: 4,
             pager_kib: 1024,

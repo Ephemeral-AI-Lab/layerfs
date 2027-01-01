@@ -26,8 +26,8 @@ The SQLite backend of the [Store](README.md): one WAL file every opener shares t
 
 | Config at creation | Values | Source |
 | --- | --- | --- |
-| `sqlite_pack_layout` | `Monolithic` (`user_version` 56): whole `pack.body`; `GroupRows` (57): `control` row plus one `pack_unit` row per group; `GroupRowsIndexed` (58): adds index `pack_unit_mapping` | [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs), [`objects_units.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/objects_units.sql) |
-| `sqlite_acquisition` | `Absent` (+0) or `Tables` (+6, versions 62–64, created with `auto_vacuum=INCREMENTAL`) | [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs), [`schema/acquisition.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/acquisition.sql) |
+| `sqlite_pack_layout` | `Monolithic` (`user_version` 96): whole `pack.body`; `GroupRows` (97): `control` row plus one `pack_unit` row per group; `GroupRowsIndexed` (98): adds index `pack_unit_mapping` | [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs), [`objects_units.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/objects_units.sql) |
+| `sqlite_acquisition` | `Absent` (+0) or `Tables` (+6, versions 102–104, created with `auto_vacuum=INCREMENTAL`) | [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs), [`schema/acquisition.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/acquisition.sql) |
 | `sqlite_profile` | `Normal`, the only profile a Store opens with (see [Store](README.md)) | [`profile.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/profile.rs) |
 
 Every table is `STRICT`; history keys are `WITHOUT ROWID` blobs whose first
@@ -542,7 +542,7 @@ what holds `heads.rs` to that filter.
 
 ## Objects
 
-On layouts 37 and 38 a pack is a `control` row plus one `pack_unit` row per
+On `GroupRows` and `GroupRowsIndexed` (`user_version` 97–98, or 103–104 with acquisition tables) a pack is a `control` row plus one `pack_unit` row per
 group, so a selected group is read without the rest of the pack. Publication
 writes the pack (or its control and unit rows), `object_location ... ON
 CONFLICT DO NOTHING RETURNING`, `store_totals` when bytes were added (the
@@ -766,7 +766,7 @@ Measured by `mount::round_trips` and `postgresql_gc::sessions`:
 | Mount release (`gc_release`) | `3 / 1` | `BEGIN IMMEDIATE`, `DELETE … RETURNING`, `COMMIT`. Accepted floor: every SQLite write runs inside a directory-flocked, file-identity-checked `BEGIN IMMEDIATE` transaction. A release refused `Busy` ran nothing and still answers `Busy`; its row is then an orphan of this Store handle (`HistoryProvider::orphans`), which the handle's next history write deletes inside its own transaction, one `DELETE` more, before it admits anything (#1415). Until then the row holds its scope for every handle. A handle that closes without another history write forgets the orphan: the row then holds its scope until its owner's process ends, which leaves a dead owner the next admission settles. A release whose outcome is unknown is never an orphan. |
 | `Store::bind` pooled readers | `46 / 4` (first), `6 / 2` (repeated) | Readers are lent per demand from the daemon-wide pool (`POOL_CAP` = 8; `POOL_MIN` = 2 idle kept after last close) and mount opens none itself; the first pool reader pays its `open_read_only` profile/schema check plus the root's first content reads (`[0, 0, 46, 4]`), and a repeated mount borrows the pooled reader kept idle across unmount so `KeptReads` answers the root's content reads and only the snapshot and removal markers run (`[0, 0, 6, 2]`; [`round_trips.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/round_trips.rs)). Pooled idle connections keep `-wal`/`-shm` open until trimmed or closed; they are closed and dropped before the deferred SQLite writer so last-close WAL checkpoint and cleanup still run when `Store` drops (field order keeps `readers` ahead of `sqlite_writer`, [`handle.rs`](../../../../engine/crates/layerfs-store-service/src/store/handle.rs)). |
 
-The publication lane (`Storage::publish`, `commit_branch`, fused Commit) never reads `gc_intent`, enforced by runtime and static contract tests.
+`Storage::publish`, and a history write without a label, never read `gc_intent`, enforced by runtime and static contract tests. A held write (layerfs-project#471) first reads its own label, by its key, inside its `BEGIN IMMEDIATE` transaction: one statement more ([one label check](postgresql.md#one-label-check-layerfs-project471)).
 
 ### GC admission refusal
 

@@ -94,11 +94,14 @@ fn home(tag: &str) -> std::path::PathBuf {
     )
     .write(&home)
     .unwrap();
-    let (daemon, _) = layerfs_machine::host_daemon_place().unwrap();
-    std::fs::create_dir_all(daemon.parent().unwrap()).unwrap();
-    // Both tests share the daemon path even though their homes differ.
+    // Both tests share the daemon path even though their homes differ. It is in a build
+    // folder of this process: beside the program it would stay for every later run.
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
+        let build = format!("lfs-caller-delete-build-{}", std::process::id());
+        std::env::set_var("LAYERFS_BUILD", std::env::temp_dir().join(build));
+        let (daemon, _) = layerfs_machine::host_daemon_place().unwrap();
+        std::fs::create_dir_all(daemon.parent().unwrap()).unwrap();
         if !daemon.exists() {
             std::os::unix::fs::symlink("/bin/sh", daemon).unwrap();
         }

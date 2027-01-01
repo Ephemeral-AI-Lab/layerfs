@@ -43,6 +43,11 @@ pub struct CompactStatus {
     pub phases: &'static [&'static str],
 }
 
+/// §3 uses one mark's totals. Each backend supplies the waste it can reclaim.
+pub fn rebuild_pays(stored: u64, dead: u64) -> bool {
+    stored > 0 && dead.saturating_mul(10) >= stored
+}
+
 /// Which §3 path a compaction took.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompactPath {
@@ -309,4 +314,90 @@ pub struct CompactReceipt {
     pub estimate: bool,
     /// One `zeroReason` per zero report field.
     pub zero_reasons: Vec<CompactZeroReason>,
+}
+
+/// Measured inputs for a new or resumed §11 receipt.
+pub struct ReceiptFacts {
+    /// Mark only or rebuild.
+    pub path: CompactPath,
+    /// Generation at the mark.
+    pub generation_before: u64,
+    /// Generation after install or swap.
+    pub generation_after: u64,
+    /// Both marks resolve all references, so the bound is already refined.
+    pub dead_bytes: u64,
+    /// Distinct canonical bytes collected.
+    pub logical_discarded: u64,
+    /// SQLite free pages in bytes. PostgreSQL replaces relations in place.
+    pub sqlite_reusable: Option<u64>,
+    /// Measured reduction in file or relation size.
+    pub physical_shrink: u64,
+    /// Waste still present in the retained set.
+    pub kept_waste: CompactKeptWaste,
+    /// Peak temporary space.
+    pub peak_temp_bytes: u64,
+    /// Artifacts left after settlement.
+    pub residue: CompactResidue,
+    /// Stored bytes at the mark.
+    pub total_stored: u64,
+    /// History rows at the mark or replay.
+    pub history_rows: u64,
+}
+
+/// Assemble the report in wire order, including the reasons for zero values.
+pub fn receipt(f: ReceiptFacts) -> CompactReceipt {
+    let mut zero_reasons = Vec::new();
+    let mut explain = |field, reason| zero_reasons.push(CompactZeroReason { field, reason });
+    if f.dead_bytes == 0 {
+        let reason = if f.total_stored == 0 {
+            "empty-store"
+        } else {
+            "no-waste"
+        };
+        explain("deadBytesBound", reason);
+        explain("deadBytesRefined", reason);
+    }
+    if f.logical_discarded == 0 {
+        let reason = match (f.history_rows, f.path) {
+            (0, _) => "no-history",
+            (_, CompactPath::None) => "none-path",
+            (_, CompactPath::Rebuild) => "no-waste",
+        };
+        explain("logicalDiscarded", reason);
+    }
+    if f.physical_shrink == 0 {
+        let reason = match f.path {
+            CompactPath::None => "none-path",
+            CompactPath::Rebuild if f.dead_bytes == 0 => "no-waste",
+            CompactPath::Rebuild => "no-shrink",
+        };
+        explain("physicalShrink", reason);
+    }
+    match (f.sqlite_reusable, f.path) {
+        (None, _) => explain("backendReusable", "postgresql-in-place"),
+        (Some(0), CompactPath::None) => explain("backendReusable", "none-path"),
+        (Some(0), CompactPath::Rebuild) => explain("backendReusable", "no-free-pages"),
+        (Some(_), _) => {}
+    }
+    if f.kept_waste.is_empty() {
+        explain("keptWaste", "no-waste");
+    }
+    if f.peak_temp_bytes == 0 {
+        explain("peakTempBytes", "none-path");
+    }
+    CompactReceipt {
+        path: f.path,
+        generation_before: f.generation_before,
+        generation_after: f.generation_after,
+        dead_bytes_bound: f.dead_bytes,
+        dead_bytes_refined: f.dead_bytes,
+        logical_discarded: f.logical_discarded,
+        backend_reusable: f.sqlite_reusable.unwrap_or(0),
+        physical_shrink: f.physical_shrink,
+        kept_waste: f.kept_waste,
+        peak_temp_bytes: f.peak_temp_bytes,
+        residue: f.residue,
+        estimate: true,
+        zero_reasons,
+    }
 }

@@ -167,7 +167,7 @@ fn forced_stop_wakes_an_unattempted_wait_without_a_dispatcher() {
     f.mounts[0].finish().unwrap();
 }
 #[test]
-fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
+fn panic_drops_its_future_unlocked_keeps_the_first_cause_and_leaves_the_peer_usable() {
     struct Panics(Arc<AtomicUsize>);
     impl Future for Panics {
         type Output = RequestDisposition;
@@ -189,9 +189,10 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         .unwrap()
         .serve(Box::pin(Panics(drops.clone())))
         .unwrap();
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    // The panicked future dropped exactly once, after the lock was released.
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
     f.mounts[0]
-        .inspect_failure(0, |failure| match failure {
+        .inspect_failure(|failure| match failure {
             FailureView::Panic(payload) => assert_eq!(
                 payload.downcast_ref::<&str>(),
                 Some(&"original request panic")
@@ -210,6 +211,7 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         f.mounts[0].stopped_by().as_deref(),
         Some("a request panicked")
     );
+    assert_eq!(f.mounts[0].receive().err(), Some(DispatchError::Stopped));
     f.mounts[0].finish().unwrap();
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(f.mounts[0].stopped_by(), None);
@@ -224,6 +226,62 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         .serve(Box::pin(async { RequestDisposition::Complete }))
         .unwrap();
     assert_eq!(f.mounts[1].work().unwrap().completed, 1);
+}
+#[test]
+fn later_failures_are_counted_and_a_panicking_destructor_does_not_poison_the_lock() {
+    struct PanicsTwice(Arc<AtomicUsize>);
+    impl Future for PanicsTwice {
+        type Output = RequestDisposition;
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            std::panic::panic_any("second request panic")
+        }
+    }
+    impl Drop for PanicsTwice {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::panic::panic_any("panicked future destructor panic");
+        }
+    }
+    let f = Fixture::new("first-cause");
+    let mount = &f.mounts[0];
+    let first = mount.receive().unwrap().request(0).unwrap();
+    let second = mount.receive().unwrap().request(0).unwrap();
+    first
+        .serve(Box::pin(async {
+            RequestDisposition::Retained(Box::new(Outer(std::io::Error::other("the cause"))))
+        }))
+        .unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let future = PanicsTwice(drops.clone());
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        second.serve(Box::pin(future))
+    }));
+    assert_eq!(
+        unwound.unwrap_err().downcast_ref::<&str>(),
+        Some(&"panicked future destructor panic")
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    // The lock is not poisoned, both failures count, and the first cause is
+    // the one kept, whole.
+    let work = mount.work().unwrap();
+    assert_eq!(
+        (work.active, work.completed, work.retained, work.terminal),
+        (0, 0, 2, true)
+    );
+    assert!(mount
+        .inspect_failure(|failure| match failure {
+            FailureView::Request(error) => error.to_string() == "original request error",
+            FailureView::Panic(_) => false,
+        })
+        .unwrap());
+    assert_eq!(mount.stopped_by().as_deref(), Some("the cause"));
+    assert_eq!(mount.receive().err(), Some(DispatchError::Stopped));
+    mount.mark_stopped("an external stop").unwrap();
+    assert_eq!(mount.work().unwrap().retained, 2);
+    assert_eq!(mount.stopped_by().as_deref(), Some("the cause"));
+    mount.finish().unwrap();
+    assert_eq!(mount.work().unwrap().retained, 0);
+    assert_eq!(mount.stopped_by(), None);
 }
 #[test]
 fn last_request_completion_after_stop_receive_wakes_wait_quiescent_promptly() {
@@ -299,7 +357,7 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
         let during = mount.wait_quiescent(Instant::now()).unwrap();
         let finish = mount.finish();
         let admission = retained.then(|| mount.receive().err());
-        let failure_during_drop = retained.then(|| mount.inspect_failure(0, original_error));
+        let failure_during_drop = retained.then(|| mount.inspect_failure(original_error));
         release.send(()).unwrap();
         let result = worker.join();
         if panic_on_drop {
@@ -327,7 +385,7 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
         if retained {
             assert_eq!(admission.unwrap(), Some(DispatchError::Stopped));
             assert!(failure_during_drop.unwrap().unwrap());
-            assert!(mount.inspect_failure(0, original_error).unwrap());
+            assert!(mount.inspect_failure(original_error).unwrap());
             mount.finish().unwrap();
             assert_eq!(mount.work().unwrap().retained, 0);
             assert_eq!(mount.work().unwrap().completed, 0);

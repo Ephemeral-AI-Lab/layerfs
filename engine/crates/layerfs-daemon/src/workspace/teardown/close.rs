@@ -6,10 +6,8 @@ use super::super::{
 };
 use crate::store::BoundWorkspace;
 use crate::workspace::registry::Work;
-use layerfs_overlay::CleanupState;
 use layerfs_protocol::daemon::{
-    CommitKnowledge, ControlCode, ForceUnmounted, ForcedCleanup, ForcedFacts, ForcedOutcome,
-    MountWork, Reply, WorkspaceToken,
+    AbortDisposition, CommitKnowledge, ForceUnmounted, ForcedCleanup, Reply, WorkspaceToken,
 };
 
 impl Binding {
@@ -40,46 +38,39 @@ fn close_phase(detached: bool) -> &'static str {
 
 impl Success {
     /// The detach acknowledgement precedes logical Close and cleanup observation.
-    pub(crate) fn detached(token: WorkspaceToken, facts: &ForcedFacts, work: MountWork) -> Self {
+    pub(crate) fn detached(
+        token: WorkspaceToken,
+        abort: AbortDisposition,
+        commit: &CommitKnowledge,
+    ) -> Self {
         Self::reply(Reply::ForceUnmounted(Box::new(ForceUnmounted {
             token,
-            outcome: ForcedOutcome {
-                facts: facts.clone(),
-                work,
-                cleanup: ForcedCleanup::Held,
-            },
+            abort,
+            commit: commit.clone(),
+            cleanup: ForcedCleanup::Held,
         })))
     }
 }
 
 impl Service {
-    /// Both kernel routes supply their final counters after teardown. Keep
-    /// the original receipt even when cleanup cannot be observed.
+    /// Both kernel routes close after teardown. Keep the original receipt
+    /// even when cleanup cannot be observed.
     pub(crate) fn close_forced(
         &self,
         token: WorkspaceToken,
         workspace: &BoundWorkspace,
         kernel: Receipt,
-        facts: ForcedFacts,
-        work: MountWork,
+        abort: AbortDisposition,
+        commit: CommitKnowledge,
     ) -> Result<Success, Failure> {
-        let forced = Some(facts.clone());
-        let kernel = self.closed(token, workspace, kernel, forced, true, &facts.commit)?;
+        let kernel = self.closed(token, workspace, kernel, true, &commit)?;
         let (cleanup, observation_failure) = match self
             .owner
             .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
             .map_err(Failure::Owner)
         {
-            Ok(CleanupState::Held) => (ForcedCleanup::Held, None),
-            Ok(CleanupState::Queued) => (ForcedCleanup::Queued, None),
-            Ok(CleanupState::Gone) => (ForcedCleanup::Gone, None),
-            Ok(CleanupState::Live) => (
-                ForcedCleanup::Unobserved,
-                Some(Box::new(Failure::Rejected(
-                    ControlCode::Unknown,
-                    "closed Workspace remains live",
-                ))),
-            ),
+            Ok(true) => (ForcedCleanup::Gone, None),
+            Ok(false) => (ForcedCleanup::Held, None),
             Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
         };
         self.depart(
@@ -87,11 +78,9 @@ impl Service {
             Success {
                 reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
                     token,
-                    outcome: ForcedOutcome {
-                        facts,
-                        work,
-                        cleanup,
-                    },
+                    abort,
+                    commit,
+                    cleanup,
                 })),
                 commit: None,
                 observation_failure,
@@ -123,12 +112,12 @@ impl Service {
         workspace: &BoundWorkspace,
         commit: CommitKnowledge,
     ) -> Result<Success, Failure> {
-        self.closed(token, workspace, None, None, false, &commit)?;
-        let reply = match commit {
-            CommitKnowledge::Absent => Reply::Unmounted(token),
-            _ => Reply::UnmountedWithCommit(token, commit),
-        };
-        self.depart(token, Success::reply(reply), false)
+        self.closed(token, workspace, None, false, &commit)?;
+        self.depart(
+            token,
+            Success::reply(Reply::Unmounted(token, commit)),
+            false,
+        )
     }
     /// The one logical Close. Acknowledged, it hands back its completion with
     /// the receipts it was given; otherwise the entry keeps them.
@@ -137,7 +126,6 @@ impl Service {
         token: WorkspaceToken,
         workspace: &BoundWorkspace,
         kernel: Receipt,
-        forced: Option<ForcedFacts>,
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Result<Receipt, Failure> {
@@ -153,7 +141,7 @@ impl Service {
                         Failure::Workspace(layerfs_vfs::WorkspaceError::Service(Box::new(cause)))
                     }
                 };
-                Err(self.unclosed(token, failure, kernel, forced, detached, commit))
+                Err(self.unclosed(token, failure, detached, commit))
             }
         }
     }
@@ -212,8 +200,6 @@ impl Service {
         &self,
         token: WorkspaceToken,
         failure: Failure,
-        _kernel: Receipt,
-        _forced: Option<ForcedFacts>,
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Failure {
@@ -252,35 +238,30 @@ impl Service {
         refusal.phase = close_phase(detached).into();
         Failure::Custody(Box::new(refusal))
     }
+    #[cfg(not(target_os = "linux"))]
+    pub(in crate::workspace) fn allow_other_refusal(&self) -> Option<String> {
+        Some(Self::ALLOW_OTHER_OFF_ROUTE.to_owned())
+    }
     /// FUSE Attach is a Linux capability; elsewhere only NFS serving attaches.
-    /// Neither the writeback cache nor `allow_other` (#1207) is served here:
-    /// each is refused `Unsupported` with its bind released, so a caller that
-    /// asked for one never gets a mount without it.
+    /// Neither the writeback cache nor `allow_other` (#1207) is served here
+    /// ([`Self::unserved`]).
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn attach(
         &self,
         token: WorkspaceToken,
+        binding: layerfs_history::BranchSnapshot,
         name: Option<&str>,
-        (writeback, allow_other): (bool, bool),
+        _: (bool, bool),
         target: Option<&str>,
         _timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
-        if writeback {
-            return self.refuse_writeback(
-                token,
-                "the kernel writeback cache requires a FUSE mount, which requires Linux",
-            );
+        if let Some(export) = &self.export {
+            return self.attach_export(export, token, binding, (name, target));
         }
-        if allow_other {
-            return self.refuse_attach(token, "attach:allow-other", Self::ALLOW_OTHER_OFF_ROUTE);
-        }
-        if let Some(export) = self.export.clone() {
-            return self.attach_export(&export, token, (name, target));
-        }
-        self.refuse_broken(token)?;
-        Err(Failure::Rejected(
-            ControlCode::Invalid,
-            "kernel serving requires Linux",
-        ))
+        Ok(Success::reply(Reply::Mounted {
+            token,
+            binding,
+            ready: None,
+        }))
     }
 }

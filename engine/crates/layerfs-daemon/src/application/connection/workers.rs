@@ -1,7 +1,7 @@
 //! Bounded authenticated control-connection workers under one ordinary limit with one recovery slot.
 use super::{
     accept::{self, Limited, PAUSE},
-    slots::{recovery_request, SlotClass, SlotCounts, SlotTicket},
+    slots::{recovery_request, SlotCounts, SlotTicket},
 };
 use crate::application::{Application, ApplicationError, ConnectionFailure};
 use layerfs_protocol::{
@@ -177,7 +177,7 @@ impl Application {
                 .spawn(move || {
                     let mut guard = guard;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        application.connection(stream, ticket)
+                        application.connection(stream, ticket, &mut guard)
                     }))
                     .unwrap_or_else(|payload| Err(panic_failure(ticket, payload)));
                     guard.finish(result);
@@ -189,13 +189,15 @@ impl Application {
         }
     }
 
-    fn connection(&self, stream: TcpStream, ticket: SlotTicket) -> Result<(), ConnectionFailure> {
+    fn connection(
+        &self,
+        stream: TcpStream,
+        ticket: SlotTicket,
+        guard: &mut SlotGuard,
+    ) -> Result<(), ConnectionFailure> {
         let slot = ticket.index;
-        let class = if slot == usize::from(self.setup.limits.connections) {
-            SlotClass::Reserved
-        } else {
-            SlotClass::Pool
-        };
+        // The one slot past the ordinary pool is the reserved slot.
+        let reserved = slot >= usize::from(self.setup.limits.connections);
         let timeout = Some(Duration::from_millis(u64::from(
             self.setup.limits.handshake_ms,
         )));
@@ -210,7 +212,7 @@ impl Application {
         // One absolute fence also bounds trickling reads and repeated Hello.
         // Closing the socket never releases a still-executing worker's slot.
         // A handshake can straddle the transition to ControlReady.
-        let mut fence = if class == SlotClass::Reserved {
+        let mut fence = if reserved {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let socket = stream.try_clone().map_err(socket_failure)?;
             Some(transport::fence::Fence::on(socket, deadline).map_err(socket_failure)?)
@@ -290,7 +292,7 @@ impl Application {
                             failure.original = Some(InitialRecord::Install(original));
                             failure
                         })?
-                        || class == SlotClass::Reserved
+                        || reserved
                     {
                         return Ok(());
                     }
@@ -298,15 +300,15 @@ impl Application {
                 InitialRecord::Control(call) => {
                     let (outcome, diagnostic_error, telemetry) =
                         if matches!(call.request, Request::Observed { .. }) {
-                            self.observed_control(&call, slot, class)
+                            self.observed_control(&call, slot, reserved)
                         } else {
-                            (self.control(&call, class), None, None)
+                            (self.control(&call, reserved), None, None)
                         };
                     let session_end =
                         matches!(call.request, Request::EndSession) && outcome.is_ok();
                     // A successful first Hello may be followed by one request.
                     // Refusals, repeated Hello and observed calls also close.
-                    let done = class == SlotClass::Reserved
+                    let done = reserved
                         && !(initial
                             && matches!(call.request, Request::Hello(_))
                             && outcome.is_ok());
@@ -390,6 +392,9 @@ impl Application {
                     }
                     drop(served);
                     if done {
+                        // The peer takes the close for a free slot: an
+                        // unmount revokes, then dials again to detach.
+                        guard.finish(Ok(()));
                         return Ok(());
                     }
                 }
@@ -400,9 +405,9 @@ impl Application {
     fn control(
         &self,
         call: &Call,
-        class: SlotClass,
+        reserved: bool,
     ) -> Result<crate::workspace::Success, crate::workspace::Failure> {
-        self.control_operation(&call.request, class)
+        self.control_operation(&call.request, reserved)
     }
     /// After the daemon reported ready (a `Hello` answered ControlReady was
     /// sent), opens one idle Store reader on a thread of its own, so the
@@ -445,7 +450,7 @@ impl Application {
     pub(crate) fn control_operation(
         &self,
         request: &Request,
-        class: SlotClass,
+        reserved: bool,
     ) -> Result<crate::workspace::Success, crate::workspace::Failure> {
         use crate::workspace::{Failure, Success};
         use layerfs_protocol::daemon::{ControlCode, DaemonPhase};
@@ -454,11 +459,11 @@ impl Application {
         }
         if let Request::Hello(request) = request {
             return self
-                .hello(*request, class)
+                .hello(*request, reserved)
                 .map(|status| Success::reply(Reply::Hello(status)));
         }
         let state = self.state.lock();
-        if class == SlotClass::Reserved && state.startup.phase != DaemonPhase::ControlReady {
+        if reserved && state.startup.phase != DaemonPhase::ControlReady {
             return Err(Failure::Rejected(
                 ControlCode::Capacity,
                 "reserved installer slot",
@@ -470,7 +475,7 @@ impl Application {
         // The recovery-class reserved slot (ControlReady) serves only the
         // recovery operation set; anything else is refused Capacity and the
         // connection is closed (#547 slice 3).
-        if class == SlotClass::Reserved && !recovery_request(request) {
+        if reserved && !recovery_request(request) {
             return Err(Failure::Rejected(
                 ControlCode::Capacity,
                 "reserved recovery slot",
@@ -518,7 +523,7 @@ fn capacity_report(counts: SlotCounts) -> layerfs_protocol::daemon::CapacityMode
 /// The Workspace of a Commit request, observed or not.
 fn committed_token(request: &Request) -> Option<layerfs_protocol::daemon::WorkspaceToken> {
     match request {
-        Request::Commit(control) | Request::CommitAttempt(control, _) => Some(control.token),
+        Request::Commit(control, _) => Some(control.token),
         Request::Observed { request, .. } => committed_token(request),
         _ => None,
     }
@@ -528,7 +533,7 @@ fn committed_token(request: &Request) -> Option<layerfs_protocol::daemon::Worksp
 /// process gives freed heap memory back once quiet (layerfs-project#352).
 fn frees_memory(request: &Request) -> bool {
     match request {
-        Request::Commit(_) | Request::CommitAttempt(_, _) | Request::DetachRevoked(_, _) => true,
+        Request::Commit(_, _) | Request::DetachRevoked(_, _) => true,
         Request::Observed { request, .. } => frees_memory(request),
         _ => false,
     }

@@ -121,6 +121,7 @@ database. `HistoryCatalogConfig` holds `binding_key` (1–128 bytes, hashed into
 | Main's publications | `publications`: a window of Layers from one along parents, each with its Branch's name and its Commit's message; a provider without one statement for them answers none, and the caller reads the Layers one by one |
 | Writes | `initialize_layerstack`, `fork`, `commit_branch`, `add_layer`, `add_layer_with_root`, `merge_branch`, `reserve_inodes` |
 | Lane | `publish_lane`: a `PublishLane` hold released on drop |
+| Streamed binding hints | [`write_bindings`](../../../../core/crates/layerfs-history/src/catalog/batch.rs) batches Init and Commit rows in traversal order. Callers supply the transaction limit and recorder. A failed traversal never flushes a partial batch. |
 | Facts and hints | `statistics`, `record_init`, `record_bindings`, `bindings_of`, `record_file_digests`, `file_roots` (≤ `FILE_DIGEST_WINDOW` 1,024 pairs) |
 | Saved queries | `query_authenticator`: keyed BLAKE3 in `layerfs/saved-query/v1`, binding `CatalogId` and incarnation, payload ≤ 16 KiB ([`query.rs`](../../../../core/crates/layerfs-history/src/catalog/query.rs)) |
 

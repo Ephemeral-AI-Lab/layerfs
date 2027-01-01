@@ -1,0 +1,9 @@
+## everyday-sqlite 18:53:49 load 14.03
+everyday-sqlite exit 0
+## everyday-pg 18:54:17 load 14.92
+everyday-pg exit 124
+## merge 18:59:17 load 1.96
+merge exit 0
+## reinstall 19:01:00 load 2.74
+reinstall exit 124
+ALL-DONE

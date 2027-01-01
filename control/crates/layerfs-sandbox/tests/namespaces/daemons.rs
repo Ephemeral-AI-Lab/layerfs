@@ -19,14 +19,18 @@ use std::{fs, path::PathBuf, time::Duration};
 /// A stub daemon: mounts a tmpfs at `SANDBOX_MOUNTS/<its setup's text>`
 /// with a marker in it, says its listener line and sleeps. The shell stays
 /// (no `exec`), so its command line keeps `--config <setup>` as a real
-/// daemon's does.
+/// daemon's does. It speaks only once its sleep runs: a child that has not
+/// left the shell yet has that command line too, and would count as a second
+/// daemon.
 const STUB: &str = "#!/bin/sh
 name=$(cat \"$2\")
 mkdir -p /layerfs/workspaces/$name || exit 3
 mount -t tmpfs tmpfs /layerfs/workspaces/$name || exit 4
 echo $name > /layerfs/workspaces/$name/marker
+/bin/sleep 300 &
+until read -r runs < /proc/$!/comm && [ \"$runs\" = sleep ]; do :; done
 echo LAYERFS_DAEMON_LISTEN 127.0.0.1:40404
-/bin/sleep 300
+wait
 ";
 
 fn request(fixture: &Fixture, store: &str, workspace: &str) -> LaunchRequest {

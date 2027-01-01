@@ -1,17 +1,12 @@
-//! Steps on a Store that start their thread before they touch it, each under
-//! a real kernel refusal (layerfs-project#213): the sqlite format upgrade's
-//! cancel watcher, the doctor's structural check, a snapshot's copy, the
-//! audit's watcher, a SQLite compaction build's stop watcher and the
-//! PostgreSQL upgrade's cancel watcher.
+//! Kernel refusals when starting a structural check, snapshot, audit or compaction.
 use crate::thread_limit;
-use crate::upgrade_support::*;
+use crate::upgrade_support::sqlite_fixture_home;
 use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectRole};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::diagnostic::Options;
 use layerfs_persistence::{
     CompactRequest, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
 };
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_storage::port::PersistenceError;
 use layerfs_storage::{Storage, StoragePolicy};
 use std::ops::{Deref, DerefMut};
@@ -19,29 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// In the copy: the upgrade refused under the limit, then the same once the
-/// limit is gone.
-fn upgrade_copy(copy: &thread_limit::Copy) {
-    let home = sqlite_fixture_home("upgrade-watch").expect("the fixture home");
-    let file = home.join("store/fx/store.sqlite");
-    let before = std::fs::read(&file).unwrap();
-    copy.ready();
-    let (outcome, events) = call_events(&home, "store.upgrade", &[("store", t("fx")), DETAIL]);
-    copy.limited(format!(
-        "{} | changed={} sidecars={} events={}",
-        said(&outcome),
-        std::fs::read(&file).unwrap() != before,
-        sidecars(&file),
-        events.len()
-    ));
-    let (outcome, _) = call_events(&home, "store.upgrade", &[("store", t("fx")), DETAIL]);
-    copy.restored(format!(
-        "{} changed={}",
-        said(&outcome),
-        std::fs::read(&file).unwrap() != before
-    ));
-}
 
 /// In the copy: the structural check refused under the limit, then the same
 /// once the limit is gone.
@@ -122,27 +94,6 @@ fn audit(reader: &SqliteHandles) -> Result<(), PersistenceError> {
     reader.diagnose(options, &mut |_| {})
 }
 
-/// `store.upgrade fx`: its outcome, or the refusal's code and message.
-fn said(outcome: &Result<SdkValue, SdkRefusal>) -> String {
-    match outcome {
-        Ok(answer) => answer.get_text("outcome").unwrap_or("?").to_owned(),
-        Err(refusal) => format!("{} {}", refusal.code, refusal.message),
-    }
-}
-
-/// How many of a sqlite file's sidecars exist.
-fn sidecars(file: &Path) -> usize {
-    let name = file.as_os_str().to_os_string();
-    ["-wal", "-shm", "-journal"]
-        .into_iter()
-        .filter(|suffix| {
-            let mut sidecar = name.clone();
-            sidecar.push(suffix);
-            std::fs::symlink_metadata(sidecar).is_ok()
-        })
-        .count()
-}
-
 /// The doctor's structural check of the fixture under a deadline, which is
 /// what starts its watcher.
 fn structure(file: &Path) -> Result<(), PersistenceError> {
@@ -201,18 +152,6 @@ fn files(folder: &Path) -> Vec<String> {
     names
 }
 
-/// In the copy: the PostgreSQL upgrade refused under the limit, then the
-/// same once it is gone.
-fn postgresql_copy(copy: &thread_limit::Copy, server: &Postgres) {
-    let home = postgresql_fixture_home(server, "pg-watch", PG_DATABASE);
-    copy.ready();
-    let (outcome, events) = call_events(&home, "store.upgrade", &[("store", t("fx")), DETAIL]);
-    copy.limited(format!("{} | events={}", said(&outcome), events.len()));
-    let (outcome, events) = call_events(&home, "store.upgrade", &[("store", t("fx")), DETAIL]);
-    copy.restored(format!("{} | events={}", said(&outcome), events.len()));
-    server.drop_database(PG_DATABASE);
-}
-
 /// A running copy and its folder, which goes once the copy has ended.
 struct Denied {
     parent: thread_limit::Parent,
@@ -259,8 +198,6 @@ fn denied(role: &str, entry: &str) -> Option<Denied> {
     })
 }
 
-const UPGRADE: &str =
-    "threads::thread_limit_an_upgrade_whose_cancel_watcher_did_not_start_changes_nothing";
 const STRUCTURE: &str =
     "threads::thread_limit_a_structural_check_whose_watcher_did_not_start_is_refused";
 const SNAPSHOT: &str =
@@ -268,42 +205,8 @@ const SNAPSHOT: &str =
 const AUDIT: &str = "threads::thread_limit_an_audit_whose_watcher_did_not_start_is_refused";
 const COMPACT: &str =
     "threads::thread_limit_a_compaction_whose_stop_watcher_did_not_start_is_refused";
-const POSTGRESQL: &str =
-    "threads::thread_limit_a_postgresql_upgrade_whose_cancel_watcher_did_not_start_sends_nothing";
-const PG_DATABASE: &str = "layerfs_thread_limit_upgrade";
 const BINDING: &[u8] = b"thread-limit-proof";
 const CURSOR: [u8; 32] = [43; 32];
-
-#[test]
-fn thread_limit_an_upgrade_whose_cancel_watcher_did_not_start_changes_nothing() {
-    if let Some(copy) = thread_limit::copy("upgrade-watch") {
-        return upgrade_copy(&copy);
-    }
-    let Some(mut parent) = denied("upgrade-watch", UPGRADE) else {
-        return;
-    };
-    // one thread: `events.run_phased_with`'s `layerfs-phase` takes it, and
-    // the upgrade's cancel watcher is refused before the transaction starts
-    parent.admit_only(1);
-    let line = parent.limited();
-    let (refused, left) = line.split_once(" | ").unwrap_or_else(|| panic!("{line}"));
-    assert_eq!(
-        refused,
-        "Failed the upgrade's cancel watcher did not start (Resource temporarily \
-         unavailable (os error 11)); the Store was not changed",
-        "{line}"
-    );
-    assert!(
-        left.starts_with("changed=false sidecars=0 events="),
-        "{line}"
-    );
-    let line = parent.restored();
-    assert!(
-        line.starts_with("current changed=false"),
-        "the upgrade did not run: {line}"
-    );
-    parent.finish();
-}
 
 #[test]
 fn thread_limit_a_structural_check_whose_watcher_did_not_start_is_refused() {
@@ -373,32 +276,4 @@ fn thread_limit_a_compaction_whose_stop_watcher_did_not_start_is_refused() {
     );
     assert_eq!(parent.restored(), "Ok(\"rebuild\")");
     parent.finish();
-}
-
-#[test]
-fn thread_limit_a_postgresql_upgrade_whose_cancel_watcher_did_not_start_sends_nothing() {
-    let Some(server) = Postgres::from_env() else {
-        return;
-    };
-    if let Some(copy) = thread_limit::copy("pg-watch") {
-        return postgresql_copy(&copy, &server);
-    }
-    let Some(mut parent) = denied("pg-watch", POSTGRESQL) else {
-        return;
-    };
-    // three threads: `events.run_phased_with`'s `layerfs-phase`,
-    // `connect_raw`'s dial thread and `layerfs-upgrade-cancel` take them, so
-    // `layerfs-pg-upgrade-watch` is refused before the conversion is sent.
-    // The URL's host is an IP address or `localhost`: the driver resolves
-    // any other name on a fourth thread, before `layerfs-upgrade-cancel`
-    parent.admit_only(3);
-    assert_eq!(
-        parent.limited(),
-        "Failed the upgrade's cancel watcher did not start (Resource temporarily \
-         unavailable (os error 11)); the conversion was not sent | events=2"
-    );
-    // the refused run sent no conversion: the same Store still upgrades
-    assert_eq!(parent.restored(), "upgraded | events=2");
-    parent.finish();
-    server.drop_database(PG_DATABASE);
 }

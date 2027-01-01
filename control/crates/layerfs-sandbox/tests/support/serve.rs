@@ -43,7 +43,7 @@ fn answered(
     outcome: Result<Success, Failure>,
 ) -> Result<Served, Box<ServeFailure>> {
     let committed = match &call.request {
-        Request::Commit(control) => Some(control.token),
+        Request::Commit(control, None) => Some(control.token),
         _ => None,
     };
     let served = answer(connection, call, outcome);

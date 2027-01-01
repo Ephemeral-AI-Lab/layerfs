@@ -25,6 +25,16 @@ impl Overlay {
             self.enqueue(FOLD, 0, capture.generation.0)
         })
     }
+    /// Everything a refused Commit held is active again. An inode that was
+    /// changed again meanwhile stayed in the sealed count until here.
+    fn fold_done(&self) -> OverlayResult<()> {
+        self.change_state(|state| {
+            state.consolidating = None;
+            state.sealed_inodes = 0;
+            state.sealed_directory_entries = 0;
+            Ok(())
+        })
+    }
     pub(crate) fn fold_namespace(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
         let state = self.state()?;
         // No later capture can need a fold after terminal close. Leave its
@@ -49,7 +59,7 @@ impl Overlay {
                             r.get::<_, i64>(0)?,
                             r.get::<_, Vec<u8>>(1)?,
                             r.get::<_, Option<i64>>(2)?,
-                            r.get::<_, bool>(3)?,
+                            r.get::<_, i64>(3)?,
                         ))
                     },
                 )?
@@ -65,7 +75,16 @@ impl Overlay {
                     )?
                     .pop();
                 let final_serial = active.unwrap_or(serial);
-                let delta = if final_serial.is_some() || inherited {
+                let delta = if final_serial.is_some() || inherited != 0 {
+                    if active.is_some() {
+                        // its row says what the folded one bound: that one's holds
+                        self.unbind_name(
+                            StatementKind::DirectoryEntry,
+                            parent,
+                            &name,
+                            state.active.0,
+                        )?;
+                    }
                     self.bind_name(&state, parent, &name, final_serial, inherited)?;
                     i64::from(active.is_none())
                 } else if active.is_some() {
@@ -77,6 +96,7 @@ impl Overlay {
                 if delta != 0 {
                     self.dirty_counts(0, delta)?;
                 }
+                self.unsealed(0, 1)?;
                 self.unbind_name(StatementKind::Reclaim, parent, &name, item.target)?;
                 self.advance_item(item, 0, parent, -1, &name)?;
                 return Ok((1, name.len() as u64, false));
@@ -89,10 +109,7 @@ impl Overlay {
              FROM fs_inode INDEXED BY fs_inode_capture WHERE generation=?1 AND inode>=?2 ORDER BY inode LIMIT 1",
             &[&item.target,&item.cursor],24,inode::decode)?.pop();
         let Some(lower) = lower else {
-            self.change_state(|state| {
-                state.consolidating = None;
-                Ok(())
-            })?;
+            self.fold_done()?;
             self.enqueue(RETIRE, 0, item.target)?;
             self.finish_item(item)?;
             return Ok((0, 0, true));
@@ -108,16 +125,14 @@ impl Overlay {
             {
                 self.put_inode(&state, &lower)?;
                 self.dirty_counts(1, 0)?;
+                self.unsealed(1, 0)?;
             }
             if let Some(next) = serial.checked_add(1) {
                 self.advance_item(item, 1, next, -1, &[])?;
                 return Ok((1, 0, false));
             }
             // The maximum representable serial is already the last key.
-            self.change_state(|state| {
-                state.consolidating = None;
-                Ok(())
-            })?;
+            self.fold_done()?;
             self.enqueue(RETIRE, 0, item.target)?;
             self.finish_item(item)?;
             return Ok((1, 0, true));
@@ -132,6 +147,7 @@ impl Overlay {
             None => {
                 let (_, layer) = self.put_inode(&state, &lower)?;
                 self.dirty_counts(1, 0)?;
+                self.unsealed(1, 0)?;
                 layer
             }
         };
@@ -180,10 +196,11 @@ impl Overlay {
         }
         self.execute(
             StatementKind::Inode,
-            "UPDATE fs_inode SET inherited_cutoff=min(inherited_cutoff,?3)
+            "UPDATE fs_inode SET inherited_cutoff=min(inherited_cutoff,?3),lower_mode=(
+                SELECT lower_mode FROM fs_inode WHERE inode=?1 AND generation=?4)
             WHERE inode=?1 AND generation=?2",
-            &[&serial, &top.gen, &integer(bottom.cutoff)?],
-            32,
+            &[&serial, &top.gen, &integer(bottom.cutoff)?, &item.target],
+            40,
         )?;
         self.drop_inode(StatementKind::Reclaim, serial, item.target)?;
         self.advance_item(item, 1, serial, -1, &[])?;

@@ -18,12 +18,10 @@ use layerfs_sandbox::route::machine::Host;
 use layerfs_sandbox::{ExecExit, ExecSlot, Stop};
 
 /// One exec as a host operation carries it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Exec<'a> {
-    /// The Workspace's path (or name).
-    pub path: Option<&'a str>,
-    /// The name its record gives it, for the command's record.
-    pub name: Option<&'a str>,
+    /// Its Workspace's record.
+    pub record: &'a layerfs_sandbox::record::WorkspaceRecord,
     /// The bash command.
     pub command: Option<&'a str>,
     /// The folder it starts in, as a path from the Workspace's root.
@@ -135,22 +133,31 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
     let begun = std::time::Instant::now();
     let state = sandbox(host)?;
     layerfs_home::log::trace::step("registry");
-    let path = required(exec.path, "path")?;
+    let path = required(exec.record.path(), "path")?;
     let command = required(exec.command, "command")?;
     checked_env(exec.env)?;
     let id = match exec.exec_id {
         Some(id) => ExecId::parse(id)?,
         None => ExecId::mint()?,
     };
-    let mount = state.workspace(path)?;
-    let token = mount.bound.token;
-    let directory = mount.ready.directory;
+    let token = state.token_of(exec.record)?;
     let workspace = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    // A cached Ready receipt alone does not prove the Workspace is still
-    // usable. This observation never drains a writeback mount.
+    // A record alone does not prove the Workspace is still usable. This
+    // observation asks for no other Workspace and never drains a writeback
+    // mount. Keep it valid until Running::start. A revoke must
+    // either precede the probe or see the registered command.
+    let binding = layerfs_sandbox::record::discovery::workspace_file(&state, token);
+    let admission = layerfs_home::lock::entity::try_existing(&binding, false)?
+        .ok_or_else(|| refused("Busy", "Workspace binding unavailable"))?;
     let status = layerfs_sandbox::internal::workspace(&mut *state.controls.lend()?)
         .status(token)
-        .map_err(layerfs_sandbox::route::daemon::refusal::failure)?;
+        .map_err(|failure| state.refusal(path, failure))?;
+    let ready = status.kernel.and_then(|kernel| kernel.ready);
+    let ready = ready.ok_or_else(|| state.not_mounted(path))?;
+    if ready.directory != path {
+        return Err(refused("StaleSandbox", "mount path mismatch"));
+    }
+    let directory = ready.directory;
     if let Some(cause) = status.broken {
         return Err(SdkRefusal {
             code: "Failed".to_owned(),
@@ -183,23 +190,26 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         folder,
         exec: id.to_string(),
     });
-    // its stop handle is recorded once the command runs in it
-    let record = ExecRecord::new(&id, &workspace, (&directory, exec.name)).started_by(
+    // its stop handle is recorded before the command runs
+    let record = ExecRecord::new(&id, &workspace, (&directory, exec.record.name())).started_by(
         exec.tag,
         exec.caller,
         command,
     );
     let running = {
-        // No process may register between revocation and final settlement.
-        // A launch already registered is cancelled at its spawn callback.
-        use layerfs_sandbox::record::{discovery, unmount_guard};
-        let _turn = discovery::guard(&state.directory)?;
-        if discovery::workspace_token(&state, path)? != Some(token) {
-            return Err(refused("NotMounted", path));
-        }
-        unmount_guard::check(&state, path)?;
-        Running::start(&state.directory, &state.id, &record)?
+        // No process may run on after the Workspace closed: a closing path
+        // marks it, then ends what is recorded; this records its handle, then
+        // looks for the mark (`Running::spawned`). Never the Sandbox folder's
+        // turn, which mounts hold.
+        use layerfs_sandbox::record::unmount_guard;
+        Running::start_checked(&state.directory, &state.id, &record, || {
+            if !admission.is_current(&binding)? {
+                return Err(refused("NotMounted", path));
+            }
+            unmount_guard::check_token(&state, token)
+        })?
     };
+    drop(admission);
     let mut handle: Option<Stop> = None;
     let mut spawned = |stop: &Stop| {
         handle = Some(stop.clone());

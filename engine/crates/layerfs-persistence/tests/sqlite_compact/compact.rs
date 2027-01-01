@@ -2448,7 +2448,21 @@ fn acquisition_layout_opens_compacts_and_clears_working_rows() {
     // A rebuild clears the working rows and keeps the acquisition tables.
     let dead = whole_file(&reopened, b"a wholly dead pack with acquisition tables");
     let before = generation(&reopened);
+    let mut source = crate::fixtures::table_rows(&path);
     let receipt = reopened.compact(&request(29)).unwrap();
+    let mut rebuilt = crate::fixtures::table_rows(&path);
+    // Only live pack units survive. Init scratch must be empty at rest.
+    let old_units = source.remove("pack_unit").unwrap();
+    let new_units = rebuilt.remove("pack_unit").unwrap();
+    assert!(new_units > 0 && new_units < old_units);
+    for table in ["init_operation", "init_entry", "init_host_file"] {
+        assert_eq!(source.remove(table), Some(0), "{table}");
+        assert_eq!(rebuilt.remove(table), Some(0), "{table}");
+    }
+    let (_plain, _handles, plain_path) = create_store();
+    let plain = crate::fixtures::table_rows(&plain_path);
+    assert!(source.keys().eq(plain.keys()), "unexpected source schema");
+    assert!(rebuilt.keys().eq(plain.keys()), "unexpected rebuilt schema");
     assert_eq!(receipt.path, CompactPath::Rebuild);
     assert_eq!(receipt.generation_after, before + 1);
     let final_handles = reopen(&path);

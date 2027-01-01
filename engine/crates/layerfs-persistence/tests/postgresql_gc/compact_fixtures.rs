@@ -1343,6 +1343,23 @@ fn rebuild_fixture(f: &Fixture) -> FixtureIds {
 
 // ---- tests ----------------------------------------------------------------
 
+fn table_rows(schema: &Schema) -> crate::compact_tables::Rows {
+    let mut db = schema.client();
+    db.query(
+        "SELECT table_name::text, quote_ident(table_name) FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
+        &[],
+    )
+    .unwrap()
+    .iter()
+    .map(|row| {
+        let name: String = row.get(1);
+        let sql = format!("SELECT count(*) FROM {name}");
+        (row.get(0), db.query_one(&sql, &[]).unwrap().get(0))
+    })
+    .collect()
+}
+
 /// AC-02, AC-05, AC-17, AC-18, AC-25, AC-40, AC-41, AC-43, AC-52: the whole
 /// T12.1 rebuild fixture on PostgreSQL. The `live_heads_digest` is the SQLite
 /// golden literal; the §11 report is non-trivial; the depth-2 chain is kept
@@ -1429,7 +1446,20 @@ fn the_rebuild_report_and_markers_hold_on_postgresql() {
         facts.total
     );
 
+    let before_rows = table_rows(schema);
     let receipt = f.handles.compact(&request(0x72)).unwrap();
+    crate::compact_tables::check(
+        before_rows,
+        table_rows(schema),
+        &[
+            ("store_lane", 1, 1),
+            ("store_totals", 64, 64),
+            ("inode_value_block", 7, 7), // in-place cleanup leaves blocks intact
+            ("init_operation", 0, 0),    // no active Init at admission
+            ("init_entry", 0, 0),
+            ("init_host_file", 0, 0),
+        ],
+    );
     assert_eq!(receipt.path, CompactPath::Rebuild);
     assert_eq!(receipt.generation_before, generation_before);
     assert_eq!(receipt.generation_after, generation_before + 1);

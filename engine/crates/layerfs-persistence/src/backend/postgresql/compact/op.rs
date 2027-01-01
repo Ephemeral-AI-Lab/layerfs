@@ -1,6 +1,5 @@
 //! §8 Phase M: the `gc_op` row, the mark tuple, the scratch helpers and the run metrics.
 
-use super::types::takes_rebuild_path;
 use super::types::DeadTotals;
 use super::types::OpRow;
 use super::types::SCRATCH_PREFIX;
@@ -8,6 +7,7 @@ use crate::backend::postgresql::session::connection::Session;
 use crate::backend::postgresql::session::transaction::Mode;
 use crate::backend::postgresql::session::transaction::Transaction;
 use crate::backend::seam::Param;
+use crate::gc::compact::rebuild_pays;
 use crate::gc::compact::CompactFailpoint;
 use crate::gc::compact::CompactKeptWaste;
 use crate::gc::compact::CompactRequest;
@@ -192,6 +192,7 @@ pub(crate) struct Marked {
     pub(crate) tuple: GcTuple,
     /// The stored bytes of the packs the mark retained.
     pub(crate) live: i64,
+    pub(crate) live_metadata: i64,
     /// The §3 decision; the visited ids are loaded only when it is true.
     pub(crate) rebuild: bool,
 }
@@ -215,13 +216,15 @@ pub(crate) fn mark(session: &Arc<Session>, schema: &str) -> HistoryResult<Marked
         // total: a publication after the mark raises `pack` bytes, and
         // reading them later would flip a `none` decision into a rebuild
         // the mark never judged.
-        let live = live_stored(tx, schema)?;
+        let (live, live_metadata) = retained_pack_totals(tx, schema)?;
         // #389 stage G / R4: count only dead bytes in retained packs that
         // `repack_scratch_packs` can actually reclaim (length >= 256, non-delta,
         // and not referenced as a delta base), so stores whose waste sits in
         // non-repackable packs do not rebuild repeatedly for zero gain.
         let repackable_dead = repackable_dead_bytes(tx, schema)?;
-        let rebuild = takes_rebuild_path(tuple.stored, live.saturating_sub(repackable_dead));
+        let stored = u64::try_from(tuple.stored).unwrap_or(0);
+        let retained = u64::try_from(live.saturating_sub(repackable_dead)).unwrap_or(0);
+        let rebuild = rebuild_pays(stored, stored.saturating_sub(retained));
         // The visited ids and the dead set are a rebuild's inputs alone: a
         // `none` round writes its op row and clears it, and loads neither.
         if rebuild {
@@ -231,6 +234,7 @@ pub(crate) fn mark(session: &Arc<Session>, schema: &str) -> HistoryResult<Marked
             mark,
             tuple,
             live,
+            live_metadata,
             rebuild,
         })
     })
@@ -444,16 +448,15 @@ fn persist_dead(tx: &Transaction<'_>, schema: &str) -> HistoryResult<i64> {
 pub(crate) fn persist_mark(
     session: &Arc<Session>,
     schema: &str,
-    mark: &MarkResult,
-    tuple: &GcTuple,
+    marked: &Marked,
     scratch: &str,
     request: &CompactRequest,
-    rebuild: bool,
-) -> HistoryResult<DeadTotals> {
+) -> HistoryResult<i64> {
+    let Marked { mark, tuple, .. } = marked;
     let digest = mark.live_heads_digest().to_vec();
     stage(session, |tx| {
         tx.query(&format!("DELETE FROM {schema}.gc_dead"), Vec::new())?;
-        let logical = if rebuild {
+        let logical = if marked.rebuild {
             persist_dead(tx, schema)?
         } else {
             0
@@ -491,10 +494,7 @@ pub(crate) fn persist_mark(
                 Param::I64(mark.objects().len() as i64),
             ],
         )?;
-        Ok(DeadTotals {
-            logical,
-            ..DeadTotals::default()
-        })
+        Ok(logical)
     })
 }
 
@@ -526,16 +526,22 @@ pub(crate) fn clear_round(
     })
 }
 
-/// The stored bytes of every pack the mark retained.
-fn live_stored(tx: &Transaction<'_>, schema: &str) -> HistoryResult<i64> {
-    scalar(
-        tx,
+/// Capture both totals in the mark snapshot. The build verifies the
+/// scratch tables against these totals adjusted by the repack savings.
+fn retained_pack_totals(tx: &Transaction<'_>, schema: &str) -> HistoryResult<(i64, i64)> {
+    let rows = tx.query(
         &format!(
-            "SELECT COALESCE(SUM(p.length)::bigint,0) FROM {schema}.pack p \
+            "SELECT COALESCE(SUM(p.length)::bigint,0),\
+                    COALESCE((SUM(p.length) FILTER (WHERE p.domain=0))::bigint,0) \
+             FROM {schema}.pack p \
              WHERE EXISTS (SELECT 1 FROM pg_temp.gc_live_pack v WHERE v.pack_id=p.pack_id)"
         ),
         Vec::new(),
-    )
+    )?;
+    let row = rows
+        .first()
+        .ok_or(HistoryError::Integrity("compaction retained totals"))?;
+    Ok((row.get(0)?, row.get(1)?))
 }
 
 /// Whether the Store has any history. Recovery only uses this to distinguish

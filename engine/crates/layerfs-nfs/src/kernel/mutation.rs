@@ -46,12 +46,6 @@ const EXCLUSIVE_MODE: u32 = 0o600;
 #[must_use = "every decided mutation is owed its post-reply release"]
 pub struct Tickets(Vec<KernelMutation>);
 impl Tickets {
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
     /// Called only after the reply's single send attempt returned. A release
     /// that fails is retained with its remaining custody.
     pub fn replied(&mut self, kernel: &Kernel) {

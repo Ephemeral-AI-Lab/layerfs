@@ -31,6 +31,12 @@ be wrong, and a change can be both `fix` and `perf`.
  Paperwork, then run it again and look for problems
 ```
 
+- **Planned for removal.** Decline requests and pull requests to extend the
+  features listed in [the removal plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/README.md#planned-removals),
+  such as adding a backup provider or a new `machine` option. Cite the plan
+  and suggest the replacement. Check what the change does before deciding.
+  Review migration fixes, replacement commands, data loss reports and the
+  removal itself through the normal process.
 - **Not wanted** is not a feeling. The owner said it, in an issue, in the
   policy or when you asked.
 - **The yes before code** is the `Implementation approval`

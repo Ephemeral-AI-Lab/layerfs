@@ -38,10 +38,6 @@ pub struct Shared {
     /// is refused with it, and only a terminal close ends the Workspace. Set
     /// under the lock, read without it.
     pub broken: OnceLock<Arc<OwnerError>>,
-    /// Live maintenance holds (`hold.rs`): while any is taken, no step of
-    /// queued maintenance runs. Outside the lock, so a hold lands while the
-    /// reclaim thread keeps retaking it and stops it at its next step.
-    pub held: AtomicU32,
     /// Foreground jobs and reply attempts waiting for the lock: the reclaim
     /// thread takes no step while any waits (`reclaim::step::turn`).
     pub waiting: AtomicU32,
@@ -76,7 +72,6 @@ impl Shared {
             }),
             changed: Condvar::new(),
             broken: OnceLock::new(),
-            held: AtomicU32::new(0),
             waiting: AtomicU32::new(0),
         }
     }

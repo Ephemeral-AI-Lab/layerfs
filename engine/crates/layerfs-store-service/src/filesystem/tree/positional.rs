@@ -339,12 +339,13 @@ pub struct GrepResume<'a> {
     pub done: bool,
 }
 
-struct InFileResume {
-    root: Option<String>,
-    path: String,
-    offset: u64,
-    line: u64,
-    following: usize,
+/// Byte offset, line number and remaining context within a file.
+type Position = (u64, u64, usize);
+
+struct InFileResume<'a> {
+    root: Option<&'a str>,
+    path: &'a str,
+    position: Position,
 }
 
 /// One page of the lines under `path` that contain `pattern`, a nonempty
@@ -375,13 +376,10 @@ pub fn grep<'a>(
         if r.done {
             return None;
         }
-        let (offset, line) = (r.offset?, r.line?);
         Some(InFileResume {
-            root: r.root.map(str::to_owned),
-            path: r.path.to_owned(),
-            offset,
-            line,
-            following: r.following,
+            root: r.root,
+            path: r.path,
+            position: (r.offset?, r.line?, r.following),
         })
     });
     let mut page = Page {
@@ -399,15 +397,8 @@ pub fn grep<'a>(
         options,
         in_file_resume,
         active_root: String::new(),
-        active_file: String::new(),
-        active_file_seen: 0,
-        last_root: None,
-        last_file: None,
-        last_file_emitted: 0,
-        last_offset: None,
-        last_line: None,
-        last_following: 0,
-        last_file_done: false,
+        last_match: None,
+        last_position: None,
         last_emitted_skipped: resume.map_or(0, |r| r.skipped),
     };
     let mut reuse = search::Reuse::default();
@@ -493,37 +484,28 @@ pub fn grep<'a>(
         items,
         more,
         skipped,
-        last_root,
-        last_file,
-        last_file_emitted,
-        last_offset,
-        last_line,
-        last_following,
-        last_file_done,
+        last_match,
+        last_position,
         last_emitted_skipped,
         ..
     } = page;
     let next = args::next_page(pos, items.len(), more);
     let next_resume = if more {
-        last_file.map(|file| {
+        last_match.map(|(file, root)| {
             let mut m = vec![
                 ("path".to_owned(), SdkValue::text(file)),
                 ("skipped".to_owned(), SdkValue::Int(last_emitted_skipped)),
             ];
-            if last_file_done {
-                m.push(("done".to_owned(), SdkValue::Bool(true)));
-            } else if let (Some(offset), Some(line)) = (last_offset, last_line) {
+            if let Some((offset, line, following)) = last_position {
                 m.push(("offset".to_owned(), SdkValue::Int(offset as i64)));
                 m.push(("line".to_owned(), SdkValue::Int(line as i64)));
-                if last_following > 0 {
-                    m.push(("following".to_owned(), SdkValue::Int(last_following as i64)));
+                if following > 0 {
+                    m.push(("following".to_owned(), SdkValue::Int(following as i64)));
                 }
             } else {
-                m.push(("skip".to_owned(), SdkValue::Int(last_file_emitted as i64)));
+                m.push(("done".to_owned(), SdkValue::Bool(true)));
             }
-            if let Some(root) = last_root {
-                m.push(("root".to_owned(), SdkValue::text(root)));
-            }
+            m.push(("root".to_owned(), SdkValue::text(root)));
             SdkValue::Map(m)
         })
     } else {
@@ -556,17 +538,12 @@ struct Page<'p> {
     skipped: i64,
     fold: bool,
     options: &'p grep::Options,
-    in_file_resume: Option<InFileResume>,
+    in_file_resume: Option<InFileResume<'p>>,
     active_root: String,
-    active_file: String,
-    active_file_seen: u64,
-    last_root: Option<String>,
-    last_file: Option<String>,
-    last_file_emitted: u64,
-    last_offset: Option<u64>,
-    last_line: Option<u64>,
-    last_following: usize,
-    last_file_done: bool,
+    /// The last file that contributed a row, and its search root.
+    last_match: Option<(String, String)>,
+    /// None means that file is finished, including a whole-file summary.
+    last_position: Option<Position>,
     last_emitted_skipped: i64,
 }
 
@@ -594,15 +571,9 @@ impl Page<'_> {
             if self.more {
                 continue;
             }
-            self.active_file.clear();
-            self.active_file.push_str(&file);
-            self.active_file_seen = 0;
             let file_resume = self.in_file_resume.as_ref().and_then(|r| {
-                let root_ok = r
-                    .root
-                    .as_deref()
-                    .is_none_or(|root| root == self.active_root);
-                (root_ok && r.path == file).then_some((r.offset, r.line, r.following))
+                let root_ok = r.root.is_none_or(|root| root == self.active_root);
+                (root_ok && r.path == file).then_some(r.position)
             });
             if file_resume.is_some() {
                 self.in_file_resume = None;
@@ -620,6 +591,7 @@ impl Page<'_> {
             if absent {
                 reuse.none(content);
             }
+            let before = self.items.len();
             let scan = if absent {
                 Ok(())
             } else if self.options.uses_literal_scan() {
@@ -671,6 +643,7 @@ impl Page<'_> {
                         item.push(("count", SdkValue::Int(count)));
                     }
                     self.push(
+                        &file,
                         SdkValue::Map(
                             item.into_iter()
                                 .map(|(key, value)| (key.to_owned(), value))
@@ -685,12 +658,14 @@ impl Page<'_> {
                 Err(e) if e.code == "Binary" => self.skipped += 1,
                 other => other?,
             }
-            if !self.more
-                && self.last_file.as_deref() == Some(file.as_str())
-                && self.last_root.as_deref() == Some(self.active_root.as_str())
-            {
-                self.last_file_done = true;
-                self.last_emitted_skipped = self.skipped;
+            // Lookahead can finish other files without admitting a row.
+            // Keep the position and skip count of the last admitted row.
+            if self.items.len() != before {
+                self.last_match = Some((file, self.active_root.clone()));
+                if !self.more {
+                    self.last_position = None;
+                    self.last_emitted_skipped = self.skipped;
+                }
             }
         }
         Ok(())
@@ -708,19 +683,21 @@ impl Page<'_> {
         if !line.matched {
             fields.push(("context".to_owned(), SdkValue::Bool(true)));
         }
-        self.push(SdkValue::Map(fields), Some((end_offset, n + 1, following)))
+        self.push(
+            file,
+            SdkValue::Map(fields),
+            Some((end_offset, n + 1, following)),
+        )
     }
 
-    fn push(&mut self, item: SdkValue, resume_pos: Option<(u64, u64, usize)>) -> bool {
+    fn push(&mut self, file: &str, item: SdkValue, position: Option<Position>) -> bool {
         if self.found < self.pos {
             self.found += 1;
-            self.active_file_seen += 1;
             return true;
         }
         let cost = facts::value_bytes(&item) + 1;
-        let (file, root) = (&self.active_file, &self.active_root);
         // The cursor this item would end the page with names its file and root.
-        let cursor = facts::text_bytes(file) + facts::text_bytes(root);
+        let cursor = facts::text_bytes(file) + facts::text_bytes(&self.active_root);
         match args::admit(
             self.items.len(),
             self.limit,
@@ -740,25 +717,8 @@ impl Page<'_> {
             }
         }
         self.spent += cost;
-        self.active_file_seen += 1;
-        self.last_root = Some(self.active_root.clone());
-        self.last_file = Some(self.active_file.clone());
-        self.last_file_emitted = self.active_file_seen;
+        self.last_position = position;
         self.last_emitted_skipped = self.skipped;
-        match resume_pos {
-            Some((offset, line, following)) => {
-                self.last_offset = Some(offset);
-                self.last_line = Some(line);
-                self.last_following = following;
-                self.last_file_done = false;
-            }
-            None => {
-                self.last_offset = None;
-                self.last_line = None;
-                self.last_following = 0;
-                self.last_file_done = true;
-            }
-        }
         self.items.push(item);
         true
     }

@@ -12,6 +12,11 @@ works.
 
 **Contents:** [Which review](#which-review) · [The flow](#the-flow) · [Rules](#rules) · [Done when](#done-when) · [Every page](#every-page)
 
+At first look, decline feature requests and pull requests that extend
+[features planned for removal](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/README.md#planned-removals).
+Explain which feature is retiring and point to its replacement.
+[Check the scope](decide.md#first-look) before rejecting a change.
+
 ## Which review
 
 | You are | Start with | You write |
@@ -78,7 +83,7 @@ review it. Start a fresh session.
    |
    +-- S1, S2 or S3, by this change --> fixed, with a test --> review again
    +-- S1 or S2, only suspected ------> try it: seen, or ruled out
-   +-- already on main, seen there ---> its own issue, before the merge
+   +-- already on main, seen there ---> its own issue; the merge goes on
    +-- about security ----------------> never in public, only privately
    +-- S4 ----------------------------> the author decides
    |

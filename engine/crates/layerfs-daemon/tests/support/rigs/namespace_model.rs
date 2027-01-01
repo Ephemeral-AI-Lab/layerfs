@@ -3,8 +3,13 @@
 //! canonical walker reads a published root only to be compared against it.
 use layerfs_content::{
     filesystem::{
-        tree::inode::codec::{decode_inode_page, InodePage},
-        FilesystemRead, FilesystemRootId, PathName,
+        tree::{
+            attribute::{read_portable, AttributeReadWork},
+            directory::read::{list_after, DirectoryReadWork},
+            entries::TreeTable,
+            inode::codec::{decode_inode_page, InodePage},
+        },
+        DirectoryRoot, FilesystemRootId, PathName, SymlinkTarget,
     },
     object::inode_leaf::InodeKind,
     AuthenticatedObjects, ObjectId,
@@ -373,19 +378,26 @@ pub fn identified(rows: Vec<Raw>) -> Flat {
 /// Complete walk of one published canonical root through the ordinary reader:
 /// every name, kind, portable metadata, link count, byte and symlink target.
 pub fn canonical(objects: &dyn AuthenticatedObjects, root: ObjectId) -> Flat {
-    let mut reader = FilesystemRead::new(objects, FilesystemRootId(root)).unwrap();
+    let tree = TreeTable::open(objects, FilesystemRootId(root)).unwrap();
     let mut rows = Vec::new();
-    let mut pending = vec![(Vec::new(), reader.root().root_inode().serial())];
+    let mut pending = vec![(Vec::new(), tree.root_serial())];
     while let Some((path, serial)) = pending.pop() {
-        let value = reader.resolve_inode(serial).unwrap().value;
-        let metadata = reader.read_portable_inode(serial).unwrap();
+        let value = tree.value(objects, serial).unwrap().expect("bound inode");
+        let work = &mut AttributeReadWork::default();
+        let metadata = read_portable(objects, value.metadata_root, value.kind, work).unwrap();
         let (kind, payload) = match value.kind {
             InodeKind::Directory => {
                 let mut after: Option<PathName> = None;
                 loop {
-                    let page = reader
-                        .list_inode(serial, after.as_ref(), 64, 32768)
-                        .unwrap();
+                    let page = list_after(
+                        objects,
+                        DirectoryRoot(value.content_root),
+                        after.as_ref(),
+                        64,
+                        32768,
+                        &mut DirectoryReadWork::default(),
+                    )
+                    .unwrap();
                     for (name, child) in &page.entries {
                         pending.push((join(&path, name.as_bytes()), *child));
                     }
@@ -401,7 +413,10 @@ pub fn canonical(objects: &dyn AuthenticatedObjects, root: ObjectId) -> Flat {
             }
             InodeKind::Symlink => (
                 SYMLINK,
-                reader.readlink_inode(serial).unwrap().as_bytes().to_vec(),
+                SymlinkTarget::decode(&objects.read_canonical(value.content_root).unwrap())
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
             ),
             InodeKind::RegularFile => {
                 let mut bytes = Vec::new();
@@ -437,7 +452,7 @@ pub fn canonical(objects: &dyn AuthenticatedObjects, root: ObjectId) -> Flat {
     walked.sort_unstable();
     walked.dedup();
     let mut stored = Vec::new();
-    let mut pages = vec![reader.root().inode_table()];
+    let mut pages = vec![tree.root.inode_table()];
     while let Some(page) = pages.pop() {
         match decode_inode_page(&objects.read_canonical(page).unwrap()).unwrap() {
             InodePage::Leaf { entries } => stored.extend(entries.iter().map(|(serial, _)| *serial)),

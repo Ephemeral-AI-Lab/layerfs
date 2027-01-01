@@ -21,7 +21,7 @@ The `backup` calls: connect r2 or S3-endpoint buckets, list the Store files on t
     v
  restore <bucket> <file> <store>     (bucket -> sqlite Store on the host machine) -- link saved
     v
- doctor <bucket> [--full]            (record, key, reach, one listing; --full writes)
+ doctor <bucket>                     (record, key, reach, one listing)
  disconnect <bucket>                 (forget bucket, key and links; files stay)
 ```
 
@@ -33,6 +33,7 @@ The `backup` calls: connect r2 or S3-endpoint buckets, list the Store files on t
 | [`backup.create`](#backupcreate) | `{ file, size }` | `admin` |
 | [`backup.restore`](#backuprestore) | `{ ok }` + `projects` | `admin` |
 | [`backup.doctor`](#backupdoctor) | the doctor report | `admin` |
+| [`backup.test_write`](#backuptest_write) | `{ ok, ... }` write probe | `admin` |
 
 A bucket is an r2 or S3-endpoint bucket and prefix, recorded by name in
 `backup/<name>/record.json`; each Store keeps one link per bucket in its

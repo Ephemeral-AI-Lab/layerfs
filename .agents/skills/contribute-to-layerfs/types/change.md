@@ -19,12 +19,10 @@ new default, a command that goes away.
 
 ## Bring
 
-Beside what [every change brings](../SKILL.md#pick-the-type):
+Beside what [every change brings](../SKILL.md#pick-the-type) and the `change` lines of the [body](../templates/pr-body.md), with real output:
 
 | What | Detail |
 | --- | --- |
-| the old and the new behaviour, with real output | [type block](../templates/pr-block/change.md) |
 | what a [public change](../guides/public-changes.md) brings | nearly every `change` is one |
 | a way over for people who use the old form | a removed name is refused, and the refusal names the new one; keeping both is the owner's choice. A new default or output cannot refuse anything: say how to get the old behaviour, or that it is gone |
-| a line for the release notes | what changed, and what to do |
 | the changed tests | each changed expected value listed with its reason |

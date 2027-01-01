@@ -10,7 +10,7 @@
 //! chains, lists that are short or gone, and random runs of all of these.
 #![allow(dead_code)]
 use crate::race_script::leaf_of;
-use crate::turn::{this_turn, turn};
+use crate::take::Take;
 use layerfs_content::{
     file::{encode_whole_file_payload, mapping::encode_chunk_object},
     object::encode_bytes_object,
@@ -603,7 +603,12 @@ fn small(role: ObjectRole, tag: u64, at: usize) -> FinalizedObject {
 /// Saves that each walk so many chains that the table of counts, 4,096 entries,
 /// is full once and emptied: the walks follow each other without a gap, so it
 /// happens within one, and `phase` moves it through every place of a chain.
-pub fn emptied(mut alone: Alone, role: ObjectRole, phases: std::ops::Range<usize>) -> Vec<String> {
+pub fn emptied(
+    mut alone: Alone,
+    role: ObjectRole,
+    phases: std::ops::Range<usize>,
+    take: Take,
+) -> Vec<String> {
     let cap = alone.cap(role);
     let chains = 4_096 / (cap + 1) + 40;
     let kept = alone.handle();
@@ -616,7 +621,7 @@ pub fn emptied(mut alone: Alone, role: ObjectRole, phases: std::ops::Range<usize
             .save(&kept, &level.collect::<Vec<_>>(), false)
             .unwrap();
     }
-    for phase in this_turn(&format!("emptied {role:?}"), phases) {
+    for phase in take.of(&format!("emptied {role:?}"), phases) {
         // Its walk leaves `phase` entries and one before the others begin.
         let lead = on(
             small(role, 0, 1_000 + phase),
@@ -796,17 +801,23 @@ thread_local! {
 /// Runs the seeds, or `LAYERFS_COUNT_SEEDS` of them from `LAYERFS_COUNT_FIRST`
 /// (0) on, and fails with all that broke. The seeds asked for here, all of them,
 /// must get to the cap of a file, a page and a leaf: elsewhere a wrong count
-/// does no harm. A run's turn of them must store something at a cap.
-pub fn randoms(what: &str, seeds: std::ops::Range<u64>, each: impl Fn(u64) -> Vec<String>) {
+/// does no harm. Those a run takes must store something at a cap.
+pub fn randoms(
+    what: &str,
+    seeds: std::ops::Range<u64>,
+    take: Take,
+    each: impl Fn(u64) -> Vec<String>,
+) {
     let knob = |name: &str| std::env::var(name).ok().map(|value| value.parse().unwrap());
     let first: u64 = knob("LAYERFS_COUNT_FIRST").unwrap_or(0);
     let asked = knob("LAYERFS_COUNT_SEEDS").map(|count: u64| first..first + count);
-    let (own, every) = (asked.is_none(), turn().is_none());
+    let (own, all) = (asked.is_none(), seeds.clone().count());
     AT_THE_CAPS.take();
     let seeds: Vec<u64> = match asked {
         Some(asked) => asked.collect(),
-        None => this_turn(what, seeds),
+        None => take.of(what, seeds),
     };
+    let every = own && seeds.len() == all;
     let mut broken = Vec::new();
     for &seed in &seeds {
         broken.extend(
@@ -820,7 +831,7 @@ pub fn randoms(what: &str, seeds: std::ops::Range<u64>, each: impl Fn(u64) -> Ve
         println!("COUNTS {what}: offered on a base at the cap and stored there {caps:?}");
         for role in ["WholeFile", "DirectoryLeaf", "InodeLeaf"] {
             let reached = caps.iter().all(|roles| roles.contains(role));
-            let kept = !(own && every) || reached;
+            let kept = !every || reached;
             assert!(kept, "{role} never got to its cap: {caps:?}");
         }
         assert!(!own || !caps[1].is_empty(), "nothing was stored at a cap");
@@ -834,7 +845,7 @@ pub fn each(
     run: impl Fn(usize, bool) -> Vec<String>,
 ) -> Vec<String> {
     let both = |kind| [(kind, false), (kind, true)];
-    let runs = this_turn("kinds", kinds.flat_map(both));
+    let runs = Take::Whole.of("kinds", kinds.flat_map(both));
     runs.into_iter()
         .flat_map(|(kind, captured)| run(kind, captured))
         .collect()

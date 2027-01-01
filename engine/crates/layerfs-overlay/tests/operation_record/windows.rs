@@ -2,7 +2,7 @@
 //! every answer and every refusal is that of one key at a time.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{explain_indexed_operation_record, Temp};
 use std::collections::BTreeMap;
 
 fn key(kind: u32, number: u64) -> IndexedOperationRecordKey {
@@ -99,9 +99,7 @@ fn many_keys_are_answered_in_the_order_asked_and_neighbours_by_one_statement() {
         .unwrap()
         .is_empty());
 
-    let plans = db
-        .explain_indexed_operation_record(scope, key(5, 1), key(5, 1).key)
-        .unwrap();
+    let plans = explain_indexed_operation_record(scope, key(5, 1), key(5, 1).key);
     assert!(plans.iter().any(|plan| plan.starts_with("range: SEARCH")
         && plan.contains("USING PRIMARY KEY")
         && plan.contains("key>? AND key<?")));

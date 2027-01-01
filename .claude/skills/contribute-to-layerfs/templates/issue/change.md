@@ -1,10 +1,11 @@
-### Today
+### What goes wrong
 
-<What it does now, with a command and its output.>
+<What it does now, with a command and its output, and whom that hurts.>
 
-### Instead
+### Proposal: before and after
 
-<What it should do, with the same command.>
+<What it should do, with the same command, and a BEFORE and AFTER diagram from
+guides/diagrams.md. The pull request uses it again.>
 
 ### Why
 

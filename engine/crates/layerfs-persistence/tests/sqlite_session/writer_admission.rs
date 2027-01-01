@@ -516,7 +516,16 @@ fn hold_turn(
     (holder, release_tx)
 }
 
+/// Both parts sleep [`LONG_HOLD`], so they run at once.
 #[test]
+fn waiting_writers_outlive_the_old_window_and_succeed() {
+    std::thread::scope(|threads| {
+        threads.spawn(queued_writers_outlive_the_old_window_and_all_succeed);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        threads.spawn(a_cross_process_waiter_outlives_the_old_window_and_succeeds);
+    });
+}
+
 fn queued_writers_outlive_the_old_window_and_all_succeed() {
     let temp = support::Temp::new("writer-admission-long");
     let handles = create(&temp.join("store.sqlite"));
@@ -548,7 +557,6 @@ fn queued_writers_outlive_the_old_window_and_all_succeed() {
     );
 }
 
-#[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn a_cross_process_waiter_outlives_the_old_window_and_succeeds() {
     let temp = support::Temp::new("wl");

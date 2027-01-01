@@ -30,8 +30,9 @@
 //! Store call holds some changes ahead (its `change/ahead.rs`, 512 KiB).
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::admin::host_worker::write::{header, InputKind};
+use crate::Result;
 use layerfs_home::json;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{failed, invalid_input, Outcome};
 use layerfs_machine::route::{
     StreamFrame, StreamReader, StreamSender, FRAME_LIMITS, STREAM_KEEPALIVE, STREAM_PIECE,
 };
@@ -56,11 +57,11 @@ enum Item {
 
 fn not_json(why: &str) -> SdkRefusal {
     crate::admin::host_worker::write::note_not_json();
-    refused("InvalidInput", format!("the input is not JSON: {why}"))
+    invalid_input(format!("the input is not JSON: {why}"))
 }
 
 fn unreadable(error: std::io::Error) -> SdkRefusal {
-    refused("InvalidInput", format!("cannot read the input: {error}"))
+    invalid_input(format!("cannot read the input: {error}"))
 }
 
 /// Sends the deferred `source` as `kind`. Nothing is resent; an error
@@ -69,16 +70,16 @@ pub(crate) fn send(
     kind: InputKind,
     source: &mut Option<Box<dyn Read + Send>>,
     sender: &mut StreamSender<'_>,
-) -> Result<(), SdkRefusal> {
+) -> Result<()> {
     let source = source
         .take()
-        .ok_or_else(|| refused("Failed", "the input was already read"))?;
+        .ok_or_else(|| failed("the input was already read"))?;
     // pieces are bounded; a change is not, so changes pass hand to hand
     let queued = match kind {
         InputKind::Content => QUEUED,
         InputKind::Changes => 0,
     };
-    let (items, received) = sync_channel::<Result<Item, SdkRefusal>>(queued);
+    let (items, received) = sync_channel::<Result<Item>>(queued);
     // The reader is detached: on an early stop it ends at its next send,
     // or with this process, without the sender waiting for its input. It
     // parses and converts changes too, so the sender's keepalive goes on
@@ -94,7 +95,7 @@ pub(crate) fn send(
                 let _ = items.send(Err(refusal));
             }
         })
-        .map_err(|error| refused("Failed", format!("cannot start the input reader: {error}")))?;
+        .map_err(|error| failed(format_args!("cannot start the input reader: {error}")))?;
     loop {
         let item = match received.recv_timeout(STREAM_KEEPALIVE) {
             Ok(item) => item?,
@@ -102,9 +103,7 @@ pub(crate) fn send(
                 sender.wait()?;
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(refused("Failed", "the input reader stopped"))
-            }
+            Err(RecvTimeoutError::Disconnected) => return Err(failed("the input reader stopped")),
         };
         match (kind, item) {
             (_, Item::Piece(piece)) => sender.content(&piece)?,
@@ -117,9 +116,9 @@ pub(crate) fn send(
 
 /// A converted change and, for a write, its content taken out of it: the
 /// content travels as data frames after the change, never in its JSON.
-fn split_content(mut change: SdkValue) -> Result<(SdkValue, Option<SdkValue>), SdkRefusal> {
+fn split_content(mut change: SdkValue) -> Result<(SdkValue, Option<SdkValue>)> {
     let SdkValue::Map(fields) = &mut change else {
-        return Err(refused("Failed", "a change was not converted to a record"));
+        return Err(failed("a change was not converted to a record"));
     };
     let write = fields
         .iter()
@@ -139,11 +138,7 @@ fn split_content(mut change: SdkValue) -> Result<(SdkValue, Option<SdkValue>), S
 }
 
 /// One converted change, with a write's content streamed after it.
-fn send_change(
-    change: SdkValue,
-    index: usize,
-    sender: &mut StreamSender<'_>,
-) -> Result<(), SdkRefusal> {
+fn send_change(change: SdkValue, index: usize, sender: &mut StreamSender<'_>) -> Result<()> {
     let (change, content) = split_content(change)?;
     let Some(content) = content else {
         return sender.change(change);
@@ -154,7 +149,7 @@ fn send_change(
         SdkValue::Bytes(bytes) => sender.content(bytes)?,
         _ => {
             // named by its index, as file.apply names a refused change
-            let refusal = refused("InvalidInput", "write content must be text or bytes");
+            let refusal = invalid_input("write content must be text or bytes");
             let refusal = crate::data::file::with_index(refusal, index);
             return Err(refusal);
         }
@@ -333,10 +328,7 @@ impl Read for Failed {
 }
 
 /// Content in pieces of [`STREAM_PIECE`] bytes, the last one shorter.
-fn pieces(
-    mut source: Box<dyn Read + Send>,
-    items: &SyncSender<Result<Item, SdkRefusal>>,
-) -> Result<(), SdkRefusal> {
+fn pieces(mut source: Box<dyn Read + Send>, items: &SyncSender<Result<Item>>) -> Result<()> {
     loop {
         let mut piece = vec![0; STREAM_PIECE];
         let mut filled = 0;
@@ -366,10 +358,7 @@ fn pieces(
 
 /// The elements of a JSON list, each built from the input as it is read
 /// (no copy of its text) and converted to the Store's form.
-fn elements(
-    source: Box<dyn Read + Send>,
-    items: &SyncSender<Result<Item, SdkRefusal>>,
-) -> Result<(), SdkRefusal> {
+fn elements(source: Box<dyn Read + Send>, items: &SyncSender<Result<Item>>) -> Result<()> {
     let mut input = BufReader::with_capacity(64 << 10, source);
     let mut index = 0;
     let ended = each_element(&mut input, &mut |change| {
@@ -387,9 +376,9 @@ fn elements(
 /// to the Store's form, while it answers true; whether the list ended.
 fn each_element(
     input: &mut dyn BufRead,
-    each: &mut dyn FnMut(SdkValue) -> Result<bool, SdkRefusal>,
-) -> Result<bool, SdkRefusal> {
-    let next = |input: &mut dyn BufRead| -> Result<Option<u8>, SdkRefusal> {
+    each: &mut dyn FnMut(SdkValue) -> Result<bool>,
+) -> Result<bool> {
+    let next = |input: &mut dyn BufRead| -> Result<Option<u8>> {
         loop {
             let byte = input.fill_buf().map_err(unreadable)?.first().copied();
             match byte {
@@ -401,8 +390,7 @@ fn each_element(
     if next(input)? != Some(b'[') {
         // a value that is not a list runs direct, which reads it whole;
         // only a list that does not parse reaches here as no list
-        return Err(refused(
-            "InvalidInput",
+        return Err(invalid_input(
             "`changes` must be a list of changes or unified diff text",
         ));
     }
@@ -452,7 +440,7 @@ struct Spilled<'r, 'a> {
 }
 
 impl<'r, 'a> Spilled<'r, 'a> {
-    fn read(reader: &'r mut StreamReader<'a>) -> Result<SdkValue, SdkRefusal> {
+    fn read(reader: &'r mut StreamReader<'a>) -> Result<SdkValue> {
         // the reader's buffer still holds an earlier frame: start past it
         let at = reader.piece.len();
         let mut input = Self {
@@ -480,9 +468,7 @@ impl<'r, 'a> Spilled<'r, 'a> {
         }
         match (change, rest) {
             (Ok(change), Ok(())) => Ok(change),
-            (Err(error), _) => Err(refused(
-                "InvalidInput",
-                format!(
+            (Err(error), _) => Err(invalid_input(format!(
                     "streamed input: a spilled change is not valid within the host worker's budget for one change: {}; nothing was committed",
                     error.0
                 ),
@@ -542,7 +528,7 @@ struct Body<'r, 'a> {
 }
 
 impl Body<'_, '_> {
-    fn frame(&mut self) -> Result<StreamFrame, SdkRefusal> {
+    fn frame(&mut self) -> Result<StreamFrame> {
         loop {
             match self.reader.next_frame()? {
                 StreamFrame::Wait => {}
@@ -559,14 +545,11 @@ impl Body<'_, '_> {
 }
 
 fn out_of_order() -> SdkRefusal {
-    refused(
-        "InvalidInput",
-        "streamed input: a frame out of order; nothing was committed",
-    )
+    invalid_input("streamed input: a frame out of order; nothing was committed")
 }
 
 impl Source for Body<'_, '_> {
-    fn next(&mut self) -> Result<Option<SdkValue>, SdkRefusal> {
+    fn next(&mut self) -> Result<Option<SdkValue>> {
         if self.content || self.ended {
             return Err(out_of_order());
         }
@@ -580,15 +563,14 @@ impl Source for Body<'_, '_> {
                 self.ended = true;
                 Ok(None)
             }
-            StreamFrame::End { .. } => Err(refused(
-                "InvalidInput",
+            StreamFrame::End { .. } => Err(invalid_input(
                 "streamed input: its end does not match what was sent; nothing was committed",
             )),
             _ => Err(out_of_order()),
         }
     }
 
-    fn piece(&mut self) -> Result<Option<&[u8]>, SdkRefusal> {
+    fn piece(&mut self) -> Result<Option<&[u8]>> {
         if !self.content {
             return Err(out_of_order());
         }

@@ -2,11 +2,11 @@
 //!
 //! A new mapping page is offered, as its advisory delta base, the stored page of
 //! an earlier version of the same file at the same level whose logical range
-//! holds the new page's first byte. The correspondence is positional, as the
-//! chunk correspondence of [`super::predecessor`] is: the two trees partition one
-//! logical file, the builder fills pages from the start, and an edit rewrites
-//! only the pages on the paths it touches, so the page at the same level and
-//! offset is the page the new one was split, shifted or extended from. Storage
+//! holds the new page's first byte. The correspondence is positional: the
+//! two trees partition one logical file, the builder fills pages from the start,
+//! and an edit rewrites only the pages on the paths it touches, so the page at
+//! the same level and offset is the page the new one was split, shifted or
+//! extended from. Storage
 //! decides whether the base is acquired and worth a COPY/INSERT program; a wrong
 //! hint costs a trial, never correctness.
 //!

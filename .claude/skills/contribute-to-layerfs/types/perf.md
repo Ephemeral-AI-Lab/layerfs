@@ -37,8 +37,8 @@ Beside what [every change brings](../SKILL.md#pick-the-type):
 | [the same results](#the-same-results) as before | the script compares them; existing tests pass, with no check weakened |
 | `perf/<repo>-<n>/` | the script and `result.json` ([mini benchmark](../guides/mini-bench.md)) |
 | the [counts](../guides/mini-bench.md#counts) on the path | kernel requests, PostgreSQL round trips, SQL statements: before and after |
-| the results table, the Big O and [the trade](../guides/trade-offs.md) | what it gains and what it pays: RAM, CPU, speed or disk ([type block](../templates/pr-block/perf.md)) |
-| at least one [before and after diagram](../guides/perf-scenarios.md) | copied from its scenario, with your counts |
+| the results table, the Big O and [the trade](../guides/trade-offs.md) | what it gains and what it pays: RAM, CPU, speed or disk ([block](../templates/pr-block/perf.md)) |
+| a before and after diagram | copied from its [scenario](../guides/perf-scenarios.md), with your counts; read only the scenario that fits. It also names the Big O and the usual trap |
 | a limit for every new buffer, cache or queue | a fixed size, never one that grows with the input |
 | one pair of a 1 GB run | when it touches Commit or storage; once, by hand, never in the script or the tests |
 
@@ -53,13 +53,6 @@ A faster version can return a wrong answer that no test covers.
    read it again, and see the new data.
 3. **A bug found on the way is a `fix` issue.** It is fixed first,
    so the speedup is measured against correct code.
-
-## The scenario decides the diagram and the counts
-
-[Perf scenarios](../guides/perf-scenarios.md) has a before and after diagram,
-the counts, the Big O and the usual trap for each:
-
-Read only the scenario that fits; its table is at the top of that page.
 
 ## The goal decides what to show
 

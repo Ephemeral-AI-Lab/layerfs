@@ -258,6 +258,15 @@ impl Rig {
         uid: u32,
         gid: u32,
     ) -> Server {
+        self.serve_as(listener, view, (uid, gid), true)
+    }
+    pub fn serve_as(
+        &self,
+        listener: TcpListener,
+        view: &(Arc<BoundWorkspace>, KernelMount),
+        (uid, gid): (u32, u32),
+        read_only: bool,
+    ) -> Server {
         Server::start(
             listener,
             Arc::new(Mounted(view.0.clone())),
@@ -266,7 +275,7 @@ impl Rig {
                 path: "/".into(),
                 uid,
                 gid,
-                read_only: true,
+                read_only,
                 refuse_apple_double: true,
                 lookups_held: self.lookups_held,
                 cookies_held: self.cookies_held,

@@ -6,15 +6,9 @@ use crate::mount;
 use std::sync::atomic::Ordering;
 
 impl KernelSession {
-    /// The abort control bound at attach is still held, unused.
-    pub fn abort_bound(&self) -> bool {
-        self.abort.is_some()
-    }
-
     /// Performs the connection's single abort write (when a `fusectl` control
     /// is bound) and unconditionally stops request service.
-    pub(super) fn abort_and_stop(&mut self) {
-        self.forced_attempted = true;
+    fn abort_and_stop(&mut self) {
         if let Some(control) = self.abort.take() {
             let written = mount::abort(&control);
             drop(control);
@@ -55,8 +49,6 @@ impl KernelSession {
         detach_error: Option<nix::errno::Errno>,
     ) -> Box<StillMounted> {
         Box::new(StillMounted {
-            mounting: self.mounting,
-            directory: self.directory.clone(),
             detach_error,
             forced: self.forced(),
             session: self,
@@ -82,8 +74,6 @@ mod tests {
             device: (0, 70),
             filesystem: "fuse".into(),
             source: "layerfs".into(),
-            options: String::new(),
-            super_options: String::new(),
         };
         let mut current = bound.clone();
         assert!(same_mount(&bound, &current));

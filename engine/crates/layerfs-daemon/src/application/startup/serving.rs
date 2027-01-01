@@ -221,7 +221,6 @@ mod linux {
             },
         })
         .map(|serving| Some(Arc::new(serving)))
-        .map_err(|failure| io::Error::other(failure.to_string()))
     }
     /// The command identity must never open the FUSE device. The deployment
     /// supplies the daemon's own device node (a namespaces Sandbox makes one,

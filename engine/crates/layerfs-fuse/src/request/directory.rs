@@ -159,7 +159,7 @@ impl KernelFilesystem {
             return;
         };
         let shared = self.shared.clone();
-        let serial = self.identity.serial(inode);
+        let serial = self.shared.identity.serial(inode);
         let request = req.unique().0;
         self.serve(
             permit,

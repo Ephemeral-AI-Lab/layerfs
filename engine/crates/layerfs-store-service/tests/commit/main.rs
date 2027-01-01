@@ -20,6 +20,8 @@ mod pending_merge;
 mod pipeline;
 mod publish_expected_base;
 mod reclaim;
+#[path = "../support/reclaim_pin.rs"]
+mod reclaim_pin;
 mod refused_again;
 mod relink_commit;
 mod replaced_files;

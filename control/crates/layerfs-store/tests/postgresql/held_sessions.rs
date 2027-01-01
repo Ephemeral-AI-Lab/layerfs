@@ -134,31 +134,19 @@ impl Database {
         self.schema(binding);
     }
 
-    /// The process ids of the backends other than this test's admin
-    /// connections.
+    /// The process ids of the sessions, without the server's own workers. A
+    /// closed session is among them until its process has ended, so two of
+    /// these are never equal for sure: ask which are new.
     fn pids(&self) -> std::collections::BTreeSet<i32> {
         let mut admin = postgres::Client::connect(&self.source, postgres::NoTls).unwrap();
         let rows = admin
             .query(
                 "SELECT pid FROM pg_stat_activity WHERE datname = $1 \
-                 AND pid <> pg_backend_pid()",
+                 AND backend_type = 'client backend'",
                 &[&self.name],
             )
             .unwrap();
         rows.iter().map(|row| row.get(0)).collect()
-    }
-
-    /// Backends other than this test's admin connections.
-    fn backends(&self) -> i64 {
-        let mut admin = postgres::Client::connect(&self.source, postgres::NoTls).unwrap();
-        let row = admin
-            .query_one(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 \
-                 AND pid <> pg_backend_pid()",
-                &[&self.name],
-            )
-            .unwrap();
-        row.get(0)
     }
 }
 
@@ -215,6 +203,80 @@ fn ok(_: &layerfs_store_service::StoreService) -> layerfs_home::reply::outcome::
     Ok(SdkValue::Null)
 }
 
+/// Passes connections on to the server `url` names while the flag is set, and
+/// keeps every byte to itself while it is not, as a server that stands still;
+/// with the flag, the same URL through it.
+fn through(url: &str) -> (Arc<AtomicBool>, String) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let config: postgres::Config = url.parse().unwrap();
+    let postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else {
+        panic!("a TCP server");
+    };
+    let server = format!("{host}:{}", config.get_ports()[0]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = listener.local_addr().unwrap().to_string();
+    let passes = Arc::new(AtomicBool::new(true));
+    let (flag, to) = (passes.clone(), server.clone());
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (client, server) = (client.unwrap(), TcpStream::connect(&to).unwrap());
+            let ways = [(&client, &server), (&server, &client)];
+            for (mut from, mut into) in
+                ways.map(|(from, into)| (from.try_clone().unwrap(), into.try_clone().unwrap()))
+            {
+                let flag = flag.clone();
+                std::thread::spawn(move || {
+                    let mut bytes = [0; 8192];
+                    while let Ok(read @ 1..) = from.read(&mut bytes) {
+                        while !flag.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        if into.write_all(&bytes[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = into.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    (passes, url.replacen(&server, &here, 1))
+}
+
+/// A status asks for its Branch's head on the held session. A server that
+/// falls silent ends that read in 2 s, with a session and without one; one
+/// that answers keeps the session, also past the time the read had.
+#[test]
+fn the_head_of_a_silent_server_is_not_waited_for() {
+    use layerfs_store::data::branch::{branch_named, head};
+    let Some(source) = url() else { return };
+    let _serial = serial();
+    pool::close_idle(Duration::ZERO);
+    let (database, _home, mut open) = connected(&source);
+    let branch = branch_named(&open, "app", "main").unwrap();
+    let (passes, address) = through(open.postgresql.as_ref().unwrap().url.as_ref().unwrap());
+    open.postgresql.as_mut().unwrap().url = Some(address);
+    let (sent, answers) = std::sync::mpsc::channel();
+    let ask = || {
+        let (sent, open) = (sent.clone(), open.clone());
+        std::thread::spawn(move || sent.send(head(&open, branch)));
+        answers.recv_timeout(Duration::from_secs(4))
+    };
+    let first = ask().unwrap().unwrap();
+    let held = database.pids();
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(ask().unwrap().unwrap(), first);
+    assert!(database.pids().is_subset(&held), "the session was kept");
+    passes.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        let silent = ask().expect("an answer while the server is silent");
+        assert!(silent.is_err(), "{silent:?}");
+    }
+    passes.store(true, Ordering::SeqCst);
+    assert_eq!(ask().unwrap().unwrap(), first);
+}
+
 #[test]
 fn a_late_call_at_an_old_revision_leaves_the_current_sessions() {
     let Some(source) = url() else { return };
@@ -224,7 +286,7 @@ fn a_late_call_at_an_old_revision_leaves_the_current_sessions() {
     let (database, home, open) = connected(&source);
     pool::run(&home, "pgs", "r1", &open, ok).unwrap();
     assert_eq!(pool::counts().idle, 1);
-    let before = database.backends();
+    let before = database.pids();
 
     // admitted at r0 before the record moved to r1, served after
     let ran = AtomicBool::new(false);
@@ -241,7 +303,7 @@ fn a_late_call_at_an_old_revision_leaves_the_current_sessions() {
     assert_eq!(pool::retire(&home, "pgs", "r0").unwrap(), 0);
     pool::run(&home, "pgs", "r1", &open, ok).unwrap();
     assert_eq!(pool::counts().idle, 1, "the r1 session is still held");
-    assert_eq!(database.backends(), before, "no new login");
+    assert!(database.pids().is_subset(&before), "no new login");
 
     // once the record moves on, the old login retires
     let record = StoreRecord::read(&home, "pgs").unwrap().unwrap();
@@ -368,7 +430,6 @@ fn three_stores_meet_the_process_bound_and_evict_idle_sessions() {
         call.join().unwrap().unwrap();
     }
     assert_eq!(pool::counts().idle, 3);
-    assert_eq!(two.backends(), 3);
 
     // Store one takes its four slots; a fifth is refused at once
     let ones: Vec<_> = (0..pool::PER_STORE)
@@ -392,10 +453,10 @@ fn three_stores_meet_the_process_bound_and_evict_idle_sessions() {
     );
     drop(evicting);
     let end = std::time::Instant::now() + Duration::from_secs(10);
-    while two.backends() != 2 && std::time::Instant::now() < end {
+    while two.pids().len() != 2 && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(two.backends(), 2, "the evicted session's backend ended");
+    assert_eq!(two.pids().len(), 2, "the evicted session's backend ended");
     // with no idle session left to close, a full process refuses at once
     let held: Vec<_> = (0..2)
         .map(|_| pool::reserve(&second, "pgs").expect("an idle session"))
@@ -444,9 +505,9 @@ fn a_first_read_slower_than_the_check_keeps_its_session() {
     // the first call opens the session and prepares the statement
     let answer = read_at(&home, "r1").unwrap();
     assert_eq!(read_at(&home, "r1").unwrap(), answer);
-    let before = database.pids();
     let limit = layerfs_persistence::READER_CHECK_TIMEOUT;
     let mut holder = postgres::Client::connect(&database.url(), postgres::NoTls).unwrap();
+    let before = database.pids();
     let lock = "BEGIN; LOCK TABLE layerfs.layer_stack IN ACCESS EXCLUSIVE MODE";
     holder.batch_execute(lock).unwrap();
     let release = std::thread::spawn(move || {
@@ -457,7 +518,8 @@ fn a_first_read_slower_than_the_check_keeps_its_session() {
     assert_eq!(read_at(&home, "r1").unwrap(), answer);
     assert!(started.elapsed() > limit, "the read had to wait");
     release.join().unwrap();
-    assert_eq!(database.pids(), before, "the same session, and no other");
+    assert!(database.pids().is_subset(&before), "no other session");
+    assert_eq!(pool::counts().idle, 1, "the session is kept");
     pool::close_idle(Duration::ZERO);
 }
 
@@ -547,6 +609,64 @@ fn compaction_status_and_recovery_read_the_recorded_schema() {
     );
 }
 
+/// A compaction killed in its mark leaves this home's record and a label in
+/// the Store. After a reboot nothing here can tell the label's owner from a
+/// live one elsewhere. The Store key can: it refuses while the run's session
+/// lives, and then the next compaction clears both.
+#[test]
+fn a_compaction_that_died_before_a_reboot_does_not_refuse_the_next() {
+    use layerfs_history::{GcIntent, GcIntentKind, GcScopeKind, HistoryCatalog};
+    use layerfs_store::admin::{maintenance::compact::compact_with, record::intent};
+
+    let Some(source) = url() else { return };
+    let _serial = serial();
+    pool::close_idle(Duration::ZERO);
+    let (database, home, _open) = connected(&source);
+    let mut client = postgres::Client::connect(&database.url(), postgres::NoTls).unwrap();
+    let mut one = |sql: &str| client.query_one(sql, &[]).unwrap();
+    let catalog: Vec<u8> = one("SELECT catalog_id FROM layerfs.history_meta").get(0);
+    let compact = || {
+        let related = layerfs_store::Related {
+            store_idle: idle,
+            store_idle_except: None,
+            can_remove_project: idle,
+        };
+        let mut sink = |_| {};
+        let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+        compact_with(&home, &mut events, "pgs", related)
+    };
+    for (uncertain, code) in [(false, "Busy"), (true, "Unresolved")] {
+        let op = intent::mark(&home, "pgs", intent::COMPACT, "mark", SdkValue::Null)
+            .unwrap()
+            .unwrap();
+        intent::leave(&home, "pgs", &op, "lost reply").unwrap();
+        let (kind, scope) = (GcIntentKind::Compaction, GcScopeKind::Store);
+        let label = GcIntent::operation([7; 16], kind, scope, catalog.clone())
+            .owned(Some("pid:1@1@ns:1"), Some("boot:0:another"));
+        let selection = PostgresSelection::new(database.url(), "layerfs");
+        let run = PostgresHandles::open_writable(&selection, BINDING, [71; 32]).unwrap();
+        run.history.gc_register(&label).unwrap();
+        if uncertain {
+            assert!(run.history.gc_mark_uncertain(&[7; 16]).unwrap());
+        }
+        let refused = compact().unwrap_err();
+        assert_eq!(refused.code, code, "{refused:?}");
+
+        drop(run);
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let held = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND \
+                    database=(SELECT oid FROM pg_database WHERE datname=current_database())";
+        while one(held).get::<_, i64>(0) > 0 {
+            assert!(std::time::Instant::now() < end, "the session did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        compact().unwrap_or_else(|refusal| panic!("{code}: {refusal:?}"));
+        let labels: i64 = one("SELECT count(*) FROM layerfs.gc_intent").get(0);
+        assert_eq!(labels, 0, "{code}");
+        assert!(StoreRecord::of(&home, "pgs").unwrap().op().is_none());
+    }
+}
+
 #[test]
 fn an_upgrade_renews_the_login_revision() {
     let Some(source) = url() else { return };
@@ -556,7 +676,7 @@ fn an_upgrade_renews_the_login_revision() {
     let (database, home, _open) = connected(&source);
     read_at(&home, "r1").expect("a read at r1");
     let held = database.pids();
-    assert_eq!(held.len(), 1, "one held session");
+    assert_eq!(pool::counts().idle, 1, "one held session");
     let op = layerfs_home::record::intent::Op::begin("upgrade", "check", SdkValue::Null).unwrap();
     let related = layerfs_store::Related {
         store_idle: idle,
@@ -584,15 +704,17 @@ fn an_upgrade_renews_the_login_revision() {
     assert_eq!(late.code, "Conflict", "{late:?}");
     read_at(&home, &renewed).expect("a read at the renewed revision");
     let end = std::time::Instant::now() + Duration::from_secs(10);
-    while database.pids().intersection(&held).count() > 0 && std::time::Instant::now() < end {
+    let mut after = database.pids();
+    while (after.len() != 1 || !after.is_disjoint(&held)) && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
+        after = database.pids();
     }
-    let after = database.pids();
     assert!(
         after.is_disjoint(&held),
         "a session held before the upgrade served"
     );
     assert_eq!(after.len(), 1, "one new session");
+    assert_eq!(pool::counts().idle, 1, "and it is held");
     pool::close_idle(Duration::ZERO);
 }
 
@@ -617,7 +739,10 @@ fn write_sessions_stay_apart_and_keep_half_of_each_bound_for_reads() {
     let held = one.pids();
     pool::run_write(&first, "pgs", "r1", &open, ok).unwrap();
     pool::run(&first, "pgs", "r1", &open, ok).unwrap();
-    assert_eq!(one.pids(), held, "each kind's held session served again");
+    assert!(
+        one.pids().is_subset(&held),
+        "each kind's held session served again"
+    );
     assert_eq!(pool::counts().idle, 2);
 
     // a Store lends half its slots to writes; reads keep the rest
@@ -729,7 +854,7 @@ fn held_sessions_run_at_most_one_pooler_probe_and_reuse_without_reconnecting() {
         write_probe_1 <= 1,
         "held write session runs at most one pooler probe, got {write_probe_1}"
     );
-    let held_pids = database.pids();
+    let held = database.pids();
 
     let mut write_probe_2 = 0u64;
     let mut write_connects_2 = 0u64;
@@ -749,11 +874,8 @@ fn held_sessions_run_at_most_one_pooler_probe_and_reuse_without_reconnecting() {
         write_connects_2, write_connects_1,
         "reused held write session opens zero new connections"
     );
-    assert_eq!(
-        database.pids(),
-        held_pids,
-        "reused held sessions keep the exact server backends"
-    );
+    // a new session would count one connection of its own too
+    assert!(database.pids().is_subset(&held), "no new session");
     pool::close_idle(Duration::ZERO);
 }
 

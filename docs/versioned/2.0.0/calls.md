@@ -433,9 +433,13 @@ An export is a read and records no `op`.
   (the project is retired; run `delete` again to remove the entry); long:
   `ok, home_entry_kept, outcome ("deleted"), deleted_at`; a folder with no
   record, which the Store does not hold, is removed alone with
-  `outcome: "entry_removed"`. Running it again
-  clears a `broken` `unresolved` project, including the entry of an Init
-  that never reached the Store.
+  `outcome: "entry_removed"`. A delete can clear a `broken` `unresolved`
+  project, including the entry of an Init that never reached the Store.
+  After a lost worker reply, the same home can use its saved receipt to
+  finish deleting the original Stack. Once the entry and receipt are gone,
+  deleting the absent project again returns `NotFound` (long form
+  `detail.code: "NoSuchProject"`). Check before issuing another delete.
+  A new project can reuse the name.
 - **`prune`** removes only a real folder under
   `store/<store>/project/<project>/` that has no `record.json`, under the
   home lock and without opening the Store. It is the fix for the leftover
@@ -1838,23 +1842,29 @@ attached to the Store and dial with both.
 - **A Store's state** comes from its records only, with no probe: `busy`
   while an operation it records (`op: { name, phase, started_at }`: a
   move, a remove, a create on a machine, a compaction, a backup or a
-  restore) has a live owner; `broken` `unresolved` once a gone owner left
-  that operation's outcome unknown, with `fix` naming the call that clears
-  it (`store move` again for a move, `store remove` for a remove,
-  `store compact` for a compaction, `store get <store> --with live` for a
-  backup or a restore); `blocked` when its machine is not ready, with
+  restore) has a live owner. The 2.0.0 guidance for `broken` `unresolved`
+  after the owner exits names the operation to repeat or, for backup and
+  restore, a live read. Current builds ignore a dead owner when deriving
+  state from records. A live read cannot resolve the transfer.
+  The Store is `blocked` when its machine is not ready, with
   `blocked_by: { machine, reason }`; `broken` with the reason the last live
   read found (`missing`, `unreachable`, `unresolved`) or `unsupported` for
   a record kind this build does not read; else `ready`. A move or remove
   holds the Store exclusively; a compaction, backup or restore does not
   refuse reads.
 - **`get`**, short: `{ engine, state }`, with `machine`, `url`, `user`,
-  `machines`, `projects`, `projects_count`, `backups` (each `{ bucket }`)
-  and the state's companion when they say something. Long: `engine, state,
+  `machines`, `projects`, `projects_count`, `backups` (each `{ bucket }`),
+  `last_op`, `leftovers`, `leftover_bytes` and the state's companion
+  when they say something. Long: `engine, state,
   machine, url, user, password_saved, password_changed_at, binding, reach,
   machines, projects, projects_count, backups, op, blocked_by, reason, fix,
   observed_at, store, profile, synchronous_commit, sqlite_version,
-  created_at, last_transfer`. A sqlite Store answers `machine`, `profile`
+  created_at, last_transfer, last_op, leftovers, leftover_bytes`.
+  `last_op` reports a past operation and its outcome. `leftovers` lists
+  cleanup work by kind and machine. `leftover_bytes` sums known sizes and
+  is null in the long form when no size is known. In current builds,
+  reading these fields leaves pending work in place.
+  A sqlite Store answers `machine`, `profile`
   and `sqlite_version`; a PostgreSQL Store `url` (exactly as connected, no
   login), `user`, `password_saved`, `password_changed_at`, `binding` (the
   first 8 bytes of the id in its schema as 16 hex: one database behind two
@@ -1883,9 +1893,9 @@ attached to the Store and dial with both.
   machine or worker does not answer. The record is written only when what
   the read found wrong changed (which moves the home's `generation`);
   `observed_at` goes to `store/<store>/observed.json`, which does not. A
-  backup or restore whose owner is gone with its outcome unknown is settled
-  here: the read drops the `op` and writes what was tried to the bucket
-  row's `attempt`. The `live` section: `holders` (pids of other live
+  live read in current builds leaves a dead owner's `op` in place. The
+  2.0.0 description of moving it to the bucket row's `attempt` during
+  this read no longer applies. The `live` section: `holders` (pids of other live
   processes holding the Store), `phases` (the steps a running compaction's
   record can show, in order: on SQLite `mark, build, verify, install,
   cleanup`, the record writing `cleanup` in its final step, while `store
@@ -2135,9 +2145,11 @@ the Store.
   (from a machine), `hash`, `upload` for a backup; `check`, `download`,
   `verify`, `install` for a restore. A failure leaves the link as it was
   and writes what was tried to its `attempt` (`store get --detail` shows
-  it); a lost reply to the upload, or a restore killed at its install,
-  leaves the Store `broken` `unresolved` until `layerfs store get <store>
-  --with live` settles it.
+  it). After a lost upload reply or an interruption during install,
+  the 2.0.0 guidance called for `layerfs store get <store> --with live`.
+  In current builds this only observes the Store. Explicit maintenance
+  checks the [transfer evidence](../../architecture/control/stores-and-projects/explicit-recovery.md#backup-and-restore)
+  before resolving the operation.
 - **`doctor`** makes one signed request: `bucket.reach` (it does not
   answer) and `bucket.credentials` (it refuses the key, or a record with no
   key id or a home with no saved secret). `--full` is removed with no
@@ -2400,7 +2412,7 @@ $ layerfs sandbox remove tests
 {"error":"InUse","message":"Sandbox tests still holds 1 Workspace(s); commit or unmount them first","workspaces":["tests:agent"]}
 ```
 
-`error` is one of thirteen codes:
+`error` is one of fourteen codes:
 
 | Code | Meaning |
 | --- | --- |
@@ -2415,8 +2427,13 @@ $ layerfs sandbox remove tests
 | `InvalidInput` | the request is wrong for this name or kind (a file where a folder is needed, a reserved name, a write to `main`, a Commit prefix several Commits start with (`matches`), an edit text found more than once (`matches`), a cursor of another call or of other filters); nothing happened |
 | `Unsupported` | not possible here, or not built (see [limitations](limitations.md)); a missing tool is listed in the long form's `detail.missing` |
 | `Unavailable` | a server, bucket, worker or host cannot be reached, refused the login or secret, or did not answer in time |
-| `Failed` | it was tried and did not happen; whatever exists is kept |
-| `Unknown` | the outcome is not known; both sides are kept and logged in `log/uncertain.jsonl`, and the entity keeps an uncertain `op` (later calls on it are `Unresolved`) |
+| `Stopped` | the call honored a stop request. Check `detail.committed` in the long form before acting again. The result may already be installed. `detail.phase` and `detail.where` identify the checkpoint when known |
+| `Failed` | the operation failed. Check for `attempted: true` below |
+| `Unknown` | the outcome is uncertain. A lost reply can follow a successful write. When the host worker reports `detail.recorded: false`, it could not log the result |
+
+A failure to settle the record can accompany the original refusal. The
+long form reports that additional failure under `detail.settle` with its
+own `code` and `message`. The original refusal code stays the same.
 
 The control and engine crates raise more specific codes; the dispatcher
 folds each into its public one, and the long form keeps the raised one as

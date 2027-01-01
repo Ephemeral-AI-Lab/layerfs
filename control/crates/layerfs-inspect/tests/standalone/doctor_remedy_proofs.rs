@@ -5,12 +5,10 @@
 //! (`Remedy::proven`). Needs a filesystem that carries a sqlite Store (the
 //! privileged Linux container's ext4 `/tmp`) and an isolated PostgreSQL
 //! database for the shared Store proof. Missing prerequisites fail the proof.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(target_os = "linux")]
 #[path = "../support/postgres_url.rs"]
 mod postgres_url;
-#[path = "../support/store_holders.rs"]
-mod store_holders;
+use crate::store_holders;
 use layerfs_inspect::doctor::probe::store::mount_holders::REMEDY;
 use layerfs_inspect::doctor::verdict::{Status, Verdict};
 use layerfs_inspect::node::kind::Kind;
@@ -71,6 +69,7 @@ fn store_mount_holders_settle_release() {
 fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
     use layerfs_home::names::{ProjectRef, StoreName};
     use layerfs_home::reply::events::Events;
+    use layerfs_protocol::sdk::SdkValue;
     use layerfs_store::admin::with_users::{repair, RepairRequest};
     use layerfs_store::backend::postgresql::connect::{connect, StoreConnect};
     use layerfs_store::data::project::init::run::{init, ProjectInit};
@@ -113,6 +112,38 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
         },
     )
     .expect("initialize the fixture project");
+
+    // Count actual statements, not elapsed time. With no mounts, the old
+    // repair preview queried every Branch and read its project separately.
+    let discovery_work = || {
+        use layerfs_store::admin::maintenance::repair_mount_holders::preview_mounts;
+        use layerfs_store::backend::postgresql::diagnostic::catalog_before;
+        use std::time::{Duration, Instant};
+
+        let (record, _) = store_holders::opened(&home.root, "s");
+        let store = catalog_before(&record, Instant::now() + Duration::from_secs(5)).unwrap();
+        let before = store.diagnostics().unwrap();
+        let page = preview_mounts(&store, 64).unwrap();
+        assert_eq!(page.get("items"), Some(&SdkValue::List(Vec::new())));
+        let after = store.diagnostics().unwrap();
+        assert!(after.statements > before.statements);
+        after.statements - before.statements
+    };
+    let one = discovery_work();
+    for i in 0..16 {
+        use layerfs_store::data::branch::{fork, BranchFork};
+        fork(
+            &home.root,
+            &mut Events::new(&mut |_| {}),
+            &BranchFork {
+                project: "s/app".to_owned(),
+                name: format!("empty-{i}"),
+                ..BranchFork::default()
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(discovery_work(), one);
 
     let generation = home.generation(300);
     machine(&home.root, "dev", "stopped");
@@ -197,4 +228,20 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
         run_step(&home.root, step);
     }
     assert_eq!(probe(&home.root, Kind::Store, "s"), Verdict::ok());
+
+    // Retained releases must not take room in the live page. Exactly 64
+    // mounts are still judged. The next one makes the answer incomplete.
+    for op in 1..=64 {
+        hold(&home.root, "s", op, ("sb", "dev"), &generation);
+    }
+    let full = probe(&home.root, Kind::Store, "s");
+    assert_eq!(full.check, Some("store.mount_holders"), "{full:?}");
+    assert_ne!(full.status, Status::NotChecked, "{full:?}");
+    hold(&home.root, "s", 65, ("sb", "dev"), &generation);
+    let over = probe(&home.root, Kind::Store, "s");
+    assert_eq!(over.status, Status::NotChecked, "{over:?}");
+    assert_eq!(
+        over.reason,
+        Some(layerfs_inspect::doctor::verdict::Reason::Incomplete)
+    );
 }

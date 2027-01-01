@@ -1,9 +1,9 @@
 //! #818 W2 (lane W): a dropped connection at every step
-//! (`fault_proxy::steps`, a run's turn of them), and a backend killed at
-//! every message, of the flight of the SDK file call's private bind by
-//! name (`Store::bind_named_private`: the named snapshot statement, then
-//! the admission message, both on the mount admission peer), on
-//! PostgreSQL through the fault proxy.
+//! (`fault_proxy::steps`), and a backend killed at the listed ones of all
+//! messages (`Take::Listed`), of the flight of the SDK file call's private
+//! bind by name (`Store::bind_named_private`: the named snapshot
+//! statement, then the admission message, both on the mount admission
+//! peer), on PostgreSQL through the fault proxy.
 //!
 //! The flight is the repeated mount `mount_fault_*` sweeps (#768 step B)
 //! with the named snapshot statement in place of the by-id one, and the
@@ -31,7 +31,7 @@ use crate::adversary;
 use crate::fault_proxy;
 
 use adversary::{wait_until, Service, TestStore, PROJECT};
-use fault_proxy::{assert_reached, steps, this_turn, Fault, FaultProxy, Window};
+use fault_proxy::{assert_reached, steps, Fault, FaultProxy, Take, Window};
 use layerfs_history::WorkspaceId;
 use layerfs_store_service::store::{BoundWorkspace, NamedBindRequest};
 use std::time::Duration;
@@ -261,7 +261,7 @@ fn check(store: &TestStore, name: &str, run: &Run) -> &'static str {
     }
 }
 
-fn sweep(tag: &str, fault: Fault) {
+fn sweep(tag: &str, fault: Fault, take: Take) {
     let Some(store) = TestStore::postgres(tag, &[("/seed", b"seed\n")]) else {
         return;
     };
@@ -287,12 +287,12 @@ fn sweep(tag: &str, fault: Fault) {
     let mut states = std::collections::BTreeMap::<&str, Vec<u64>>::new();
     // A kill's outcome hangs on what the server finished first. One of them (the
     // row landed, released at the reopen) was seen only away from the steps, so
-    // a kill takes every message, each run its turn of them.
+    // the steps of a kill are all the messages.
     let points = match fault {
         Fault::HoldKill => (0..k).collect(),
         _ => steps(&clean.window.log, fault),
     };
-    for n in this_turn(tag, points) {
+    for n in take.of(tag, points) {
         let name = format!("n{n}");
         let faulted = run(&store, &proxy, &name, Some((n, fault)));
         assert!(faulted.window.fired.is_some(), "{name}: the fault fired");
@@ -309,10 +309,10 @@ fn sweep(tag: &str, fault: Fault) {
 
 #[test]
 fn a_connection_dropped_at_any_message_of_a_private_named_bind() {
-    sweep("named_drop", Fault::Drop);
+    sweep("named_drop", Fault::Drop, Take::Whole);
 }
 
 #[test]
 fn a_backend_killed_at_any_message_of_a_private_named_bind() {
-    sweep("named_kill", Fault::HoldKill);
+    sweep("named_kill", Fault::HoldKill, Take::Listed);
 }

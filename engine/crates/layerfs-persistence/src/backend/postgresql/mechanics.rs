@@ -33,10 +33,7 @@ impl HistoryStatements for Transaction<'_> {
     fn sends_ahead(&self) -> bool {
         true
     }
-    fn history_ahead(
-        &self,
-        statements: Vec<(&'static str, Vec<Param>)>,
-    ) -> Result<(), BackendError> {
+    fn history_ahead(&self, statements: Vec<(&str, Vec<Param>)>) -> Result<(), BackendError> {
         let texts = statements
             .into_iter()
             .map(|(key, params)| Ok((text(self, key)?.into_owned(), params)));

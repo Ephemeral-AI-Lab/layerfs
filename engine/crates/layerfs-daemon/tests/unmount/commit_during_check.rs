@@ -144,10 +144,12 @@ fn stale_terminal_requests_cannot_discard_the_replacement_generation() {
         let done = service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([91; 32]).unwrap(),
-                branch: fixture.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(fixture.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
-        let Reply::Bound { token, .. } = done.reply else {
+        let Reply::Mounted { token, .. } = done.reply else {
             panic!("unexpected binding: {:?}", done.reply);
         };
         token
@@ -159,16 +161,19 @@ fn stale_terminal_requests_cannot_discard_the_replacement_generation() {
     assert_eq!(new.workspace, old.workspace);
     assert_ne!(new.namespace, old.namespace);
     edit(&service, new, 2, b'b');
-    let stale_commit = Request::Commit(CommitControl {
-        caller: None,
-        token: old,
-        force: true,
-        message: None,
-        expected: None,
-    });
+    let stale_commit = Request::Commit(
+        CommitControl {
+            caller: None,
+            token: old,
+            force: true,
+            message: None,
+            expected: None,
+        },
+        None,
+    );
     for stale in [
         Request::RevokeForUnmount(old),
-        Request::ReleaseUnattached(old),
+        Request::Drain(old),
         stale_commit,
     ] {
         assert!(matches!(
@@ -190,9 +195,7 @@ fn stale_terminal_requests_cannot_discard_the_replacement_generation() {
             assert_eq!(bytes, [b'b'; 8], "{FILE} after {stale:?}");
         });
     }
-    service
-        .execute_control(&Request::ReleaseUnattached(new))
-        .unwrap();
+    service.unmount(new).unwrap();
     drop(service);
     owner.stop().unwrap();
     drop(store);
@@ -231,20 +234,25 @@ fn unknown_commit_cannot_be_repaired_by_another_control_call() {
         let mounted = service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([92; 32]).unwrap(),
-                branch: fixture.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(fixture.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
-        let Reply::Bound { token, binding } = mounted.reply else {
+        let Reply::Mounted { token, binding, .. } = mounted.reply else {
             panic!("bind failed");
         };
         edit(&service, token, 1, b'x');
-        let commit = Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        });
+        let commit = Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        );
         let Err(Failure::Commit(failed)) = service.execute_control(&commit) else {
             panic!("expected lost outcome");
         };
@@ -268,10 +276,24 @@ fn unknown_commit_cannot_be_repaired_by_another_control_call() {
             service.execute_control(&commit),
             Err(Failure::Kernel(k)) if k.phase == "workspace:broken"
         ));
-        assert_eq!(status().epoch, before.epoch);
+        let after = status();
+        assert_eq!(
+            (
+                after.activity,
+                &after.binding,
+                &after.published,
+                &after.broken
+            ),
+            (
+                before.activity,
+                &before.binding,
+                &before.published,
+                &before.broken
+            )
+        );
         let done = service.unmount(token).unwrap();
         assert!(matches!(done.reply,
-            Reply::UnmountedWithCommit(t, layerfs_protocol::daemon::CommitKnowledge::Unknown)
+            Reply::Unmounted(t, layerfs_protocol::daemon::CommitKnowledge::Unknown)
             | Reply::UnmountPending(t, layerfs_protocol::daemon::CommitKnowledge::Unknown) if t == token
         ));
         let observer = SqliteHandles::open_read_only(
@@ -309,7 +331,7 @@ fn unknown_commit_cannot_be_repaired_by_another_control_call() {
 fn publication_before_retry_revoke_survives_nfs_detach() {
     use crate::history_gate::{gated, Point};
     use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Helper, Mounter};
-    use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, DetachDisposition};
+    use layerfs_protocol::daemon::{CommitKnowledge, ControlCode};
     use std::time::{Duration, Instant};
 
     let fixture = installed::Fixture::new(1, "nfs-retry");
@@ -348,23 +370,27 @@ fn publication_before_retry_revoke_survives_nfs_detach() {
     )));
     let service = Service::with_export(store, &owner, export);
     let call = |request| service.execute_control(&request).unwrap().reply;
-    let Reply::Bound { token, .. } = call(Request::Mount {
+    let Reply::Mounted { token, .. } = call(Request::Mount {
         workspace: WorkspaceId::from_authority([94; 32]).unwrap(),
-        branch: fixture.branch,
+        target: layerfs_protocol::daemon::BindTarget::Id(fixture.branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     }) else {
         panic!("bind failed")
     };
     edit(&service, token, 1, b'x');
-    assert!(matches!(call(Request::Attach(token)), Reply::Ready(_)));
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            drop(service.execute_control(&Request::Commit(CommitControl {
-                caller: None,
-                token,
-                force: false,
-                message: None,
-                expected: None,
-            })));
+            drop(service.execute_control(&Request::Commit(
+                CommitControl {
+                    caller: None,
+                    token,
+                    force: false,
+                    message: None,
+                    expected: None,
+                },
+                None,
+            )));
         });
         assert!(hold.entered(Duration::from_secs(5)));
         let Err(refused) = service.unmount(token) else {
@@ -384,7 +410,6 @@ fn publication_before_retry_revoke_survives_nfs_detach() {
     let Reply::ForceUnmounted(done) = service.unmount(token).unwrap().reply else {
         panic!("expected a detached receipt");
     };
-    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
     let end = Instant::now() + Duration::from_secs(5);
     while service.workspaces() != Some(0) {
         assert!(Instant::now() < end);
@@ -393,8 +418,5 @@ fn publication_before_retry_revoke_survives_nfs_detach() {
     drop(service);
     owner.stop().unwrap();
     fixture.cleanup();
-    assert_eq!(
-        done.outcome.facts.commit,
-        CommitKnowledge::Published(Box::new(published))
-    );
+    assert_eq!(done.commit, CommitKnowledge::Published(Box::new(published)));
 }

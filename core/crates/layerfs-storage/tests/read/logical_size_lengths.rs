@@ -1,7 +1,7 @@
 //! A Commit's or merge's logical size from catalogue lengths equals the after
 //! tree counted from its file roots (#352 record 034, O1-a; #364).
 //!
-//! `logical_size_after_with` asks `Reader::file_lengths` a window at a time;
+//! `logical_size_and_directories` asks `Reader::file_lengths` a window at a time;
 //! `logical_size` opens every file's root. On real constructed files of every
 //! representation (empty, a few bytes, whole-file, chunked), a hard link, a
 //! deleted file and a replaced one, both give the same size. More changed
@@ -10,7 +10,7 @@
 use crate::metadata;
 
 use layerfs_content::filesystem::construction::statistics::{
-    logical_size, logical_size_after_with, LENGTH_WINDOW,
+    logical_size, logical_size_and_directories, LENGTH_WINDOW,
 };
 use layerfs_content::filesystem::tree::attribute::portable::PortableMetadata;
 use layerfs_content::filesystem::{
@@ -121,12 +121,13 @@ fn sizes(storage: &Storage, before: ObjectId, after: ObjectId) -> (u64, u64, usi
     let known = logical_size(&reader, FilesystemRootId(before)).unwrap();
     let (before, after) = (FilesystemRootId(before), FilesystemRootId(after));
     let mut demands = 0;
-    let lengths = logical_size_after_with(&reader, before, after, known, &mut |roots| {
+    let mut ask = |roots: &[ObjectId]| {
         assert!(roots.len() <= LENGTH_WINDOW);
         demands += 1;
         Ok(reader.file_lengths(roots).unwrap())
-    })
-    .unwrap();
+    };
+    let lengths =
+        logical_size_and_directories(&reader, before, after, known, &mut ask, None).unwrap();
     let whole = logical_size(&reader, after).unwrap();
     (lengths, whole, demands)
 }

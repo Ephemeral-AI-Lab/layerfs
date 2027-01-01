@@ -83,11 +83,15 @@ fn an_unstarted_sandbox_on_a_machine_is_closed_by_its_worker_or_kept() {
     .unwrap();
     // the worker is not reached (nothing records it): the remove is refused
     // and the record stays, so a later remove can still reach what the
-    // worker keeps
+    // worker keeps. Why it failed is told at once, whoever holds the record
+    let held = layerfs_sandbox::record::lock_in(&paths::sandbox_dir(&home, "s1"), "s1").unwrap();
+    let asked = std::time::Instant::now();
     let refusal = match removed(&home, "s1", false) {
         Err(refusal) => refusal,
         Ok(_) => panic!("an unstarted Sandbox was removed without its worker"),
     };
+    assert!(asked.elapsed() < std::time::Duration::from_secs(30));
+    drop(held);
     assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
     assert_eq!(
         refusal.detail.get_text("fix"),

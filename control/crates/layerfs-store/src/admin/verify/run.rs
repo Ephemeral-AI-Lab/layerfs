@@ -7,6 +7,7 @@ use crate::admin::{
     },
     route::executor::{self, Executor},
 };
+use crate::backend::{postgresql, sqlite};
 use layerfs_home::{
     disk::paths,
     names::{ProjectName, StoreName},
@@ -15,7 +16,7 @@ use layerfs_home::{
         outcome::{refused, Outcome},
     },
 };
-use layerfs_persistence::diagnostic::{Observation, Options};
+use layerfs_persistence::diagnostic::Options;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::{
     path::Path,
@@ -36,36 +37,26 @@ pub fn verify(
     let record = StoreRecord::read(home, store)?
         .ok_or_else(|| refused("NoSuchStore", format!("no Store named {store}")))?;
     let identity = identity::identity_in(&record)?;
-    match record.store_ref()? {
-        StoreRef::Postgres { .. } => audit(
-            store,
-            project,
-            "postgresql",
-            cancelled,
-            events,
-            |options, observer| {
-                crate::backend::postgresql::diagnostic::verify(
-                    &record, &identity, project, options, observer,
-                )
-            },
-        ),
+    let source = match record.store_ref()? {
+        StoreRef::Postgres { .. } => Source::Postgres(&record),
         StoreRef::Sqlite { machine, .. } => match executor::on_machine_read(home, machine)? {
-            Executor::Local => sqlite(home, store, project, &identity, cancelled, events),
+            Executor::Local => Source::Sqlite(home),
             Executor::Worker(mut worker) => {
                 let request = SdkValue::map([
                     ("store", SdkValue::text(store)),
-                    ("project", SdkValue::opt_text(project.map(str::to_owned))),
+                    ("project", SdkValue::opt_text(project)),
                     ("binding", SdkValue::Bytes(identity.binding)),
                     ("cursor", SdkValue::Bytes(identity.cursor_key.to_vec())),
                     ("cut", SdkValue::text(CUT)),
                 ]);
-                worker.verify(request, cancelled, &mut |event| {
+                return worker.verify(request, cancelled, &mut |event| {
                     events.event(event);
                     Ok(())
-                })
+                });
             }
         },
-    }
+    };
+    audit(source, store, project, &identity, cancelled, events)
 }
 
 /// Serves the verify cut against the SQLite file inside the authenticated worker's root.
@@ -92,8 +83,8 @@ pub fn in_worker_cancellable(
     if let Some(project) = project {
         ProjectName::parse(project)?;
     }
-    sqlite(
-        root,
+    audit(
+        Source::Sqlite(root),
         store,
         project,
         identity,
@@ -106,43 +97,40 @@ pub fn in_worker_cancellable(
     )
 }
 
-fn sqlite(
-    root: &Path,
+enum Source<'a> {
+    Sqlite(&'a Path),
+    Postgres(&'a StoreRecord),
+}
+
+fn audit(
+    source: Source<'_>,
     store: &str,
     project: Option<&str>,
     identity: &Identity,
     cancelled: &AtomicBool,
     events: &mut Events<'_>,
 ) -> Outcome {
-    let path = paths::store_file(root, store);
-    audit(
-        store,
-        project,
-        "sqlite",
-        cancelled,
-        events,
-        |options, observer| {
-            crate::backend::sqlite::diagnostic::verify(&path, identity, project, options, observer)
-        },
-    )
-}
-
-fn audit(
-    store: &str,
-    project: Option<&str>,
-    engine: &str,
-    cancelled: &AtomicBool,
-    events: &mut Events<'_>,
-    scan: impl FnOnce(Options<'_>, &mut dyn FnMut(Observation)) -> Result<bool, SdkRefusal>,
-) -> Outcome {
     let mut report = Report::default();
     let options = Options {
-        quick: false,
-        deadline: None,
         cancelled: Some(cancelled),
+        ..Options::default()
+    };
+    let engine = match source {
+        Source::Sqlite(_) => "sqlite",
+        Source::Postgres(_) => "postgresql",
     };
     if !cancelled.load(Ordering::Relaxed) {
-        match scan(options, &mut |found| report.observe(found, events)) {
+        let mut observer = |found| report.observe(found, events);
+        let result = match source {
+            Source::Sqlite(root) => {
+                let path = paths::store_file(root, store);
+                sqlite::diagnostic::verify(&path, identity, project, options, &mut observer)
+            }
+            Source::Postgres(record) => {
+                postgresql::diagnostic::verify(record, identity, project, options, &mut observer)
+            }
+        };
+        match result {
             Ok(false) if project.is_some() && !cancelled.load(Ordering::Relaxed) => {
                 let project = project.unwrap_or_default();
                 return Err(refused(

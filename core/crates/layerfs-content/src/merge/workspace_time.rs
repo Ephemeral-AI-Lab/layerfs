@@ -18,9 +18,8 @@ use super::plan::{
 };
 use super::serial::walk::TIMES_PER_BOUND;
 use super::LoadedRules;
-use crate::compare::{bytes::same_content, inode_differences, BindingHints, DifferenceWork};
+use crate::compare::{bytes::same_contents, inode_differences, BindingHints, DifferenceWork};
 use crate::error::{ContentError, ContentResult};
-use crate::file::mapping::FILE_STATE_CANONICAL_BYTES;
 use crate::filesystem::construction::statistics::LENGTH_WINDOW;
 use crate::filesystem::tree::entries::TreeTable;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId, PathName};
@@ -399,7 +398,7 @@ impl Edit<'_, '_, '_, '_> {
                 })
             });
         }
-        let same = self.same_contents(&noted, files.input.lane.is_some())?;
+        let same = self.shown_bytes(&noted, files.input.lane.is_some())?;
         let (mut changed, mut kept) = (Vec::new(), Vec::new());
         for (file, same) in noted.into_iter().zip(same) {
             if same { &mut kept } else { &mut changed }.push(file);
@@ -448,56 +447,21 @@ impl Edit<'_, '_, '_, '_> {
         Ok(())
     }
 
-    /// Whether each file holds the bytes shown before. Two whole-file
-    /// objects differ exactly when their roots do, so the Store's recorded
-    /// lengths, asked once a window, leave only chunked files to compare. In
-    /// the lane no payload is read: another root is another content, which at
-    /// worst stamps a file saved in another form.
-    fn same_contents(&self, files: &[File], lane: bool) -> ContentResult<Vec<bool>> {
+    /// Whether each file holds the bytes shown before. In the lane no payload
+    /// is read: another root is another content, which at worst stamps a file
+    /// saved in another form.
+    fn shown_bytes(&self, files: &[File], lane: bool) -> ContentResult<Vec<bool>> {
         if lane {
             let shown = |file: &File| Some((file.old?.kind, file.old?.content_root));
             let same = |file| shown(file) == Some((file.new.kind, file.new.content_root));
             return Ok(files.iter().map(same).collect());
         }
-        let rewritten = |file: &File| {
-            file.old.filter(|old| {
-                old.kind == InodeKind::RegularFile
-                    && file.new.kind == InodeKind::RegularFile
-                    && old.content_root != file.new.content_root
-            })
-        };
-        let roots: Vec<_> = files
+        let pairs: Vec<_> = files
             .iter()
-            .filter_map(|file| Some([rewritten(file)?.content_root, file.new.content_root]))
-            .flatten()
+            .filter_map(|file| Some((file.old?, file.new)))
             .collect();
-        let lengths = match roots.is_empty() {
-            true => None,
-            false => self.reader.canonical_lengths(&roots)?,
-        };
-        let mut lengths = lengths.as_deref().map(|lengths| lengths.chunks(2));
-        files
-            .iter()
-            .map(|file| {
-                let Some(old) = file.old else {
-                    return Ok(false);
-                };
-                let whole = rewritten(file).is_some()
-                    && lengths
-                        .as_mut()
-                        .and_then(Iterator::next)
-                        .is_some_and(|pair| !pair.contains(&FILE_STATE_CANONICAL_BYTES));
-                if whole {
-                    return Ok(false);
-                }
-                same_content(
-                    self.reader,
-                    &old,
-                    &file.new,
-                    u64::MAX,
-                    self.timing.child("bytes"),
-                )
-            })
-            .collect()
+        let mut same = same_contents(self.reader, &pairs, self.timing)?.into_iter();
+        let same = |file: &File| file.old.is_some() && same.next() == Some(true);
+        Ok(files.iter().map(same).collect())
     }
 }

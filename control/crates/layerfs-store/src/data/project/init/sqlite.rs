@@ -3,17 +3,19 @@
 use crate::admin::open::args::OpenArgs;
 use crate::admin::record::identity::{identity, sqlite_only, store_dir, Identity};
 use crate::data::project::record::discovery;
-use crate::data::project::record::discovery::Project;
 use crate::data::project::record::project::ProjectRecord;
+use crate::Result;
 use layerfs_history::error::{HolderKind, HolderState, NameHolder, NameSource, NameTakenState};
 use layerfs_history::records::GcScopeKind;
 use layerfs_history::{BranchId, HistoryName, LayerStackId};
 use layerfs_home::disk::paths;
 use layerfs_home::names::StoreName;
 use layerfs_home::record::token::random;
-use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
-use layerfs_persistence::{PersistenceConfig, SealedStore, SqlitePersistenceProfile};
-use layerfs_project::store::{AddRequest, InitError, ProjectApi};
+use layerfs_home::reply::outcome::{
+    busy, failed, invalid_input, refused, shell_word, unsupported, with_fix, Outcome,
+};
+use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
+use layerfs_project::store::{AddRequest, AddedProject, InitError, ProjectApi};
 use layerfs_project::{CommandUser, InitCounters, ProjectError};
 use layerfs_protocol::provision::manifest::{ProviderKind, StoreManifest, StoreProfile};
 use layerfs_protocol::sdk::hex;
@@ -21,8 +23,6 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::lookup;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// A project entry's manifest for project `stack` of the SQLite Store
 /// `identity` at `store`, as if installed by `sqlite` there.
@@ -58,17 +58,7 @@ pub fn save_entry(
     entry: &Path,
     (manifest, installed): (StoreManifest, StoreManifest),
 ) -> Result<()> {
-    let project = Project {
-        store: SealedStore {
-            path: entry.join("sealed.sqlite"),
-            profile: SqlitePersistenceProfile::Normal,
-            sqlite_version: manifest.host_sqlite.clone(),
-            bytes: manifest.bytes,
-        },
-        manifest,
-        installed: Some(installed),
-    };
-    discovery::save_project(entry, &project)
+    discovery::save_manifests(entry, &manifest, Some(&installed))
 }
 
 /// Makes the entry of project `name` of the shared Store `store` once,
@@ -167,6 +157,39 @@ impl ProjectAdd {
     pub fn store_file(&self) -> PathBuf {
         paths::store_file(&self.home, &self.store)
     }
+
+    /// Both Store kinds publish through the same live add. Only local SQLite
+    /// on macOS inherits the caller's identity for commands.
+    pub(super) fn run(
+        &self,
+        identity: &Identity,
+        stack: LayerStackId,
+        deadline: std::time::Instant,
+        stop: Option<Arc<AtomicBool>>,
+        commands: CommandUser,
+        selection: impl FnOnce() -> Result<layerfs_persistence::StoreSelection>,
+    ) -> Result<std::result::Result<AddedProject, InitError>> {
+        let history = |text: &str| HistoryName::new(text).map_err(failed);
+        let branch = BranchId::from_authority(super::worker::sixteen(random()?));
+        let request = AddRequest {
+            source: self.source.clone(),
+            store: selection()?,
+            binding: identity.binding.clone(),
+            cursor_key: identity.cursor_key,
+            stack,
+            stack_name: history(&self.name)?,
+            branch,
+            branch_name: history("main")?,
+            scope_seed: random()?,
+            commands,
+            deadline,
+        };
+        let counters = Arc::new(InitCounters::new());
+        let (added, _) = layerfs_telemetry::timer::Timing::disabled("store.add_project", |timer| {
+            ProjectApi::new().add_project_with_stop(request, stop, timer, counters)
+        });
+        Ok(added.map_err(|failure| failure.error))
+    }
 }
 
 /// Inits the folder as the new project of the live SQLite Store, through
@@ -196,12 +219,11 @@ pub(super) fn install(
     claim: Option<&layerfs_home::record::intent::Op>,
 ) -> Outcome {
     let (store, name) = (request.store.as_str(), request.name.as_str());
-    let source = request.source.clone();
     let deadline = crate::data::project::init::worker::deadline(request.timeout_ms)?;
     let open = request.open();
     let store_file = request.store_file();
     layerfs_store_service::store::kernel_guard::check(&store_file)
-        .map_err(|reason| refused("Unsupported", reason.0))?;
+        .map_err(|reason| unsupported(reason.0))?;
     let identity = identity(&open)?;
     sqlite_only(&identity, "adding a project")?;
     if !store_file.is_file() {
@@ -223,48 +245,33 @@ pub(super) fn install(
     } else {
         (None, None)
     };
-    let history = |text: &str| HistoryName::new(text).map_err(failed);
-    let branch = BranchId::from_authority(crate::data::project::init::worker::sixteen(random()?));
-    let request = AddRequest {
-        source,
-        store: PersistenceConfig::sqlite(&store_file)
-            .with_sqlite_profile(SqlitePersistenceProfile::Normal)
-            .into(),
-        binding: identity.binding.clone(),
-        cursor_key: identity.cursor_key,
-        stack,
-        stack_name: history(name)?,
-        branch,
-        branch_name: history("main")?,
-        scope_seed: random()?,
-        // A Sandbox on this Mac runs its commands as this user.
-        commands: match worker_route || !cfg!(target_os = "macos") {
-            true => CommandUser::default(),
-            false => CommandUser {
-                uid: layerfs_home::lock::flock::euid(),
-                gid: layerfs_home::lock::flock::egid(),
-            },
-        },
-        deadline,
+    let commands = if cfg!(target_os = "macos") && !worker_route {
+        CommandUser {
+            uid: layerfs_home::lock::flock::euid(),
+            gid: layerfs_home::lock::flock::egid(),
+        }
+    } else {
+        CommandUser::default()
     };
-    let counters = Arc::new(InitCounters::new());
-    let (added, _) = layerfs_telemetry::timer::Timing::disabled("store.add_project", |timer| {
-        ProjectApi::new().add_project_with_stop(request, stop, timer, counters)
-    });
+    let added = request.run(&identity, stack, deadline, stop, commands, || {
+        Ok(PersistenceConfig::sqlite(&store_file)
+            .with_sqlite_profile(SqlitePersistenceProfile::Normal)
+            .into())
+    })?;
     let added = match added {
         Ok(added) => added,
-        Err(failure) => {
+        Err(error) => {
             // Claimed entries are retired only by the matching Init under the home lock.
             if let (Some(claim), InitError::Project(ProjectError::Unreadable { .. })) =
-                (claim, &failure.error)
+                (claim, &error)
             {
                 let ended =
                     crate::data::project::record::intent::abandon(&home, store, name, claim);
-                let error = add_failure(failure.error, None, name, store);
+                let error = add_failure(error, None, name, store);
                 return Err(crate::admin::record::intent::with_settle(error, ended));
             }
             let direct = entry.as_deref().filter(|_| claim.is_none());
-            return Err(add_failure(failure.error, direct, name, store));
+            return Err(add_failure(error, direct, name, store));
         }
     };
     let root = added.initialized.root.to_bytes();
@@ -272,7 +279,7 @@ pub(super) fn install(
         &identity,
         &store_file,
         stack,
-        branch,
+        added.branch.branch.id,
         root,
         &added.sqlite_version,
     )?;
@@ -317,27 +324,24 @@ pub(super) fn install(
 /// not readable) removes the entry this call made, if any; any other keeps it for
 /// diagnosis.
 pub fn add_failure(error: InitError, entry: Option<&Path>, name: &str, store: &str) -> SdkRefusal {
+    let history = |error| lookup::history_in(error, GcScopeKind::Project, name, Some("init"), None);
     let refusal = match &error {
         InitError::NameTaken(state) => lookup::refuse(
             "NameTaken",
             format!("Store {store} already has a project named {name}"),
             lookup::name_taken_detail(state),
         ),
-        InitError::NoAcquisition => refused(
-            "Unsupported",
-            format!(
-                "Store {store} was made without the acquisition tables a project is added \
+        InitError::NoAcquisition => unsupported(format!(
+            "Store {store} was made without the acquisition tables a project is added \
                  through; LayerFS adds no tables to an existing Store"
-            ),
-        ),
-        InitError::Busy => refused(
-            "Busy",
-            format!("another project is being added to Store {store}; add {name} after it ends"),
-        ),
-        InitError::Project(ProjectError::InvalidInput { reason, path }) => refused(
-            "InvalidInput",
-            format!("adding {name} refused {}: {reason}", path.display()),
-        ),
+        )),
+        InitError::Busy => busy(format!(
+            "another project is being added to Store {store}; add {name} after it ends"
+        )),
+        InitError::Project(ProjectError::InvalidInput { reason, path }) => invalid_input(format!(
+            "adding {name} refused {}: {reason}",
+            path.display()
+        )),
         // the words of the copy to another machine (`send.rs` `io`)
         InitError::Project(error @ ProjectError::Unreadable { .. }) => {
             refused("Failed", crate::words::project_error(error))
@@ -352,13 +356,7 @@ pub fn add_failure(error: InitError, entry: Option<&Path>, name: &str, store: &s
             // A bare `UnknownOutcome` from a history call that did not attach
             // its context still knows the call: name the project and Init
             // phase, with no durable operation (F43R5-1).
-            return lookup::history_in(
-                error.clone(),
-                GcScopeKind::Project,
-                name,
-                Some("init"),
-                None,
-            );
+            return history(error.clone());
         }
         // The acquisition retains an unknown outcome as
         // `ProjectError::Uncertain { cause, .. }` (`backing.settle`). A
@@ -366,15 +364,7 @@ pub fn add_failure(error: InitError, entry: Option<&Path>, name: &str, store: &s
         // spec §10 A6's entity, phase and operation (F43R6-1), while a
         // definite history cause keeps its code.
         InitError::Project(ProjectError::Uncertain { cause, .. }) => match cause.as_ref() {
-            ProjectError::History(error) => {
-                return lookup::history_in(
-                    error.clone(),
-                    GcScopeKind::Project,
-                    name,
-                    Some("init"),
-                    None,
-                );
-            }
+            ProjectError::History(error) => return history(error.clone()),
             _ => return failed(added(name, store, &error)),
         },
         _ => return failed(added(name, store, &error)),

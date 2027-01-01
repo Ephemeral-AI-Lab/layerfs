@@ -7,13 +7,13 @@ use super::install::{
 };
 use super::lengths::PackLengths;
 use super::op::{now_ms, remove_op_record, scratch_paths, stop_at, InstalledReport};
-use super::receipt::receipt;
 use super::staged::StagedLocators;
 use super::types::{io_error, seal_error};
 use super::verify::{live_tuple, sealed_state, verify, VerifyInput};
 use crate::backend::seam::Param;
 use crate::gc::compact::{
-    CompactFailpoint, CompactKeptWaste, CompactPath, CompactReceipt, CompactRequest, CompactResidue,
+    rebuild_pays, receipt, CompactFailpoint, CompactKeptWaste, CompactPath, CompactReceipt,
+    CompactRequest, CompactResidue, ReceiptFacts,
 };
 use crate::gc::metrics::{CompactPhase, RunMetrics};
 use crate::SqliteHandles;
@@ -220,7 +220,7 @@ impl SqliteHandles {
                 let dead = total
                     .saturating_sub(live_stored)
                     .saturating_add(mark.objects().waste().dead_in_retained_packs_bytes());
-                Ok(total > 0 && dead.saturating_mul(10) >= total)
+                Ok(rebuild_pays(total, dead))
             });
             let (mark, rebuild) = decided.map_err(|error| {
                 // The sink never owns a name on a failed exclusive create.
@@ -253,23 +253,20 @@ impl SqliteHandles {
                 remove_op_record(&store, &op_id)?;
                 let _ = sync_directory(&store);
                 drop(lane);
-                return Ok(receipt(
-                    CompactPath::None,
-                    generation,
-                    generation,
-                    dead,
-                    0,
-                    source_reusable,
-                    0,
+                return Ok(receipt(ReceiptFacts {
+                    path: CompactPath::None,
+                    generation_before: generation,
+                    generation_after: generation,
+                    dead_bytes: dead,
+                    logical_discarded: 0,
+                    sqlite_reusable: Some(source_reusable),
+                    physical_shrink: 0,
                     kept_waste,
-                    // No scratch is written; the most the mark's sorting and
-                    // the pack lengths held together in their unnamed files,
-                    // and zero when they wrote none.
-                    mark.sort_space().peak_bytes(),
-                    CompactResidue::default(),
-                    total,
+                    peak_temp_bytes: mark.sort_space().peak_bytes(),
+                    residue: CompactResidue::default(),
+                    total_stored: total,
                     history_rows,
-                ));
+                }));
             }
 
             // The committed intent and visited rows survive a stop at G.

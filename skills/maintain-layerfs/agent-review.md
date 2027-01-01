@@ -51,7 +51,9 @@ In this order. Finding problems comes first; paperwork comes last.
    rows that tier requires, and the risky lines the policy lists.
 5. **Read the draft body last** (you get none for the owner's pull requests),
    and compare it with what you found. A
-   number or a claim that differs is a finding.
+   number or a claim that differs is a finding. The diagram and the before and
+   after table are claims too: follow each arrow in the code. The check only
+   sees that they are there.
 6. **Write the report** and give it to the author.
 
 The author answers every finding: fixed (name the commit), or not changed

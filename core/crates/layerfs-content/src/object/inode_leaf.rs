@@ -50,12 +50,6 @@ pub const MAXIMUM_NODE_OBJECT_BYTES: usize = 8_192;
 pub const POOLED_PREFIX_BYTES: usize = 44;
 /// Physical bytes of one pooled row: the serial and a 4-byte ordinal.
 pub const POOLED_ROW_BYTES: usize = 12;
-/// Magic of one pooled value object's value.
-pub const POOLED_VALUE_MAGIC: [u8; 8] = *b"LFSIVL1\0";
-/// Value width of one pooled value object.
-pub const POOLED_VALUE_BYTES: usize = 81;
-/// Canonical width of one pooled value object.
-pub const POOLED_VALUE_CANONICAL_BYTES: usize = 94;
 
 /// Inode kind, exactly as the compact grammar records it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,32 +234,6 @@ pub fn decode_inode_value(bytes: &[u8]) -> ContentResult<InodeValue> {
         content_root: ObjectId::from_bytes(&bytes[9..41])?,
         metadata_root,
     })
-}
-
-/// Wraps one inode value as its canonical pooled value object.
-pub fn encode_pooled_value(value: &[u8; INODE_VALUE_BYTES]) -> ContentResult<Vec<u8>> {
-    // The value is validated while it is wrapped, so a pooled group can only ever
-    // hold values this grammar accepts.
-    decode_inode_value(value)?;
-    let mut payload = Vec::with_capacity(POOLED_VALUE_BYTES);
-    payload.extend_from_slice(&POOLED_VALUE_MAGIC);
-    payload.extend_from_slice(value);
-    crate::object::codec::encode_bytes_object(&payload)
-}
-
-/// Borrows the inode value out of a canonical pooled value object.
-pub fn decode_pooled_value(canonical: &[u8]) -> ContentResult<[u8; INODE_VALUE_BYTES]> {
-    if canonical.len() != POOLED_VALUE_CANONICAL_BYTES {
-        return Err(ContentError::InvalidRecord("pooled value length"));
-    }
-    let value = crate::object::codec::decode_bytes_object(canonical)?;
-    if value.len() != POOLED_VALUE_BYTES || !value.starts_with(&POOLED_VALUE_MAGIC) {
-        return Err(ContentError::InvalidRecord("pooled value framing"));
-    }
-    let mut bytes = [0_u8; INODE_VALUE_BYTES];
-    bytes.copy_from_slice(&value[POOLED_VALUE_MAGIC.len()..]);
-    decode_inode_value(&bytes)?;
-    Ok(bytes)
 }
 
 /// One `(serial, value)` row of an inode leaf page.

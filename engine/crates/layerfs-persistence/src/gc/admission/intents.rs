@@ -522,10 +522,8 @@ fn scope_conflicts(tx: &Transaction<'_>, intent: &GcIntent) -> HistoryResult<Vec
 /// [`settle_dead`]: a missing or retired Branch is `Missing(Branch)` (the
 /// filtered lookup also hides a Branch whose stack carries
 /// `layer_stack_retired`), and a visible Branch whose stack row is absent is
-/// `Missing(LayerStack)`.  This closes the writer-reachable detached-row race
-/// (`branch.remove` reading the Branch, a concurrent `project.delete`
-/// retiring the stack, then the registration landing after compaction removed
-/// the Branch row).
+/// `Missing(LayerStack)`. Registration and the marker both check this before
+/// settling rows, even when a project disappears after the name lookup.
 pub(super) fn validate_scope(tx: &Transaction<'_>, intent: &GcIntent) -> HistoryResult<()> {
     match intent.scope_kind {
         GcScopeKind::Store => Ok(()),
@@ -543,15 +541,21 @@ pub(super) fn validate_scope(tx: &Transaction<'_>, intent: &GcIntent) -> History
         GcScopeKind::Branch => {
             let branch = BranchId::from_slice(&intent.scope_id)
                 .map_err(|_| HistoryError::InvalidInput("GC Branch scope"))?;
-            let Some(record) = branch::branch(tx, branch)? else {
-                return Err(HistoryError::Missing(Missing::Branch));
-            };
-            if layerstack::layer_stack(tx, record.stack)?.is_none() {
-                return Err(HistoryError::Missing(Missing::LayerStack));
-            }
-            Ok(())
+            live_branch(tx, branch).map(|_| ())
         }
     }
+}
+
+/// Both records must still be live when admission begins (#814).
+pub(super) fn live_branch(
+    tx: &Transaction<'_>,
+    id: BranchId,
+) -> HistoryResult<layerfs_history::BranchRecord> {
+    let record = branch::branch(tx, id)?.ok_or(HistoryError::Missing(Missing::Branch))?;
+    if layerstack::layer_stack(tx, record.stack)?.is_none() {
+        return Err(HistoryError::Missing(Missing::LayerStack));
+    }
+    Ok(record)
 }
 
 /// One registration inside the caller's write transaction.
@@ -739,31 +743,35 @@ fn lock_refusal(
     if !found.is_empty() {
         return Ok(classify(&found));
     }
-    let scope = match kind {
-        2 => GcScopeKind::Project,
-        3 => GcScopeKind::Branch,
-        _ => GcScopeKind::Store,
+    Ok(key_conflict(kind, id, None, advisory_holder(tx, key)?))
+}
+
+/// An advisory key can have a holder without an intent row. For a Branch
+/// marker the blocked mount knows its name from the snapshot it just read.
+pub(super) fn key_conflict(
+    kind: u8,
+    id: &[u8],
+    branch: Option<&str>,
+    holder: Option<AdvisoryHolder>,
+) -> HistoryError {
+    let (operation, scope, entity) = match kind {
+        2 => (GcIntentKind::Removal, GcScopeKind::Project, hex(id)),
+        3 => (
+            GcIntentKind::Removal,
+            GcScopeKind::Branch,
+            branch.map_or_else(|| hex(id), str::to_owned),
+        ),
+        _ => (
+            GcIntentKind::Compaction,
+            GcScopeKind::Store,
+            "store".to_owned(),
+        ),
     };
-    let mut conflict = OpConflict::new(
-        if kind == 1 {
-            GcIntentKind::Compaction
-        } else {
-            GcIntentKind::Removal
-        },
-        scope,
-        if kind == 1 {
-            "store".to_owned()
-        } else {
-            hex(id)
-        },
-        None,
-        String::new(),
-        false,
-    );
-    if let Some((pid, client_addr, backend_start)) = advisory_holder(tx, key)? {
+    let mut conflict = OpConflict::new(operation, scope, entity, None, String::new(), false);
+    if let Some((pid, client_addr, backend_start)) = holder {
         conflict = conflict.with_backend(Some(pid), client_addr, backend_start);
     }
-    Ok(HistoryError::BusyOp(Box::new(conflict)))
+    HistoryError::BusyOp(Box::new(conflict))
 }
 
 /// PostgreSQL: the Store key a removal shares with every mount, taken first.
@@ -842,7 +850,7 @@ pub(crate) struct StoreClaim<'a> {
     /// The key level the claim holds, until it is unlocked, and the epoch
     /// of the connection holding it.
     held: Vec<crate::backend::postgresql::session::connection::SessionKey>,
-    epoch: u64,
+    pub(crate) epoch: u64,
 }
 impl HistoryProvider {
     /// Takes this Store's exclusive advisory key without registering an intent
@@ -851,7 +859,7 @@ impl HistoryProvider {
         let (held, epoch) = match &self.engine {
             Engine::Postgres(session) => {
                 let keys = [(1u8, self.catalog_id.as_slice().to_vec(), false)];
-                session_lock(session, self.catalog_id, &keys)?
+                session_lock(session, self.catalog_id, &keys, None)?
             }
             Engine::Sqlite(_) => (Vec::new(), 0),
         };

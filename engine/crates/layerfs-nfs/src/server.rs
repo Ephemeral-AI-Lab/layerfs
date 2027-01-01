@@ -9,10 +9,7 @@
 //! thread owns cleanup, even after a shutdown caller stops waiting.
 use crate::{
     kernel::{mutation::Tickets, Kernel, Released},
-    procedures::{
-        mount,
-        program::{self, Policy},
-    },
+    procedures::{mount, program},
     protocol::{
         attributes::Status,
         rpc::{self, Accept, Refused},
@@ -646,9 +643,7 @@ fn dispatch(
     let result = match (call.program, call.version) {
         (program::PROGRAM, program::VERSION) => program::call(
             &shared.kernel,
-            Policy {
-                read_only: shared.config.read_only,
-            },
+            shared.config.read_only,
             call.procedure,
             &call.credentials,
             arguments,

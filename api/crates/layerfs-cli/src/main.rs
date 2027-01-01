@@ -15,6 +15,8 @@
 use layerfs_cli::run;
 
 fn main() -> std::process::ExitCode {
+    #[cfg(unix)]
+    layerfs_os::process::heap::limit();
     #[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
     layerfs_api::worker::set_host_build(concat!(
         env!("LAYERFS_BUILD_COMMIT"),

@@ -52,6 +52,36 @@ without its initial main branch (23), or need a final delete marker (26).
 Readers still recognize older records. Do not drop the compatibility
 readers while an older home or worker can still supply them.
 
+## Compatibility and migration
+
+A records-only probe defers upgrade or compaction when it needs a worker
+or PostgreSQL. An explicit call propagates the error. A live local
+compaction still refuses both kinds of probe. Publication still compares
+the full record under lock, including fields this version does not know.
+
+Ordinary opens read older Store operation records in place. Only explicit
+maintenance may reconcile a previous intent. Keep an unmatched
+`last_op` even when the current operation succeeds. A duplicate
+`incoming_on` may disappear in the write that records the matching
+partial. A bare location or an old transfer without its original copy
+identity is a hint, never permission to delete a file. A legacy leftover
+retains its kind and identity through cleanup.
+
+Opening a home can update its layout marker. LayerFS checks native names
+for layout 3 and upgrades the marker of compatible layout 3 and 4 homes
+to layout 5. An older CLI can refuse the upgraded home.
+
+The CLI, Node and MCP interfaces still carry operation details. The
+[dsh-layerfs progress display](https://github.com/Ephemeral-AI-Lab/dsh-layerfs/blob/7aa9eaa050440d6f39289774661fa749f4d0c5f9/src/client/storage/JobProgress.tsx#L157-L158)
+reads the live operation name and phase. Doctor uses leftover identities.
+Keep `detail.recorded` and `detail.settle` for uncertain responses and
+secondary errors. A stopped call can already have committed. Once the entry
+and deletion receipt are gone, another delete answers `NotFound` while
+the project remains absent. Check the name before another deletion.
+A new project can reuse it. The
+[plugin's removal hook](https://github.com/Ephemeral-AI-Lab/dsh-layerfs/blob/7aa9eaa050440d6f39289774661fa749f4d0c5f9/src/host/routes/projects.ts#L1250-L1257)
+runs its success callback only after the deletion returns successfully.
+
 ## Backup and restore
 
 A backup advertises the candidate digest before upload. Its commit point

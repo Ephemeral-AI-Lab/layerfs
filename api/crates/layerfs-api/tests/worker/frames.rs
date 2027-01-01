@@ -133,7 +133,7 @@ fn a_silent_worker_is_unavailable_after(wait: Duration) {
 fn a_ping_whose_answer_never_comes_times_out_unknown() {
     assert_eq!(route::PING_WAIT, Duration::from_secs(10));
     let name = "frames::a_ping_whose_answer_never_comes_times_out_unknown";
-    if !shortened(name, &[("LAYERFS_TEST_WORKER_PING_MS", 2_000)]) {
+    if !shortened(name, &[("LAYERFS_TEST_WORKER_PING_MS", 1_000)]) {
         return;
     }
     // answers the secret, reads the request, then hangs

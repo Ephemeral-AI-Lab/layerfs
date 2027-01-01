@@ -804,6 +804,10 @@ fn retry_marker(tag: &str, bad_field: Option<&'static str>) {
     let attempts = Arc::new(AtomicU32::new(0));
     let count = attempts.clone();
     let seen = fake_worker_with(listener, move |request| match op_of(request) {
+        "project.list" => {
+            let listing = layerfs_store::data::project::frame::ListingReply { projects: vec![] };
+            Some(SdkValue::map([("value", listing.encode())]))
+        }
         "project.delete.admit" => Some(admitted_for(stack)),
         "project.delete" => {
             if count.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -834,6 +838,10 @@ fn retry_marker(tag: &str, bad_field: Option<&'static str>) {
     );
     let op = intent.op.expect("the sidecar names its admission");
     assert_eq!(refusal.detail.get_text("op"), Some(hex(&op).as_str()));
+    let long = layerfs_api::refusal::value(&refusal, true);
+    assert_eq!(long.get_text("error"), Some("Unknown"));
+    let detail = long.get("detail").unwrap();
+    assert_eq!(detail.get_text("op"), Some(hex(&op).as_str()));
     assert!(paths::project_dir(&home, "shop", "app").is_dir());
     let requests = seen.lock().unwrap();
     let ops: Vec<&str> = requests.iter().map(op_of).collect();
@@ -882,6 +890,26 @@ fn retry_marker(tag: &str, bad_field: Option<&'static str>) {
     );
     let same: Vec<&str> = requests[3..].iter().map(sent_op_ref).collect();
     assert_eq!(same, [first.as_str(), first.as_str(), first.as_str()]);
+    let completed = requests.len();
+    drop(requests);
+
+    // Once the receipt is gone, the caller may check the listing. While the
+    // project remains absent, it cannot issue a marker or acquire admission.
+    let again = layerfs_api::call(
+        Some(crate::root::root_of(&home)),
+        "project.delete",
+        SdkValue::map([
+            ("project", text("shop/app")),
+            ("detail", SdkValue::Bool(true)),
+        ]),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(again.code, "NotFound", "{again:?}");
+    assert_eq!(again.detail.get_text("code"), Some("NoSuchProject"));
+    let requests = seen.lock().unwrap();
+    let later: Vec<_> = requests[completed..].iter().map(op_of).collect();
+    assert_eq!(later, ["project.list"]);
     drop(requests);
     let _ = std::fs::remove_dir_all(home);
 }

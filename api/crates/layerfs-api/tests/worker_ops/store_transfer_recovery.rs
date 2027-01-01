@@ -153,7 +153,8 @@ fn store_remove_refuses_a_legacy_partial_without_identity() {
         b"partial-bytes"
     );
     std::fs::remove_dir_all(home).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    // the worker may still write its own record there
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn stage(root: &Path, id: &str, bytes: &[u8]) {

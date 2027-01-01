@@ -102,6 +102,7 @@ fn an_ended_call_whose_output_stays_held_ends_by_its_deadline() {
 #[test]
 fn lima_create_gets_the_create_bound_not_the_call_bound() {
     if HostOs::current() != HostOs::Macos {
+        eprintln!("NOT_RUN: a Lima machine needs a macOS host");
         return;
     }
     let scratch = Scratch::new("deadline-lima-create");

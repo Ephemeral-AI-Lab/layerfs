@@ -5,12 +5,6 @@
 //! `prlimit`, [`Parent::start`] answers `None` and the case says it was not
 //! run.
 //!
-//! A step that must meet the refusal at its second thread or a later one
-//! uses [`Parent::admit_only`]: the copy then refuses its own thread starts
-//! past a count (`thread_admission.rs`). `RLIMIT_NPROC` cannot say this, as
-//! it counts the user's every task and other programs start and end some at
-//! any time; [`Parent::deny`]'s limit of 1 is below any such count.
-//!
 //! One test function holds both sides. In the copy [`copy`] is `Some`: it
 //! makes its fixture from [`ARG`], says it is ready ([`Copy::ready`]), runs
 //! the step under the limit and reports its line ([`Copy::limited`]), waits
@@ -24,9 +18,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-
-#[path = "thread_admission.rs"]
-mod admission;
 
 /// The variable that makes a process the copy of role `role`.
 const ROLE: &str = "LAYERFS_TEST_THREAD_LIMIT";
@@ -56,13 +47,10 @@ impl Copy {
         PathBuf::from(std::env::var_os(ARG).expect("the parent's fixture path"))
     }
 
-    /// Says the fixture is ready; returns once the parent set the limit, or
-    /// named the threads this copy still admits.
+    /// Tell the parent the fixture is ready and wait for permission to proceed.
     pub fn ready(&self) {
         said(READY);
-        if let Ok(more) = heard().trim().parse() {
-            admission::admit(more);
-        }
+        heard();
     }
 
     /// Reports the limited step's `line`; returns once the parent lifted
@@ -70,7 +58,6 @@ impl Copy {
     pub fn limited(&self, line: impl std::fmt::Display) {
         said(format!("{LIMITED}{line}"));
         heard();
-        admission::lift();
     }
 
     /// Reports the recovered step's `line`.
@@ -85,14 +72,13 @@ fn said(line: impl std::fmt::Display) {
 }
 
 /// Waits for the parent's next line; its end is the parent's end.
-fn heard() -> String {
+fn heard() {
     let mut line = String::new();
     let read = std::io::stdin().read_line(&mut line);
     if !read.is_ok_and(|read| read > 0) {
         eprintln!("THREAD_LIMIT the parent is gone");
         std::process::exit(1);
     }
-    line
 }
 
 /// The threads of this process that have not begun to end (Linux's `/proc`;
@@ -122,8 +108,6 @@ pub struct Parent {
     /// The soft limit the copy started with.
     soft: String,
     hard: String,
-    /// The threads the copy still admits, when it counts them itself.
-    admitted: Option<usize>,
 }
 
 impl Parent {
@@ -181,7 +165,6 @@ impl Parent {
             lines,
             soft: String::new(),
             hard: String::new(),
-            admitted: None,
         })
     }
 
@@ -194,16 +177,6 @@ impl Parent {
     pub fn deny(&mut self) {
         self.limits();
         self.set("1");
-    }
-
-    /// Waits for the copy's `ready`, then lets its step start `more` threads
-    /// and no further one, whether or not those have ended by then. Threads
-    /// of other programs do not count, nor does a process the step starts;
-    /// the threads such a process starts do, as it inherits the count, and
-    /// it can start none once the copy has ended.
-    pub fn admit_only(&mut self, more: usize) {
-        self.ready();
-        self.admitted = Some(more);
     }
 
     /// Waits for the copy's `ready` and names its limits.
@@ -225,10 +198,7 @@ impl Parent {
 
     /// Lets the copy go on under the limit; its limited step's line.
     pub fn limited(&mut self) -> String {
-        match self.admitted.take() {
-            Some(more) => self.tell(&more.to_string()),
-            None => self.go(),
-        }
+        self.go();
         self.until(LIMITED)
     }
 
@@ -277,11 +247,7 @@ impl Parent {
     }
 
     fn go(&mut self) {
-        self.tell("go");
-    }
-
-    fn tell(&mut self, line: &str) {
-        let _ = self.stdin.write_all(format!("{line}\n").as_bytes());
+        let _ = self.stdin.write_all(b"go\n");
         let _ = self.stdin.flush();
     }
 

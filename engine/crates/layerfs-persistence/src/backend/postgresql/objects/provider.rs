@@ -78,6 +78,15 @@ impl PostgresStorage {
         let stop = self.session.connector.stop.clone();
         move || stop.stop()
     }
+    /// This session's connection closes at `at`, which ends whatever waits on
+    /// it then, until [`Self::stays_open`] takes that back.
+    pub fn closes_at(&self, at: std::time::Instant) {
+        self.session.connector.stop.at(at);
+    }
+    /// Takes that time back; those that other calls set stay.
+    pub fn stays_open(&self, at: std::time::Instant) {
+        self.session.connector.stop.not_at(at);
+    }
     /// Whether this idle session can still serve a mount (#64): it was not
     /// quarantined and its connection still stands, judged locally (#768: a
     /// connection the server closed, by a restart, a terminated backend or

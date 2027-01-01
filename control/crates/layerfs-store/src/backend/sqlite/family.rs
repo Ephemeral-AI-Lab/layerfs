@@ -25,17 +25,16 @@ use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::Executor;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::Related;
+use crate::Result;
 use layerfs_home::disk::paths;
 use layerfs_home::lock::entity::EntityLock;
 use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::events::{Events, PhaseUpdate};
-use layerfs_home::reply::outcome::{refused, stopped, Outcome};
+use layerfs_home::reply::outcome::{conflict, in_use, stopped, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// One step on the machine that holds a Store's file: in this process, or
 /// its worker's `store.file` frame.
@@ -229,16 +228,10 @@ fn settle_with<T>(
         .op()
         .is_some_and(|held| held.id() == op.id() && held.mine())
     {
-        return Err(refused(
-            "Conflict",
-            "the Store's maintenance intent changed",
-        ));
+        return Err(conflict("the Store's maintenance intent changed"));
     }
     if lease::held_here(home, name) {
-        return Err(refused(
-            "InUse",
-            format!("Store {name} is in use in this process"),
-        ));
+        return Err(in_use(format!("Store {name} is in use in this process")));
     }
     (related.store_idle)(home, name)?;
     claim(home, name)

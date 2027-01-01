@@ -33,7 +33,7 @@ use crate::admin::open::lease;
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::admin::route::resolve;
 use layerfs_home::names::{ProjectName, StoreName};
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{conflict, invalid_input, unsupported, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -72,7 +72,7 @@ pub fn checks(args: &SdkValue) -> bool {
 /// Runs one authenticated PostgreSQL read request on the host worker.
 pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
     harden();
-    let invalid = || refused("InvalidInput", "invalid host PostgreSQL read request");
+    let invalid = || invalid_input("invalid host PostgreSQL read request");
     let SdkValue::Map(envelope) = request else {
         return Err(invalid());
     };
@@ -80,16 +80,11 @@ pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
         return Err(invalid());
     }
     let method = request.get_text("method").ok_or_else(invalid)?;
-    let allowed = ReadMethod::of(method).ok_or_else(|| {
-        refused(
-            "Unsupported",
-            "the host worker only serves file read, stat and list",
-        )
-    })?;
+    let allowed = ReadMethod::of(method)
+        .ok_or_else(|| unsupported("the host worker only serves file read, stat and list"))?;
     let Some(fields @ SdkValue::Map(_)) = request.get("fields").filter(|f| allowed.accepts(f))
     else {
-        return Err(refused(
-            "InvalidInput",
+        return Err(invalid_input(
             "invalid or unbounded PostgreSQL read arguments",
         ));
     };
@@ -122,7 +117,7 @@ pub(crate) fn serve_write(
     source: Option<&mut dyn layerfs_store_service::methods::Source>,
 ) -> Outcome {
     harden();
-    let invalid = || refused("InvalidInput", "invalid host PostgreSQL write request");
+    let invalid = || invalid_input("invalid host PostgreSQL write request");
     let (store, revision, mut open, fields) = prepared(home, request, fields, &invalid, false)?;
     let fields = super::stream::with_attempt(fields, method, request_id);
     let run_call = |service: &layerfs_store_service::StoreService| {
@@ -223,16 +218,14 @@ fn checked(
     let record = StoreRecord::of(home, store)?;
     record.unblocked()?;
     let StoreRef::Postgres { .. } = record.store_ref()? else {
-        return Err(refused(
-            "Unsupported",
-            format!("Store {store} is not a PostgreSQL Store"),
-        ));
+        return Err(unsupported(format!(
+            "Store {store} is not a PostgreSQL Store"
+        )));
     };
     if record.login_revision() != Some(revision) {
-        return Err(refused(
-            "Conflict",
-            format!("Store {store}'s login changed after this call read it; nothing was run"),
-        ));
+        return Err(conflict(format!(
+            "Store {store}'s login changed after this call read it; nothing was run"
+        )));
     }
     layerfs_machine::record::machine::MachineRecord::admit_host(
         home,
@@ -265,7 +258,7 @@ pub fn wipe_request(request: SdkValue) {
 /// of Store `store`'s held sessions, unless it is the record's current one:
 /// `{ closed }`, how many idle sessions closed.
 pub fn retire_request(home: &Path, request: &SdkValue) -> Outcome {
-    let invalid = || refused("InvalidInput", "a retire names its Store and revision");
+    let invalid = || invalid_input("a retire names its Store and revision");
     let store = request
         .get_text("store")
         .ok_or_else(invalid)

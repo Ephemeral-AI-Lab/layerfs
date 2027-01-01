@@ -74,7 +74,7 @@ to one verdict. None takes a lock, writes a record or scans data (D1).
 | worker | one authenticated hello (protocol, bundle), the retained write records | 5 s | [`probe/worker.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/worker.rs) |
 | sandbox | runtime match by pid, start time and boot; a namespaces Sandbox's network | 2 s | [`probe/sandbox.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/sandbox.rs) |
 | daemon | channel connect, auth, Hello with `store_session` | 5 s | [`probe/daemon.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/daemon.rs) |
-| workspace | the paged `sandbox.doctor_workspaces` list (32 rows a page) with the daemon's recorded kernel mount phase and what stopped the mount, if anything did | 5 s | [`probe/workspace.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/workspace.rs) |
+| workspace | the paged `sandbox.doctor_workspaces` list (32 rows a page) with whether the daemon records its kernel mount as mounted and what stopped the mount, if anything did | 5 s | [`probe/workspace.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/workspace.rs) |
 | store | connect, login, id and format (a sqlite Store on a worker machine through the worker op `store.diagnose` cut `schema`); live mount holders with the `liveness` `store repair-mount-holders … preview` gives; linked buckets' backup heads; last, from the record and this computer's files, a dead owner's `op` and the Store's `leftovers` with their sizes (`store.leftovers`) | 5 s | [`probe/store/`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store) |
 | store_reach | the worker op `store.reach` on that machine | 5 s | [`probe/store_reach.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store_reach.rs) |
 | project | its record, the Store's project list, the manifest its Sandboxes read (the worker's copy for a sqlite Store on a worker machine) | 2 s | [`probe/project.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/project.rs) |
@@ -136,7 +136,8 @@ owns. No call lists or removes them and no doctor's answer holds them.
                             -> image.artifact step "sweep": free images' .tmp-*
  backup create (Creating lock + lease) ---> backup.staging, store.sqlite.backup
  backup restore replacing the Store (lease) -> the same, in the home
- the call that settles an Init ----------> its incoming/init-<id> copy
+ the call that settles an Init, or
+   clears its init_staged entry ---------> its incoming/init-<id> copy
  each removal or failure -> one line of <side root>/log/sweep.jsonl
 ```
 
@@ -159,7 +160,7 @@ on another device. What an integration keeps in a home (`secret/`,
 | `image_tmp` | `run/images/.tmp-<hex>.2-<id>/` | a copy of an image to that machine, under its prune gate ([`sweep.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/sweep.rs)) | the image's copy lock is free and its unpack lock can be taken without waiting |
 | `export_container` | an image export container labelled `layerfs.role=image-export` with this home's id | the same copy, before the step | the copy lock of its image can be taken without waiting |
 | `backup_staging` | `store/<s>/backup.staging`, `store.sqlite.backup` | the next `backup create` of that Store, or a `backup restore` that replaces it ([`jobs/create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs)) | the Store's `backup.lock` is held by the sweeping call |
-| `init_copy` | `incoming/init-<16 hex>/` in a worker root | the call that settles its Init ([`with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs) `discard_copy`) | nothing holds the copy's folder lock |
+| `init_copy` | `incoming/init-<16 hex>/` in a worker root | the call that settles its Init: on the machine that holds the copy ([`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs) `discard_staged`, logged in that worker root) or from the home ([`with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs) `discard_copy`); or the call that clears the Store's `init_staged` entry, such as `project delete`, `store compact` or `store move` ([`leftovers.rs`](../../../../control/crates/layerfs-store/src/admin/record/leftovers.rs) `discard_init_staged_copy`) | nothing holds the copy's folder lock |
 
 ### Store leftovers
 
