@@ -81,7 +81,7 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 | Flavor not `AUTH_NONE`/`AUTH_UNIX`, bad body, or more than 16 groups | `MSG_DENIED` / `AUTH_ERROR` `AUTH_TOOWEAK` | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Unknown program; wrong version | `PROG_UNAVAIL`; `PROG_MISMATCH` 3..3 | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Unknown procedure; bad arguments | `PROC_UNAVAIL`; `GARBAGE_ARGS` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
-| Record over `RECORD_LIMIT` (2 MiB) | Read error; the connection ends | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
+| Record over `RECORD_LIMIT` (2 MiB), or empty non-final fragment | Read error; the connection shuts down | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs), [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 
 `Reader` bounds-checks every read and declared length; `Writer` pads opaque
 data to four bytes. A reply is written as one last fragment.

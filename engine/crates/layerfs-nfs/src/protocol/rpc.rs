@@ -169,12 +169,17 @@ impl Records {
         stream.read_exact(&mut record[buffered..])?;
         Ok(Some(record))
     }
-    /// A fragment chain: each fragment's body follows its own header.
+    /// A fragment chain: each fragment's body follows its own header. Every
+    /// non-final fragment carries at least one byte, so the chain advances
+    /// toward [`RECORD_LIMIT`].
     fn chain(&mut self, stream: &mut impl Read, mut length: usize) -> io::Result<Option<Vec<u8>>> {
         self.consume(4); // the first fragment's header, already framed
         let mut record = Vec::new();
         let mut header = [0; 4];
         loop {
+            if length == 0 {
+                return Err(empty_fragment());
+            }
             if record.len() + length > RECORD_LIMIT {
                 return Err(too_large());
             }
@@ -211,6 +216,9 @@ impl Records {
 }
 fn too_large() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "RPC record exceeds its bound")
+}
+fn empty_fragment() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "empty non-final RPC fragment")
 }
 /// Writes one reply as a single last fragment. The four-byte fragment header
 /// and the reply go out as two writes of one vectored write, so a reply is
