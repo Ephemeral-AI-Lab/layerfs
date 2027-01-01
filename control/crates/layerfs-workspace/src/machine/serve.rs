@@ -517,8 +517,11 @@ pub fn status(host: &Host, record: &WorkspaceRecord, listing: Listing<'_>) -> Ou
         .unwrap_or(status.binding.branch.name.as_str());
     let head = own_store(host)
         .and_then(|open| layerfs_store::data::branch::head(&open, status.binding.branch.id));
+    let unread = (head.as_ref().err())
+        .map(|refusal| format!("branch_moved was not checked: {}", refusal.message));
     let mut value = values::status(&status, head.ok());
     if let SdkValue::Map(fields) = &mut value {
+        fields.push(("headUnread".to_owned(), SdkValue::opt_text(unread)));
         fields.push(("branch".to_owned(), SdkValue::text(branch)));
         let drain = observed.drain.map(|refusal| refusal.message);
         fields.push(("drain".to_owned(), SdkValue::opt_text(drain)));

@@ -160,16 +160,6 @@ requested serial costs no lookup.
 A hint counts only when the tree binds that name to that serial, so a stale
 hint can make naming give up, never give a wrong path.
 
-A caller that needs every binding of an inode, such as a list of the changes
-above a tree, asks for bindings instead of paths. Both functions answer an inode
-whole, with as many bindings as its `namespace_ref_count`, or not at all
-([`bound.rs`](../../../../core/crates/layerfs-content/src/compare/bound.rs)):
-
-| Function | Reads | An inode it cannot answer |
-| --- | --- | --- |
-| `checked_bindings` | the recorded bindings the caller brings, in one inode wave and one wave per directory level | is returned as left over, with those of its bindings that the tree holds: the caller adds to them what an older part of the record has |
-| `walked_bindings` | the directories from the root down, 128 in one demand, until each wanted inode has all its bindings, or until about as many directories were read as the caller allows, every 64 names of a large one counted as one, so that the pages read are bounded too; what waits is bounded for each level, a wide directory is read in parts | is returned as left over; without a limit it fails the walk: the tree lacks bindings its reference count promises |
-
 ### Change lists
 
 ```text

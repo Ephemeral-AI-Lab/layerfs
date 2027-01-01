@@ -11,7 +11,7 @@ impl Overlay {
         &self,
         mount: KernelMount,
         serial: u64,
-        parent: u64,
+        (parent, known): (u64, bool),
         name: &[u8],
     ) -> OverlayResult<()> {
         integer(serial)?;
@@ -19,6 +19,7 @@ impl Overlay {
         self.open.borrow_mut().parents.put(
             serial,
             KernelParent {
+                known,
                 owner: mount.owner,
                 parent,
                 name: name.into(),

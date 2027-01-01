@@ -215,8 +215,8 @@ impl Drop for State {
 #[derive(Clone)]
 pub(crate) struct Connector {
     pub(super) config: Config,
-    /// The selection's `closes_after`.
-    pub(super) closes_after: Option<Duration>,
+    /// The selection's `closes_at`.
+    pub(super) closes_at: Option<Instant>,
     /// Ends every connection of this connector's session, for good.
     pub(crate) stop: super::driver::Stop,
 }
@@ -249,7 +249,7 @@ impl Connector {
         }
         Ok(Self {
             config,
-            closes_after: selection.closes_after,
+            closes_at: selection.closes_at,
             stop: Default::default(),
         })
     }

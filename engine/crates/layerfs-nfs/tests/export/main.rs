@@ -9,6 +9,7 @@ mod directory_link_count_cases;
 mod fence;
 mod held_write;
 mod inode;
+mod listed;
 mod mounter;
 mod protocol;
 mod read_only;

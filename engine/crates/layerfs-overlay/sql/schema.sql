@@ -18,6 +18,8 @@ CREATE TABLE fs_inode (
     referenced INTEGER NOT NULL DEFAULT 0 CHECK(referenced IN(0,1)),
     -- Content sequence: the Workspace revision that last wrote this row.
     sequence INTEGER NOT NULL DEFAULT 0 CHECK(sequence>=0),
+    -- The mode in the view below this generation; of a folder alone it is read.
+    lower_mode INTEGER NOT NULL CHECK(lower_mode>=0),
     PRIMARY KEY(inode,generation)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX fs_inode_capture ON fs_inode(generation,inode);
@@ -26,8 +28,18 @@ CREATE TABLE fs_entry (
     name BLOB NOT NULL CHECK(length(name)>0 AND length(name)<=255),
     generation INTEGER NOT NULL CHECK(generation>0),
     inode INTEGER CHECK(inode>0),
-    inherited INTEGER NOT NULL CHECK(inherited IN(0,1)),
+    -- The inode that the view below this generation binds to the name; 0: none.
+    inherited INTEGER NOT NULL CHECK(inherited>=0),
     PRIMARY KEY(parent,name,generation)
+) STRICT, WITHOUT ROWID;
+-- A name of a changed file (folder 0); of a changed folder, or one above a
+-- change, its place (1) and those it was moved from (2).
+CREATE TABLE fs_place (
+    inode INTEGER NOT NULL CHECK(inode>0),
+    parent INTEGER NOT NULL CHECK(parent>0),
+    name BLOB NOT NULL CHECK(length(name)>0 AND length(name)<=255),
+    folder INTEGER NOT NULL CHECK(folder IN(0,1,2)),
+    PRIMARY KEY(inode,parent,name)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX fs_entry_capture ON fs_entry(generation,parent,name);
 CREATE TABLE fs_data (
@@ -108,4 +120,4 @@ CREATE TABLE commit_record (
     PRIMARY KEY(operation,file_scope,kind,key)
 ) STRICT, WITHOUT ROWID;
 
-PRAGMA user_version=42;
+PRAGMA user_version=43;
