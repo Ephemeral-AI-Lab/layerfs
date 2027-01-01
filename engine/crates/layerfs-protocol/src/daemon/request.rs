@@ -5,7 +5,7 @@ use crate::{
     wire::{Reader, Writer},
 };
 use layerfs_history::{BranchId, WorkspaceId};
-pub(crate) const MAGIC: &[u8] = b"LFSC\x04";
+pub(crate) const MAGIC: &[u8] = b"LFSC\x05";
 /// A named mount's project and Branch names travel as given, invalid ones
 /// too (the daemon refuses them as its lookup does), up to the field limit.
 const NAME_FIELD: usize = u16::MAX as usize;

@@ -306,12 +306,14 @@ fn other_login(directory: &std::path::Path, store: &str, serving: &[String]) -> 
 
 /// `Unavailable`: the daemon another build started, which does not serve this
 /// build's Mount request, so none is sent, and which holds a Workspace or did
-/// not say. Its Workspaces still commit and unmount there.
+/// not say. Commit and unmount also need a compatible control protocol.
 fn older_daemon(directory: &std::path::Path, store: &str) -> SdkRefusal {
-    let why = "was started by an older LayerFS version and cannot serve this mount. Commit and \
-               unmount its Workspaces first, or replace it with `workspace mount --force`, which \
-               closes them and loses their uncommitted changes. A SQLite Store of an older format \
-               still refuses the mount after that, until `layerfs store upgrade`.";
+    let why = "was started by an older LayerFS version and cannot serve this mount. Use the \
+               build that started the daemon to commit and unmount its Workspaces first. A \
+               different control protocol stops even commit and unmount at Hello. Replacing it \
+               with `workspace mount --force` closes its Workspaces and loses their uncommitted \
+               changes. A SQLite Store of an older format still refuses the mount after that, \
+               until `layerfs store upgrade`.";
     kept(directory, store, ("older_daemon", why))
 }
 
