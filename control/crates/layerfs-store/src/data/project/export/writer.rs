@@ -53,8 +53,13 @@ impl LocalWriter {
             check_entry_destination(dest)?;
         }
         let guard = StagingGuard::create(owner, dest)?;
+        let staged = staged::Writer::open(guard.path(), true)?;
         let mut writer = Self {
-            staged: staged::Writer::open(guard.path(), true)?,
+            // one file or symlink leaves the staging folder on its own
+            staged: match entry {
+                Some(_) => staged,
+                None => staged.renamed_to(dest),
+            },
             guard,
             files: 0,
             directories: 0,
