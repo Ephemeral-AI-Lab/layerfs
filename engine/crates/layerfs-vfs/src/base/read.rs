@@ -733,8 +733,8 @@ impl BaseRead {
         let range = self.start..self.end;
         Timing::disabled("base.read", |scope| match self.chunked() {
             Some(state) => {
-                let read = |walk: &mut ReadStream| {
-                    walk.read(self.client.as_ref(), range.clone(), sink, scope)
+                let read = |walk: &mut ReadStream, reader: &super::fetch::StreamReader<'_>| {
+                    walk.read(reader, range.clone(), sink, scope)
                 };
                 self.client
                     .read_streamed(state, self.file.root(), range.clone(), read)
@@ -753,8 +753,8 @@ impl BaseRead {
         let mut slices = Timing::disabled("base.read", |scope| match self.chunked() {
             Some(state) => {
                 let mut slices = Vec::new();
-                let read = |walk: &mut ReadStream| {
-                    walk.read_shared(self.client.as_ref(), range.clone(), &mut slices, scope)
+                let read = |walk: &mut ReadStream, reader: &super::fetch::StreamReader<'_>| {
+                    walk.read_shared(reader, range.clone(), &mut slices, scope)
                 };
                 self.client
                     .read_streamed(state, self.file.root(), range.clone(), read)?;

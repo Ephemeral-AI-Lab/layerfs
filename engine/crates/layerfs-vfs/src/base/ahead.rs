@@ -15,9 +15,9 @@
 //!
 //! [`Streams`]: super::streams::Streams
 use super::cache::{check_verified, CanonicalCache};
-use super::fetch::{Acquired, CanonicalClient, DEMAND_BYTES, DEMAND_IDS};
+use super::fetch::{Acquired, CanonicalClient, StreamReader, DEMAND_BYTES, DEMAND_IDS};
 use super::fetchers::Listing;
-use super::streams::{Fetching, Owner};
+use super::streams::{Fetching, Owner, SHORT_STEP};
 use layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
 use layerfs_content::file::mapping::{
     chunk_canonical_len, ExtentNode, FileState, ReadCounters, ReadStream, READ_NAVIGATION_WAVE,
@@ -92,6 +92,12 @@ struct Page {
     level: u8,
 }
 
+struct ReadThrough {
+    waits: Vec<Arc<Fetching>>,
+    inline: Option<(Arc<Fetching>, bool)>,
+    continued: bool,
+}
+
 impl CanonicalClient {
     /// The read of `range` of chunked content `root` (`state`), made by
     /// `read` over the walk its stream kept, with its stream's read-ahead.
@@ -108,20 +114,25 @@ impl CanonicalClient {
     /// it rather than fetching the same chunks; a failure there fails this
     /// read. With a fresh source the stream's later windows are fetched
     /// behind the reads ([`Self::start_behind`]), in [`BEHIND_STEP`]s. Any
-    /// other read fetches nothing ahead and starts a stream. What is fetched
-    /// ahead is cached like any other object, within the allowance.
+    /// other read fetches nothing ahead and starts a stream. Chunks fetched
+    /// behind the reads enter bounded probation so untouched background
+    /// readahead is evicted before demand-resident objects under pressure.
     pub(crate) fn read_streamed(
         &self,
         state: FileState,
         root: ObjectId,
         range: Range<u64>,
-        read: impl FnOnce(&mut ReadStream) -> ContentResult<ReadCounters>,
+        read: impl FnOnce(&mut ReadStream, &StreamReader<'_>) -> ContentResult<ReadCounters>,
     ) -> ContentResult<()> {
-        let (waits, ahead) = self.read_through(root, range.clone(), state.logical_len);
+        let ReadThrough {
+            waits,
+            inline: ahead,
+            continued,
+        } = self.read_through(root, range.clone(), state.logical_len);
         for fetching in waits {
             fetching.wait();
         }
-        if let Some(fetching) = ahead {
+        if let Some((fetching, probation)) = ahead {
             // Ends the stream's fetch however this one ends, even by a
             // failure or a panic: the reads waiting for it go on.
             let ended = Ended {
@@ -131,11 +142,12 @@ impl CanonicalClient {
             };
             let ahead = ended.fetching.range.clone();
             let planned = ahead.end;
-            let stop = self.read_ahead(state, ahead, None)?;
+            let stop = self.read_ahead(state, ahead, None, probation)?;
             self.read_ahead_stopped(&self.owner(), root, planned, range.end, stop);
             drop(ended);
         }
-        self.read_walked(state, root, range.clone(), read)?;
+        let reader = self.stream_reader(!(self.fresh.is_some() && continued));
+        self.read_walked(state, root, range.clone(), |walk| read(walk, &reader))?;
         self.start_behind(state, root, range.end);
         Ok(())
     }
@@ -154,46 +166,60 @@ impl CanonicalClient {
     /// because as many fetches as may run behind the reads do, is a window.
     /// What it fetches is registered as the stream's running fetch before it
     /// starts.
-    fn read_through(
-        &self,
-        root: ObjectId,
-        range: Range<u64>,
-        length: u64,
-    ) -> (Vec<Arc<Fetching>>, Option<Arc<Fetching>>) {
+    fn read_through(&self, root: ObjectId, range: Range<u64>, length: u64) -> ReadThrough {
+        let none = ReadThrough {
+            waits: Vec::new(),
+            inline: None,
+            continued: false,
+        };
         let (start, end) = (range.start, range.end);
         if self.resident {
-            return (Vec::new(), None);
+            return none;
         }
         let Ok(mut state) = self.state() else {
-            return (Vec::new(), None);
+            return none;
         };
         let capacity = state.cache.capacity();
         if capacity < READ_AHEAD_CACHE {
-            return (Vec::new(), None);
+            return none;
         }
         let most = capacity / READ_AHEAD_CACHE;
         let waits = state.streams.running_over(&self.owner(), root, &range);
         let (read, limits) = ((start, end, length), (BEHIND_STEP, most));
         let followed = state.streams.follow(&self.owner(), root, read, limits);
+        let continued = followed.is_some();
         let Some((until, first, allowed)) = followed.filter(|(until, ..)| end > *until) else {
-            return (waits, None);
+            return ReadThrough {
+                waits,
+                inline: None,
+                continued,
+            };
         };
         if self.fresh.is_some() && until > start && state.streams.running() < most {
-            return (waits, None);
+            return ReadThrough {
+                waits,
+                inline: None,
+                continued,
+            };
         }
-        // A stream's first fetch with a fresh source ramps; a later one made
-        // here, because no fetch behind the reads could run, is a whole window.
-        // Neither is more than the stream may have now (#412).
-        let reach = match (&self.fresh, first) {
-            (Some(_), true) => allowed.of(FIRST_RAMP),
-            (Some(_), false) => allowed.of(READ_AHEAD),
-            (None, _) => allowed.window(READ_AHEAD),
+        // A stream's first fetch with a fresh source ramps into probation; a
+        // later one made here, because no fetch behind the reads could run, is
+        // a whole window in normal LRU. Neither is more than the stream may
+        // have now (#412).
+        let (reach, probation) = match (&self.fresh, first) {
+            (Some(_), true) => (allowed.of(FIRST_RAMP), true),
+            (Some(_), false) => (allowed.of(READ_AHEAD), false),
+            (None, _) => (allowed.window(READ_AHEAD), false),
         };
         let through = end.saturating_add(reach).min(length).max(end);
         // At most one window of the read itself: a larger read fetches the
         // rest of its own range on demand.
         let from = until.max(start).max(end.saturating_sub(READ_AHEAD));
-        (waits, Some(state.streams.fetch_inline(root, from..through)))
+        ReadThrough {
+            waits,
+            inline: Some((state.streams.fetch_inline(root, from..through), probation)),
+            continued,
+        }
     }
     /// Makes the read of `range` through the walk its stream kept when the
     /// stream's previous read ended at `range.start`, else through a new
@@ -265,9 +291,21 @@ impl CanonicalClient {
                 return;
             }
             let most = capacity / READ_AHEAD_CACHE;
-            cache
-                .streams
-                .start_fetching(&owner, root, end, state.logical_len, (BEHIND_STEP, most))
+            // Background chunk read-ahead lands in bounded probation (`capacity / 4`).
+            // Keep two in-flight steps plus chunk/leaf charge overhead inside
+            // probation (`7/16` per step: 7 MiB on 64 MiB daemon, floored at
+            // `SHORT_STEP` 2 MiB on 16 MiB Store-service) so active streams do
+            // not self-evict unread chunks from probation before reading them.
+            let probation = cache.cache.probation_limit() as u64;
+            let step = (probation.saturating_mul(7) / 16).clamp(SHORT_STEP, BEHIND_STEP);
+            let probation_room = probation.saturating_mul(3) / 4;
+            cache.streams.start_fetching(
+                &owner,
+                root,
+                end,
+                state.logical_len,
+                (step, most, probation_room),
+            )
         };
         let Some(fetching) = planned else {
             return;
@@ -293,7 +331,7 @@ impl CanonicalClient {
             let mut failure = FailureOnDrop { cache, armed: true };
             let range = ended.fetching.range.clone();
             let planned = range.end;
-            let fetched = client.read_ahead(state, range, Some(&ended.fetching));
+            let fetched = client.read_ahead(state, range, Some(&ended.fetching), true);
             match fetched {
                 // Cancelled: its stream was dropped or its Workspace is closing.
                 _ if ended.fetching.cancelled() => failure.armed = false,
@@ -345,6 +383,7 @@ impl CanonicalClient {
         state: FileState,
         range: Range<u64>,
         cancel: Option<&Fetching>,
+        probation: bool,
     ) -> ContentResult<u64> {
         let cancelled = || cancel.is_some_and(Fetching::cancelled);
         let mut level = vec![Page {
@@ -478,7 +517,11 @@ impl CanonicalClient {
         if cancelled() {
             return Ok(range.start);
         }
-        self.fetch_ahead(&chunks)?;
+        if probation {
+            self.fetch_ahead_probation(&chunks)?;
+        } else {
+            self.fetch_ahead(&chunks)?;
+        }
         Ok(end)
     }
     /// Whose streams this client's reads continue.
@@ -506,6 +549,15 @@ impl CanonicalClient {
     /// them, each checked against the identity demanded for it, as any
     /// demanded object is; a failed batch caches none.
     pub(super) fn fetch_ahead(&self, ids: &[ObjectId]) -> ContentResult<()> {
+        self.fetch_ahead_placing(ids, false)
+    }
+    /// The same verified batch fetch for sequential background chunk
+    /// read-ahead: objects enter bounded probation until repeated demand
+    /// promotes them into the normal LRU.
+    pub(super) fn fetch_ahead_probation(&self, ids: &[ObjectId]) -> ContentResult<()> {
+        self.fetch_ahead_placing(ids, true)
+    }
+    fn fetch_ahead_placing(&self, ids: &[ObjectId], probation: bool) -> ContentResult<()> {
         let wanted: Vec<ObjectId> = {
             let mut state = self.state()?;
             let wanted: Vec<ObjectId> = ids
@@ -552,7 +604,11 @@ impl CanonicalClient {
         let mut observed = Acquired::default();
         for (id, value) in wanted.into_iter().zip(fetched) {
             let body = Arc::new(value.into_bytes());
-            let evictions = state.cache.insert(id, Arc::clone(&body));
+            let evictions = if probation {
+                state.cache.insert_probation(id, Arc::clone(&body), false)
+            } else {
+                state.cache.insert(id, Arc::clone(&body))
+            };
             state.work.evictions = state.work.evictions.saturating_add(evictions);
             observed.add(&body);
         }

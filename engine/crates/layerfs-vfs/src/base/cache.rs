@@ -314,10 +314,10 @@ fn give_back<V>(entries: &mut IdentityMap<V>) {
 pub(crate) struct Cache {
     /// Each body and its place in `order`.
     objects: IdentityMap<(Arc<Vec<u8>>, u32)>,
-    /// Speculative small-file sibling prefetches: `(bytes, fifo_seq, used)`.
-    /// They may use the allowance's free room; what they hold past
-    /// `probation_limit` (`capacity / 4`) leaves first when anything needs
-    /// it. Evicted in insertion FIFO order; 1st demand hit marks
+    /// Speculative prefetches and mounted background chunk read-ahead:
+    /// `(bytes, fifo_seq, used)`. They may use the allowance's free room; what
+    /// they hold past `probation_limit` (`capacity / 4`) leaves first when
+    /// anything needs it. Evicted in insertion FIFO order; 1st demand hit marks
     /// `used = true` in place, 2nd demand hit promotes into normal LRU
     /// (`objects`).
     probation: IdentityMap<(Arc<Vec<u8>>, u64, bool)>,
@@ -555,6 +555,17 @@ impl Cache {
         id: ObjectId,
         remaining: usize,
     ) -> ContentResult<Option<Arc<Vec<u8>>>> {
+        self.get_with_promotion(id, remaining, true)
+    }
+    /// Like [`Self::get`], but when `allow_promote` is `false` (a continuing
+    /// sequential chunk stream), a probation hit marks the entry used without
+    /// promoting boundary-straddling chunks into the normal LRU.
+    pub(crate) fn get_with_promotion(
+        &mut self,
+        id: ObjectId,
+        remaining: usize,
+        allow_promote: bool,
+    ) -> ContentResult<Option<Arc<Vec<u8>>>> {
         if let Some((value, place)) = self.objects.get(&id) {
             if value.len() > remaining {
                 return Err(ContentError::BoundedCapacityExceeded {
@@ -578,6 +589,9 @@ impl Cache {
                 if !*used {
                     // 1st demand hit: mark used in place; keep original FIFO order.
                     *used = true;
+                    return Ok(Some(Arc::clone(value)));
+                }
+                if !allow_promote {
                     return Ok(Some(Arc::clone(value)));
                 }
                 true
@@ -682,9 +696,9 @@ impl Cache {
         let length = value.len();
         self.place(id, length, || value).unwrap_or(0)
     }
-    /// Places one speculative small-file prefetch into the FIFO probation
-    /// segment: into free room, or in a full allowance within its limit
-    /// (`capacity / 4`). Returns the number evicted.
+    /// Places one speculative prefetch or mounted background chunk read-ahead
+    /// object into the FIFO probation segment: into free room, or in a full
+    /// allowance within its limit (`capacity / 4`). Returns the number evicted.
     pub(crate) fn insert_probation(
         &mut self,
         id: ObjectId,

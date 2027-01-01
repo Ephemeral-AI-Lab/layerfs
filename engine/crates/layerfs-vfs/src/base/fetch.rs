@@ -575,8 +575,116 @@ impl AuthenticatedObjects for CanonicalClient {
     }
 }
 
+/// Thin reader over [`CanonicalClient`] for chunked stream reads: when
+/// `promote` is `false` (continuing a mounted sequential stream), probation
+/// hits stay in probation rather than promoting boundary-straddling chunks into
+/// the normal LRU.
+pub(crate) struct StreamReader<'a> {
+    client: &'a CanonicalClient,
+    promote: bool,
+}
+
+impl AuthenticatedObjects for StreamReader<'_> {
+    fn cached_canonical_shared_batch(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+    ) -> ContentResult<Vec<Option<Arc<Vec<u8>>>>> {
+        self.client.cached_with_promotion(ids, bytes, self.promote)
+    }
+
+    fn decoded_pages(
+        &self,
+    ) -> Option<&layerfs_content::filesystem::tree::pages::decoded::DecodedPages> {
+        self.client.decoded_pages()
+    }
+
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        Ok(self
+            .read_canonical_shared_batch(ids)?
+            .into_iter()
+            .map(owned)
+            .collect())
+    }
+
+    fn read_canonical_shared_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        self.client
+            .demand_with_promotion(ids, DEMAND_BYTES, self.promote, |misses, _| {
+                self.client.source.read_verified_batch(misses)
+            })
+    }
+
+    fn read_canonical_shared_batch_scoped(
+        &self,
+        ids: &[ObjectId],
+        _scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        self.read_canonical_shared_batch(ids)
+    }
+
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        self.client.canonical_lengths(ids)
+    }
+
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        Ok(self
+            .read_canonical_shared_batch_within(ids, bytes, scope)?
+            .into_iter()
+            .map(owned)
+            .collect())
+    }
+
+    fn read_canonical_shared_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        let limit = bytes.min(DEMAND_BYTES);
+        self.client
+            .demand_with_promotion(ids, limit, self.promote, |misses, left| {
+                self.client
+                    .source
+                    .read_verified_batch_within(misses, left, scope)
+            })
+    }
+
+    fn batches_read_ahead(&self) -> bool {
+        self.client.batches_read_ahead()
+    }
+
+    fn read_canonical_shared_ahead(
+        &self,
+        demanded: ObjectId,
+        ahead: &[ObjectId],
+    ) -> ContentResult<AheadBatch> {
+        self.client.read_canonical_shared_ahead(demanded, ahead)
+    }
+}
+
 impl CanonicalClient {
+    pub(crate) fn stream_reader(&self, promote: bool) -> StreamReader<'_> {
+        StreamReader {
+            client: self,
+            promote,
+        }
+    }
+
     fn cached(&self, ids: &[ObjectId], bytes: usize) -> ContentResult<Vec<Option<Arc<Vec<u8>>>>> {
+        self.cached_with_promotion(ids, bytes, true)
+    }
+
+    fn cached_with_promotion(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        promote: bool,
+    ) -> ContentResult<Vec<Option<Arc<Vec<u8>>>>> {
         let mut state = self.state()?;
         let mut remaining = bytes;
         let mut values = Vec::with_capacity(ids.len());
@@ -585,7 +693,7 @@ impl CanonicalClient {
                 values.push(None);
                 continue;
             }
-            let value = state.cache.get(*id, remaining)?;
+            let value = state.cache.get_with_promotion(*id, remaining, promote)?;
             if let Some(value) = &value {
                 remaining -= value.len();
                 state.work.cache_hits = state.work.cache_hits.saturating_add(1);
@@ -604,6 +712,16 @@ impl CanonicalClient {
         &self,
         ids: &[ObjectId],
         limit: usize,
+        upstream: impl FnOnce(&[ObjectId], usize) -> ContentResult<Vec<VerifiedObject>>,
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        self.demand_with_promotion(ids, limit, true, upstream)
+    }
+
+    fn demand_with_promotion(
+        &self,
+        ids: &[ObjectId],
+        limit: usize,
+        promote: bool,
         upstream: impl FnOnce(&[ObjectId], usize) -> ContentResult<Vec<VerifiedObject>>,
     ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
         if ids.len() > DEMAND_IDS {
@@ -628,7 +746,11 @@ impl CanonicalClient {
                 if self.resident && !state.cache.within(*id, RESIDENT_BYTES) {
                     return Err(NOT_RESIDENT);
                 }
-                if let Some(value) = state.cache.get(*id, limit.saturating_sub(cached_bytes))? {
+                if let Some(value) = state.cache.get_with_promotion(
+                    *id,
+                    limit.saturating_sub(cached_bytes),
+                    promote,
+                )? {
                     cached_bytes += value.len();
                     values[index] = Some(value);
                     state.work.cache_hits = state.work.cache_hits.saturating_add(1);

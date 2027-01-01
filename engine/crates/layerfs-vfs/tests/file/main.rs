@@ -7,6 +7,7 @@ mod inode_memo;
 mod lengths;
 mod payload;
 mod read_ahead;
+mod read_ahead_probation;
 mod recognize;
 mod shared_cache_client;
 mod sibling_lengths;

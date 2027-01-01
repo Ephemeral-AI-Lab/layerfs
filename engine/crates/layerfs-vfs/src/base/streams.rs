@@ -337,15 +337,24 @@ impl Streams {
     /// file, or that none of the last [`RECENT_READS`] reads was of, takes no
     /// room.
     fn share(&self, step: u64, most: usize) -> Share {
+        let room = step.saturating_mul(most.max(1) as u64);
+        self.share_within(step, room, 2)
+    }
+    /// Shares `room` bytes of single-step read-ahead across active streams,
+    /// scaling by `divisor` when demand exceeds `room`. Inline fallback passes
+    /// `divisor = 2` (half the full cache allowance); background probation
+    /// passes `divisor = 1` with `room` already half of probation minus
+    /// overhead, so two in-flight steps across all streams stay inside
+    /// probation without self-evicting unread chunks.
+    fn share_within(&self, step: u64, room: u64, divisor: u64) -> Share {
         let goes_on = |stream: &&Ahead| {
             stream.continued && !stream.ended && self.reads - stream.at < RECENT_READS
         };
-        let room = step.saturating_mul(most.max(1) as u64);
         let wanted = (self.ahead.iter().filter(goes_on))
             .map(|stream| stream.earned().min(step))
             .sum::<u64>();
         if wanted > room {
-            Share(room, 2 * wanted)
+            Share(room, divisor.saturating_mul(wanted))
         } else {
             Share(1, 1)
         }
@@ -395,7 +404,7 @@ impl Streams {
         root: ObjectId,
         end: u64,
         length: u64,
-        (step, most): (u64, usize),
+        (step, most, probation_room): (u64, usize, u64),
     ) -> Option<Arc<Fetching>> {
         if self.running.len() >= most.max(1) {
             return None;
@@ -419,7 +428,12 @@ impl Streams {
         } else {
             step
         };
-        let share = self.share(step, most);
+        let share = if probation_room > 0 {
+            let room = probation_room.min(step.saturating_mul(most.max(1) as u64));
+            self.share_within(step, room, 1)
+        } else {
+            self.share(step, most)
+        };
         let ahead = self.ahead.iter_mut().find(|ahead| {
             ahead.owner == *owner && ahead.root == root && ahead.next == end && ahead.continued
         })?;
