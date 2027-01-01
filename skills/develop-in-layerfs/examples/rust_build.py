@@ -52,10 +52,7 @@ STRIP = {
 
 
 class Refused(Exception):
-    def __init__(self, message, returncode=None, raw=None):
-        super().__init__(message)
-        self.returncode = returncode
-        self.raw = message if raw is None else raw
+    pass
 
 
 HELD = {"calls": 0, "by": 0, "left": False}
@@ -96,7 +93,7 @@ def lfs(*args, stdin=None, ok=()):
             continue
         if any(word in said for word in ok):
             return None
-        raise Refused("layerfs %s: %s" % (" ".join(args[:4]), said[-600:]), returncode=p.returncode, raw=said)
+        raise Refused("layerfs %s: %s" % (" ".join(args[:4]), said[-600:]))
 
 
 def run(ws, command, env=None, stdin=None, logged=False):
@@ -205,12 +202,7 @@ def pinned(project, branch, at=None):
 def drop(box, name):
     """Destroy our Workspace and its uncommitted output, including any running commands."""
     ws = "%s:%s" % (box, name)
-    try:
-        lfs("workspace", "unmount", ws, "--discard", ok=("not mounted", "NotFound", "NotMounted"))
-    except Refused as e:
-        if e.returncode != 2 or "unknown option --discard" not in e.raw:
-            raise
-        lfs("workspace", "unmount", ws, ok=("not mounted", "NotFound", "NotMounted"))
+    lfs("workspace", "unmount", ws, ok=("not mounted", "NotFound", "NotMounted"))
 
 
 def sandbox(conf, box, ok=()):
