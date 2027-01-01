@@ -13,6 +13,7 @@ are read back authenticated, and the ports a persistence backend implements.
 | Uses | [Objects](../objects/README.md) |
 | Used by | [Engine: Store](../../engine/store/README.md), [Engine: Store calls](../../engine/store-calls/README.md), [Engine: Commit](../../engine/commit/README.md), [Engine: Project Init](../../engine/project-init/README.md) |
 | Flows | [A Commit](../../flows/commit.md), [Project Init](../../flows/init.md) |
+| Related | [Storage backend contract](../../engine/store/backend-contract.md) (`PackCatalog`, `ExternalPackStore`, `CatalogBackend`) |
 
 ## Picture
 
