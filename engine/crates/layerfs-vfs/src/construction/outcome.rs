@@ -164,11 +164,26 @@ pub struct CapturedNamespaceCustody {
 }
 /// One canonical update result and all original local custody, including on
 /// failure, where the result is the Content label of the retained cause.
-#[derive(Debug)]
-pub struct CapturedNamespaceAttempt {
+pub struct CapturedNamespaceAttempt<
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
     pub result: ContentResult<FilesystemResult>,
     /// Optional post-Save accounting input, valid with the same operation owner.
     pub logical_changes:
         Option<layerfs_content::filesystem::construction::statistics::LogicalChanges>,
+    /// The namespace's private notes, kept for logical count and binding hints.
+    pub notes: Box<B>,
     pub custody: CapturedNamespaceCustody,
+}
+
+impl<B: layerfs_content::IndexedEditBacking + ?Sized> std::fmt::Debug
+    for CapturedNamespaceAttempt<B>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedNamespaceAttempt")
+            .field("result", &self.result)
+            .field("logical_changes", &self.logical_changes)
+            .field("custody", &self.custody)
+            .finish()
+    }
 }

@@ -16,11 +16,14 @@ How one captured generation becomes one canonical filesystem root in the Commit'
    commit_admitted( construct = |save, capture, _| {
        acquire_captured_reader, acquire_operation      (two owner jobs)
        ConstructPool::construct(save, Staging{save.sink()}, |objects, sink|
-           CapturedNamespace::new(workspace, overlay, reader, owner)
+           CapturedNamespace::new(
+               workspace, overlay, reader, owner, private_notes, &file_notes)
                .with_digests(StoreDigests)          (Store construct pool)
                .construct(policy, capacities, objects, sink))
        classify(result, first original cause)
    })
+   size and hints use attempt.notes (private MergeRecords), then drop it
+   (or drop it before merge_candidate when the Branch head moved)
    release_captured   (reader, then operation owner; their reclamation
                        stays queued; handed to the reclaim thread
                        after the answer)
@@ -60,7 +63,7 @@ Commit acquires them, one capture at a time, so it is unique.
 | Other fresh file | New file root from captured runs; a rename predecessor, else the base file at the same path, is offered as delta base; on PostgreSQL those of a page are [resolved together](#earlier-versions-of-one-inode-page-414) | `construct_runs_with_predecessor` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
 | Base file whose bytes the capture left (mode, mtime or link count only) | Base content root kept: no Store read, no construction (`files_kept`) | none | [`namespace/base_files.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/base_files.rs), [`file/kept.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/kept.rs) |
 | Changed base file whose content is stored whole before and after | One object from its complete runs: the bytes the capture left come from the retained `FileView`, the others from the overlay, each read once. No edit plan, no record; the root is the plan's | `construct_next_whole` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
-| Other changed base file | Indexed edits over the retained `FileView`; its length and root come from its page's window. Changed mapping pages are [held in memory](../../core/files/edits.md#held-pages) until they are final; the file's record scope holds its edit plan only, 64 edits to a record and one job to at most 64 KiB of records (scratch record format version 2: old version-1 rows are refused rather than misread; Workspace overlay scratch only, never in the Store); the last `EDITS_AHEAD` edits and one job's records are kept | `apply_indexed_edits_view` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
+| Other changed base file | Indexed edits over the retained `FileView`; its length and root come from its page's window. Changed mapping pages are [held in memory](../../core/files/edits.md#held-pages) until they are final; the file's private `MergeRecords` holds its edit plan only, 64 edits to a record and one job to at most 64 KiB of records (scratch record format version 2: old version-1 rows are refused rather than misread; private Commit notes only, never in the Workspace overlay or the Store); the last `EDITS_AHEAD` edits and one job's records are kept | `apply_indexed_edits_view` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
 | Fresh symlink | Target from the capture | `emit_symlink` | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
 | Fresh directory | Page built by Content from its header; one without names gets a header for no change | streamed update | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
 | Base inode whose kind, content, links, mode and mtime all match its row | Base row kept exactly | none | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
@@ -215,8 +218,8 @@ job, the sorted inode merge observes each changed serial's
 original and final canonical values. That includes link-count changes,
 fresh values and removals released with a dropped directory. It records
 the same file roots and signed weights as the inode-table difference.
-Full windows of 1,024 weighted roots occupy 48 KiB each in the existing
-operation record scope. Its partial window is resident, together with
+Full windows of 1,024 weighted roots occupy 48 KiB each in the namespace's
+private notes. Its partial window is resident, together with
 the existing bounded changed-directory hints. The count reads one
 window at a time.
 
@@ -236,18 +239,20 @@ as the canonical directory merge consumes it. The final inode merge checks
 each contributing parent's rebuilt root against its surviving directory
 value. A parent with a final tombstone contributes no binding hints. A mismatched proof fails the capture. If a final inode replaces a
 directory listing without an observed directory merge, Commit uses the
-canonical binding comparison for that root pair. The operation owner keeps the provisional and certified records in
-its existing Overlay database until reclamation.
+canonical binding comparison for that root pair. Provisional and certified blocks live in the namespace's private notes
+(`MergeRecords`) and are read back from that backing; Commit drops them with
+the backing after hints are collected or recorded, never in the Overlay.
 
 One record holds at most 64 events and 17,408 bytes of encoded payload.
 A binding uses 17 bytes plus the full name in each stream. A provisional
 end-of-parent marker uses 41 bytes. The reader checks order across records
 and carries one write batch of at most 4,096 hints. An indexed keyset
-read holds up to 64 record blocks and 64 KiB of encoded bytes. Writes group
-up to three record blocks under the existing operation envelope. An exact root-pair match
-allows Commit to use the certified rows after Save completion. For a larger
-batch, Commit acknowledges the held Save before opening the ordered record
-reader. A different root pair selects the canonical directory comparison.
+read holds up to 64 record blocks and 64 KiB of encoded bytes. Batches to the
+notes backing stay inside the same 65,536-byte retained-input envelope. An exact
+root-pair match lets Commit read the certified blocks kept in the notes backing:
+a batch within one hint transaction is collected before Save completion, and a
+larger batch is recorded after the held Save publishes. A different root pair
+selects the canonical directory comparison.
 A failed record job returns the original error with any acknowledged writes
 in their existing custody.
 
@@ -313,15 +318,15 @@ Project Init.
 ## Records (`namespace/records.rs`, `cursor.rs`)
 
 ```text
- operation_record scope (owner = OperationOwner, file_scope = 0)
- key = kind (u32) .. serial (u64, big-endian)  -> key order = serial order
- +---------------------+-------------------------------------------+
- | CONTEXT 0x434E_0000 | reader identity, base, totals, sealed     |
- | HEADER  0x434E_0001 | parent serial -> changed-name count       |
- | VALUE   0x434E_0002 | serial -> dense rank if fresh, then the   |
- |                     | typed final inode value                   |
- +---------------------+-------------------------------------------+
- each changed file: same owner, file_scope = its serial
+ namespace private notes (MergeRecords, 4 MiB budget, scratch spill)
+  key = kind (u32) .. serial (u64, big-endian)  -> key order = serial order
+  +---------------------+-------------------------------------------+
+  | CONTEXT 0x434E_0000 | reader identity, base, totals, sealed     |
+  | HEADER  0x434E_0001 | parent serial -> changed-name count       |
+  | VALUE   0x434E_0002 | serial -> dense rank if fresh, then the   |
+  |                     | typed final inode value                   |
+  +---------------------+-------------------------------------------+
+  each changed file: its own private MergeRecords (4 MiB budget)
 ```
 
 | Rule | Value | Source |
@@ -329,19 +334,37 @@ Project Init.
 | Changes per guarded job | At most `RECORD_ROWS` = 64, ordered by kind then serial | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs), [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
 | Cursor windows held | `WINDOWS` = 16 per record kind, each at most `RECORD_ROWS` (64) rows; of the names the last pages read, `PAGE_ROWS` (1,024) names in all. A page that goes on over several directories has at most `NAMES_ACROSS` (128) names, because the job that reads it holds the Workspace lock. A pass goes on from a held window or page, and a held page also answers the check of each of its names: a change within them is read once, whatever the number of passes. A pass that comes to the next changed directory reads its page on over the directories after it, so many small ones share a page; a directory asked for out of its turn (the parent of a renamed directory) is read alone | [`cursor.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/cursor.rs) |
 | Rows of one page job | A captured page (inodes, names) has up to `PAGE_ROWS` (1,024) rows and is read in jobs of `JOB_ROWS` (256): a job holds the Workspace lock, and whoever waits for it comes in between them | [`captured_namespace.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/ports/captured_namespace.rs) |
-| Second attempt in the same scope | Refused by the existing `CONTEXT` record | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
+| Second attempt on one backing | Refused by the guarded `CONTEXT` write (guarded on absence); every Commit attempt gets a fresh private backing | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
 | Digest lookups | `FILE_DIGEST_WINDOW` = 1,024: one `file_roots` and one `record_file_digests` call per captured inode page | [`digests.rs`](../../../../engine/crates/layerfs-vfs/src/ports/digests.rs) |
 
-Records live in the Workspace's overlay file as operation records
-([Overlay](../overlay/README.md)). No namespace-sized collection is held in
-memory; Content's own filesystem state uses the same scope through `Backing`
+Working notes never touch the Workspace's overlay. The namespace's notes are
+one `MergeRecords` and each changed file's edit plan gets one fresh
+`MergeRecords` of its own (private records have no per-file part, so one
+file's notes are used at a time). Each is resident up to 4 MiB
+(`COMMIT_NOTES_BYTES`) and past that spills to an unlinked private file in the
+Store's configured spill folder (or, when none is set, the process's
+temporary folder on a local disk), opened directly from that scratch
+directory with no Store connection, no SQLite writer and no Workspace
+lock; dropping it frees the memory and the file. On a folder that is not a
+local disk only a Commit whose notes pass their budget fails, and its
+changes stay in the Workspace. Content's filesystem state reads and writes the
+namespace's notes through `Backing`
 ([`records.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/records.rs)).
+`store-service` wraps each private `MergeRecords` so its first spill refusal's exact
+`PersistenceError` is kept beside the notes: a refused build, count or hint read reports
+it as `CommitError::Storage` (the same refusal class a merge's records report), never
+`NoteRecords`' generic Content label.
+After the build the namespace's notes are handed back for the logical size
+count and binding hints and dropped once the hints are written. When the
+Branch head moved and the candidate has to merge, they are dropped before the
+merge so two sets of notes are never resident, and size and hints are computed
+from the merged trees instead.
 
 ## Outcome (`outcome.rs`)
 
 | Type | Holds | Source |
 | --- | --- | --- |
-| `CapturedNamespaceAttempt` | `result` (`FilesystemResult` or a Content label) and `custody` | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs) |
+| `CapturedNamespaceAttempt` | `result` (`FilesystemResult` or a Content label), `logical_changes` (post-build count inputs), `notes` (returned namespace notes backing, dropped after hints or before merge), `custody` | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs) |
 | `CapturedNamespaceCustody` | `reader`, `operation`, `records`, failing `file`, first `failure`, `work` | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs) |
 | `CapturedNamespaceWork` | Counted work: rows, pages, headers, values, files, reuse, record jobs, phase times, and `file_chunk_ns`: the consumer's wall on the changed files' whole-file runs, after each run and after the last (chunking, hashing, mapping and accepting), inside `file_ns`. A file built from indexed edits, or from bytes read with its neighbours, reads no whole-file run and adds nothing | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs), [`file/source.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/source.rs), [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
 | `CapturedConstruction` | Store-side receipt: work, counters, unreleased owners, release error, and `CommitHandoff`, both threads' hand-off walls | [`outcome.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/outcome.rs) |

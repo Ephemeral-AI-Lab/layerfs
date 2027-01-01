@@ -1,9 +1,6 @@
 //! One first-original-failure owner, the sealed record kinds and their codecs.
 use crate::construction::outcome::{nanos, CapturedNamespaceWork};
-use crate::{
-    CapturedFileCustody, IndexedConstructionRecords, OperationRecordWindow,
-    OverlayOperationRecords, WorkspaceError,
-};
+use crate::{CapturedFileCustody, NoteRecords, OverlayOperationRecords, WorkspaceError};
 use layerfs_content::{
     filesystem::{FilesystemRootId, InodeScope},
     object::inode_leaf::{decode_inode_value, encode_inode_value, InodeValue},
@@ -40,25 +37,38 @@ pub(crate) struct Totals {
     pub fresh: u64,
     pub first_fresh: u64,
 }
-pub(crate) struct State<'a, P: OverlayOperationRecords + ?Sized> {
-    pub records: IndexedConstructionRecords<'a, P>,
+pub(crate) struct State<
+    'a,
+    P: OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
+    pub records: NoteRecords<B>,
+    pub marker: std::marker::PhantomData<&'a P>,
     pub failure: Option<WorkspaceError>,
     pub file: Option<Box<CapturedFileCustody>>,
     pub work: CapturedNamespaceWork,
     /// Running time of this adapter's record jobs; the driver splits it by phase.
     pub record_ns: u64,
 }
-pub(crate) struct Shared<'a, P: OverlayOperationRecords + ?Sized>(RefCell<State<'a, P>>);
-impl<'a, P: OverlayOperationRecords + ?Sized> Shared<'a, P> {
-    pub fn new(state: State<'a, P>) -> Self {
+pub(crate) struct Shared<
+    'a,
+    P: OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+>(RefCell<State<'a, P, B>>);
+impl<'a, P: OverlayOperationRecords + ?Sized, B: layerfs_content::IndexedEditBacking + ?Sized>
+    Shared<'a, P, B>
+{
+    pub fn new(state: State<'a, P, B>) -> Self {
         Self(RefCell::new(state))
     }
-    pub fn into_inner(self) -> State<'a, P> {
+    pub fn into_inner(self) -> State<'a, P, B> {
         self.0.into_inner()
     }
 }
-impl<'a, P: OverlayOperationRecords + ?Sized> Deref for Shared<'a, P> {
-    type Target = RefCell<State<'a, P>>;
+impl<'a, P: OverlayOperationRecords + ?Sized, B: layerfs_content::IndexedEditBacking + ?Sized> Deref
+    for Shared<'a, P, B>
+{
+    type Target = RefCell<State<'a, P, B>>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -67,7 +77,9 @@ impl<'a, P: OverlayOperationRecords + ?Sized> Deref for Shared<'a, P> {
 pub(crate) fn add(counter: &mut u64, value: u64) {
     *counter = counter.saturating_add(value);
 }
-impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
+impl<P: OverlayOperationRecords + ?Sized, B: layerfs_content::IndexedEditBacking + ?Sized>
+    State<'_, P, B>
+{
     fn vacant(&self) -> bool {
         self.failure.is_none() && self.file.is_none() && self.records.failure().is_none()
     }
@@ -162,7 +174,7 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
     fn backing<T>(
         &mut self,
         keys: usize,
-        call: impl FnOnce(&mut IndexedConstructionRecords<'_, P>) -> ContentResult<T>,
+        call: impl FnOnce(&mut NoteRecords<B>) -> ContentResult<T>,
     ) -> ContentResult<T> {
         self.ready()?;
         add(&mut self.work.backing_calls, 1);
@@ -177,7 +189,7 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         &mut self,
         kind: u32,
         after: Option<[u8; 32]>,
-    ) -> ContentResult<OperationRecordWindow> {
+    ) -> ContentResult<layerfs_content::IndexedRecordPage> {
         self.ready()?;
         add(&mut self.work.record_jobs, 1);
         add(&mut self.work.window_jobs, 1);
@@ -270,8 +282,11 @@ pub(crate) fn context(facts: Facts, totals: Totals, sealed: bool) -> Vec<u8> {
     value.extend_from_slice(facts.profile.as_bytes());
     value
 }
-pub(crate) fn verify<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
+pub(crate) fn verify<
+    P: OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized,
+>(
+    shared: &Shared<'_, P, B>,
     expected: &[u8],
 ) -> ContentResult<()> {
     let mut owner = shared.borrow_mut();
@@ -282,8 +297,15 @@ pub(crate) fn verify<P: OverlayOperationRecords + ?Sized>(
     Ok(())
 }
 /// Content's filesystem state over the same scope and the same single owner.
-pub(crate) struct Backing<'s, 'a, P: OverlayOperationRecords + ?Sized>(pub &'s Shared<'a, P>);
-impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for Backing<'_, '_, P> {
+pub(crate) struct Backing<
+    's,
+    'a,
+    P: OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+>(pub &'s Shared<'a, P, B>);
+impl<P: OverlayOperationRecords + ?Sized, B: layerfs_content::IndexedEditBacking + ?Sized>
+    IndexedEditBacking for Backing<'_, '_, P, B>
+{
     fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         let mut owner = self.0.borrow_mut();
         let value = owner.backing(1, |records| records.get(key))?;

@@ -28,7 +28,7 @@ use layerfs_store_service::{
 };
 use layerfs_vfs::{CapturedNamespace, Operation, Outcome, Position, Time};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{Barrier, Once},
 };
@@ -168,15 +168,27 @@ fn single_thread(fixture: &support::Fixture, workspace: &BoundWorkspace) -> Comm
             let policy = store.policy().construction();
             let digests = StoreDigests(store.history());
             let mut sink = save.sink();
-            let attempt =
-                CapturedNamespace::new(operation.workspace(), operation.overlay(), reader, owner)
-                    .with_digests(&digests)
-                    .construct_untimed(
-                        policy,
-                        &policy.capacities(),
-                        save,
-                        &mut sink as &mut dyn FinalizedConsumer,
-                    );
+            let scratch = store.commit_notes_scratch();
+            let namespace_notes = Box::new(scratch.begin(4 * 1024 * 1024));
+            let file_scratch = scratch.clone();
+            let file_notes = move |_serial: u64| -> Box<dyn layerfs_content::IndexedEditBacking> {
+                Box::new(file_scratch.begin(4 * 1024 * 1024))
+            };
+            let attempt = CapturedNamespace::new(
+                operation.workspace(),
+                operation.overlay(),
+                reader,
+                owner,
+                namespace_notes,
+                &file_notes,
+            )
+            .with_digests(&digests)
+            .construct_untimed(
+                policy,
+                &policy.capacities(),
+                save,
+                &mut sink as &mut dyn FinalizedConsumer,
+            );
             Ok(attempt.result.expect("single-thread construction").root)
         })
         .unwrap_or_else(|failure| panic!("single-thread Commit: {failure:?}"));
@@ -968,4 +980,420 @@ fn concurrent(see: impl Fn(Stage)) {
     }
     fixture.close().cleanup();
     see(Stage::Dropped);
+}
+
+/// Real `MergeRecords` notes backing wrapper recording spill files opened and
+/// backing lifetime, so tests prove the 4 MiB budget boundary and per-file
+/// release on the actual `MergeRecords` implementation (not a memory map).
+struct WatchNotes {
+    inner: layerfs_persistence::MergeRecords,
+    watch: Rc<RefCell<NoteWatch>>,
+    file: bool,
+}
+
+#[derive(Default)]
+struct NoteWatch {
+    spills: u64,
+    spill_peak_bytes: u64,
+    created: u64,
+    dropped: u64,
+    live: u64,
+    max_live: u64,
+}
+
+impl WatchNotes {
+    fn new(
+        inner: layerfs_persistence::MergeRecords,
+        watch: &Rc<RefCell<NoteWatch>>,
+        file: bool,
+    ) -> Self {
+        {
+            let mut w = watch.borrow_mut();
+            w.created += 1;
+            w.live += 1;
+            if file {
+                w.max_live = w.max_live.max(w.live);
+            }
+        }
+        Self {
+            inner,
+            watch: Rc::clone(watch),
+            file,
+        }
+    }
+}
+
+impl Drop for WatchNotes {
+    fn drop(&mut self) {
+        let work = self.inner.work();
+        let mut w = self.watch.borrow_mut();
+        w.spills += work.spills;
+        w.spill_peak_bytes = w.spill_peak_bytes.max(work.spill_peak_bytes);
+        w.dropped += 1;
+        if self.file {
+            w.live -= 1;
+        }
+    }
+}
+
+impl layerfs_content::IndexedEditBacking for WatchNotes {
+    fn get(
+        &mut self,
+        key: layerfs_content::EditRecordKey,
+    ) -> layerfs_content::ContentResult<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn get_many(
+        &mut self,
+        keys: &[layerfs_content::EditRecordKey],
+    ) -> layerfs_content::ContentResult<Vec<Option<Vec<u8>>>> {
+        self.inner.get_many(keys)
+    }
+    fn entries_after(
+        &mut self,
+        kind: u32,
+        after: Option<[u8; 32]>,
+    ) -> layerfs_content::ContentResult<Option<layerfs_content::IndexedRecordPage>> {
+        self.inner.entries_after(kind, after)
+    }
+    fn apply(
+        &mut self,
+        changes: Vec<layerfs_content::EditRecordChange>,
+    ) -> layerfs_content::ContentResult<layerfs_content::EditRecordApply> {
+        self.inner.apply(changes)
+    }
+    fn keys_after(
+        &mut self,
+        kind: u32,
+        after: Option<[u8; 32]>,
+    ) -> layerfs_content::ContentResult<Vec<[u8; 32]>> {
+        self.inner.keys_after(kind, after)
+    }
+}
+
+/// `single_thread` with an explicit notes budget and per-instance `WatchNotes`
+/// wrapping each real `MergeRecords`.
+fn single_thread_watched(
+    fixture: &support::Fixture,
+    workspace: &BoundWorkspace,
+    budget: usize,
+    ns_watch: &Rc<RefCell<NoteWatch>>,
+    file_watch: &Rc<RefCell<NoteWatch>>,
+) -> CommitSuccess {
+    let store = &fixture.service.store;
+    let operation = workspace.operation().unwrap();
+    let route = operation.workspace().route();
+    let owners = Cell::new(None);
+    let committed = workspace
+        .commit(|save, capture, _| {
+            let request = capture.generation.number() as u64;
+            let reader = operation
+                .overlay()
+                .acquire_captured_reader(route, capture, request)
+                .map_err(CommitError::Owner)?;
+            let owner = operation
+                .overlay()
+                .acquire_operation(route, request)
+                .map_err(CommitError::Owner)?;
+            owners.set(Some((reader, owner)));
+            let policy = store.policy().construction();
+            let digests = StoreDigests(store.history());
+            let mut sink = save.sink();
+            let scratch = store.commit_notes_scratch();
+            let namespace_notes = Box::new(WatchNotes::new(scratch.begin(budget), ns_watch, false));
+            let file_scratch = scratch.clone();
+            let file_watch = Rc::clone(file_watch);
+            let file_notes = move |_serial: u64| -> Box<dyn layerfs_content::IndexedEditBacking> {
+                Box::new(WatchNotes::new(
+                    file_scratch.begin(budget),
+                    &file_watch,
+                    true,
+                ))
+            };
+            let attempt = CapturedNamespace::new(
+                operation.workspace(),
+                operation.overlay(),
+                reader,
+                owner,
+                namespace_notes,
+                &file_notes,
+            )
+            .with_digests(&digests)
+            .construct_untimed(
+                policy,
+                &policy.capacities(),
+                save,
+                &mut sink as &mut dyn FinalizedConsumer,
+            );
+            Ok(attempt.result.expect("watched construction").root)
+        })
+        .unwrap_or_else(|failure| panic!("watched single-thread Commit: {failure:?}"));
+    let (reader, owner) = owners.take().expect("owners acquired");
+    operation
+        .overlay()
+        .release_captured_reader(route, reader)
+        .unwrap();
+    operation.overlay().release_operation(route, owner).unwrap();
+    committed
+}
+
+fn merge_note_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().starts_with(".layerfs-merge-"))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn base_with_mods(src: &std::path::Path) -> usize {
+    let n = base(src);
+    for k in 0..8u64 {
+        std::fs::write(src.join(format!("mod{k}.bin")), random(32 * 1024, 100 + k)).unwrap();
+    }
+    n + 8
+}
+
+#[test]
+fn private_notes_spill_budget_matches_resident_and_leaves_no_files() {
+    tmp();
+    let host = installed::Fixture::built("pipe-notes-base", base_with_mods);
+    let path = host.config.path.clone();
+    let resident = support::Fixture::open(installed::Fixture::cloned("pipe-notes-res", &path, 10));
+    let spilled = support::Fixture::open(installed::Fixture::cloned("pipe-notes-sp", &path, 10));
+    resident.fork("lane");
+    spilled.fork("lane");
+    let ws_res = bind(&resident, 61);
+    let ws_sp = bind(&spilled, 61);
+
+    // Round 1: a small Commit (including partial edits to base files) on an
+    // 8 KiB budget never opens a spill file and still runs per-file notes.
+    let small_r: &[(&str, u64, &[u8])] = &[
+        ("small-a.txt", 0, b"alpha\n"),
+        ("small-b.txt", 0, b"beta\n"),
+        ("mod0.bin", 64, b"small-partial-edit-0123456789"),
+    ];
+    write(&ws_res, small_r);
+    write(&ws_sp, small_r);
+    let (ns_small, fl_small) = (
+        Rc::new(RefCell::new(NoteWatch::default())),
+        Rc::new(RefCell::new(NoteWatch::default())),
+    );
+    let (ns_small_c, fl_small_c) = (
+        Rc::new(RefCell::new(NoteWatch::default())),
+        Rc::new(RefCell::new(NoteWatch::default())),
+    );
+    let r_small = single_thread_watched(&resident, &ws_res, 8 * 1024, &ns_small, &fl_small);
+    let s_small = single_thread_watched(&spilled, &ws_sp, 8 * 1024, &ns_small_c, &fl_small_c);
+    assert_eq!(root(&r_small), root(&s_small));
+    assert_eq!(ns_small.borrow().spills, 0, "small resident spilled");
+    assert_eq!(ns_small_c.borrow().spills, 0, "small budget notes spilled");
+    assert!(
+        fl_small_c.borrow().created >= 1,
+        "small per-file notes factory never ran"
+    );
+    assert_eq!(
+        fl_small_c.borrow().spills,
+        0,
+        "small per-file notes spilled"
+    );
+
+    // Round 2: 600 long-name new files (namespace notes) plus partial indexed
+    // edits to 9 existing base files exceed a 16 KiB namespace budget by >20x
+    // while fitting easily in 4 MiB; resident and spilled roots must match.
+    let names: Vec<String> = (0..600)
+        .map(|i| format!("f{i:04}_{}", "n".repeat(100)))
+        .collect();
+    let chunk = random(4096, 777);
+    let mut files: Vec<(&str, u64, &[u8])> = names
+        .iter()
+        .map(|n| (n.as_str(), 0, &b"data\n"[..]))
+        .collect();
+    let mod_names: Vec<String> = (0..8).map(|k| format!("mod{k}.bin")).collect();
+    for name in &mod_names {
+        files.push((name.as_str(), 128, &chunk));
+    }
+    files.push(("keep.bin", 4096, &chunk));
+    write(&ws_res, &files);
+    write(&ws_sp, &files);
+
+    let (ns_res, fl_res) = (
+        Rc::new(RefCell::new(NoteWatch::default())),
+        Rc::new(RefCell::new(NoteWatch::default())),
+    );
+    let (ns_sp, fl_sp) = (
+        Rc::new(RefCell::new(NoteWatch::default())),
+        Rc::new(RefCell::new(NoteWatch::default())),
+    );
+    let r_large = single_thread_watched(&resident, &ws_res, 4 * MIB, &ns_res, &fl_res);
+    let s_large = single_thread_watched(&spilled, &ws_sp, 16 * 1024, &ns_sp, &fl_sp);
+    assert_eq!(
+        root(&r_large),
+        root(&s_large),
+        "resident and spilled roots differ"
+    );
+    assert_eq!(
+        ns_res.borrow().spills,
+        0,
+        "4 MiB budget spilled on 600 small files"
+    );
+    assert!(
+        ns_sp.borrow().spills > 0,
+        "16 KiB budget did not spill namespace notes"
+    );
+    assert!(
+        ns_sp.borrow().spill_peak_bytes > 0,
+        "spill file size peak not recorded"
+    );
+    assert!(
+        fl_sp.borrow().created >= 9,
+        "per-file factory ran only {} times",
+        fl_sp.borrow().created
+    );
+    assert_eq!(
+        fl_sp.borrow().created,
+        fl_sp.borrow().dropped,
+        "file notes leaked"
+    );
+    assert!(
+        fl_sp.borrow().max_live <= 4,
+        "too many file backings alive: {}",
+        fl_sp.borrow().max_live
+    );
+    eprintln!(
+        "WATCH_STATS ns_sp_spills={} ns_sp_peak={} files_created={} files_max_live={} files_spills={}",
+        ns_sp.borrow().spills,
+        ns_sp.borrow().spill_peak_bytes,
+        fl_sp.borrow().created,
+        fl_sp.borrow().max_live,
+        fl_sp.borrow().spills
+    );
+
+    // Round 3: production `commit_captured` on the same trees stays equal too.
+    write(&ws_res, &[("prod-c.txt", 0, b"prod\n")]);
+    write(&ws_sp, &[("prod-c.txt", 0, b"prod\n")]);
+    let r_prod = ws_res.commit_captured(&options()).unwrap();
+    let s_prod = ws_sp.commit_captured(&options()).unwrap();
+    assert_eq!(root(&r_prod), root(&s_prod));
+
+    assert!(
+        merge_note_files(&resident.host.directory).is_empty(),
+        "resident dir has spill files"
+    );
+    assert!(
+        merge_note_files(&spilled.host.directory).is_empty(),
+        "spilled dir has spill files"
+    );
+
+    for (workspace, fixture) in [(ws_res, resident), (ws_sp, spilled)] {
+        workspace.close().unwrap();
+        fixture.cleanup();
+    }
+    host.cleanup();
+}
+
+/// Child of `private_notes_spill_refusal_keeps_real_cause`, started under a
+/// file size limit with `SIGXFSZ` ignored (`scale.rs` pattern): private
+/// `MergeRecords` spill past the budget, a write fails, and `MergeRecords`
+/// keeps the real `PersistenceError` whose Storage refusal a Commit reports
+/// through `CommitError::Storage` (the cause path `captured.rs`'s
+/// `note_read_failure` uses: `CommitError::Storage(error.into())` + `lookup`).
+#[test]
+fn private_notes_spill_refusal_child() {
+    use layerfs_content::{
+        EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
+    };
+
+    let Some(folder) = std::env::var_os("LAYERFS_COMMIT_NOTES_LIMIT_CHILD") else {
+        return;
+    };
+    let folder = std::path::PathBuf::from(folder);
+    let budget = 64 * 1024;
+    let mut records = layerfs_persistence::MergeScratch::local(folder.clone()).begin(budget);
+    let mut batches = 0u32;
+    let mut refused = false;
+    for batch in 0..2_000u32 {
+        batches = batch + 1;
+        let changes: Vec<EditRecordChange> = (batch * 60..batch * 60 + 60)
+            .map(|n| {
+                let mut key = [0u8; 32];
+                key[..4].copy_from_slice(&n.to_be_bytes());
+                EditRecordChange {
+                    key: EditRecordKey { kind: 7, key },
+                    expected: EditRecordExpected::Missing,
+                    value: Some(vec![(n % 251) as u8; 1000]),
+                }
+            })
+            .collect();
+        if IndexedEditBacking::apply(&mut records, changes).is_err() {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused && batches < 2_000, "notes never refused a spill");
+    let records_pe = records
+        .failure()
+        .cloned()
+        .expect("MergeRecords recorded the failure");
+    let mapped = CommitError::Storage(records_pe.clone().into());
+    let storage = match mapped {
+        CommitError::Storage(storage) => storage,
+        other => panic!("expected CommitError::Storage, got {other:?}"),
+    };
+    let got =
+        layerfs_store_service::lookup::spill_refusal(&storage).expect("recognized spill refusal");
+    let want = layerfs_store_service::lookup::merge_failure(records_pe);
+    assert_eq!(got, want);
+    assert_ne!(
+        got.message, "indexed edit backing original refusal",
+        "generic backing label must not replace the spill cause"
+    );
+    drop(records);
+    assert!(
+        merge_note_files(&folder).is_empty(),
+        "leftover spill files in {}",
+        folder.display()
+    );
+    println!("COMMIT_NOTES_REFUSAL_OK\t{}\t{}", got.code, got.message);
+}
+
+#[test]
+fn private_notes_spill_refusal_keeps_real_cause() {
+    tmp();
+    let folder = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("lfs-commit-notes-lim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    assert!(layerfs_persistence::local_filesystem(&folder).is_ok());
+    let limit_bytes = 64 * 1024 + 16 * 4096 + 2048;
+    let child_test = "pipeline::private_notes_spill_refusal_child";
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -f {} && trap '' XFSZ && exec \"$0\" \"$@\"",
+            limit_bytes / 512
+        ))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", child_test, "--nocapture"])
+        .env("LAYERFS_COMMIT_NOTES_LIMIT_CHILD", &folder)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success()
+            && stdout.contains("COMMIT_NOTES_REFUSAL_OK")
+            && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        merge_note_files(&folder).is_empty(),
+        "spill files survived in {}",
+        folder.display()
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
 }

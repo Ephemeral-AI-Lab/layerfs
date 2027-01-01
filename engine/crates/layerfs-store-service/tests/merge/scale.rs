@@ -531,7 +531,8 @@ fn a_spill_refused_for_its_folder_is_unsupported_in_words() {
         EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
     };
     let refusal = |folder: &std::path::Path| {
-        let mut records = layerfs_persistence::MergeScratch::local(folder.to_path_buf()).begin();
+        let mut records = layerfs_persistence::MergeScratch::local(folder.to_path_buf())
+            .begin(layerfs_persistence::RESIDENT_BYTES);
         for batch in 0..200u32 {
             let changes = (batch * 60..batch * 60 + 60)
                 .map(|n: u32| {
@@ -615,7 +616,8 @@ fn spill_size_limit_child() {
     let Some(folder) = std::env::var_os("LAYERFS_SPILL_LIMIT_CHILD") else {
         return;
     };
-    let mut records = layerfs_persistence::MergeScratch::local(folder.into()).begin();
+    let mut records = layerfs_persistence::MergeScratch::local(folder.into())
+        .begin(layerfs_persistence::RESIDENT_BYTES);
     let key = |n: u32| {
         let mut key = [0; 32];
         key[..4].copy_from_slice(&n.to_be_bytes());

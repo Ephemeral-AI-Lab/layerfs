@@ -32,8 +32,11 @@ impl Window {
 /// size is the base file's length: remembered for that immutable root, or
 /// else asked of the provider with the files to open, in one demand.
 /// The files to open are then fetched ahead in bounded batches.
-pub(crate) fn window<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
-    builder: &Builder<'_, '_, P>,
+pub(crate) fn window<
+    P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized,
+>(
+    builder: &Builder<'_, '_, P, B>,
     rows: &[Inode],
     bases: &[(u64, Option<InodeValue>)],
 ) -> ContentResult<Window> {
@@ -105,14 +108,7 @@ pub(crate) fn window<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
                     owner: facts.operation,
                     file_scope: serial,
                 };
-                let custody = kept::refused(
-                    provider,
-                    facts.reader,
-                    serial,
-                    scope,
-                    builder.base,
-                    original,
-                );
+                let custody = kept::refused(facts.reader, serial, scope, builder.base, original);
                 return Err(shared.borrow_mut().file(custody));
             }
         };

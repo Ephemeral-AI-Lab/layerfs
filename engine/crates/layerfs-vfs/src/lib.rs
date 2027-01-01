@@ -40,11 +40,11 @@ pub use construction::{
 pub use construction::{
     CapturedNamespace, CapturedNamespaceAttempt, CapturedNamespaceCustody, CapturedNamespaceWork,
 };
-pub use construction::{EditBackingCustody, EditBackingWork, EditInputRefusal, IndexedEditRecords};
 pub use construction::{
     EditBackingCustody as ConstructionBackingCustody, EditBackingWork as ConstructionBackingWork,
-    EditInputRefusal as ConstructionInputRefusal, IndexedEditRecords as IndexedConstructionRecords,
+    EditInputRefusal as ConstructionInputRefusal,
 };
+pub use construction::{EditBackingCustody, EditBackingWork, EditInputRefusal, NoteRecords};
 pub use facts::{BaseFacts, Need, VisitFacts};
 pub use install::PreparedBase;
 pub use job::plan::{MutationInputFailure, MutationPlan, MutationStage};

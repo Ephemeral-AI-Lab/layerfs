@@ -45,6 +45,7 @@ fn direct(
             reader,
             serial,
             scope,
+            case.notes_box(scope),
             None,
             policy,
             &policy.capacities(),
@@ -63,8 +64,15 @@ fn recorded(
     serial: u64,
     emitted: &mut Emitted,
 ) -> CapturedFileAttempt {
-    let prepared =
-        CapturedFileEdits::prepare(&case.workspace, &case.client, reader, serial, scope).unwrap();
+    let prepared = CapturedFileEdits::prepare(
+        &case.workspace,
+        &case.client,
+        reader,
+        serial,
+        scope,
+        case.notes_box(scope),
+    )
+    .unwrap();
     let policy = ConstructionPolicy::frozen_default();
     Timing::disabled("record-route", |timing| {
         Ok::<CapturedFileAttempt, ContentError>(prepared.construct(
@@ -240,6 +248,12 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
             .unwrap()
             .value;
         assert!(left.is_empty(), "serial {serial}: records left");
+        assert!(
+            case.note_window(direct_scope, 0x4346_0000, None)
+                .0
+                .is_empty(),
+            "serial {serial}: private records left"
+        );
         assert_eq!(by_direct.custody.work.normalized_edits, 0);
         assert!(by_direct.custody.failure.is_none());
         drop(by_records.custody);

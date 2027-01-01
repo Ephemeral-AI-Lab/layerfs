@@ -1,10 +1,10 @@
 //! One first-original-failure owner shared by all short record/read methods.
 use super::owner::CapturedFileWork;
-use crate::{IndexedConstructionRecords, OverlayOperationRecords, WorkspaceError};
+use crate::{NoteRecords, OverlayOperationRecords, WorkspaceError};
 use layerfs_content::file::edit::EDITS_AHEAD;
 use layerfs_content::{
     ContentError, ContentResult, Edit, EditRecordApply, EditRecordChange, EditRecordExpected,
-    EditRecordKey, IndexedEditBacking,
+    EditRecordKey,
 };
 use layerfs_overlay::OPERATION_RECORD_BYTES;
 use std::{cell::RefCell, collections::VecDeque, ops::Deref};
@@ -19,7 +19,8 @@ const EDIT_BYTES: usize = 24;
 /// the rest of the records the last job read for them.
 const HELD_EDITS: usize = EDITS_AHEAD + OPERATION_RECORD_BYTES / EDIT_BYTES;
 pub(super) struct State<'a, P: OverlayOperationRecords + ?Sized> {
-    pub records: IndexedConstructionRecords<'a, P>,
+    pub records: NoteRecords,
+    pub marker: std::marker::PhantomData<&'a P>,
     pub failure: Option<WorkspaceError>,
     pub work: CapturedFileWork,
     /// The edits of the plan read last, in order, and the index of the first

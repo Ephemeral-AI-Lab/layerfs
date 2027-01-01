@@ -10,26 +10,110 @@ use crate::OwnerError;
 use layerfs_content::{
     compare::ChangedDirectories,
     filesystem::{construction::statistics::LogicalChanges, FilesystemRootId},
-    AuthenticatedObjects, ContentError, ContentResult, FilesystemResult, FinalizedConsumer,
-    FinalizedObject, ObjectId,
+    AuthenticatedObjects, ContentError, ContentResult, EditRecordApply, EditRecordChange,
+    EditRecordKey, FilesystemResult, FinalizedConsumer, FinalizedObject, IndexedEditBacking,
+    IndexedRecordPage, ObjectId,
 };
-use layerfs_overlay::{Capture, IndexedOperationRecordScope};
+use layerfs_overlay::Capture;
 use layerfs_storage::{Save, SaveSink};
 use layerfs_telemetry::timer::{Timing, TimingNode, TimingReport};
 use layerfs_vfs::{
-    CapturedNamespace, CapturedNamespaceAttempt, ConstructedObjects, IndexedEditRecords,
-    WorkspaceError,
+    CapturedNamespace, CapturedNamespaceAttempt, ConstructedObjects, WorkspaceError,
 };
-use std::{cell::RefCell, convert::Infallible, sync::Arc};
+use std::{
+    cell::RefCell,
+    convert::Infallible,
+    sync::{Arc, Mutex},
+};
 
 pub(super) struct Candidate {
     pub(super) root: FilesystemRootId,
     pub(super) logical: Option<CapturedLogical>,
 }
 
+/// One namespace's private notes budget (4 MiB), spilling past it to an
+/// unlinked file in the Store's scratch folder.
+pub(super) const COMMIT_NOTES_BYTES: usize = 4 * 1024 * 1024;
+
+/// First original `MergeRecords` refusal (`PersistenceError`) of this Commit's
+/// private notes. `MergeRecords` returns only a generic Content label through
+/// `IndexedEditBacking`, so `CommitNotes` keeps its exact cause beside it.
+pub(super) type CommitNotesFailure = Arc<Mutex<Option<layerfs_storage::port::PersistenceError>>>;
+
+fn commit_notes_failure(
+    slot: &CommitNotesFailure,
+) -> Option<layerfs_storage::port::PersistenceError> {
+    slot.lock().ok().and_then(|error| error.clone())
+}
+
+/// A failed post-build notes read reports the records' own `PersistenceError`
+/// as `CommitError::Storage` (as a merge's records do), never the generic label.
+pub(super) fn note_read_failure(
+    label: impl Into<CommitError>,
+    slot: &CommitNotesFailure,
+) -> CommitError {
+    match commit_notes_failure(slot) {
+        Some(error) => CommitError::Storage(error.into()),
+        None => label.into(),
+    }
+}
+
+/// One private `MergeRecords` of a Commit's notes, retaining its first refusal.
+struct CommitNotes {
+    records: layerfs_persistence::MergeRecords,
+    failure: CommitNotesFailure,
+}
+
+impl CommitNotes {
+    fn outcome<T>(&self, result: ContentResult<T>) -> ContentResult<T> {
+        if result.is_err() {
+            if let Some(error) = self.records.failure() {
+                if let Ok(mut slot) = self.failure.lock() {
+                    if slot.is_none() {
+                        *slot = Some(error.clone());
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
+impl IndexedEditBacking for CommitNotes {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
+        let result = self.records.get(key);
+        self.outcome(result)
+    }
+
+    fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
+        let result = self.records.get_many(keys);
+        self.outcome(result)
+    }
+
+    fn entries_after(
+        &mut self,
+        kind: u32,
+        after: Option<[u8; 32]>,
+    ) -> ContentResult<Option<IndexedRecordPage>> {
+        let result = self.records.entries_after(kind, after);
+        self.outcome(result)
+    }
+
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
+        let result = self.records.apply(changes);
+        self.outcome(result)
+    }
+
+    fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
+        let result = self.records.keys_after(kind, after);
+        self.outcome(result)
+    }
+}
+
 pub(super) struct CapturedLogical {
     changes: LogicalChanges,
-    scope: IndexedOperationRecordScope,
+    notes: Box<dyn IndexedEditBacking + Send>,
+    failure: CommitNotesFailure,
 }
 
 impl CapturedLogical {
@@ -39,7 +123,6 @@ impl CapturedLogical {
 
     pub(super) fn count(
         mut self,
-        owner: &crate::OwnerClient,
         reader: &layerfs_storage::Reader<'_>,
         known: u64,
     ) -> Result<
@@ -50,20 +133,16 @@ impl CapturedLogical {
         ),
         CommitError,
     > {
-        let bindings = self
-            .changes
-            .take_bindings()
-            .map(|bindings| super::hints::CapturedBindings::new(bindings, self.scope));
-        let mut records = IndexedEditRecords::new(owner, self.scope);
+        let bindings = self.changes.take_bindings();
+        let mut notes = self.notes;
         let counted = crate::store::changes::with_file_lengths(reader, |lengths| {
-            self.changes.count(&mut records, known, lengths)
+            self.changes.count(notes.as_mut(), known, lengths)
         });
-        match (counted, records.into_custody().failure) {
-            (Err(CommitError::Content { error, .. }), Some(original)) => {
-                Err(original_cause(error, Some(original), || None))
-            }
-            (counted, _) => counted.map(|(size, directories)| (size, directories, bindings)),
-        }
+        let (size, directories) =
+            counted.map_err(|error| note_read_failure(error, &self.failure))?;
+        let bindings = bindings
+            .map(|b| super::hints::CapturedBindings::new(b, notes, Arc::clone(&self.failure)));
+        Ok((size, directories, bindings))
     }
 }
 
@@ -240,16 +319,37 @@ impl BoundWorkspace {
         // thread keeps the Save and accepts what it builds (`pipeline`). The job
         // owns what it reads, and gives the operation back with its result.
         let history = Arc::clone(&self.store.history);
+        // Private notes straight from the scratch folder setting: no Store
+        // connection and no SQLite writer is taken to open them.
+        let notes_scratch = self.store.commit_notes_scratch();
+        let notes_failure: CommitNotesFailure = Arc::new(Mutex::new(None));
+        let produce_failure = Arc::clone(&notes_failure);
         let piped = crate::telemetry::timed("captured.namespace", |scope| {
             let recording = scope.is_recording();
             let produce = move |objects: &dyn AuthenticatedObjects,
                                 consumer: &mut dyn FinalizedConsumer| {
                 let digests = super::digests::StoreDigests(&*history);
+                let namespace_notes: Box<dyn IndexedEditBacking + Send> = Box::new(CommitNotes {
+                    records: notes_scratch.begin(COMMIT_NOTES_BYTES),
+                    failure: produce_failure.clone(),
+                });
+                let file_scratch = notes_scratch.clone();
+                let file_notes = {
+                    let file_failure = produce_failure.clone();
+                    move |_serial: u64| {
+                        Box::new(CommitNotes {
+                            records: file_scratch.begin(COMMIT_NOTES_BYTES),
+                            failure: file_failure.clone(),
+                        }) as Box<dyn IndexedEditBacking>
+                    }
+                };
                 let namespace = CapturedNamespace::new(
                     operation.workspace(),
                     operation.overlay(),
                     reader,
                     owner,
+                    namespace_notes,
+                    &file_notes,
                 )
                 .with_digests(&digests)
                 .with_inode_read_ahead(planned_reads);
@@ -318,6 +418,7 @@ impl BoundWorkspace {
         let CapturedNamespaceAttempt {
             mut result,
             logical_changes,
+            notes,
             mut custody,
         } = attempt;
         // The Save refused an object the producer had already handed over:
@@ -340,15 +441,13 @@ impl BoundWorkspace {
                     .and_then(|file| file.failure.take().or_else(|| file.records.failure.take()))
             })
             .or_else(|| custody.records.failure.take());
-        match classify(result, original, &operation) {
+        match classify(result, original, &operation, &notes_failure) {
             Ok(built) => {
                 held.counters = Some(built.counters);
                 let logical = logical_changes.map(|changes| CapturedLogical {
                     changes,
-                    scope: IndexedOperationRecordScope {
-                        owner,
-                        file_scope: 0,
-                    },
+                    notes,
+                    failure: notes_failure,
                 });
                 Ok(Candidate {
                     root: built.root,
@@ -471,7 +570,19 @@ fn classify(
     result: ContentResult<FilesystemResult>,
     original: Option<WorkspaceError>,
     operation: &StoreOperation,
+    notes_failure: &CommitNotesFailure,
 ) -> Result<FilesystemResult, CommitError> {
+    // A notes backing failure otherwise surfaces only as NoteRecords' generic
+    // Content label in `records.failure`; give it its exact storage cause.
+    let note_cause = match (result.is_err(), commit_notes_failure(notes_failure)) {
+        (true, Some(error)) if matches!(original, None | Some(WorkspaceError::Content(_))) => {
+            Some(error)
+        }
+        _ => None,
+    };
+    if let Some(error) = note_cause {
+        return Err(CommitError::Storage(error.into()));
+    }
     // A base read that failed left its exact cause with the Store ports.
     let provider = || {
         operation

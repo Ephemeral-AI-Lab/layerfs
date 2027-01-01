@@ -26,9 +26,16 @@ use std::time::Instant;
 
 /// Exact inputs of every value this attempt builds. Canonical bytes come only
 /// from Content's constructors; this adapter selects their inputs.
-pub(crate) struct Builder<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+pub(crate) struct Builder<
+    's,
+    'a,
+    P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
     pub provider: &'a P,
-    pub shared: &'s Shared<'a, P>,
+    pub shared: &'s Shared<'a, P, B>,
+    /// Makes one fresh private note store for one changed file's construction.
+    pub file_notes: &'s dyn Fn(u64) -> Box<dyn layerfs_content::IndexedEditBacking>,
     pub facts: Facts,
     /// The immutable base at exactly the reader's root.
     pub base: &'s BaseView,
@@ -58,7 +65,11 @@ fn canonical(kind: InodeKind) -> CanonicalKind {
         InodeKind::Symlink => CanonicalKind::Symlink,
     }
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_, '_, P> {
+impl<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > Builder<'_, '_, P, B>
+{
     /// `stored` is the immutable base record of a live base inode and None for
     /// a fresh one; `known` is what the page gave of a fresh file's content;
     /// `predecessor` is the file a rename put a fresh file in place
@@ -213,6 +224,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                 self.facts.reader,
                 serial,
                 scope,
+                (self.file_notes)(serial),
                 Some(inode),
                 predecessor,
                 self.policy,
@@ -227,6 +239,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                 self.facts.reader,
                 serial,
                 scope,
+                (self.file_notes)(serial),
                 Paged {
                     inode: Some(inode),
                     window: Some(files),
@@ -308,8 +321,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                     file_scope: serial,
                 };
                 let reader = self.facts.reader;
-                let custody =
-                    kept::refused(self.provider, reader, serial, scope, self.base, original);
+                let custody = kept::refused(reader, serial, scope, self.base, original);
                 Err(owner.file(custody))
             }
         }

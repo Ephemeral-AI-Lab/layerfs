@@ -1,16 +1,10 @@
-//! Content-owned meanings over explicit local operation/file custody.
-use crate::{
-    OperationRecordApply, OperationRecordCopies, OperationRecordReply, OperationRecordWindow,
-    OverlayOperationRecords, WorkspaceError,
-};
+//! Content-owned meanings over a Commit's private working notes.
+use crate::WorkspaceError;
 use layerfs_content::{
     ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
-    EditRecordKey, IndexedEditBacking,
+    EditRecordKey, IndexedEditBacking, IndexedRecordPage,
 };
-use layerfs_overlay::{
-    IndexedOperationRecordChange, IndexedOperationRecordKey, IndexedOperationRecordScope,
-    OperationRecordExpectedValue, OPERATION_RECORD_BYTES, RECORD_ROWS,
-};
+use layerfs_overlay::{IndexedOperationRecordScope, OPERATION_RECORD_BYTES, RECORD_ROWS};
 use std::fmt;
 
 /// Source-scoped conversion/service-copy observations, not whole-operation
@@ -62,18 +56,21 @@ pub struct EditBackingCustody {
     pub failure: Option<WorkspaceError>,
     pub work: EditBackingWork,
 }
-/// One explicit operation/file adapter. It acquires no owner or database and
-/// never releases either on Drop. A first refusal permanently ends its requests.
-pub struct IndexedEditRecords<'a, P: OverlayOperationRecords + ?Sized> {
-    provider: &'a P,
+/// A Commit's private notes adapter. It acquires no overlay owner or database
+/// connection and writes no operation-record rows. A first backing failure
+/// permanently ends its requests.
+pub struct NoteRecords<
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
+    backing: Box<B>,
     scope: IndexedOperationRecordScope,
     failure: Option<WorkspaceError>,
     work: EditBackingWork,
 }
-impl<'a, P: OverlayOperationRecords + ?Sized> IndexedEditRecords<'a, P> {
-    pub fn new(provider: &'a P, scope: IndexedOperationRecordScope) -> Self {
+impl<B: layerfs_content::IndexedEditBacking + ?Sized> NoteRecords<B> {
+    pub fn new(backing: Box<B>, scope: IndexedOperationRecordScope) -> Self {
         Self {
-            provider,
+            backing,
             scope,
             failure: None,
             work: EditBackingWork::default(),
@@ -88,12 +85,28 @@ impl<'a, P: OverlayOperationRecords + ?Sized> IndexedEditRecords<'a, P> {
     pub const fn work(&self) -> EditBackingWork {
         self.work
     }
+    /// Hands custody metadata back and drops the private backing with it.
     pub fn into_custody(self) -> EditBackingCustody {
-        EditBackingCustody {
-            scope: self.scope,
-            failure: self.failure,
-            work: self.work,
-        }
+        let (custody, _backing) = self.into_backing_custody();
+        custody
+    }
+    /// Hands custody metadata and the live backing back (namespace notes are
+    /// still read for size and binding hints after the build).
+    pub fn into_backing_custody(self) -> (EditBackingCustody, Box<B>) {
+        let Self {
+            backing,
+            scope,
+            failure,
+            work,
+        } = self;
+        (
+            EditBackingCustody {
+                scope,
+                failure,
+                work,
+            },
+            backing,
+        )
     }
     fn ready(&mut self) -> ContentResult<()> {
         if self.failure.is_some() {
@@ -105,45 +118,123 @@ impl<'a, P: OverlayOperationRecords + ?Sized> IndexedEditRecords<'a, P> {
             Ok(())
         }
     }
-    fn observe<T>(
-        &mut self,
-        result: Result<OperationRecordReply<T>, WorkspaceError>,
-    ) -> ContentResult<T> {
-        add(&mut self.work.calls, 1, &mut self.work.saturated);
-        match result {
-            Ok(OperationRecordReply { value, copies }) => {
-                self.copies(copies);
-                Ok(value)
-            }
-            Err(original) => {
-                self.failure = Some(original);
-                Err(ContentError::ProviderFailure {
-                    what: "indexed edit backing original refusal",
-                })
-            }
+    fn failed(&mut self, error: ContentError) -> ContentError {
+        if self.failure.is_none() {
+            self.failure = Some(WorkspaceError::Content(error));
+        }
+        ContentError::ProviderFailure {
+            what: "indexed edit backing original refusal",
         }
     }
-    fn copies(&mut self, copies: OperationRecordCopies) {
+    fn counted(&mut self) {
+        add(&mut self.work.calls, 1, &mut self.work.saturated);
+    }
+    pub fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
+        self.ready()?;
+        self.counted();
+        match self.backing.get(key) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self.failed(error)),
+        }
+    }
+    pub fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
+        self.ready()?;
+        if keys.len() > RECORD_ROWS {
+            return Err(ContentError::BoundedCapacityExceeded {
+                what: "indexed record key list",
+                limit: RECORD_ROWS as u64,
+                actual: keys.len() as u64,
+            });
+        }
+        self.counted();
+        match self.backing.get_many(keys) {
+            Ok(values) => Ok(values),
+            Err(error) => Err(self.failed(error)),
+        }
+    }
+    pub(crate) fn entries_after(
+        &mut self,
+        kind: u32,
+        after: Option<[u8; 32]>,
+    ) -> ContentResult<IndexedRecordPage> {
+        self.ready()?;
+        self.counted();
+        match self.backing.entries_after(kind, after) {
+            Ok(Some(page)) => Ok(page),
+            Ok(None) => Err(self.failed(ContentError::InvalidRecord(
+                "captured notes window unavailable",
+            ))),
+            Err(error) => Err(self.failed(error)),
+        }
+    }
+    pub fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
+        self.ready()?;
+        let input = retained(&changes);
+        let input_bytes = match input {
+            Some(bytes) if bytes <= OPERATION_RECORD_BYTES => bytes,
+            _ => {
+                self.failure = Some(WorkspaceError::Service(Box::new(EditInputRefusal {
+                    retained_bytes: input,
+                    changes,
+                })));
+                return Err(ContentError::ProviderFailure {
+                    what: "indexed edit input admission",
+                });
+            }
+        };
+        self.work.peak_conversion_heap_bytes =
+            self.work.peak_conversion_heap_bytes.max(input_bytes);
         add(
-            &mut self.work.copied_reply_bytes,
-            copies.bytes,
+            &mut self.work.converted_changes,
+            changes.len() as u64,
             &mut self.work.saturated,
         );
-        add(
-            &mut self.work.reply_allocations,
-            copies.allocations,
-            &mut self.work.saturated,
-        );
-        self.work.peak_reply_capacity_bytes = self
-            .work
-            .peak_reply_capacity_bytes
-            .max(copies.retained_bytes);
+        self.counted();
+        match self.backing.apply(changes) {
+            Ok(applied @ EditRecordApply::Applied) => Ok(applied),
+            Ok(not @ EditRecordApply::NotApplied { .. }) => {
+                if self.failure.is_none() {
+                    self.failure = Some(WorkspaceError::Content(ContentError::ProviderFailure {
+                        what: "notes deciding record refusal",
+                    }));
+                }
+                Ok(not)
+            }
+            Err(error) => Err(self.failed(error)),
+        }
+    }
+    pub fn keys_after(
+        &mut self,
+        kind: u32,
+        after: Option<[u8; 32]>,
+    ) -> ContentResult<Vec<[u8; 32]>> {
+        self.ready()?;
+        self.counted();
+        match self.backing.keys_after(kind, after) {
+            Ok(keys) => Ok(keys),
+            Err(error) => Err(self.failed(error)),
+        }
     }
 }
-fn key(key: EditRecordKey) -> IndexedOperationRecordKey {
-    IndexedOperationRecordKey {
-        kind: key.kind,
-        key: key.key,
+impl<B: layerfs_content::IndexedEditBacking + ?Sized> IndexedEditBacking for NoteRecords<B> {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
+        NoteRecords::get(self, key)
+    }
+    fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
+        NoteRecords::get_many(self, keys)
+    }
+    fn entries_after(
+        &mut self,
+        kind: u32,
+        after: Option<[u8; 32]>,
+    ) -> ContentResult<Option<IndexedRecordPage>> {
+        NoteRecords::entries_after(self, kind, after).map(Some)
+    }
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
+        NoteRecords::apply(self, changes)
+    }
+    fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
+        NoteRecords::keys_after(self, kind, after)
     }
 }
 fn retained(changes: &Vec<EditRecordChange>) -> Option<usize> {
@@ -159,117 +250,4 @@ fn retained(changes: &Vec<EditRecordChange>) -> Option<usize> {
         }
     }
     Some(bytes)
-}
-impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for IndexedEditRecords<'_, P> {
-    fn get(&mut self, record: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
-        self.ready()?;
-        self.observe(self.provider.operation_record_get(self.scope, key(record)))
-    }
-    fn get_many(&mut self, records: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
-        self.ready()?;
-        if records.len() > RECORD_ROWS {
-            return Err(ContentError::BoundedCapacityExceeded {
-                what: "indexed record key list",
-                limit: RECORD_ROWS as u64,
-                actual: records.len() as u64,
-            });
-        }
-        let keys: Vec<_> = records.iter().map(|record| key(*record)).collect();
-        self.observe(self.provider.operation_record_get_many(self.scope, &keys))
-    }
-    fn entries_after(
-        &mut self,
-        kind: u32,
-        after: Option<[u8; 32]>,
-    ) -> ContentResult<Option<layerfs_content::IndexedRecordPage>> {
-        IndexedEditRecords::entries_after(self, kind, after).map(Some)
-    }
-    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
-        self.ready()?;
-        let input = retained(&changes);
-        let input_bytes = match input {
-            Some(bytes) if bytes <= OPERATION_RECORD_BYTES => bytes,
-            _ => {
-                self.failure = Some(WorkspaceError::Service(Box::new(EditInputRefusal {
-                    retained_bytes: input,
-                    changes,
-                })));
-                return Err(ContentError::ProviderFailure {
-                    what: "indexed edit input admission",
-                });
-            }
-        };
-        // The raw byte buffers move. The conversion temporarily retains both
-        // bounded descriptor allocations; charge that overlap explicitly.
-        let mut converted = Vec::with_capacity(changes.len());
-        let capacity = converted.capacity() * std::mem::size_of::<IndexedOperationRecordChange>();
-        self.work.peak_conversion_heap_bytes = self
-            .work
-            .peak_conversion_heap_bytes
-            .max(input_bytes + capacity);
-        add(
-            &mut self.work.conversion_allocations,
-            u64::from(!changes.is_empty()),
-            &mut self.work.saturated,
-        );
-        add(
-            &mut self.work.converted_changes,
-            changes.len() as u64,
-            &mut self.work.saturated,
-        );
-        for change in changes {
-            converted.push(IndexedOperationRecordChange {
-                key: key(change.key),
-                expected: match change.expected {
-                    EditRecordExpected::Missing => OperationRecordExpectedValue::Missing,
-                    EditRecordExpected::ExactBytes(bytes) => {
-                        OperationRecordExpectedValue::ExactBytes(bytes)
-                    }
-                },
-                value: change.value,
-            });
-        }
-        let outcome = self.observe(self.provider.operation_record_apply(self.scope, converted))?;
-        match outcome {
-            OperationRecordApply::Applied => Ok(EditRecordApply::Applied),
-            OperationRecordApply::NotApplied {
-                index,
-                key,
-                actual,
-                original,
-            } => {
-                self.failure = Some(original);
-                Ok(EditRecordApply::NotApplied {
-                    index,
-                    key: EditRecordKey {
-                        kind: key.kind,
-                        key: key.key,
-                    },
-                    actual,
-                })
-            }
-        }
-    }
-    fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
-        self.ready()?;
-        self.observe(
-            self.provider
-                .operation_record_keys_after(self.scope, kind, after),
-        )
-    }
-}
-impl<P: OverlayOperationRecords + ?Sized> IndexedEditRecords<'_, P> {
-    /// One key-ordered window of a kind's (key, value) rows as one job, and
-    /// whether the kind ends there; see `operation_record_entries_after`.
-    pub(crate) fn entries_after(
-        &mut self,
-        kind: u32,
-        after: Option<[u8; 32]>,
-    ) -> ContentResult<OperationRecordWindow> {
-        self.ready()?;
-        self.observe(
-            self.provider
-                .operation_record_entries_after(self.scope, kind, after),
-        )
-    }
 }

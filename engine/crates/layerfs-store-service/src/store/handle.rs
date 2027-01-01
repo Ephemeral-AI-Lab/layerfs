@@ -358,7 +358,8 @@ impl Store {
     }
     /// Runs one merge over fresh build records, kept by this process and
     /// spilled past their resident bound to a private file in the merge
-    /// spill folder, never to the Store; they go when `body` returns.
+    /// spill folder past `RESIDENT_BYTES`, never to the Store; they go
+    /// when `body` returns.
     /// Returns the records' first failure with the body's result, so a
     /// refused merge reports the cause.
     pub fn merge_records<T>(
@@ -374,8 +375,9 @@ impl Store {
             writer.start()?;
         }
         let mut records = match self.merge_scratch.get() {
-            Some(scratch) => scratch.begin(),
-            None => layerfs_persistence::MergeScratch::default().begin(),
+            Some(scratch) => scratch.begin(layerfs_persistence::RESIDENT_BYTES),
+            None => layerfs_persistence::MergeScratch::default()
+                .begin(layerfs_persistence::RESIDENT_BYTES),
         };
         let value = body(&mut records);
         let failure = records.failure().cloned();
@@ -384,6 +386,19 @@ impl Store {
             total.add(work);
         }
         Ok((value, failure))
+    }
+    /// Scratch folder for a Commit's private working notes: the Store's
+    /// configured spill directory when set, else the process's temporary
+    /// directory when that is on a local disk. Used directly, never through
+    /// a Store connection or writer. A Commit whose notes stay within their
+    /// budget creates no file; one that must spill fails with the records'
+    /// refusal if no local folder is available, leaving its changes in the
+    /// Workspace.
+    pub fn commit_notes_scratch(&self) -> layerfs_persistence::MergeScratch {
+        self.merge_scratch
+            .get()
+            .cloned()
+            .unwrap_or_else(|| layerfs_persistence::MergeScratch::local(std::env::temp_dir()))
     }
     /// Merge record work of every merge so far: jobs and spill files.
     pub fn merge_record_work(&self) -> layerfs_persistence::MergeRecordsWork {

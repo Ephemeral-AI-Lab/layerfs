@@ -103,8 +103,15 @@ fn planned(b: &Bench, taken: &Taken) -> ObjectId {
         owner: taken.operation,
         file_scope: 10_000 + FILE,
     };
-    let prepared =
-        CapturedFileEdits::prepare(&b.workspace, &b.overlay, taken.reader, FILE, scope).unwrap();
+    let prepared = CapturedFileEdits::prepare(
+        &b.workspace,
+        &b.overlay,
+        taken.reader,
+        FILE,
+        scope,
+        crate::map_notes::standalone_notes(),
+    )
+    .unwrap();
     let policy = ConstructionPolicy::frozen_default();
     let attempt = Timing::disabled("plan", |timing| {
         Ok::<_, ContentError>(prepared.construct(

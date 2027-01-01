@@ -7,8 +7,8 @@ use super::outcome::{
 };
 use crate::Route;
 use crate::{
-    BaseView, FileDigests, IndexedConstructionRecords, OverlayCapturedNamespace,
-    OverlayOperationRecords, Workspace, WorkspaceResult,
+    BaseView, FileDigests, NoteRecords, OverlayCapturedNamespace, OverlayOperationRecords,
+    Workspace, WorkspaceResult,
 };
 use layerfs_content::{
     filesystem::{
@@ -26,8 +26,8 @@ use layerfs_telemetry::timer::{Active, Timing, TimingScope};
 use std::time::Instant;
 
 /// Adds one phase's wall time to its observation counter.
-fn elapsed<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
+fn elapsed<P: OverlayOperationRecords + ?Sized, B: layerfs_content::IndexedEditBacking + ?Sized>(
+    shared: &Shared<'_, P, B>,
     started: Instant,
     counter: impl FnOnce(&mut CapturedNamespaceWork) -> &mut u64,
 ) {
@@ -54,10 +54,15 @@ impl FinalizedConsumer for Timed<'_> {
 /// Every read goes through that reader, this attempt's sealed records or the
 /// immutable base bound to the reader's root; current active state is never
 /// consulted. Consuming construct prevents recovery of a failed attempt.
-pub struct CapturedNamespace<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+pub struct CapturedNamespace<
+    'a,
+    P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
     provider: &'a P,
-    shared: Shared<'a, P>,
+    shared: Shared<'a, P, B>,
     route: Route,
+    file_notes: &'a dyn Fn(u64) -> Box<dyn layerfs_content::IndexedEditBacking>,
     base: WorkspaceResult<BaseView>,
     reader: CapturedReader,
     operation: OperationOwner,
@@ -65,10 +70,16 @@ pub struct CapturedNamespace<'a, P: OverlayCapturedNamespace + OverlayOperationR
     inode_read_ahead: bool,
 }
 /// The borrowed inputs of the single running attempt.
-struct Attempt<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+struct Attempt<
+    's,
+    'a,
+    P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
     provider: &'a P,
-    shared: &'s Shared<'a, P>,
+    shared: &'s Shared<'a, P, B>,
     route: Route,
+    file_notes: &'s dyn Fn(u64) -> Box<dyn layerfs_content::IndexedEditBacking>,
     reader: CapturedReader,
     operation: OperationOwner,
     policy: ConstructionPolicy,
@@ -77,7 +88,12 @@ struct Attempt<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?
     digests: Option<&'a dyn FileDigests>,
     inode_read_ahead: bool,
 }
-impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> CapturedNamespace<'a, P> {
+impl<
+        'a,
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > CapturedNamespace<'a, P, B>
+{
     /// Binds exact inputs. Performs no I/O: the Workspace's selected binding
     /// and route are retained as they are, and checked by the one attempt.
     /// The namespace's records use the operation's file scope 0; each changed
@@ -87,17 +103,20 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
         provider: &'a P,
         reader: CapturedReader,
         operation: OperationOwner,
+        notes: Box<B>,
+        file_notes: &'a dyn Fn(u64) -> Box<dyn layerfs_content::IndexedEditBacking>,
     ) -> Self {
         Self {
             provider,
             shared: Shared::new(State {
-                records: IndexedConstructionRecords::new(
-                    provider,
+                records: NoteRecords::new(
+                    notes,
                     IndexedOperationRecordScope {
                         owner: operation,
                         file_scope: 0,
                     },
                 ),
+                marker: std::marker::PhantomData,
                 failure: None,
                 file: None,
                 work: CapturedNamespaceWork::default(),
@@ -107,6 +126,7 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
             base: workspace.base(),
             reader,
             operation,
+            file_notes,
             digests: None,
             inode_read_ahead: false,
         }
@@ -135,7 +155,7 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
         objects: &dyn AuthenticatedObjects,
         consumer: &mut dyn FinalizedConsumer,
         scope: TimingScope<'_>,
-    ) -> CapturedNamespaceAttempt {
+    ) -> CapturedNamespaceAttempt<B> {
         let Self {
             provider,
             shared,
@@ -143,6 +163,7 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
             base,
             reader,
             operation,
+            file_notes,
             digests,
             inode_read_ahead,
         } = self;
@@ -152,6 +173,7 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
             route,
             reader,
             operation,
+            file_notes,
             policy,
             capacities,
             objects,
@@ -167,13 +189,15 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
                 }
             };
         let state = shared.into_inner();
+        let (records_custody, notes) = state.records.into_backing_custody();
         CapturedNamespaceAttempt {
             result,
             logical_changes,
+            notes,
             custody: CapturedNamespaceCustody {
                 reader,
                 operation,
-                records: state.records.into_custody(),
+                records: records_custody,
                 file: state.file,
                 failure: state.failure,
                 work: state.work,
@@ -181,7 +205,11 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
         }
     }
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> CapturedNamespace<'_, P> {
+impl<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > CapturedNamespace<'_, P, B>
+{
     /// The same one attempt with no clocks, nodes or timing output, for a
     /// caller that records none.
     pub fn construct_untimed(
@@ -190,7 +218,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> CapturedNam
         capacities: &ConstructionCapacities,
         objects: &dyn AuthenticatedObjects,
         consumer: &mut dyn FinalizedConsumer,
-    ) -> CapturedNamespaceAttempt {
+    ) -> CapturedNamespaceAttempt<B> {
         let (attempt, _) = Timing::disabled("captured.namespace", |scope| {
             Ok::<_, std::convert::Infallible>(self.construct(
                 policy,
@@ -206,7 +234,11 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> CapturedNam
         }
     }
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_, '_, P> {
+impl<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > Attempt<'_, '_, P, B>
+{
     /// The reader's exact root, never the Workspace's possibly later binding.
     fn bind(&self, base: WorkspaceResult<BaseView>) -> ContentResult<BaseView> {
         if self.route.engine() != self.reader.capture().engine()
@@ -264,6 +296,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_,
             capacities: self.capacities,
             objects: self.objects,
             digests: self.digests,
+            file_notes: self.file_notes,
             batched: self.inode_read_ahead,
         };
         let started = Instant::now();

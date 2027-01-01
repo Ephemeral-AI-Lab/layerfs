@@ -7,6 +7,8 @@ mod fragments;
 mod harness;
 mod holds;
 mod inline;
+#[path = "../support/map_notes.rs"]
+mod map_notes;
 mod metadata;
 mod namespace;
 #[path = "../support/oracle.rs"]

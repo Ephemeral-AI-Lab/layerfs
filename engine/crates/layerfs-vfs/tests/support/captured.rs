@@ -11,8 +11,7 @@ use layerfs_store_service::{Owner, OwnerClient, OwnerConfig};
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
     BaseView, CanonicalClient, CapturedFileAttempt, CapturedFileCustody, CapturedFileEdits,
-    InodeSerials, Operation, Outcome, OverlayOperationRecords, Position, Time, Workspace,
-    WorkspaceResult,
+    InodeSerials, Operation, Outcome, Position, Time, Workspace, WorkspaceResult,
 };
 use std::{
     cell::Cell,
@@ -24,6 +23,10 @@ use std::{
     },
 };
 
+type NoteMap =
+    std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<(u64, u32, [u8; 32]), Vec<u8>>>>;
+type NoteWindow = (Vec<([u8; 32], Vec<u8>)>, bool);
+
 pub const TIME: Time = Time {
     seconds: 1,
     nanoseconds: 0,
@@ -32,13 +35,10 @@ pub const CONTEXT: u32 = 0x4346_0000;
 pub const EDITS: u32 = 0x4346_0001;
 /// The sealed edit plan, read from its records: 64 edits to a record, which has
 /// the number of its first edit as its key.
-pub fn plan(client: &OwnerClient, scope: IndexedOperationRecordScope) -> Vec<Edit> {
+pub fn plan(case: &Case, scope: IndexedOperationRecordScope) -> Vec<Edit> {
     let (mut edits, mut after) = (Vec::new(), None);
     loop {
-        let (rows, _) = client
-            .operation_record_entries_after(scope, EDITS, after)
-            .unwrap()
-            .value;
+        let (rows, _) = case.note_window(scope, EDITS, after);
         let Some((last, _)) = rows.last() else {
             return edits;
         };
@@ -78,6 +78,8 @@ impl InodeSerials for Serials {
     }
 }
 pub struct Case {
+    pub notes_rows: NoteMap,
+    pub notes_oversized: std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<u64>>>,
     pub owner: Option<Owner>,
     pub client: OwnerClient,
     pub workspace: Arc<Workspace>,
@@ -126,6 +128,12 @@ impl Case {
         let route = opened;
         let client = client.workspace_client(route).unwrap();
         Self {
+            notes_rows: std::rc::Rc::new(
+                std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            ),
+            notes_oversized: std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::BTreeSet::new(),
+            )),
             owner: Some(owner),
             client,
             workspace: Arc::new(Workspace::bind(route, base)),
@@ -216,15 +224,63 @@ impl Case {
         let owner = acquired;
         (reader, IndexedOperationRecordScope { owner, file_scope })
     }
+    pub fn notes_box(
+        &self,
+        scope: IndexedOperationRecordScope,
+    ) -> Box<dyn layerfs_content::IndexedEditBacking> {
+        Box::new(crate::map_notes::MapNotes::new(
+            self.notes_rows.clone(),
+            scope.file_scope,
+            Some(self.notes_oversized.clone()),
+        ))
+    }
+    pub fn note_get(
+        &self,
+        scope: IndexedOperationRecordScope,
+        kind: u32,
+        key: [u8; 32],
+    ) -> Option<Vec<u8>> {
+        self.notes_rows
+            .borrow()
+            .get(&(scope.file_scope, kind, key))
+            .cloned()
+    }
+    pub fn note_put(
+        &self,
+        scope: IndexedOperationRecordScope,
+        kind: u32,
+        key: [u8; 32],
+        value: Option<Vec<u8>>,
+    ) {
+        let mut rows = self.notes_rows.borrow_mut();
+        match value {
+            Some(value) => rows.insert((scope.file_scope, kind, key), value),
+            None => rows.remove(&(scope.file_scope, kind, key)),
+        };
+    }
+    pub fn note_window(
+        &self,
+        scope: IndexedOperationRecordScope,
+        kind: u32,
+        after: Option<[u8; 32]>,
+    ) -> NoteWindow {
+        crate::map_notes::page_for(&self.notes_rows.borrow(), scope.file_scope, kind, after)
+    }
     pub fn construct(
         &self,
         reader: CapturedReader,
         scope: IndexedOperationRecordScope,
         serial: u64,
     ) -> CapturedFileAttempt {
-        let prepared =
-            CapturedFileEdits::prepare(&self.workspace, &self.client, reader, serial, scope)
-                .unwrap();
+        let prepared = CapturedFileEdits::prepare(
+            &self.workspace,
+            &self.client,
+            reader,
+            serial,
+            scope,
+            self.notes_box(scope),
+        )
+        .unwrap();
         let policy = ConstructionPolicy::frozen_default();
         Timing::disabled("captured-proof", |timing| {
             Ok::<CapturedFileAttempt, ContentError>(prepared.construct(

@@ -42,8 +42,11 @@ impl<T: Copy> Window<T> {
     /// The window of `kind` after `after` (None: from the first serial), as
     /// one job: the rows must be ordered past `after` and decodable, and a
     /// window that does not end the kind must hold a row.
-    pub(super) fn load<P: OverlayOperationRecords + ?Sized>(
-        shared: &Shared<'_, P>,
+    pub(super) fn load<
+        P: OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    >(
+        shared: &Shared<'_, P, B>,
         kind: u32,
         after: Option<u64>,
         decode: fn(&[u8]) -> ContentResult<T>,
@@ -188,9 +191,14 @@ pub(super) fn header_rows(raw: &[u8]) -> ContentResult<u64> {
 /// answers the points of its rows, and every pass goes over the same parents in
 /// the same order, so a change within that is read once. A pass that comes to
 /// the next directory reads on over the ones after it, NAMES_ACROSS at a time.
-pub(crate) struct Cursor<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+pub(crate) struct Cursor<
+    's,
+    'a,
+    P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
     provider: &'a P,
-    shared: &'s Shared<'a, P>,
+    shared: &'s Shared<'a, P, B>,
     reader: CapturedReader,
     context: &'s [u8],
     headers: usize,
@@ -204,10 +212,16 @@ pub(crate) struct Cursor<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationR
     /// The directory whose names were asked for last.
     turn: Cell<Option<u64>>,
 }
-impl<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Cursor<'s, 'a, P> {
+impl<
+        's,
+        'a,
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > Cursor<'s, 'a, P, B>
+{
     pub fn new(
         provider: &'a P,
-        shared: &'s Shared<'a, P>,
+        shared: &'s Shared<'a, P, B>,
         reader: CapturedReader,
         context: &'s [u8],
         totals: Totals,
@@ -363,9 +377,12 @@ impl<T: Copy> Pass<T> {
             ended: false,
         }
     }
-    fn next<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+    fn next<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    >(
         &mut self,
-        cursor: &Cursor<'_, '_, P>,
+        cursor: &Cursor<'_, '_, P, B>,
         windows: &Windows<T>,
     ) -> ContentResult<Option<(u64, T)>> {
         loop {
@@ -392,12 +409,20 @@ impl<T: Copy> Pass<T> {
         }
     }
 }
-struct Headers<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
-    cursor: &'c Cursor<'s, 'a, P>,
+struct Headers<
+    'c,
+    's,
+    'a,
+    P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
+    cursor: &'c Cursor<'s, 'a, P, B>,
     pass: Pass<u64>,
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> DirectoryHeaderSource
-    for Headers<'_, '_, '_, P>
+impl<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > DirectoryHeaderSource for Headers<'_, '_, '_, P, B>
 {
     fn next_row(&mut self) -> ContentResult<Option<DirectoryHeader>> {
         // The pass's window is held, so the points that follow this row
@@ -412,8 +437,14 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> DirectoryHe
         }))
     }
 }
-struct Changes<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
-    cursor: &'c Cursor<'s, 'a, P>,
+struct Changes<
+    'c,
+    's,
+    'a,
+    P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
+    cursor: &'c Cursor<'s, 'a, P, B>,
     /// Where the page after this one begins: the last name of it, "" before
     /// the first one.
     after: Place,
@@ -422,8 +453,10 @@ struct Changes<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords
     page: Option<Rc<Names>>,
     next: usize,
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> DirectoryChangeSource
-    for Changes<'_, '_, '_, P>
+impl<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > DirectoryChangeSource for Changes<'_, '_, '_, P, B>
 {
     fn next_row(&mut self) -> ContentResult<Option<(PathName, Option<u64>)>> {
         let spent = |page: &Rc<Names>| self.next == page.rows.len() && page.ended.is_none();
@@ -447,12 +480,20 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> DirectoryCh
         Ok(Some((name, serial)))
     }
 }
-struct Values<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
-    cursor: &'c Cursor<'s, 'a, P>,
+struct Values<
+    'c,
+    's,
+    'a,
+    P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
+    cursor: &'c Cursor<'s, 'a, P, B>,
     pass: Pass<Sealed>,
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> InodeRowSource
-    for Values<'_, '_, '_, P>
+impl<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > InodeRowSource for Values<'_, '_, '_, P, B>
 {
     fn next_row(&mut self) -> ContentResult<Option<InodeUpdate>> {
         let Some((serial, (_, value))) = self.pass.next(self.cursor, &self.cursor.value)? else {
@@ -463,14 +504,22 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> InodeRowSou
     }
 }
 /// The fresh rows among the values, from the first of them on.
-struct Fresh<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
-    cursor: &'c Cursor<'s, 'a, P>,
+struct Fresh<
+    'c,
+    's,
+    'a,
+    P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+    B: layerfs_content::IndexedEditBacking + ?Sized = dyn layerfs_content::IndexedEditBacking,
+> {
+    cursor: &'c Cursor<'s, 'a, P, B>,
     pass: Pass<Sealed>,
     /// The dense rank the next fresh serial must carry.
     next: u64,
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> SerialRowSource
-    for Fresh<'_, '_, '_, P>
+impl<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > SerialRowSource for Fresh<'_, '_, '_, P, B>
 {
     fn next_row(&mut self) -> ContentResult<Option<u64>> {
         let (serial, rank) = loop {
@@ -490,8 +539,10 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> SerialRowSo
         Ok(Some(serial))
     }
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> StreamedRowSource
-    for Cursor<'_, '_, P>
+impl<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    > StreamedRowSource for Cursor<'_, '_, P, B>
 {
     fn directory_rows(&self) -> usize {
         self.headers

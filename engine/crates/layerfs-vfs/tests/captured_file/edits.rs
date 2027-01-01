@@ -137,8 +137,15 @@ fn many_edits_use_numbered_records_after_install_and_reads_survive_close() {
         expected[at as usize] = 0x77;
     }
     let (reader, scope) = case.captured(85);
-    let prepared =
-        CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope).unwrap();
+    let prepared = CapturedFileEdits::prepare(
+        &case.workspace,
+        &case.client,
+        reader,
+        8,
+        scope,
+        case.notes_box(scope),
+    )
+    .unwrap();
     case.job(
         |job_client: &layerfs_store_service::OwnerClient, job_route| {
             job_client.install_prepared(
@@ -178,7 +185,7 @@ fn many_edits_use_numbered_records_after_install_and_reads_survive_close() {
         Some(&model),
     );
     assert_eq!(attempt.custody.work.normalized_edits, 129);
-    assert_eq!(plan(&case.client, scope), model.edits);
+    assert_eq!(plan(&case, scope), model.edits);
     case.job(
         |job_client: &layerfs_store_service::OwnerClient, job_route| job_client.close(job_route),
     );
@@ -261,11 +268,17 @@ fn first_provider_absence_denial_identity_and_length_mismatch_never_prove_newnes
             .content_root;
         *case.objects.refusal.lock().unwrap() = Some((root, cause.clone()));
         let (reader, scope) = case.captured(87);
-        let custody =
-            match CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope) {
-                Ok(_) => panic!("no alternate new-file source"),
-                Err(original) => original,
-            };
+        let custody = match CapturedFileEdits::prepare(
+            &case.workspace,
+            &case.client,
+            reader,
+            8,
+            scope,
+            case.notes_box(scope),
+        ) {
+            Ok(_) => panic!("no alternate new-file source"),
+            Err(original) => original,
+        };
         assert!(
             matches!(&custody.failure,Some(WorkspaceError::Content(original)) if *original==cause)
         );
@@ -284,8 +297,14 @@ fn first_provider_absence_denial_identity_and_length_mismatch_never_prove_newnes
         .content_root;
     case.store.lengths.lock().unwrap().insert(root, 3);
     let (reader, scope) = case.captured(88);
-    let custody = match CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope)
-    {
+    let custody = match CapturedFileEdits::prepare(
+        &case.workspace,
+        &case.client,
+        reader,
+        8,
+        scope,
+        case.notes_box(scope),
+    ) {
         Ok(_) => panic!("cheap length cannot replace classification"),
         Err(original) => original,
     };
@@ -318,8 +337,15 @@ fn accepted_children_remain_with_consumer_when_final_file_root_is_refused() {
     let case = Case::new();
     case.write(8, 101, &[0xee; 8193]);
     let (reader, scope) = case.captured(90);
-    let prepared =
-        CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope).unwrap();
+    let prepared = CapturedFileEdits::prepare(
+        &case.workspace,
+        &case.client,
+        reader,
+        8,
+        scope,
+        case.notes_box(scope),
+    )
+    .unwrap();
     let policy = ConstructionPolicy::frozen_default();
     let mut consumer = RejectFinal {
         store: case.store.clone(),
@@ -341,18 +367,7 @@ fn accepted_children_remain_with_consumer_when_final_file_root_is_refused() {
         &attempt.custody.failure,
         Some(WorkspaceError::Content(ContentError::OutputRejected))
     ));
-    let context = case
-        .client
-        .operation_record_get(
-            scope,
-            layerfs_overlay::IndexedOperationRecordKey {
-                kind: CONTEXT,
-                key: [0; 32],
-            },
-        )
-        .unwrap()
-        .value
-        .unwrap();
+    let context = case.note_get(scope, CONTEXT, [0; 32]).unwrap();
     assert_eq!(
         &context[..2],
         &[2, 1],
@@ -501,8 +516,15 @@ fn inherited_gap_and_window_crossing_authenticated_eof_are_zero_without_base_fal
             record_oversized: false,
             continuation: None,
         };
-        let prepared =
-            CapturedFileEdits::prepare(&case.workspace, &provider, reader, 2, scope).unwrap();
+        let prepared = CapturedFileEdits::prepare(
+            &case.workspace,
+            &provider,
+            reader,
+            2,
+            scope,
+            case.notes_box(scope),
+        )
+        .unwrap();
         let policy = ConstructionPolicy::frozen_default();
         let attempt = Timing::disabled("inherited-eof", |timing| {
             Ok::<CapturedFileAttempt, ContentError>(prepared.construct(
@@ -528,36 +550,26 @@ fn changed_context_or_missing_edit_is_terminal_before_consumer_acceptance() {
         let case = Case::new();
         case.write(8, 17, b"changed");
         let (reader, scope) = case.captured(93);
-        let prepared =
-            CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope).unwrap();
-        let key = layerfs_overlay::IndexedOperationRecordKey {
-            kind: if context_changed { CONTEXT } else { EDITS },
-            key: [0; 32],
-        };
-        let expected = case
-            .client
-            .operation_record_get(scope, key)
-            .unwrap()
-            .value
-            .unwrap();
+        let prepared = CapturedFileEdits::prepare(
+            &case.workspace,
+            &case.client,
+            reader,
+            8,
+            scope,
+            case.notes_box(scope),
+        )
+        .unwrap();
+        let key_kind = if context_changed { CONTEXT } else { EDITS };
+        let key = [0u8; 32];
+        let expected = case.note_get(scope, key_kind, key).unwrap();
         let mut changed = expected.clone();
         changed[2] ^= 1;
-        assert!(matches!(
-            case.client
-                .operation_record_apply(
-                    scope,
-                    vec![layerfs_overlay::IndexedOperationRecordChange {
-                        key,
-                        expected: layerfs_overlay::OperationRecordExpectedValue::ExactBytes(
-                            expected
-                        ),
-                        value: context_changed.then_some(changed),
-                    }]
-                )
-                .unwrap()
-                .value,
-            layerfs_vfs::OperationRecordApply::Applied
-        ));
+        case.note_put(
+            scope,
+            key_kind,
+            key,
+            if context_changed { Some(changed) } else { None },
+        );
         let policy = ConstructionPolicy::frozen_default();
         let mut consumer = RejectFinal {
             store: case.store.clone(),
@@ -661,8 +673,14 @@ fn small_window_with_oversized_retained_capacity_refuses_before_pending_or_outpu
         };
         let admitted = case.client.diagnostics().unwrap().jobs.iter().sum::<u64>();
         let objects = case.store.objects.lock().unwrap().len();
-        let custody = match CapturedFileEdits::prepare(&case.workspace, &provider, reader, 2, scope)
-        {
+        let custody = match CapturedFileEdits::prepare(
+            &case.workspace,
+            &provider,
+            reader,
+            2,
+            scope,
+            case.notes_box(scope),
+        ) {
             Ok(_) => panic!("oversized retained window cannot become a plan"),
             Err(original) => original,
         };
@@ -681,8 +699,8 @@ fn small_window_with_oversized_retained_capacity_refuses_before_pending_or_outpu
         );
         assert_eq!(
             case.client.diagnostics().unwrap().jobs.iter().sum::<u64>(),
-            admitted + 3,
-            "one exact inode point, initial context and original window; no later job"
+            admitted + 2,
+            "one exact inode point and original window; initial context is a private note"
         );
         assert_eq!(
             case.store.objects.lock().unwrap().len(),
@@ -701,8 +719,16 @@ fn small_window_with_oversized_retained_capacity_refuses_before_pending_or_outpu
         record_oversized: true,
         continuation: None,
     };
-    let prepared =
-        CapturedFileEdits::prepare(&case.workspace, &provider, reader, 2, scope).unwrap();
+    case.notes_oversized.borrow_mut().insert(scope.file_scope);
+    let prepared = CapturedFileEdits::prepare(
+        &case.workspace,
+        &provider,
+        reader,
+        2,
+        scope,
+        case.notes_box(scope),
+    )
+    .unwrap();
     let admitted = case.client.diagnostics().unwrap().jobs.iter().sum::<u64>();
     let mut consumer = RejectFinal {
         store: case.store.clone(),
@@ -728,8 +754,8 @@ fn small_window_with_oversized_retained_capacity_refuses_before_pending_or_outpu
     assert_eq!(attempt.custody.work.source_steps, 0);
     assert_eq!(
         case.client.diagnostics().unwrap().jobs.iter().sum::<u64>(),
-        admitted + 1,
-        "original context point only; no later source/backing job"
+        admitted,
+        "private context note refused without any Store or overlay job"
     );
     case.release(attempt.custody, false);
 }
@@ -749,8 +775,14 @@ fn unchanged_or_restarted_continuation_refuses_without_spinning_or_output() {
         };
         let admitted = case.client.diagnostics().unwrap().jobs.iter().sum::<u64>();
         let objects = case.store.objects.lock().unwrap().len();
-        let custody = match CapturedFileEdits::prepare(&case.workspace, &provider, reader, 8, scope)
-        {
+        let custody = match CapturedFileEdits::prepare(
+            &case.workspace,
+            &provider,
+            reader,
+            8,
+            scope,
+            case.notes_box(scope),
+        ) {
             Ok(_) => panic!("metadata row count cannot prove unchanged/restarted progress"),
             Err(original) => original,
         };
@@ -765,8 +797,8 @@ fn unchanged_or_restarted_continuation_refuses_without_spinning_or_output() {
         assert_eq!(custody.records.work.calls, 1);
         assert_eq!(
             case.client.diagnostics().unwrap().jobs.iter().sum::<u64>(),
-            admitted + 3,
-            "one original metadata unit and no later call"
+            admitted + 2,
+            "one metadata unit and its inode point; initial context is a private note"
         );
         assert_eq!(case.store.objects.lock().unwrap().len(), objects);
         case.release(custody, false);

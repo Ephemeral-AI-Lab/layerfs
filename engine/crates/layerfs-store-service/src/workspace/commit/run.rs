@@ -284,7 +284,7 @@ impl BoundWorkspace {
                 retained.phase = CommitPhase::Construct;
                 let Candidate {
                     root: candidate,
-                    logical: captured_logical,
+                    logical: built_logical,
                 } = match phase(timing, "construct", || construct(&save, capture, &snapshot)) {
                     Ok(built) => built,
                     Err(original) => {
@@ -342,7 +342,12 @@ impl BoundWorkspace {
                 // What a merge changed against our candidate, for the check of
                 // rows written since the capture (`live.rs`).
                 let mut changed = Vec::new();
+                // This Commit's own notes go before a merge makes its own, so
+                // two sets are never resident; after a merge `matches` would
+                // refuse them and count/hints walk the trees as before.
+                let mut captured_logical = built_logical;
                 let mut root = if !force && !same_head(&current, &snapshot) {
+                    drop(captured_logical.take());
                     let (root, report, rules) = phase(timing, "merge", || {
                         self.merge_candidate(&save, &snapshot, &current, candidate, via)
                     })?;
@@ -387,17 +392,15 @@ impl BoundWorkspace {
                         if let Some(changes) =
                             captured_logical.filter(|changes| changes.matches(before, counted))
                         {
-                            return changes.count(&self.owner, &reader, known);
+                            return changes.count(&reader, known);
                         }
                         let (logical, directories) =
                             crate::store::changes::between(&reader, before, counted, known)?;
                         Ok((logical, directories, None))
                     })?;
                 let collected = phase(timing, "bindings", || match (fused, prepared_bindings) {
-                    (true, Some(plan)) => plan.collect(&self.owner).map(Some),
-                    (false, Some(plan)) => {
-                        plan.record(&self.owner, &*self.store.history).map(|_| None)
-                    }
+                    (true, Some(plan)) => plan.collect().map(Some),
+                    (false, Some(plan)) => plan.record(&*self.store.history).map(|_| None),
                     (true, None) => {
                         super::hints::collect_directory_bindings(&reader, &directories).map(Some)
                     }
@@ -433,12 +436,7 @@ impl BoundWorkspace {
                         self.settle_saved(saved, &mut retained);
                         let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
                         phase(timing, "bindings", || {
-                            overflow.record(
-                                &self.owner,
-                                &reader,
-                                &*self.store.history,
-                                &directories,
-                            )
+                            overflow.record(&reader, &*self.store.history, &directories)
                         })?;
                         (None, None)
                     }

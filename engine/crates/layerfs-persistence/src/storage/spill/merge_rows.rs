@@ -22,18 +22,18 @@
 //! one, the plans are tested), 4 KiB pages (the default, set so a pack
 //! spill's budget can count them), a 2 MiB page cache and no memory map. The
 //! table is `record(kind, key, value)` with a rowid and the unique index
-//! `record_key` on `(kind, key)`; every statement is a point read, a range of
-//! that index or a point write. A table keyed by `(kind, key)` without a rowid
+//! `record_key` on `(kind, key)`; every statement is a point read, a key or
+//! key/value range of that index or a point write. A table keyed by `(kind, key)` without a rowid
 //! keeps less than about 1,000 bytes of a row on its 4 KiB page and puts the
 //! rest on a page of its own, so the names of a directory of some dozens of
 //! files (one to three KiB) took three to four and a half times their bytes;
 //! with a rowid a row up to 4 KiB stays on its page (about 1.0 to 1.7 times
 //! the bytes of the records, measured with values of 100 bytes to 60 KiB).
-use crate::storage::spill::merge_records::WINDOW;
+use crate::storage::spill::memory_rows::MemoryRows;
+use crate::storage::spill::merge_records::{RecordRows, WINDOW};
 use layerfs_content::EditRecordKey;
 use layerfs_storage::port::PersistenceError;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -48,6 +48,7 @@ pub(crate) const TABLE: &str = "CREATE TABLE record(kind INTEGER NOT NULL, key B
     value BLOB NOT NULL); CREATE UNIQUE INDEX record_key ON record(kind, key)";
 const GET: &str = "SELECT value FROM record WHERE kind=?1 AND key=?2";
 const KEYS_AFTER: &str = "SELECT key FROM record WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3";
+const ENTRIES_AFTER: &str = "SELECT key, value FROM record WHERE kind=?1 AND key>?2 ORDER BY key";
 const PUT: &str = "INSERT INTO record(kind, key, value) VALUES(?1, ?2, ?3)
     ON CONFLICT(kind, key) DO UPDATE SET value=excluded.value";
 const DELETE: &str = "DELETE FROM record WHERE kind=?1 AND key=?2";
@@ -247,18 +248,95 @@ impl Spill {
             .collect()
     }
 
+    /// Up to `window` `(key, value)` rows of `kind` with `key` strictly after
+    /// `bound` (`[]` includes every 32-byte key) in key order whose keys are not
+    /// held by the write-back buffer (`in_buffer`: the buffer answers every key
+    /// it holds, so a buffer tombstone or replacement never lets a stale file
+    /// value count against the page's budget or block its page) and whose value
+    /// bytes sum to at most `byte_budget`. Returns `(rows, stopped_at, exhausted)`:
+    /// `exhausted` is `true` only when SQLite ran out of rows of `kind` after
+    /// `bound` (skipping buffer-held rows too), and then `stopped_at` is `None`.
+    /// Whenever `exhausted` is `false`, `stopped_at` is `Some(key)` of the first
+    /// uncollected unbuffered row that stopped the read — either one peeked row
+    /// past the `window` row count or a row exceeding `byte_budget` (sized via
+    /// `as_blob` without copying its value). Neither is returned in `rows`; the
+    /// caller continues from its page's last returned key.
+    pub(crate) fn entries(
+        &mut self,
+        kind: u32,
+        bound: &[u8],
+        window: usize,
+        byte_budget: usize,
+        in_buffer: impl Fn(&[u8]) -> bool,
+    ) -> Result<(RecordRows, Option<[u8; 32]>, bool), PersistenceError> {
+        let plan = &mut self.plan;
+        let (pairs, stopped_at, exhausted) = self
+            .connection
+            .prepare_cached(ENTRIES_AFTER)
+            .and_then(|mut statement| {
+                let mut cursor = statement.query(params![i64::from(kind), bound])?;
+                let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                let mut stopped_at: Option<Vec<u8>> = None;
+                let mut bytes = 0usize;
+                let mut exhausted = false;
+                // No SQL `LIMIT`: buffer-held rows are skipped below, and a
+                // cursor end must mean the true end of the index range. The
+                // cursor steps lazily and is dropped as soon as this loop stops.
+                loop {
+                    match cursor.next()? {
+                        None => {
+                            exhausted = true;
+                            break;
+                        }
+                        Some(row) => {
+                            let key = row.get::<_, Vec<u8>>(0)?;
+                            if in_buffer(&key) {
+                                continue;
+                            }
+                            if out.len() == window {
+                                // Peek one unbuffered row past the chunk: it is
+                                // neither returned nor in `buf`, so `limit_key`
+                                // names an exact live row after this chunk.
+                                stopped_at = Some(key);
+                                break;
+                            }
+                            let len = row.get_ref(1)?.as_blob()?.len();
+                            if bytes.saturating_add(len) > byte_budget {
+                                stopped_at = Some(key);
+                                break;
+                            }
+                            let value = row.get::<_, Vec<u8>>(1)?;
+                            bytes += value.len();
+                            out.push((key, value));
+                        }
+                    }
+                }
+                drop(cursor);
+                noted(plan, &statement);
+                Ok((out, stopped_at, exhausted))
+            })
+            .map_err(|error| sql(self.what, &self.directory, error))?;
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            let key = <[u8; 32]>::try_from(key).map_err(|_| PersistenceError::Malformed)?;
+            rows.push((key, value));
+        }
+        let stopped_key = stopped_at
+            .map(<[u8; 32]>::try_from)
+            .transpose()
+            .map_err(|_| PersistenceError::Malformed)?;
+        Ok((rows, stopped_key, exhausted))
+    }
+
     /// Writes buffered changes in one local transaction; a failure rolls
     /// it back and the merge ends (its first-failure latch).
-    pub(crate) fn flush(
-        &mut self,
-        pending: &BTreeMap<EditRecordKey, Option<Vec<u8>>>,
-    ) -> Result<(), PersistenceError> {
+    pub(crate) fn flush(&mut self, pending: &MemoryRows) -> Result<(), PersistenceError> {
         let written = (|| {
             let tx = self.connection.transaction()?;
             {
                 let mut put = tx.prepare_cached(PUT)?;
                 let mut delete = tx.prepare_cached(DELETE)?;
-                for (key, value) in pending {
+                for (key, value) in pending.iter_all() {
                     let kind = i64::from(key.kind);
                     match value {
                         Some(value) => put.execute(params![kind, &key.key[..], value]),

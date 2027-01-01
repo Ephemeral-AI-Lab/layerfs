@@ -65,10 +65,13 @@ impl SmallFiles {
     /// The complete bytes of the new file `serial`, asked in serial order, with
     /// one job for the first file of each group. None for a file its captured
     /// runs must give.
-    pub fn take<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+    pub fn take<
+        P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized,
+        B: layerfs_content::IndexedEditBacking + ?Sized,
+    >(
         &mut self,
         provider: &P,
-        shared: &Shared<'_, P>,
+        shared: &Shared<'_, P, B>,
         facts: Facts,
         serial: u64,
     ) -> ContentResult<Option<Vec<u8>>> {

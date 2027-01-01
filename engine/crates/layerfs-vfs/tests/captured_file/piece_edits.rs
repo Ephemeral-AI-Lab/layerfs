@@ -150,11 +150,7 @@ impl Run {
         let attempt = self.case.construct(reader, scope, FILE);
         let result = attempt.result.as_ref().unwrap();
         let reads: u64 = self.case.objects.calls.lock().unwrap().values().sum();
-        assert_eq!(
-            plan(&self.case.client, scope),
-            edits,
-            "{label}: sealed edits"
-        );
+        assert_eq!(plan(&self.case, scope), edits, "{label}: sealed edits");
         // Wall times are observations, not counted work.
         let work = CapturedFileWork {
             bind_ns: 0,

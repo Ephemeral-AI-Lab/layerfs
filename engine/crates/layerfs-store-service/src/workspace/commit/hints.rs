@@ -1,15 +1,15 @@
 //! Name bindings a new saved tree adds, recorded as path hints for readers
 //! (the daemon's Commit and merge; host Init records its own tree's).
+use super::captured::{note_read_failure, CommitNotesFailure};
 use super::outcome::CommitError;
 use layerfs_content::compare::tree::directory_bindings_from;
 use layerfs_content::compare::{directory_bindings, BindingHints, ChangedDirectories};
 use layerfs_content::filesystem::{
     construction::captured_bindings::BindingChanges, name::path::PathName,
 };
+use layerfs_content::IndexedEditBacking;
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult};
 use layerfs_history::{catalog::write_bindings, BindingHint, HistoryCatalog, HistoryError};
-use layerfs_overlay::IndexedOperationRecordScope;
-use layerfs_vfs::IndexedEditRecords;
 use std::cell::RefCell;
 
 /// Rows one hint write transaction carries.
@@ -54,34 +54,38 @@ pub(super) enum CollectedBindings {
 
 pub(super) struct CapturedBindings {
     changes: BindingChanges,
-    scope: IndexedOperationRecordScope,
+    notes: Box<dyn IndexedEditBacking + Send>,
+    notes_failure: CommitNotesFailure,
 }
 
 impl CapturedBindings {
-    pub(super) fn new(changes: BindingChanges, scope: IndexedOperationRecordScope) -> Self {
-        Self { changes, scope }
+    pub(super) fn new(
+        changes: BindingChanges,
+        notes: Box<dyn IndexedEditBacking + Send>,
+        notes_failure: CommitNotesFailure,
+    ) -> Self {
+        Self {
+            changes,
+            notes,
+            notes_failure,
+        }
     }
 
     fn walk(
-        self,
-        owner: &crate::OwnerClient,
+        mut self,
         visit: &mut dyn FnMut(u64, u64, &PathName) -> ContentResult<()>,
     ) -> Result<(), CommitError> {
-        let mut records = IndexedEditRecords::new(owner, self.scope);
-        self.changes.visit(&mut records, visit).map_err(|error| {
-            super::captured::original_cause(error, records.into_custody().failure, || None)
-        })
+        self.changes
+            .visit(self.notes.as_mut(), visit)
+            .map_err(|error| note_read_failure(error, &self.notes_failure))
     }
 
-    pub(super) fn collect(
-        self,
-        owner: &crate::OwnerClient,
-    ) -> Result<CollectedBindings, CommitError> {
+    pub(super) fn collect(self) -> Result<CollectedBindings, CommitError> {
         if self.changes.len() > BATCH as u64 {
             return Ok(CollectedBindings::Overflow(BindingOverflow::Captured(self)));
         }
         let mut rows = Vec::with_capacity(self.changes.len() as usize);
-        self.walk(owner, &mut |child, parent, name| {
+        self.walk(&mut |child, parent, name| {
             rows.push(BindingHint {
                 child,
                 parent,
@@ -92,23 +96,18 @@ impl CapturedBindings {
         Ok(CollectedBindings::Fits(rows))
     }
 
-    pub(super) fn record(
-        self,
-        owner: &crate::OwnerClient,
-        catalog: &dyn HistoryCatalog,
-    ) -> Result<(), CommitError> {
-        self.record_with(owner, |rows| catalog.record_bindings(rows))
+    pub(super) fn record(self, catalog: &dyn HistoryCatalog) -> Result<(), CommitError> {
+        self.record_with(|rows| catalog.record_bindings(rows))
     }
 
     fn record_with(
         self,
-        owner: &crate::OwnerClient,
         mut record: impl FnMut(&[BindingHint]) -> Result<(), HistoryError>,
     ) -> Result<(), CommitError> {
         write_bindings(
             BATCH,
             |rows| record(rows).map_err(CommitError::History),
-            |visit| self.walk(owner, visit),
+            |visit| self.walk(visit),
         )?;
         Ok(())
     }
@@ -127,7 +126,6 @@ impl BindingOverflow {
     /// Records the prefix and remaining rows after the held Save publishes.
     pub(super) fn record(
         self,
-        owner: &crate::OwnerClient,
         reader: &dyn AuthenticatedObjects,
         catalog: &dyn HistoryCatalog,
         directories: &ChangedDirectories,
@@ -150,9 +148,7 @@ impl BindingOverflow {
                 )?;
                 Ok(())
             }
-            Self::Captured(plan) => {
-                plan.record_with(owner, |rows| catalog.record_overflow_bindings(rows))
-            }
+            Self::Captured(plan) => plan.record_with(|rows| catalog.record_overflow_bindings(rows)),
         }
     }
 }

@@ -187,10 +187,25 @@ fn constructed(b: &Bench, batched: bool) -> Attempt {
     let taken = take(b);
     let policy = ConstructionPolicy::frozen_default();
     let before = counts();
+    let namespace_notes = crate::map_notes::standalone_notes();
+    let shared_file_rows = crate::map_notes::SharedRows::default();
+    let file_notes = move |serial: u64| -> Box<dyn layerfs_content::IndexedEditBacking> {
+        Box::new(crate::map_notes::MapNotes::new(
+            shared_file_rows.clone(),
+            serial,
+            None,
+        ))
+    };
     let attempt = Timing::disabled("replaced", |timing| {
-        let producer =
-            CapturedNamespace::new(&b.workspace, &b.overlay, taken.reader, taken.operation)
-                .with_inode_read_ahead(batched);
+        let producer = CapturedNamespace::new(
+            &b.workspace,
+            &b.overlay,
+            taken.reader,
+            taken.operation,
+            namespace_notes,
+            &file_notes,
+        )
+        .with_inode_read_ahead(batched);
         Ok::<_, ContentError>(producer.construct(
             policy,
             &policy.capacities(),

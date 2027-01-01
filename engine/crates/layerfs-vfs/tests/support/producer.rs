@@ -11,8 +11,9 @@ use layerfs_content::object::inode_leaf::{
 };
 use layerfs_content::{
     filesystem::{FilesystemRootId, FilesystemUpdateCounters, SymlinkTarget},
-    ConstructionPolicy, ContentError, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId,
-    ObjectRole,
+    ConstructionPolicy, ContentError, ContentResult, EditRecordApply, EditRecordChange,
+    EditRecordExpected, EditRecordKey, FinalizedConsumer, FinalizedObject, IndexedEditBacking,
+    ObjectId, ObjectRole,
 };
 use layerfs_overlay::{
     Capture, CapturedReader, CapturedRunCursor, CapturedRunReply, DirectoryEntry,
@@ -83,15 +84,42 @@ pub fn take(b: &Bench) -> Taken {
     }
 }
 /// The one attempt, with the frozen default policy and its own capacities.
-pub fn construct<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+pub fn construct<P: OverlayCapturedNamespace + OverlayOperationRecords + NotesLogPort + ?Sized>(
     b: &Bench,
     provider: &P,
     taken: &Taken,
     consumer: &mut dyn FinalizedConsumer,
 ) -> CapturedNamespaceAttempt {
     let policy = ConstructionPolicy::frozen_default();
-    let producer = CapturedNamespace::new(&b.workspace, provider, taken.reader, taken.operation);
-    Timing::disabled("captured-namespace", |timing| {
+    let hub = hub_for(taken.operation);
+    let handles = provider.notes_log().unwrap_or_default();
+    let ns_scope = IndexedOperationRecordScope {
+        owner: taken.operation,
+        file_scope: 0,
+    };
+    let namespace_notes: Box<dyn layerfs_content::IndexedEditBacking> = Box::new(HubNotes {
+        file_scope: 0,
+        hub: hub.clone(),
+        handles: handles.clone(),
+    });
+    let factory_hub = hub.clone();
+    let factory_handles = handles.clone();
+    let file_notes = move |serial: u64| -> Box<dyn layerfs_content::IndexedEditBacking> {
+        Box::new(HubNotes {
+            file_scope: serial,
+            hub: factory_hub.clone(),
+            handles: factory_handles.clone(),
+        })
+    };
+    let mut attempt = Timing::disabled("captured-namespace", |timing| {
+        let producer = CapturedNamespace::new(
+            &b.workspace,
+            provider,
+            taken.reader,
+            taken.operation,
+            namespace_notes,
+            &file_notes,
+        );
         Ok::<CapturedNamespaceAttempt, ContentError>(producer.construct(
             policy,
             &policy.capacities(),
@@ -101,7 +129,20 @@ pub fn construct<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>
         ))
     })
     .0
-    .unwrap()
+    .unwrap();
+    {
+        let mut scopes = hub.borrow_mut();
+        let _ = ns_scope;
+        if let Some(original) = scopes.get_mut(&0).and_then(|s| s.original.take()) {
+            attempt.custody.records.failure = Some(original);
+        }
+        if let Some(file) = attempt.custody.file.as_mut() {
+            if let Some(original) = scopes.get_mut(&file.serial).and_then(|s| s.original.take()) {
+                file.records.failure = Some(original);
+            }
+        }
+    }
+    attempt
 }
 /// Both engine owners of this attempt are still exactly retained.
 pub fn retained(b: &Bench, taken: &Taken) {
@@ -121,20 +162,18 @@ pub fn retained(b: &Bench, taken: &Taken) {
     )
     .expect("the operation owner was released");
 }
-/// One record of the namespace's own scope, read through the port.
+/// One record of the namespace's own private notes, read from this test's hub.
 pub fn record(b: &Bench, taken: &Taken, kind: u32, serial: u64) -> Option<Vec<u8>> {
+    let _ = b;
     let mut key = [0; 32];
     key[24..].copy_from_slice(&serial.to_be_bytes());
-    OverlayOperationRecords::operation_record_get(
-        &b.overlay,
-        IndexedOperationRecordScope {
-            owner: taken.operation,
-            file_scope: 0,
-        },
-        IndexedOperationRecordKey { kind, key },
-    )
-    .unwrap()
-    .value
+    let hub = hub_for(taken.operation);
+    let value = hub
+        .borrow()
+        .get(&0)
+        .and_then(|s| s.rows.get(&(kind, key)))
+        .cloned();
+    value
 }
 /// The sealed value of one serial behind its rank among the fresh ones: eight
 /// bytes, 0 for an inode of the base or the rank from 1.
@@ -303,7 +342,7 @@ pub fn clean(custody: &CapturedNamespaceCustody, what: &str) {
     );
 }
 /// Capture, construct over `provider` and compare with `model`.
-pub fn build_over<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+pub fn build_over<P: OverlayCapturedNamespace + OverlayOperationRecords + NotesLogPort + ?Sized>(
     b: &Bench,
     provider: &P,
     model: &Model,
@@ -312,7 +351,9 @@ pub fn build_over<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized
     let taken = take(b);
     build_taken(b, provider, taken, model, what)
 }
-pub fn build_taken<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+pub fn build_taken<
+    P: OverlayCapturedNamespace + OverlayOperationRecords + NotesLogPort + ?Sized,
+>(
     b: &Bench,
     provider: &P,
     taken: Taken,
@@ -854,8 +895,8 @@ type Hook<'a> = (Call, u64, Box<dyn FnOnce() + 'a>);
 /// selected real mutation before a selected call. It never repeats a call.
 pub struct Recording<'a> {
     overlay: &'a Overlay,
-    pub log: RefCell<Log>,
-    fault: Cell<Option<(Call, u64)>>,
+    pub log: Rc<RefCell<Log>>,
+    fault: Rc<Cell<Option<(Call, u64)>>>,
     /// Set by a rejecting consumer: later calls count as after the failure.
     halted: Rc<Cell<bool>>,
     /// The number of provider calls made so far, shared with a consumer.
@@ -866,8 +907,8 @@ impl<'a> Recording<'a> {
     pub fn new(overlay: &'a Overlay) -> Self {
         Self {
             overlay,
-            log: RefCell::new(Log::default()),
-            fault: Cell::new(None),
+            log: Rc::new(RefCell::new(Log::default())),
+            fault: Rc::new(Cell::new(None)),
             halted: Rc::new(Cell::new(false)),
             clock: Rc::new(Cell::new(0)),
             hooks: RefCell::new(Vec::new()),
@@ -892,36 +933,21 @@ impl<'a> Recording<'a> {
     }
     /// Counts and orders one call; returns its global sequence number.
     fn enter(&self, call: Call) -> WorkspaceResult<u64> {
-        let index = self.log.borrow().count(call);
-        let hook = {
-            let mut hooks = self.hooks.borrow_mut();
-            hooks
-                .iter()
-                .position(|hook| hook.0 == call && hook.1 == index)
-                .map(|found| hooks.remove(found).2)
-        };
-        if let Some(mutation) = hook {
-            mutation();
-        }
-        let seq = self.clock.get() + 1;
-        self.clock.set(seq);
-        let mut log = self.log.borrow_mut();
-        if log.failed.is_some() || self.halted.get() {
-            log.after_failure += 1;
-        }
-        *log.counts.entry(call).or_default() += 1;
-        log.order.entry(call).or_default().push(seq);
-        match self.fault.get() {
-            Some((wanted, 0)) if wanted == call => {
-                self.fault.set(None);
-                log.failed = Some(call);
-                Err(WorkspaceError::Service(Box::new(Injected(call))))
-            }
-            Some((wanted, left)) if wanted == call => {
-                self.fault.set(Some((wanted, left - 1)));
-                Ok(seq)
-            }
-            _ => Ok(seq),
+        enter_parts(
+            &self.log,
+            &self.fault,
+            &self.halted,
+            &self.clock,
+            Some(&self.hooks),
+            call,
+        )
+    }
+    fn handles(&self) -> Handles {
+        Handles {
+            log: self.log.clone(),
+            fault: self.fault.clone(),
+            clock: self.clock.clone(),
+            halted: self.halted.clone(),
         }
     }
     fn page(&self, rows: usize) {
@@ -929,6 +955,317 @@ impl<'a> Recording<'a> {
         log.largest_page = log.largest_page.max(rows);
     }
 }
+
+#[derive(Clone)]
+pub struct Handles {
+    pub log: Rc<RefCell<Log>>,
+    pub fault: Rc<Cell<Option<(Call, u64)>>>,
+    pub clock: Rc<Cell<u64>>,
+    pub halted: Rc<Cell<bool>>,
+}
+impl Default for Handles {
+    fn default() -> Self {
+        Self {
+            log: Rc::new(RefCell::new(Log::default())),
+            fault: Rc::new(Cell::new(None)),
+            clock: Rc::new(Cell::new(0)),
+            halted: Rc::new(Cell::new(false)),
+        }
+    }
+}
+fn enter_parts(
+    log: &RefCell<Log>,
+    fault: &Cell<Option<(Call, u64)>>,
+    halted: &Cell<bool>,
+    clock: &Cell<u64>,
+    hooks: Option<&RefCell<Vec<Hook<'_>>>>,
+    call: Call,
+) -> WorkspaceResult<u64> {
+    let index = log.borrow().count(call);
+    let hook = match hooks {
+        Some(hooks) => {
+            let mut hooks = hooks.borrow_mut();
+            hooks
+                .iter()
+                .position(|hook| hook.0 == call && hook.1 == index)
+                .map(|found| hooks.remove(found).2)
+        }
+        None => None,
+    };
+    if let Some(mutation) = hook {
+        mutation();
+    }
+    let seq = clock.get() + 1;
+    clock.set(seq);
+    let mut log = log.borrow_mut();
+    if log.failed.is_some() || halted.get() {
+        log.after_failure += 1;
+    }
+    *log.counts.entry(call).or_default() += 1;
+    log.order.entry(call).or_default().push(seq);
+    match fault.get() {
+        Some((wanted, 0)) if wanted == call => {
+            fault.set(None);
+            log.failed = Some(call);
+            Err(WorkspaceError::Service(Box::new(Injected(call))))
+        }
+        Some((wanted, left)) if wanted == call => {
+            fault.set(Some((wanted, left - 1)));
+            Ok(seq)
+        }
+        _ => Ok(seq),
+    }
+}
+/// Supplies a Recording's log/fault handles when a test inspects `Call` jobs.
+pub trait NotesLogPort {
+    fn notes_log(&self) -> Option<Handles>;
+}
+impl NotesLogPort for Recording<'_> {
+    fn notes_log(&self) -> Option<Handles> {
+        Some(self.handles())
+    }
+}
+impl NotesLogPort for Perturbed<'_> {
+    fn notes_log(&self) -> Option<Handles> {
+        Some(self.inner.handles())
+    }
+}
+impl NotesLogPort for Overlay {
+    fn notes_log(&self) -> Option<Handles> {
+        None
+    }
+}
+#[derive(Default)]
+struct ScopeNotes {
+    rows: BTreeMap<(u32, [u8; 32]), Vec<u8>>,
+    original: Option<WorkspaceError>,
+}
+type ScopeHub = Rc<RefCell<BTreeMap<u64, ScopeNotes>>>;
+
+thread_local! {
+    static NS_HUBS: RefCell<BTreeMap<String, ScopeHub>> = const { RefCell::new(BTreeMap::new()) };
+}
+fn hub_for(operation: OperationOwner) -> ScopeHub {
+    let key = format!("{operation:?}");
+    NS_HUBS.with(|hubs| {
+        hubs.borrow_mut()
+            .entry(key)
+            .or_insert_with(|| Rc::new(RefCell::new(BTreeMap::new())))
+            .clone()
+    })
+}
+struct HubNotes {
+    file_scope: u64,
+    hub: ScopeHub,
+    handles: Handles,
+}
+impl HubNotes {
+    fn own(&self) -> bool {
+        self.file_scope == 0
+    }
+    fn enter(&self, call: Call) -> Result<u64, ContentError> {
+        match enter_parts(
+            &self.handles.log,
+            &self.handles.fault,
+            &self.handles.halted,
+            &self.handles.clock,
+            None,
+            call,
+        ) {
+            Ok(seq) => Ok(seq),
+            Err(error) => {
+                let mut hub = self.hub.borrow_mut();
+                hub.entry(self.file_scope).or_default().original = Some(error);
+                Err(ContentError::ProviderFailure { what: BACKING })
+            }
+        }
+    }
+    fn page(&self, rows: usize) {
+        let mut log = self.handles.log.borrow_mut();
+        log.largest_page = log.largest_page.max(rows);
+    }
+}
+impl IndexedEditBacking for HubNotes {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
+        let call = if self.own() {
+            Call::NamespaceGet
+        } else {
+            Call::FileRead
+        };
+        self.enter(call)?;
+        if self.own() {
+            self.handles
+                .log
+                .borrow_mut()
+                .gets
+                .push(IndexedOperationRecordKey {
+                    kind: key.kind,
+                    key: key.key,
+                });
+        }
+        let hub = self.hub.borrow();
+        let value = hub
+            .get(&self.file_scope)
+            .and_then(|s| s.rows.get(&(key.kind, key.key)))
+            .cloned();
+        Ok(value)
+    }
+    fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
+        keys.iter().map(|key| self.get(*key)).collect()
+    }
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
+        let call = if self.own() {
+            Call::NamespaceApply
+        } else {
+            Call::FileApply
+        };
+        let seq = self.enter(call)?;
+        self.handles.log.borrow_mut().applies.push(Applied {
+            seq,
+            file_scope: self.file_scope,
+            keys: changes
+                .iter()
+                .map(|change| IndexedOperationRecordKey {
+                    kind: change.key.kind,
+                    key: change.key.key,
+                })
+                .collect(),
+        });
+        let refusal = {
+            let hub = self.hub.borrow();
+            let scope_rows = hub.get(&self.file_scope).map(|s| &s.rows);
+            let mut found = None;
+            for (index, change) in changes.iter().enumerate() {
+                let actual = scope_rows
+                    .and_then(|rows| rows.get(&(change.key.kind, change.key.key)))
+                    .cloned();
+                let fits = match &change.expected {
+                    EditRecordExpected::Missing => actual.is_none(),
+                    EditRecordExpected::ExactBytes(bytes) => actual.as_ref() == Some(bytes),
+                };
+                if !fits {
+                    found = Some((index, change.key, actual));
+                    break;
+                }
+            }
+            found
+        };
+        if let Some((index, key, actual)) = refusal {
+            self.hub
+                .borrow_mut()
+                .entry(self.file_scope)
+                .or_default()
+                .original = Some(WorkspaceError::Service(Box::new(
+                layerfs_vfs::OperationRecordRefusal(
+                    layerfs_overlay::IndexedOperationRecordApply::NotApplied {
+                        index,
+                        key: IndexedOperationRecordKey {
+                            kind: key.kind,
+                            key: key.key,
+                        },
+                        actual: actual.clone(),
+                    },
+                ),
+            )));
+            return Ok(EditRecordApply::NotApplied { index, key, actual });
+        }
+        {
+            let mut hub = self.hub.borrow_mut();
+            let scope_rows = &mut hub.entry(self.file_scope).or_default().rows;
+            for change in changes {
+                let k = (change.key.kind, change.key.key);
+                match change.value {
+                    Some(v) => {
+                        scope_rows.insert(k, v);
+                    }
+                    None => {
+                        scope_rows.remove(&k);
+                    }
+                }
+            }
+        }
+        Ok(EditRecordApply::Applied)
+    }
+    fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
+        let call = if self.own() {
+            Call::NamespaceKeys
+        } else {
+            Call::FileRead
+        };
+        self.enter(call)?;
+        let hub = self.hub.borrow();
+        let mut keys: Vec<[u8; 32]> = hub
+            .get(&self.file_scope)
+            .into_iter()
+            .flat_map(|s| s.rows.keys())
+            .filter(|(k, raw)| *k == kind && after.is_none_or(|a| raw > &a))
+            .map(|(_, raw)| *raw)
+            .collect();
+        keys.sort_unstable();
+        keys.truncate(64);
+        self.page(keys.len());
+        if self.own() {
+            self.handles.log.borrow_mut().key_windows.push(KeyWindow {
+                kind,
+                after,
+                keys: keys.clone(),
+            });
+        }
+        Ok(keys)
+    }
+    fn entries_after(
+        &mut self,
+        kind: u32,
+        after: Option<[u8; 32]>,
+    ) -> ContentResult<Option<layerfs_content::IndexedRecordPage>> {
+        let call = if self.own() {
+            Call::NamespaceKeys
+        } else {
+            Call::FileRead
+        };
+        self.enter(call)?;
+        let mut out: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+        let mut bytes = 0usize;
+        {
+            let hub = self.hub.borrow();
+            if let Some(s) = hub.get(&self.file_scope) {
+                for ((k, raw), value) in s.rows.iter() {
+                    if *k != kind || after.is_some_and(|a| raw <= &a) {
+                        continue;
+                    }
+                    if out.len() >= 64
+                        || (!out.is_empty()
+                            && bytes.saturating_add(value.len())
+                                > layerfs_overlay::OPERATION_RECORD_BYTES)
+                    {
+                        break;
+                    }
+                    bytes += value.len();
+                    out.push((*raw, value.clone()));
+                }
+            }
+        }
+        let cursor = out.last().map(|(key, _)| *key).or(after);
+        let more = {
+            let hub = self.hub.borrow();
+            hub.get(&self.file_scope).is_some_and(|s| {
+                s.rows
+                    .keys()
+                    .any(|(k, raw)| *k == kind && cursor.is_none_or(|c| raw > &c))
+            })
+        };
+        self.page(out.len());
+        if self.own() {
+            self.handles.log.borrow_mut().key_windows.push(KeyWindow {
+                kind,
+                after,
+                keys: out.iter().map(|(key, _)| *key).collect(),
+            });
+        }
+        Ok(Some((out, !more)))
+    }
+}
+
 impl OverlayCapturedRuns for Recording<'_> {
     fn captured_inode(
         &self,

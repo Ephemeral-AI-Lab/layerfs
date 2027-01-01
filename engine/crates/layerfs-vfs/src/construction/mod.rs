@@ -7,4 +7,4 @@ mod records;
 pub use driver::CapturedNamespace;
 pub use file::{CapturedFileAttempt, CapturedFileCustody, CapturedFileEdits, CapturedFileWork};
 pub use outcome::{CapturedNamespaceAttempt, CapturedNamespaceCustody, CapturedNamespaceWork};
-pub use records::{EditBackingCustody, EditBackingWork, EditInputRefusal, IndexedEditRecords};
+pub use records::{EditBackingCustody, EditBackingWork, EditInputRefusal, NoteRecords};

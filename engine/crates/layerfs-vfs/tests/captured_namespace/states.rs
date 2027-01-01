@@ -252,9 +252,15 @@ fn a_fresh_file_is_constructed_from_its_captured_runs() {
             owner: built.taken.operation,
             file_scope: 10_000 + serial,
         };
-        let prepared =
-            CapturedFileEdits::prepare(&b.workspace, &b.overlay, built.taken.reader, serial, scope)
-                .unwrap();
+        let prepared = CapturedFileEdits::prepare(
+            &b.workspace,
+            &b.overlay,
+            built.taken.reader,
+            serial,
+            scope,
+            crate::map_notes::standalone_notes(),
+        )
+        .unwrap();
         let policy = ConstructionPolicy::frozen_default();
         let attempt = Timing::disabled("record-route", |timing| {
             Ok::<_, ContentError>(prepared.construct(

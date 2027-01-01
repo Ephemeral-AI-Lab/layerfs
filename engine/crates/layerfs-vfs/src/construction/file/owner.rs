@@ -6,7 +6,7 @@ use super::{
 };
 use crate::construction::outcome::nanos;
 use crate::{
-    BaseView, ConstructionBackingCustody, IndexedConstructionRecords, OverlayCapturedRuns,
+    BaseView, ConstructionBackingCustody, NoteRecords, OverlayCapturedRuns,
     OverlayOperationRecords, Workspace, WorkspaceError,
 };
 use layerfs_content::{
@@ -170,9 +170,18 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         reader: CapturedReader,
         serial: u64,
         records_scope: IndexedOperationRecordScope,
+        notes: Box<dyn layerfs_content::IndexedEditBacking>,
     ) -> Result<Self, CapturedFileCustody> {
         let paged = Paged::default();
-        Self::prepare_in(workspace, provider, reader, serial, records_scope, paged)
+        Self::prepare_in(
+            workspace,
+            provider,
+            reader,
+            serial,
+            records_scope,
+            notes,
+            paged,
+        )
     }
     /// [`Self::prepare`] with what the page of the file has of it.
     ///
@@ -181,19 +190,21 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
     /// byte of it, so its complete runs are read once, over the version already
     /// held, instead of once for the plan, once to compare and once to build.
     /// The root is the same either way.
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::result_large_err, clippy::too_many_arguments)]
     pub(crate) fn prepare_in(
         workspace: &Workspace,
         provider: &'a P,
         reader: CapturedReader,
         serial: u64,
         records_scope: IndexedOperationRecordScope,
+        notes: Box<dyn layerfs_content::IndexedEditBacking>,
         paged: Paged<'_>,
     ) -> Result<Self, CapturedFileCustody> {
         let mut owner = Self {
             provider,
             shared: Shared::new(State {
-                records: IndexedConstructionRecords::new(provider, records_scope),
+                records: NoteRecords::new(notes, records_scope),
+                marker: std::marker::PhantomData,
                 failure: None,
                 work: CapturedFileWork::default(),
                 window: Default::default(),
@@ -259,6 +270,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         reader: CapturedReader,
         serial: u64,
         records_scope: IndexedOperationRecordScope,
+        notes: Box<dyn layerfs_content::IndexedEditBacking>,
         predecessor: Option<u64>,
         policy: ConstructionPolicy,
         capacities: &ConstructionCapacities,
@@ -271,6 +283,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             reader,
             serial,
             records_scope,
+            notes,
             None,
             Predecessor::Serial(predecessor),
             policy,
@@ -289,6 +302,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         reader: CapturedReader,
         serial: u64,
         records_scope: IndexedOperationRecordScope,
+        notes: Box<dyn layerfs_content::IndexedEditBacking>,
         inode: Option<&Inode>,
         predecessor: Predecessor,
         policy: ConstructionPolicy,
@@ -299,7 +313,8 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         let mut owner = Self {
             provider,
             shared: Shared::new(State {
-                records: IndexedConstructionRecords::new(provider, records_scope),
+                records: NoteRecords::new(notes, records_scope),
+                marker: std::marker::PhantomData,
                 failure: None,
                 work: CapturedFileWork::default(),
                 window: Default::default(),
