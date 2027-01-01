@@ -31,8 +31,8 @@ replacements. Each `Edit` replaces `start..end` with `replacement_len` bytes in
 | --- | --- | --- |
 | `Edit` | one replacement: `new`, `overwrite`, `insert`, `delete` | [`input.rs`](../../../../core/crates/layerfs-content/src/file/edit/input.rs) |
 | `EditSequence` | replayable ordered list: `base_len`, `final_len`, `len`, `edit_at(i)` | same |
-| `EditSource`, `IndexedEditSource` | replacement bytes by index and offset; `read_run_at` may return `FileRun::Zero`, defaulting to `read_at` | same |
-| `EditRequest`, `IndexedEditRequest` | base root (or an open `FileView`), edits and source | [`apply.rs`](../../../../core/crates/layerfs-content/src/file/edit/apply.rs) |
+| `IndexedEditSource` | replacement bytes by index and offset; `read_run_at` may return `FileRun::Zero` | same |
+| `IndexedEditRequest` | an open `FileView` of the base, edits and source | [`apply.rs`](../../../../core/crates/layerfs-content/src/file/edit/apply.rs) |
 
 | Rule | Refusal |
 | --- | --- |
@@ -49,8 +49,8 @@ same bytes ([`model.rs`](../../../../core/crates/layerfs-content/tests/edit/mode
 
 ### Plans
 
-`apply_edits` and `apply_indexed_edits_view` run one driver, `apply_view`; the
-result length picks the route.
+`apply_indexed_edits_view` applies one request; the result length picks the
+route.
 
 ```text
  open base view (one root read)

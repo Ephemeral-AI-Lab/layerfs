@@ -1,4 +1,5 @@
-//! In-memory [`EditSequence`] and [`EditSource`] fixtures for external tests.
+//! In-memory [`EditSequence`] and [`IndexedEditSource`] fixtures for external
+//! tests, and [`apply_edits`]: one known edit of a stored root.
 //!
 //! `layerfs_content` deliberately ships no resident-first convenience sequence:
 //! a caller that must replay a bounded spool supplies its own implementation of
@@ -6,7 +7,41 @@
 //! validation the retired convenience type performed so the malformed-stream
 //! assertions in `edit_*` tests still exercise a real check.
 
-use layerfs_content::{ContentError, ContentResult, Edit, EditSequence, EditSource};
+use layerfs_content::{
+    apply_indexed_edits_view, AuthenticatedObjects, ConstructedFile, ConstructionCapacities,
+    ConstructionPolicy, ContentError, ContentResult, Edit, EditSequence, FileRun, FileView,
+    FinalizedConsumer, IndexedEditRequest, IndexedEditSource, ObjectId,
+};
+use layerfs_telemetry::timer::TimingScope;
+
+/// One known edit of the file stored at `root`.
+pub struct EditRequest<'a> {
+    pub root: ObjectId,
+    pub edits: &'a dyn EditSequence,
+    pub source: &'a dyn IndexedEditSource,
+}
+
+/// Opens the stored base and applies the edit through the product's one route,
+/// as its callers do: they hold the view already.
+pub fn apply_edits(
+    policy: ConstructionPolicy,
+    capacities: &ConstructionCapacities,
+    reader: &dyn AuthenticatedObjects,
+    request: EditRequest<'_>,
+    consumer: &mut dyn FinalizedConsumer,
+    scope: TimingScope<'_>,
+) -> ContentResult<ConstructedFile> {
+    scope.run(|edit| {
+        let view = FileView::open(reader, request.root, edit.child("edit.base"))?;
+        let request = IndexedEditRequest {
+            view: &view,
+            edits: request.edits,
+            source: request.source,
+        };
+        let scope = edit.child("edit.apply");
+        apply_indexed_edits_view(policy, capacities, reader, request, consumer, scope)
+    })
+}
 
 /// One validated ordered stream held as fixed records.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,7 +127,7 @@ impl EditSequence for Edits {
     }
 }
 
-/// In-memory [`EditSource`] for callers that already hold the replacement bytes.
+/// In-memory [`IndexedEditSource`] for callers that already hold the replacement bytes.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Parts {
     parts: Vec<Vec<u8>>,
@@ -109,14 +144,9 @@ impl Parts {
         self.parts.push(bytes);
         self.parts.len() - 1
     }
-}
 
-impl EditSource for Parts {
-    fn replacement_len(&self, index: usize) -> u64 {
-        self.parts.get(index).map_or(0, |part| part.len() as u64)
-    }
-
-    fn read_at(&self, index: usize, offset: u64, buffer: &mut [u8]) -> ContentResult<usize> {
+    /// Reads replacement `index` from `offset` into `buffer`.
+    pub fn read_at(&self, index: usize, offset: u64, buffer: &mut [u8]) -> ContentResult<usize> {
         let part = self.parts.get(index).ok_or(ContentError::InvalidEdit {
             what: "replacement index",
         })?;
@@ -130,5 +160,18 @@ impl EditSource for Parts {
         let count = available.len().min(buffer.len());
         buffer[..count].copy_from_slice(&available[..count]);
         Ok(count)
+    }
+}
+
+impl IndexedEditSource for Parts {
+    fn replacement_len(&self, index: usize) -> ContentResult<u64> {
+        Ok(self.parts.get(index).map_or(0, |part| part.len() as u64))
+    }
+
+    fn read_run_at(&self, index: usize, offset: u64, output: &mut [u8]) -> ContentResult<FileRun> {
+        Ok(match self.read_at(index, offset, output)? {
+            0 => FileRun::End,
+            count => FileRun::Data(count),
+        })
     }
 }

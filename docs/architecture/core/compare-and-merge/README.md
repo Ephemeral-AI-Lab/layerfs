@@ -231,8 +231,8 @@ inode facts.
 | `same_file_bytes` | equal bytes whatever the roots: shared extents are skipped, unshared bytes compared in 256 KiB windows up to the first difference; a file edited away and back has its old bytes under another root | [`bytes.rs`](../../../../core/crates/layerfs-content/src/compare/bytes.rs) |
 | `same_file_bytes_within`, `same_content` | the same within `limit` bytes; larger files with different roots answer `false` | same |
 | `as_text`, `lines` | UTF-8 with no NUL, else binary; split on every `\n` | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
-| `line_diff`, `match_lines` | longest common subsequence with removals before additions on ties | same |
-| `match_lines_with_exactness` | the same line mapping with a flag indicating whether all two-sided gaps fit the shared table budget | same |
+| `line_diff` | longest common subsequence with removals before additions on ties | same |
+| `match_lines_with_exactness` | the line mapping of the same subsequence, with a flag indicating whether all two-sided gaps fit the shared table budget | same |
 | `Memo` | wraps a reader for one comparison; an `ObjectLru` of 256 objects, so the least recently used go first and never one the current demand uses; upper pages stay because every lookup uses them | [`memo.rs`](../../../../core/crates/layerfs-content/src/compare/memo.rs) |
 
 A diff whose `(m + 1)(n + 1)` table exceeds 2^20 cells keeps the common

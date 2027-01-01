@@ -6,7 +6,7 @@
 
 use crate::support;
 
-use layerfs_content::filesystem::{DirectoryUpdate, InodeUpdate, LogicalPath, PathName};
+use layerfs_content::filesystem::{DirectoryUpdate, InodeUpdate, PathName};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::ObjectId;
 use support::filesystem::{synthetic, value, Session};
@@ -60,13 +60,11 @@ fn a_tiny_tree_is_created_and_read_back_exactly() {
         .apply(&directories, &inodes, &[directory, file, symlink])
         .expect("creates the tree");
 
-    let mut read = session.read().expect("reader");
-    let root = read.stat(&LogicalPath::root()).expect("stat root");
+    let read = session.read().expect("reader");
+    let root = read.stat("").expect("stat root");
     assert_eq!(root.kind, InodeKind::Directory);
     assert_eq!(root.namespace_ref_count, 0);
-    let listing = read
-        .list(&LogicalPath::root(), None, 16, 4096)
-        .expect("list");
+    let listing = read.list("", None, 16, 4096).expect("list");
     assert_eq!(
         listing
             .entries
@@ -79,15 +77,11 @@ fn a_tiny_tree_is_created_and_read_back_exactly() {
             ("s".to_owned(), symlink)
         ]
     );
-    let stat = read
-        .stat(&LogicalPath::new("f").unwrap())
-        .expect("stat file");
+    let stat = read.stat("f").expect("stat file");
     assert_eq!(stat.kind, InodeKind::RegularFile);
     assert_eq!(stat.namespace_ref_count, 1);
     assert_eq!(stat.content_root, synthetic("content/f"));
-    let directory_stat = read
-        .stat(&LogicalPath::new("d").unwrap())
-        .expect("stat dir");
+    let directory_stat = read.stat("d").expect("stat dir");
     assert_eq!(directory_stat.namespace_ref_count, 1);
 }
 
@@ -147,11 +141,9 @@ fn a_content_only_change_leaves_every_directory_page_untouched() {
         directories_after, directories_before,
         "a value-only update must not rewrite or re-emit a directory page"
     );
-    let mut read = session.read().expect("reader");
+    let read = session.read().expect("reader");
     assert_eq!(
-        read.stat(&LogicalPath::new("f").unwrap())
-            .expect("stat")
-            .content_root,
+        read.stat("f").expect("stat").content_root,
         synthetic("content/two")
     );
 }
@@ -172,20 +164,20 @@ fn a_same_name_no_op_keeps_the_root_identity() {
     let root = session.root;
     let table = session.value.inode_table();
     if std::env::var("LAYERFS_DEBUG").is_ok() {
-        let mut read = session.read().expect("reader");
+        let read = session.read().expect("reader");
         eprintln!(
             "after create rows {:?}",
             read.lookup_inodes(&[1, file]).unwrap()
         );
         eprintln!(
             "after create list {:?}",
-            read.list(&LogicalPath::root(), None, 8, 4096).unwrap()
+            read.list("", None, 8, 4096).unwrap()
         );
     }
     // The same final bindings and the same final values: nothing may change.
     let result = session.apply(&updates, &[], &[]).expect("no-op update");
     if std::env::var("LAYERFS_DEBUG").is_ok() {
-        let mut read = session.read().expect("reader");
+        let read = session.read().expect("reader");
         eprintln!("root table {:?}", session.value.inode_table());
         eprintln!("rows {:?}", read.lookup_inodes(&[1, file]).unwrap());
         let base_table = session
@@ -238,10 +230,8 @@ fn a_type_replacement_replaces_the_binding_and_the_record() {
             &[link],
         )
         .expect("replacement");
-    let mut read = session.read().expect("reader");
-    let resolved = read
-        .resolve(&LogicalPath::new("x").unwrap())
-        .expect("resolve");
+    let read = session.read().expect("reader");
+    let resolved = read.resolve("x").expect("resolve");
     assert_eq!(resolved.serial, link);
     assert_eq!(resolved.value.kind, InodeKind::Symlink);
     let _ = result;

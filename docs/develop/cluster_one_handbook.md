@@ -202,7 +202,7 @@ Source: [configuration](../../engine/crates/layerfs-persistence/src/config/postg
 | Fresh file stream | `construct_stream(policy, &capacities, source: impl Read, &mut consumer, scope)` | `ContentResult<ConstructedFile>`; inspect `root` and `logical_len`; objects have been accepted by consumer |
 | Fresh file bytes | `construct_bytes(policy, &capacities, raw, &mut consumer, scope)` | Constructed file; byte input already exists in caller memory |
 | Advisory predecessor construction | `construct_bytes_with_predecessor` | Predecessor-assisted construction; use its checked predecessor contract |
-| Existing file edits | `apply_edits(policy, &capacities, &reader, EditRequest, &mut consumer, scope)` | New file root/result; no-op may reuse the base root |
+| Existing file edits | `apply_indexed_edits_view(policy, &capacities, &reader, IndexedEditRequest, &mut consumer, scope)` | New file root/result; no-op may reuse the base root |
 | File range read | `read_range(&reader, root, range: Range<u64>, &mut sink, scope)` | Writes logical bytes into a `Write` sink; authentication/read errors propagate |
 | Repeated file reads | `FileView::open` then view methods | Holds checked base information for reuse within the operation |
 | Build namespace | `build_filesystem(&mut objects, &rows, backing)` | `FilesystemResult`; new filesystem tree objects accepted by consumer |
@@ -222,14 +222,14 @@ lookups must agree with them. `FilesystemInput` is a resident helper; a custom
 `PreparedRows` can provide bounded backing. `FilesystemResult.root` is a typed
 `FilesystemRootId`; use `.0` when a history request requires `ObjectId`.
 
-`EditRequest` contains `root`, `edits: &dyn EditSequence`, and
-`source: &dyn EditSource`. Supply a stable sequence and stable replacement bytes
+`IndexedEditRequest` contains `view: &FileView`, `edits: &dyn EditSequence`, and
+`source: &dyn IndexedEditSource`. Supply a stable sequence and stable replacement bytes
 for the operation; construction does not capture a mutable source for you.
 `EditSequence` declares base/final lengths and replayable ordered edits. Coordinates
 refer to the current result as edits progress; an edit cannot reach back into bytes
 introduced by an earlier replacement in that sequence. Do not feed an arbitrary
-raw FUSE write log directly into this interface. `EditSource::replacement_len`
-and `read_at` must agree with each edit's declared replacement length.
+raw FUSE write log directly into this interface. `IndexedEditSource::replacement_len`
+and `read_run_at` must agree with each edit's declared replacement length.
 
 The core traits are:
 
@@ -310,7 +310,7 @@ acknowledged publication waves.
 ```text
   committed file root + stable edits/replacement source
                           |
-                   apply_edits
+            apply_indexed_edits_view
                           |
          unchanged subtrees reused + changed objects emitted
                           |
@@ -603,7 +603,7 @@ acquisitions validate relevant controls and returned canonical objects; they do
 not claim a hash audit of unread pack bytes. Reader caches are bounded and
 operation-owned; eviction costs reacquisition rather than correctness.
 
-Localized writes are expressed through `apply_edits` and filesystem updates.
+Localized writes are expressed through `apply_indexed_edits_view` and filesystem updates.
 For example, replacing a middle range of a chunked file preserves the unaffected
 sides while constructing the replacement and necessary boundary structure:
 

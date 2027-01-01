@@ -247,8 +247,7 @@ pub trait AuthenticatedObjects {
         single_reply(self.read_canonical_shared_batch(std::slice::from_ref(&id))?)
     }
 
-    /// [`Self::read_canonical_scoped`] as [`Self::read_canonical_shared_batch_scoped`]
-    /// gives the bodies.
+    /// [`Self::read_canonical_shared`] under the caller's timing scope.
     fn read_canonical_shared_scoped(
         &self,
         id: ObjectId,
@@ -372,15 +371,6 @@ pub trait AuthenticatedObjects {
     /// depends on where the page was found. None keeps nothing.
     fn decoded_pages(&self) -> Option<&crate::filesystem::tree::pages::decoded::DecodedPages> {
         None
-    }
-
-    /// Reads one object under the caller's timing scope.
-    fn read_canonical_scoped(
-        &self,
-        id: ObjectId,
-        scope: TimingScope<'_>,
-    ) -> ContentResult<Vec<u8>> {
-        single_reply(self.read_canonical_batch_scoped(std::slice::from_ref(&id), scope)?)
     }
 }
 

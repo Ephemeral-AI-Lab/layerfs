@@ -22,9 +22,9 @@ use crate::support;
 use std::collections::{BTreeMap, BTreeSet};
 
 use layerfs_content::filesystem::construction::validate::checked::ValidationWork;
-use layerfs_content::filesystem::{FilesystemRead, FilesystemResources};
+use layerfs_content::filesystem::FilesystemResources;
 use layerfs_content::ContentError;
-use support::filesystem::name_of;
+use support::filesystem::{name_of, TreeReader};
 use support::topology::{inode, listing, update_backed, update_resident, Rowset, Shape, ROOT};
 
 /// A fixed xorshift stream: the cases are the same on every run.
@@ -431,7 +431,7 @@ fn random_directory_batches_agree_with_an_independent_parent_model() {
             });
             assert_eq!(resident.root, result.root, "case {case}");
             let store = run.folded(&tree);
-            let mut read = FilesystemRead::new(&store, result.root).expect("result");
+            let read = TreeReader::new(&store, result.root).expect("result");
             for (directory, binding) in &at {
                 match binding {
                     Some((under, bound)) => assert_eq!(

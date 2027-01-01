@@ -7,9 +7,7 @@
 use crate::support;
 
 use layerfs_content::filesystem::construction::reference_count::ReferenceReducer;
-use layerfs_content::filesystem::{
-    DirectoryUpdate, InodeUpdate, LogicalPath, PathName, SymlinkTarget,
-};
+use layerfs_content::filesystem::{DirectoryUpdate, InodeUpdate, PathName, SymlinkTarget};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::ContentError;
 use support::filesystem::{synthetic, value, with_objects, Session};
@@ -87,20 +85,13 @@ fn tree() -> (Session, u64, u64, u64) {
 #[test]
 fn two_aliases_reach_one_derived_count() {
     let (mut session, file, a, b) = tree();
-    let mut read = session.read().expect("reader");
+    let read = session.read().expect("reader");
     assert_eq!(
-        read.stat(&LogicalPath::new("a/x").unwrap())
-            .expect("stat")
-            .namespace_ref_count,
+        read.stat("a/x").expect("stat").namespace_ref_count,
         2,
         "the count is derived from both retained bindings, not from one directory"
     );
-    assert_eq!(
-        read.resolve(&LogicalPath::new("b/y").unwrap())
-            .expect("resolve")
-            .serial,
-        file
-    );
+    assert_eq!(read.resolve("b/y").expect("resolve").serial, file);
 
     // A third alias in a third directory raises it again, and the two untouched
     // aliases keep their own bindings.
@@ -134,17 +125,10 @@ fn two_aliases_reach_one_derived_count() {
             &ordered_serials(vec![c]),
         )
         .expect("third alias");
-    let mut read = session.read().expect("reader");
+    let read = session.read().expect("reader");
+    assert_eq!(read.stat("c/z").expect("stat").namespace_ref_count, 3);
     assert_eq!(
-        read.stat(&LogicalPath::new("c/z").unwrap())
-            .expect("stat")
-            .namespace_ref_count,
-        3
-    );
-    assert_eq!(
-        read.stat(&LogicalPath::new("a/x").unwrap())
-            .expect("stat")
-            .namespace_ref_count,
+        read.stat("a/x").expect("stat").namespace_ref_count,
         3,
         "unseen aliases outside the changed paths keep their contribution"
     );
@@ -172,14 +156,12 @@ fn a_move_across_directories_keeps_the_count_and_the_inode() {
             &[],
         )
         .expect("move");
-    let mut read = session.read().expect("reader");
+    let read = session.read().expect("reader");
     assert!(matches!(
-        read.stat(&LogicalPath::new("a/x").unwrap()),
+        read.stat("a/x"),
         Err(layerfs_content::ContentError::PathNotFound)
     ));
-    let moved = read
-        .resolve(&LogicalPath::new("b/moved").unwrap())
-        .expect("moved file");
+    let moved = read.resolve("b/moved").expect("moved file");
     assert_eq!(moved.serial, file);
     assert_eq!(
         moved.value.namespace_ref_count, 2,
@@ -231,9 +213,9 @@ fn a_child_moved_out_of_a_removed_subtree_survives() {
             &[],
         )
         .expect("moved out");
-    let mut read = session.read().expect("reader");
+    let read = session.read().expect("reader");
     let survivor = read
-        .resolve(&LogicalPath::new("child").unwrap())
+        .resolve("child")
         .expect("the moved child survives its directory's removal");
     assert_eq!(survivor.serial, child);
     assert_eq!(survivor.value.namespace_ref_count, 1);
@@ -260,11 +242,9 @@ fn removing_one_alias_leaves_the_other_and_removing_the_last_removes_it() {
             &[],
         )
         .expect("first alias removed");
-    let mut read = session.read().expect("reader");
+    let read = session.read().expect("reader");
     assert_eq!(
-        read.stat(&LogicalPath::new("b/y").unwrap())
-            .expect("stat")
-            .namespace_ref_count,
+        read.stat("b/y").expect("stat").namespace_ref_count,
         1,
         "removing one alias leaves the other binding intact"
     );
@@ -280,16 +260,13 @@ fn removing_one_alias_leaves_the_other_and_removing_the_last_removes_it() {
         )
         .expect("removes the tree");
     assert_ne!(removed.root.0, before);
-    let mut read = session.read().expect("reader");
+    let read = session.read().expect("reader");
     assert_eq!(
         read.lookup_inodes(&[file]).expect("lookup")[0],
         None,
         "the last binding removal removes the inode from the new filesystem"
     );
-    assert_eq!(
-        read.stat(&LogicalPath::root()).expect("root").kind,
-        InodeKind::Directory
-    );
+    assert_eq!(read.stat("").expect("root").kind, InodeKind::Directory);
 }
 
 #[test]
@@ -355,12 +332,11 @@ fn symlink_aliases_keep_opaque_targets_until_the_last_binding_is_removed() {
             )
             .expect("fresh symlink aliases");
         for path in ["first", "dir/second"] {
-            let path = LogicalPath::new(path).unwrap();
-            let mut read = session.read().unwrap();
-            let resolved = read.resolve(&path).unwrap();
+            let read = session.read().unwrap();
+            let resolved = read.resolve(path).unwrap();
             assert_eq!(resolved.serial, symlink);
             assert_eq!(resolved.value.namespace_ref_count, 2);
-            assert_eq!(read.readlink(&path).unwrap().as_bytes(), target);
+            assert_eq!(read.readlink(path).unwrap().as_bytes(), target);
         }
         session
             .apply(
@@ -372,10 +348,10 @@ fn symlink_aliases_keep_opaque_targets_until_the_last_binding_is_removed() {
                 &[],
             )
             .expect("one alias removed");
-        let path = LogicalPath::new("dir/second").unwrap();
-        let mut read = session.read().unwrap();
-        assert_eq!(read.stat(&path).unwrap().namespace_ref_count, 1);
-        assert_eq!(read.readlink(&path).unwrap().as_bytes(), target);
+        let path = "dir/second";
+        let read = session.read().unwrap();
+        assert_eq!(read.stat(path).unwrap().namespace_ref_count, 1);
+        assert_eq!(read.readlink(path).unwrap().as_bytes(), target);
         session
             .apply(
                 &[DirectoryUpdate {

@@ -94,7 +94,6 @@ no Commit or read path does.
 | Operation scratch | 4 MiB; a reservation that does not fit fails | `MAXIMUM_OPERATION_SCRATCH_BYTES` | same, [`pages/budget.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/budget.rs) |
 | Symlink target | 4,096 bytes | `MAXIMUM_SYMLINK_TARGET_BYTES` | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs) |
 | Attribute domain / key / value | 64 / 255 / 32,768 bytes | `MAXIMUM_ATTRIBUTE_*` | same |
-| Keys per attribute listing | 4,096 | `MAXIMUM_ATTRIBUTE_KEYS` | same |
 | Inode serial | 1 to `i64::MAX` | `MAXIMUM_INODE_SERIAL` | [`identity.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/identity.rs) |
 | Objects per read wave | 4,096 | `MAXIMUM_READ_DEMANDS` | [`objects.rs`](../../../../core/crates/layerfs-content/src/filesystem/objects.rs) |
 | Reference run tiers | 32 | `MAXIMUM_LEVELS` | [`reference_count/runs.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/runs.rs) |

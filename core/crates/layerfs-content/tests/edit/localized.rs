@@ -25,9 +25,10 @@ use std::collections::BTreeSet;
 
 use layerfs_content::file::mapping::{decode_file_state, decode_node_with_context, ExtentNode};
 use layerfs_content::{
-    apply_edits, construct_bytes, AuthenticatedObjects, ConstructionPolicy, Edit, EditRequest,
-    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
+    construct_bytes, AuthenticatedObjects, ConstructionPolicy, Edit, FinalizedConsumer,
+    FinalizedObject, ObjectId, ObjectRole,
 };
+use support::edits::{apply_edits, EditRequest};
 use support::{disabled_scope, edits::Edits, edits::Parts, noise, reachable, MemoryStore};
 
 /// Provider that records every demanded object.

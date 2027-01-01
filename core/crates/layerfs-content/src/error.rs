@@ -63,7 +63,7 @@ pub enum ContentError {
     /// nothing was structurally wrong with a record, so it is never
     /// [`ContentError::InvalidRecord`]. A caller distinguishing "this path does
     /// not exist" from "this Store is broken" needs exactly this variant, and
-    /// before it existed `FilesystemRead::resolve` reported an unbound name as
+    /// before it existed a path lookup reported an unbound name as
     /// provider absence, which is the conflation `object::access` and
     /// `cas::provider` both document as forbidden.
     PathNotFound,

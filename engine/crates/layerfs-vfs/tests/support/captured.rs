@@ -3,8 +3,9 @@
 #![allow(dead_code)]
 use super::common::{self, file, Fixture, Store};
 use layerfs_content::{
-    apply_edits, read_all, AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult,
-    Edit, EditRequest, EditSequence, EditSource, ObjectId,
+    apply_indexed_edits_view, read_all, AuthenticatedObjects, ConstructionPolicy, ContentError,
+    ContentResult, Edit, EditSequence, FileRun, FileView, IndexedEditRequest, IndexedEditSource,
+    ObjectId,
 };
 use layerfs_overlay::{CapturedReader, IndexedOperationRecordScope, OperationOwner, ProfileConfig};
 use layerfs_store_service::{Owner, OwnerClient, OwnerConfig};
@@ -262,12 +263,13 @@ impl Case {
             None => file(&self.store, expected),
             Some(edits) => {
                 Timing::disabled("byte-edit-oracle", |scope| {
-                    apply_edits(
+                    let view = FileView::open(&self.store, edits.root, scope.child("base"))?;
+                    apply_indexed_edits_view(
                         ConstructionPolicy::frozen_default(),
                         &ConstructionPolicy::frozen_default().capacities(),
                         &self.store,
-                        EditRequest {
-                            root: edits.root,
+                        IndexedEditRequest {
+                            view: &view,
                             edits,
                             source: edits,
                         },
@@ -334,16 +336,16 @@ impl EditSequence for Model {
             .ok_or(ContentError::InvalidRecord("oracle edit index"))
     }
 }
-impl EditSource for Model {
-    fn replacement_len(&self, index: usize) -> u64 {
-        self.edits[index].replacement_len()
+impl IndexedEditSource for Model {
+    fn replacement_len(&self, index: usize) -> ContentResult<u64> {
+        Ok(self.edits[index].replacement_len())
     }
-    fn read_at(&self, index: usize, offset: u64, output: &mut [u8]) -> ContentResult<usize> {
+    fn read_run_at(&self, index: usize, offset: u64, output: &mut [u8]) -> ContentResult<FileRun> {
         let edit = self.edits[index];
         let start = edit.start() + offset;
         let count = (edit.replacement_len() - offset).min(output.len() as u64) as usize;
         output[..count].copy_from_slice(&self.bytes[start as usize..start as usize + count]);
-        Ok(count)
+        Ok(FileRun::Data(count))
     }
 }
 

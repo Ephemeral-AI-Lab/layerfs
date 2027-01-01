@@ -4,7 +4,7 @@
 //! without the acquisition tables is refused before any scan.
 use layerfs_content::{
     file::FileView,
-    filesystem::{FilesystemRead, FilesystemRootId, LogicalPath},
+    filesystem::{tree::entries::TreeTable, FilesystemRootId},
 };
 use layerfs_history::{
     error::{HolderKind, HolderState, NameSource},
@@ -87,10 +87,11 @@ fn read(handles: &SqliteHandles, project: &str, file: &str) -> Vec<u8> {
     let snapshot = handles.history.branch_snapshot(branch.id).unwrap().unwrap();
     let storage = layerfs_storage::Storage::new(handles.storage.clone()).unwrap();
     let reader = storage.reader().unwrap();
-    let mut tree = FilesystemRead::new(&reader, FilesystemRootId(snapshot.effective_root)).unwrap();
-    let item = tree.resolve(&LogicalPath::new(file).unwrap()).unwrap();
+    let tree = TreeTable::open(&reader, FilesystemRootId(snapshot.effective_root)).unwrap();
+    let serial = tree.at(&reader, file).unwrap().expect(file);
+    let item = tree.value(&reader, serial).unwrap().expect(file);
     Timing::disabled("oracle", |timer| {
-        let view = FileView::open(&reader, item.value.content_root, timer.child("open")).unwrap();
+        let view = FileView::open(&reader, item.content_root, timer.child("open")).unwrap();
         let mut actual = Vec::new();
         view.read_range(&reader, 0..view.logical_len(), &mut actual, timer)
             .unwrap();
