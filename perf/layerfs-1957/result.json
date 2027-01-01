@@ -1,0 +1,335 @@
+{
+  "cases": {
+    "sqlite_pack_body_reads": {
+      "no_mount": {
+        "goal": "time_ms",
+        "env": {
+          "os": "Linux-6.12.122+deb13-cloud-amd64-x86_64-with-glibc2.41",
+          "cpu": "x86_64, 30 cores",
+          "store": "sqlite (Normal, monolithic pack layout)",
+          "cache_state": "closed SQLite Normal Store created once per size; fresh read-only process per arm (warm OS page cache; warm SQLite connection page/statement cache across 400 repeated read_packs calls)",
+          "warnings": [
+            "the machine was busy"
+          ]
+        },
+        "small": {
+          "packs": 8,
+          "time_ms": [
+            77.6,
+            64.6
+          ],
+          "cpu_ms": [
+            70.0,
+            60.0
+          ],
+          "peak_memory_mb": [
+            8.6,
+            8.6
+          ],
+          "idle_memory_mb": [
+            8.6,
+            8.6
+          ],
+          "disk_kb": [
+            0.0,
+            0.0
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                77.4,
+                66.5
+              ],
+              [
+                78.1,
+                64.6
+              ],
+              [
+                77.6,
+                64.5
+              ]
+            ],
+            "cpu_ms": [
+              [
+                70.0,
+                70.0
+              ],
+              [
+                80.0,
+                60.0
+              ],
+              [
+                70.0,
+                60.0
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                8.6,
+                8.6
+              ],
+              [
+                8.6,
+                8.6
+              ],
+              [
+                8.5,
+                8.5
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                8.6,
+                8.6
+              ],
+              [
+                8.6,
+                8.6
+              ],
+              [
+                8.5,
+                8.5
+              ]
+            ],
+            "disk_kb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ]
+          },
+          "counts": {
+            "store_sqlite_statements": [
+              9,
+              2
+            ],
+            "store_sqlite_full_scan_steps": [
+              0,
+              0
+            ]
+          }
+        },
+        "large": {
+          "packs": 256,
+          "time_ms": [
+            1013.2,
+            791.1
+          ],
+          "cpu_ms": [
+            1010.0,
+            790.0
+          ],
+          "peak_memory_mb": [
+            9.8,
+            9.8
+          ],
+          "idle_memory_mb": [
+            9.1,
+            9.0
+          ],
+          "disk_kb": [
+            0.0,
+            0.0
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                1080.5,
+                791.1
+              ],
+              [
+                1013.2,
+                838.1
+              ],
+              [
+                992.1,
+                746.7
+              ]
+            ],
+            "cpu_ms": [
+              [
+                1080.0,
+                790.0
+              ],
+              [
+                1010.0,
+                840.0
+              ],
+              [
+                980.0,
+                740.0
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                9.8,
+                9.8
+              ],
+              [
+                9.9,
+                9.8
+              ],
+              [
+                9.7,
+                10.0
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                9.1,
+                9.0
+              ],
+              [
+                9.1,
+                9.0
+              ],
+              [
+                9.1,
+                9.2
+              ]
+            ],
+            "disk_kb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ]
+          },
+          "counts": {
+            "store_sqlite_statements": [
+              257,
+              2
+            ],
+            "store_sqlite_full_scan_steps": [
+              0,
+              0
+            ]
+          }
+        },
+        "opposite": {
+          "packs": 1,
+          "time_ms": [
+            5.0,
+            5.1
+          ],
+          "cpu_ms": [
+            0.0,
+            0.0
+          ],
+          "peak_memory_mb": [
+            8.6,
+            8.5
+          ],
+          "idle_memory_mb": [
+            8.6,
+            8.6
+          ],
+          "disk_kb": [
+            0.0,
+            0.0
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                5.1,
+                5.1
+              ],
+              [
+                5.0,
+                5.1
+              ],
+              [
+                5.0,
+                5.1
+              ]
+            ],
+            "cpu_ms": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                8.6,
+                8.5
+              ],
+              [
+                8.6,
+                8.7
+              ],
+              [
+                8.5,
+                8.5
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                8.6,
+                8.5
+              ],
+              [
+                8.6,
+                8.7
+              ],
+              [
+                8.5,
+                8.6
+              ]
+            ],
+            "disk_kb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ]
+          },
+          "counts": {
+            "store_sqlite_statements": [
+              2,
+              2
+            ],
+            "store_sqlite_full_scan_steps": [
+              0,
+              0
+            ]
+          }
+        }
+      }
+    }
+  },
+  "main": "12f72b9ca0e40cf6602f15372f3324a79a9810c0acb88fb95f7b8d4431931420fb",
+  "change": "1265742f9b5b0cf51f8639ad1e3f74787a31550cc2823e77922a17d178574baf5c"
+}

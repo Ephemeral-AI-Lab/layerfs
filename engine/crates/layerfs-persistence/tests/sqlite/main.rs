@@ -5,6 +5,7 @@ mod locations;
 mod lock_custody;
 mod open_migrations;
 mod ordinal_lookahead;
+mod pack_batch;
 mod pack_selection;
 mod publication;
 mod quarantine_release;
