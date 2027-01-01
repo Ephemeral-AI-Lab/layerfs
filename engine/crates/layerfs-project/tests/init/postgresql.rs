@@ -6,7 +6,10 @@
 //! `host=127.0.0.1 port=55433 user=postgres password=... dbname=postgres
 //! sslmode=disable`). Without it the test reports NOT_RUN and passes nothing.
 #![cfg(unix)]
-use layerfs_content::{filesystem::root::FilesystemRootId, read_all, FilesystemRead, LogicalPath};
+use layerfs_content::{
+    filesystem::{tree::entries::TreeTable, FilesystemRootId},
+    read_all,
+};
 use layerfs_history::{
     error::{HolderKind, HolderState, NameSource},
     BranchId, HistoryCatalog, HistoryCatalogConfig, HistoryName, LayerStackId,
@@ -161,11 +164,9 @@ fn sqlite_failed_first_branch_rolls_back_the_project() {
 
 fn read(storage: &Storage, root: layerfs_content::ObjectId, path: &str) -> Vec<u8> {
     let reader = storage.reader().unwrap();
-    let mut view = FilesystemRead::new(&reader, FilesystemRootId(root)).unwrap();
-    let inode = view
-        .resolve(&LogicalPath::new(path).unwrap())
-        .unwrap()
-        .value;
+    let tree = TreeTable::open(&reader, FilesystemRootId(root)).unwrap();
+    let serial = tree.at(&reader, path).unwrap().expect(path);
+    let inode = tree.value(&reader, serial).unwrap().expect(path);
     let mut body = Vec::new();
     Timing::disabled("read", |scope| {
         read_all(&reader, inode.content_root, &mut body, scope.child("file"))

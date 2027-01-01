@@ -15,15 +15,6 @@ pub fn encode(store: &Store, query: SdkValue, state: SdkValue) -> Result<SdkValu
     )))
 }
 
-/// The answer bytes of the token [`encode`] makes for `query` and `state`
-/// (`lfq1:`, the payload's hex, `:` and a 64-character tag), unsigned.
-pub fn token_bytes(query: SdkValue, state: SdkValue) -> Result<usize, SdkRefusal> {
-    let text = "lfq1:".len() + 2 * payload(query, state)?.len() + 1 + 64;
-    Ok(crate::filesystem::facts::value_bytes(&SdkValue::text(
-        "x".repeat(text),
-    )))
-}
-
 fn payload(query: SdkValue, state: SdkValue) -> Result<Vec<u8>, SdkRefusal> {
     let payload = Answer {
         id: 1,
@@ -105,15 +96,4 @@ pub fn verified(store: &Store, payload: &[u8], tag: &str) -> Result<bool, SdkRef
         .zip(expected)
         .fold(0u8, |difference, (a, b)| difference | (a ^ b))
         == 0)
-}
-
-pub fn page(state: &SdkValue, requested: u64) -> Result<u64, SdkRefusal> {
-    let next = state
-        .get_int("page")
-        .filter(|n| *n > 1)
-        .ok_or_else(|| args::invalid("invalid continuation page"))? as u64;
-    if requested != 1 && requested != next {
-        return Err(args::invalid("page does not match continuation"));
-    }
-    Ok(next)
 }

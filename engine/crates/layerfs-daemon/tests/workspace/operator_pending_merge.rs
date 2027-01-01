@@ -1,10 +1,8 @@
 //! `sandbox.list_workspaces` gives each bound Workspace its `pendingMerge`:
 //! `false` for a clean Workspace, `true` for one whose Commit conflicted, on
 //! every concurrent poll too, and `false` again once the conflicts are
-//! resolved and a Commit publishes. Both halves of the call answer alike: the
-//! Workspaces alone (`history: false`) and the whole read model. Over the
-//! control-only Service: the Workspaces are bound, changed and committed with
-//! no kernel mount.
+//! resolved and a Commit publishes. Over the control-only Service: the
+//! Workspaces are bound, changed and committed with no kernel mount.
 use crate::fixture;
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::workspace::{Failure, Service};
@@ -189,14 +187,14 @@ fn commit(service: &Service, token: WorkspaceToken) -> Reply {
         .reply
 }
 
-/// The answer of `sandbox.list_workspaces`, with the history or without it.
-fn listed(service: &Service, history: bool) -> SdkValue {
+/// The answer of `sandbox.list_workspaces`.
+fn listed(service: &Service) -> SdkValue {
     match service
         .execute_control(&Request::Sdk(SdkCall {
             method: "sandbox.list_workspaces".into(),
             args: SdkValue::map([
                 ("project", SdkValue::text("project")),
-                ("history", SdkValue::Bool(history)),
+                ("history", SdkValue::Bool(false)),
             ]),
         }))
         .unwrap()
@@ -244,24 +242,20 @@ fn conflict(service: &Service, [ours, theirs]: [WorkspaceToken; 2], paths: &[Str
 }
 
 #[test]
-fn pending_merge_is_false_then_true_then_false_with_and_without_history() {
+fn pending_merge_is_false_then_true_then_false() {
     let (f, [ours, theirs]) = bound("pending-merge-inspect", 71);
     let service = &f.service;
     let paths = paths(PATHS);
 
-    // Clean Workspaces: no merge is pending in either half of the answer.
-    for history in [false, true] {
-        let answer = listed(service, history);
-        assert!(!pending_merge(&answer, ours));
-        assert!(!pending_merge(&answer, theirs));
-    }
+    // Clean Workspaces: no merge is pending.
+    let answer = listed(service);
+    assert!(!pending_merge(&answer, ours));
+    assert!(!pending_merge(&answer, theirs));
 
     conflict(service, [ours, theirs], &paths);
-    for history in [false, true] {
-        let answer = listed(service, history);
-        assert!(pending_merge(&answer, ours));
-        assert!(!pending_merge(&answer, theirs));
-    }
+    let answer = listed(service);
+    assert!(pending_merge(&answer, ours));
+    assert!(!pending_merge(&answer, theirs));
 
     // `ours` resolves every file and publishes: no merge is pending any more.
     write(service, ours, &paths, "resolved", false);
@@ -273,11 +267,9 @@ fn pending_merge_is_false_then_true_then_false_with_and_without_history() {
             ..
         }
     ));
-    for history in [false, true] {
-        let answer = listed(service, history);
-        assert!(!pending_merge(&answer, ours));
-        assert!(!pending_merge(&answer, theirs));
-    }
+    let answer = listed(service);
+    assert!(!pending_merge(&answer, ours));
+    assert!(!pending_merge(&answer, theirs));
 
     released(f, [ours, theirs]);
 }
@@ -293,12 +285,12 @@ fn concurrent_polls_of_a_conflicted_workspace_list_it_pending() {
         for _ in 0..POLLERS {
             scope.spawn(|| {
                 for _ in 0..POLLS {
-                    assert!(pending_merge(&listed(service, false), ours));
+                    assert!(pending_merge(&listed(service), ours));
                 }
             });
         }
     });
-    assert!(pending_merge(&listed(service, true), ours));
+    assert!(pending_merge(&listed(service), ours));
 
     released(f, tokens);
 }

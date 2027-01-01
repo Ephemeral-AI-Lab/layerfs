@@ -3,13 +3,14 @@
 use crate::support;
 
 use layerfs_content::filesystem::{
-    update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemRead,
-    FilesystemResources, FilesystemResult, FilesystemRootId, InodeUpdate, LogicalPath,
+    update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemResources,
+    FilesystemResult, FilesystemRootId, InodeUpdate,
 };
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{ContentError, ObjectRole};
 use support::filesystem::{
-    name_of, synthetic, value, CountingProvider, RecordingBacking, Session, TempDir, TreeStore,
+    name_of, synthetic, value, CountingProvider, RecordingBacking, Session, TempDir, TreeReader,
+    TreeStore,
 };
 
 fn parents() -> Session {
@@ -50,7 +51,7 @@ fn parents() -> Session {
 #[test]
 fn inherited_children_resolve_and_list_by_parent_identity() {
     let session = parents();
-    let mut read = session.read().unwrap();
+    let read = session.read().unwrap();
     let child = read.resolve_child(1, &name_of("d2")).unwrap();
     assert_eq!(child.serial, 2);
     assert_eq!(child, read.resolve_inode(2).unwrap());
@@ -193,30 +194,23 @@ fn partial_parent_batches_preserve_values_new_directories_and_removals() {
         }
         let mut store = session.store.clone();
         store.absorb(&sink);
-        let mut read = FilesystemRead::new(&store, result.root).expect("result reader");
+        let read = TreeReader::new(&store, result.root).expect("result reader");
         for path in ["d2", "d4", "d5"] {
-            let stat = read
-                .stat(&LogicalPath::new(path).unwrap())
-                .expect("retained parent");
+            let stat = read.stat(path).expect("retained parent");
             assert_eq!(
                 stat.metadata_root.root().unwrap(),
                 synthetic(&format!("metadata/{}", &path[1..]))
             );
         }
         for path in ["d3", "d2/nested"] {
-            let stat = read
-                .stat(&LogicalPath::new(path).unwrap())
-                .expect("supplied parent");
+            let stat = read.stat(path).expect("supplied parent");
             assert_eq!(
                 stat.metadata_root.root().unwrap(),
                 synthetic("supplied-meta")
             );
             assert_eq!(stat.namespace_ref_count, 1);
         }
-        assert!(matches!(
-            read.stat(&LogicalPath::new("d6").unwrap()),
-            Err(ContentError::PathNotFound)
-        ));
+        assert!(matches!(read.stat("d6"), Err(ContentError::PathNotFound)));
         assert_eq!(
             read.lookup_inodes(&[6, 8]).expect("absent records"),
             vec![None, None]

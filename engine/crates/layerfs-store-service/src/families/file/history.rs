@@ -1,5 +1,5 @@
 //! `file.history`: a path can be absent at the pinned tip.
-use crate::families::args::{path, project, text, Answer};
+use crate::families::args::{invalid, path, project, text, Answer};
 use crate::filesystem::{
     paged::{query, revision},
     root,
@@ -9,6 +9,11 @@ use crate::StoreService;
 use layerfs_protocol::sdk::SdkValue;
 
 pub fn history(service: &StoreService, args: &SdkValue) -> Answer {
+    if args.get("page").is_some() {
+        return Err(invalid(
+            "file.history continues by its continuation, not by page",
+        ));
+    }
     let stack = project(service, args)?;
     let branch = text(args, "branch")?;
     // a Commit id prefix is resolved first
@@ -23,7 +28,7 @@ pub fn history(service: &StoreService, args: &SdkValue) -> Answer {
         revision::Request {
             path: &path(args, "path")?,
             traversal: args.get_text("traversal").unwrap_or("provenance"),
-            page: query::result_page(args)?,
+            limit: query::result_page(args)?.limit,
             branch,
             continuation: args.get_text("continuation"),
             stack: stack.id,

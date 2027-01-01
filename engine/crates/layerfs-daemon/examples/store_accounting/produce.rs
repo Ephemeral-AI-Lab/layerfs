@@ -1,8 +1,8 @@
 //! One matching local byte edit and direct Content construction for the Store half.
 use layerfs_content::{
     filesystem::{
-        FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources, FilesystemRootId,
-        InodeUpdate, PathName,
+        tree::entries::TreeTable, FilesystemInput, FilesystemObjects, FilesystemResources,
+        FilesystemRootId, InodeUpdate, PathName,
     },
     ConstructionPolicy,
 };
@@ -72,10 +72,9 @@ pub fn construct_tag(
     policy: ConstructionPolicy,
     tag: u8,
 ) -> Result<FilesystemRootId, CommitError> {
-    let mut reader = FilesystemRead::new(save, FilesystemRootId(snapshot.effective_root))?;
-    let root = reader.root();
-    let mut inode =
-        reader.resolve_child(root.root_inode().serial(), &PathName::new("entry-000000")?)?;
+    let tree = TreeTable::open(save, FilesystemRootId(snapshot.effective_root))?;
+    let serial = tree.at(save, "/entry-000000")?.expect("a bound name");
+    let mut value = tree.value(save, serial)?.expect("its inode");
     let mut sink = save.sink();
     let built = Timing::disabled("accounting.construct", |scope| {
         layerfs_content::construct_bytes(
@@ -87,16 +86,13 @@ pub fn construct_tag(
         )
     })
     .0?;
-    inode.value.content_root = built.root;
+    value.content_root = built.root;
     let input = FilesystemInput {
         base: Some(FilesystemRootId(snapshot.effective_root)),
-        scope: root.scope(),
-        root_serial: root.root_inode().serial(),
+        scope: tree.root.scope(),
+        root_serial: tree.root_serial(),
         directories: &[],
-        inodes: &[InodeUpdate {
-            serial: inode.serial,
-            value: inode.value,
-        }],
+        inodes: &[InodeUpdate { serial, value }],
         new_inodes: &[],
         resources: FilesystemResources::default(),
     };

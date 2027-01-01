@@ -12,8 +12,11 @@
 //!   inside a window is reported, never absorbed.
 //! - [`Store`]: one Store per test, SQLite (sealed, Normal profile) or
 //!   PostgreSQL in its own schema; Init of a source tree, then Branch `main`.
-//! - [`Opened`]: the Store as the SDK opens it (`open_store_observed` with the
-//!   SDK's `CALLS` readers and 64 KiB object cache), with its SQL work split
+//! - [`Opened`]: the Store via `open_store_observed` with the SDK's `CALLS`
+//!   readers and either the 64 KiB worst-case object cache ([`CACHE_BYTES`],
+//!   used by [`Store::open`]) or the SDK's 16 MiB cache
+//!   ([`layerfs_store_service::SDK_CACHE_BYTES`], used by [`Store::open_sdk`]),
+//!   with its SQL work split
 //!   into the writer (with its lane connection), the control reader (session
 //!   0, which serves every SDK call) and the Workspace readers.
 //! - [`check`]: prints each case and compares it with its [`Pin`].
@@ -50,9 +53,10 @@ pub const BINDING: &[u8] = b"fs-call-round-trips";
 pub const CURSOR: [u8; 32] = [81; 32];
 pub const PROJECT: &str = "rt";
 pub const BRANCH: &str = "work";
-/// The SDK Store service's reader capacity and object cache
-/// (`store_service.rs`: `CALLS`, `CACHE_BYTES`).
+/// The SDK Store service's reader capacity (`layerfs-store-service/src/service.rs`).
 pub const CALLS: usize = layerfs_store_service::CALLS;
+/// The 64 KiB cache exercises eviction and small-cache fallbacks.
+/// Use [`layerfs_store_service::SDK_CACHE_BYTES`] for production counts.
 pub const CACHE_BYTES: usize = 64 * 1024;
 
 /// One session group's counted work: connects, round trips, statements and
@@ -439,10 +443,17 @@ impl Store {
             None => StoreSelection::Postgres(PostgresSelection::new(&self.url, &self.schema)),
         }
     }
-    /// A new open of the Store, as the SDK opens it, with its own overlay
-    /// owner under `tag`.
+    /// A new open of the Store with the 64 KiB worst-case object cache
+    /// ([`CACHE_BYTES`]) and its own overlay owner under `tag`. Use
+    /// [`Self::open_sdk`] to match production `StoreService` (16 MiB).
     pub fn open(&self, tag: &str) -> Opened {
         self.open_sized(tag, CACHE_BYTES)
+    }
+    /// A new open of the Store with the SDK service's 16 MiB object cache
+    /// ([`layerfs_store_service::SDK_CACHE_BYTES`]) and its own overlay owner
+    /// under `tag`.
+    pub fn open_sdk(&self, tag: &str) -> Opened {
+        self.open_sized(tag, layerfs_store_service::SDK_CACHE_BYTES)
     }
     /// [`Self::open`] with an object cache of `cache_bytes`:
     /// `layerfs_store_service::SDK_CACHE_BYTES` is the SDK service's own,
@@ -778,9 +789,9 @@ pub fn check(file: &str, backend: Backend, measured: &[Measured], pins: &[Pin]) 
 /// One SDK call's arguments.
 pub type Fields = Vec<(&'static str, SdkValue)>;
 
-/// Measures `case.cold` on a new open of `store`, then, with `warm`
-/// arguments, `case.warm` on the same open; each reply's `kind` (or the
-/// refusal) must be `expect`.
+/// Measures `case.cold` on a new open of `store` with the 64 KiB worst-case
+/// object cache ([`CACHE_BYTES`]), then, with `warm` arguments, `case.warm` on
+/// the same open; each reply's `kind` (or the refusal) must be `expect`.
 pub fn cold_warm(
     store: &mut Store,
     out: &mut Vec<Measured>,
@@ -790,7 +801,23 @@ pub fn cold_warm(
     cold: Fields,
     warm: Option<Fields>,
 ) {
-    let opened = store.open(case);
+    cold_warm_sized(store, out, case, CACHE_BYTES, method, expect, cold, warm);
+}
+
+/// [`cold_warm`] with an explicit object cache size in bytes (for example
+/// `layerfs_store_service::SDK_CACHE_BYTES` to match production `StoreService`).
+#[allow(clippy::too_many_arguments)]
+pub fn cold_warm_sized(
+    store: &mut Store,
+    out: &mut Vec<Measured>,
+    case: &str,
+    cache_bytes: usize,
+    method: &str,
+    expect: &str,
+    cold: Fields,
+    warm: Option<Fields>,
+) {
+    let opened = store.open_sized(case, cache_bytes);
     let mut one = |label: &str, fields: Fields| {
         let (measured, _) = measure_call(store, &opened, label, method, fields);
         assert!(

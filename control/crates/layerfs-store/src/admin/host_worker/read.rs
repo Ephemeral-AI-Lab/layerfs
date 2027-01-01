@@ -297,7 +297,7 @@ impl ReadMethod {
                     "branch" | "commit" | "path" | "traversal" | "continuation" => {
                         matches!(value, SdkValue::Text(_))
                     }
-                    "pageSize" | "page" => matches!(value, SdkValue::Int(_)),
+                    "pageSize" => matches!(value, SdkValue::Int(_)),
                     _ => false,
                 }) && args.get_text("branch").is_some()
                     && args.get_text("path").is_some()

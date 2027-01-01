@@ -111,6 +111,13 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(sections["footer"], {"records": 5, "numbers": 117, "unavailable": 1})
         self.assertNotIn("trace", decoded)
 
+    def test_footer_counts_rows_before_repeated_section_names_collapse(self):
+        rows = [row(1, 33, 0, [0]), row(1, 33, 0, [1])]
+        [intact] = decode_observations.decode([*rows, row(1, 99, 0, [2, 2, 0])], {})
+        self.assertTrue(intact["complete"])
+        [short] = decode_observations.decode([*rows, row(1, 99, 0, [1, 1, 0])], {})
+        self.assertFalse(short["complete"])
+
     def test_footer_must_match_the_rows_of_its_own_call(self):
         head = row(1, 0, 0, [2, 18, 65536])
         unavailable = row(1, 12, 0, [], available=False)
@@ -128,6 +135,7 @@ class DecoderTests(unittest.TestCase):
             ("value count", [row(1, 99, 0, [2, 4, 1])]),
             ("unavailable count", [row(1, 99, 0, [2, 3, 0])]),
             ("short footer", [row(1, 99, 0, [2, 3])]),
+            ("extra footer value", [row(1, 99, 0, [2, 3, 1, 0])]),
             ("unavailable footer", [row(1, 99, 0, [], available=False)]),
             ("duplicate footer", [footer, footer]),
             ("late row", [footer, row(1, 17, 0, [42])]),

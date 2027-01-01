@@ -9,7 +9,7 @@ use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::pages::format::{
     CompactDirectory, Format, PageView, RowView, DIRECTORY_BRANCH_ROLE, DIRECTORY_LEAF_ROLE,
-    EMPTY_PAGE_BYTES, NAME_LENGTH_BYTES,
+    NAME_LENGTH_BYTES,
 };
 use crate::object::ObjectId;
 
@@ -61,31 +61,6 @@ impl DirectoryPage {
             Self::Branch { subtree_bytes, .. } => *subtree_bytes,
         }
     }
-}
-
-/// Exact canonical bytes one page of these rows needs.
-pub fn page_bytes(page: &DirectoryPage) -> ContentResult<usize> {
-    let rows = match page {
-        DirectoryPage::Leaf { entries } => {
-            entries
-                .iter()
-                .try_fold(EMPTY_PAGE_BYTES, |total, (name, _)| {
-                    total
-                        .checked_add(NAME_LENGTH_BYTES + 8 + name.as_bytes().len())
-                        .ok_or(ContentError::LengthOverflow)
-                })?
-        }
-        DirectoryPage::Branch { children, .. } => {
-            children
-                .iter()
-                .try_fold(EMPTY_PAGE_BYTES, |total, (name, _)| {
-                    total
-                        .checked_add(NAME_LENGTH_BYTES + 32 + name.as_bytes().len())
-                        .ok_or(ContentError::LengthOverflow)
-                })?
-        }
-    };
-    Ok(rows)
 }
 
 /// Decodes one authenticated canonical directory page.
