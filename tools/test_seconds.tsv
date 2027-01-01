@@ -34,6 +34,10 @@ layerfs-cli	cli_cases	verify::sqlite_sigint_returns_a_partial_report_in_each_pha
 layerfs-cli	command_line	file_tools::an_agent_reads_searches_and_changes_a_branch_without_a_mount	0.9
 layerfs-cli	command_line	saved_continuation::postgresql_saved_queries_resume_in_new_processes	1.1
 layerfs-cli	doctor_output	targets::a_second_signal_before_the_answer_exits_unknown	0.5
+layerfs-cli	exec	dead_daemon::a_forced_remove_ends_a_command_before_it_takes_its_mount	0.8
+layerfs-cli	exec	dead_daemon::a_forced_remove_leaves_the_mount_to_a_command_it_did_not_kill	6.9
+layerfs-cli	exec	dead_daemon::a_writer_on_a_dead_daemons_mount_does_not_hold_a_forced_remove	9.1
+layerfs-cli	exec	dead_daemon::a_writer_on_a_dead_daemons_mount_does_not_hold_a_forced_stop	6.8
 layerfs-cli	host_worker	drain::idle_worker_releases_endpoints_even_after_abandoned_hellos	9.1
 layerfs-cli	host_worker	idle::connections_waiting_at_the_idle_mark_keep_the_worker_accepting	7.2
 layerfs-cli	host_worker	idle::management_polling_does_not_keep_an_idle_worker_alive	5.3

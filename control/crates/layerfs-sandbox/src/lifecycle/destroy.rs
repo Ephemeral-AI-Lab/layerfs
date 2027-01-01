@@ -306,7 +306,24 @@ fn finish(
     // No command starts from here, and none that runs outlives its Workspace.
     // A resumed attempt did this before its first effect.
     if !validated.resume {
-        crate::exec::settle::cancel_all(directory, None)?;
+        if let Err(why) = crate::exec::settle::cancel_all(directory, None) {
+            // On macOS a killed command that waits on a dead daemon's mount
+            // ends only once the mount is gone. One that was not killed would
+            // take the bare folder for its Workspace: then the mount stays.
+            let mut cleared = false;
+            if cfg!(target_os = "macos") && why.message == crate::runtime::stop::STUCK {
+                for (store, target) in &validated.daemons {
+                    if !target.owner.running()? {
+                        clear_mounts(id, directory, store)?;
+                        cleared = true;
+                    }
+                }
+            }
+            if !cleared {
+                return Err(why);
+            }
+            crate::exec::settle::cancel_all(directory, None)?;
+        }
     }
     let mut bindings = validated.bound;
     // Never feed retired paths into a drain. A replacement can own the name.
@@ -466,6 +483,28 @@ fn finish(
     })
 }
 
+/// Clears the mounts a gone daemon of Store `store` left in this kernel's
+/// table. Answers those that are in the Sandbox's own, which stay.
+fn clear_mounts(id: &str, directory: &Path, store: &str) -> Result<Vec<PathBuf>, SdkRefusal> {
+    let records = crate::record::discovery::workspaces(directory)?;
+    let points: Vec<_> = records
+        .iter()
+        .filter(|(_, workspace)| workspace.store() == Some(store))
+        .filter(|(_, workspace)| !crate::record::discovery::used_since(&records, workspace))
+        .filter_map(|(_, workspace)| workspace.path().map(PathBuf::from))
+        .collect();
+    if !cfg!(target_os = "macos") && !crate::record::built_ins::is_host(id) {
+        return Ok(points);
+    }
+    crate::Daemon::clear_mounts(&points, Some(&directory.join("workspaces"))).map_err(|error| {
+        refused(
+            "Failed",
+            format!("clearing the mounts of Sandbox {id}'s daemon of Store {store}: {error}"),
+        )
+    })?;
+    Ok(Vec::new())
+}
+
 /// Reclaim exactly one Store. Host mounts can outlive their removed daemon
 /// record. Clean those paths without claiming authority over any Store rows.
 pub(crate) fn destroy_daemon(
@@ -513,14 +552,7 @@ pub(crate) fn destroy_daemon(
             ))
         }
     };
-    let records = crate::record::discovery::workspaces(directory)?;
-    let points: Vec<_> = records
-        .iter()
-        .filter(|(_, workspace)| workspace.store() == Some(store))
-        .filter(|(_, workspace)| !crate::record::discovery::used_since(&records, workspace))
-        .filter_map(|(_, workspace)| workspace.path().map(PathBuf::from))
-        .collect();
-    let workspaces = records
+    let workspaces = crate::record::discovery::workspaces(directory)?
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))
         .collect::<Vec<_>>();
@@ -536,15 +568,8 @@ pub(crate) fn destroy_daemon(
         let _ = crate::record::exec::mark_closed(directory, wsid);
     }
     let clear = || {
-        let process = cfg!(target_os = "macos") || crate::record::built_ins::is_host(id);
-        let home = process.then(|| directory.join("workspaces"));
-        crate::Daemon::clear_mounts(&points, home.as_deref()).map_err(|error| {
-            refused(
-                "Failed",
-                format!("clearing the mounts of Sandbox {id}'s daemon of Store {store}: {error}"),
-            )
-        })?;
-        if !process && !points.is_empty() {
+        let points = clear_mounts(id, directory, store)?;
+        if !points.is_empty() {
             crate::lifecycle::serve::clear_inside(host, (id, directory), &points).map_err(
                 |error| {
                     refused(
