@@ -73,8 +73,11 @@ class DecoderTests(unittest.TestCase):
 
     def test_old_and_new_operation_records(self):
         for code, expected in [
+            (1, "Mount"),
             (2, "Commit"),
+            (4, "Unmount"),
             (5, "Fork"),
+            (9, "Attach"),
             (10, "Locate"),
             (11, "ForceUnmount"),
             (13, "Cleanup"),
@@ -90,6 +93,7 @@ class DecoderTests(unittest.TestCase):
             (30, "RevokeForUnmount"),
             (31, "ReleaseUnattached"),
             (32, "ResumeRelease"),
+            (33, "Mount"),
             (999, 999),
         ]:
             [decoded] = decode_observations.decode([row(1, 0, 0, [code, 0, 0])], {})
