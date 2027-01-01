@@ -11,9 +11,10 @@ use layerfs_content::file::mapping::{
     READ_NAVIGATION_CACHE_PAGES, READ_NAVIGATION_WAVE,
 };
 use layerfs_content::{
-    apply_edits, AuthenticatedObjects, ConstructedFile, ConstructionPolicy, ContentError,
-    ContentResult, Edit, EditRequest, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
+    AuthenticatedObjects, ConstructedFile, ConstructionPolicy, ContentError, ContentResult, Edit,
+    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
 };
+use support::edits::{apply_edits, EditRequest};
 use support::{
     disabled_scope,
     edits::{Edits, Parts},

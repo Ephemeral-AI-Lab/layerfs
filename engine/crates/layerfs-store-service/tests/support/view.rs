@@ -8,8 +8,8 @@ use layerfs_content::compare::DifferenceWork;
 use layerfs_content::file::read_all_bounded;
 use layerfs_content::filesystem::tree::attribute::{read_portable, AttributeReadWork};
 use layerfs_content::filesystem::tree::entries::{join, list_directory, TreeTable};
-use layerfs_content::filesystem::{FilesystemRead, FilesystemRootId, LogicalPath, Resolved};
-use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_content::filesystem::FilesystemRootId;
+use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::object::{AuthenticatedObjects, ObjectId};
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
 use layerfs_storage::Storage;
@@ -54,27 +54,25 @@ impl Viewer {
     }
 
     /// The inode bound at `path` in the root named by `root` (hex).
-    fn resolve(&self, root: &str, path: &str) -> Resolved {
+    fn resolve(&self, root: &str, path: &str) -> InodeValue {
         let reader = self.storage.reader().unwrap();
         let root = FilesystemRootId(ObjectId::from_bytes(&unhex(root)).unwrap());
-        let path = LogicalPath::new(path.trim_start_matches('/')).unwrap();
-        FilesystemRead::new(&reader, root)
-            .unwrap()
-            .resolve(&path)
-            .unwrap()
+        let tree = TreeTable::open(&reader, root).unwrap();
+        let serial = tree.at(&reader, path).unwrap().expect(path);
+        tree.value(&reader, serial).unwrap().expect(path)
     }
 
     /// The link count stored for the inode bound at `path` in the root
     /// named by `root` (hex).
     pub fn links(&self, root: &str, path: &str) -> u64 {
-        self.resolve(root, path).value.namespace_ref_count
+        self.resolve(root, path).namespace_ref_count
     }
 
     /// The bytes of the regular file bound at `path` in the root named by
     /// `root` (hex), as text.
     pub fn text(&self, root: &str, path: &str) -> String {
         let reader = self.storage.reader().unwrap();
-        let file = self.resolve(root, path).value;
+        let file = self.resolve(root, path);
         assert_eq!(file.kind, InodeKind::RegularFile, "{path}");
         let mut bytes = Vec::new();
         Timing::disabled("view.text", |timing| {

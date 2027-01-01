@@ -445,26 +445,8 @@ pub fn kind_name(kind: InodeKind) -> &'static str {
 /// Logical size of a file or symlink's content; a directory is 0. A regular
 /// file's length is Store metadata: no payload or delta chain is read. A
 /// symlink's is its target's length, as a mounted Workspace reports it, not
-/// the length of the object that stores the target.
-pub fn size(reader: &StorePorts, entry: &EntryFacts) -> Result<u64, SdkRefusal> {
-    match entry.value.kind {
-        InodeKind::Directory => Ok(0),
-        InodeKind::RegularFile => reader
-            .file_lengths(&[entry.value.content_root])
-            .map_err(args::failed)?
-            .pop()
-            .ok_or_else(|| args::failed("missing file length")),
-        InodeKind::Symlink => {
-            layerfs_content::AuthenticatedObjects::read_canonical(reader, entry.value.content_root)
-                .and_then(|canonical| SymlinkTarget::decode(&canonical))
-                .map(|target| target.as_bytes().len() as u64)
-                .map_err(args::content)
-        }
-    }
-}
-
-/// [`size`] through the call's caches (#818 R4): a file's length state and
-/// a symlink's target can come from a pack the call already holds.
+/// the length of the object that stores the target. Either can come from a
+/// pack the call already holds (#818 R4).
 pub fn size_in(cached: &Cached, entry: &EntryFacts) -> Result<u64, SdkRefusal> {
     match entry.value.kind {
         InodeKind::Directory => Ok(0),
@@ -500,17 +482,8 @@ impl NoText {
     }
 }
 
-/// A regular file's text within the text bound; `None` for anything else, a
-/// binary file or a larger one.
-pub fn text(
-    reader: &dyn AuthenticatedObjects,
-    entry: Option<EntryFacts>,
-) -> Result<Option<String>, SdkRefusal> {
-    Ok(text_or_why(reader, entry)?.and_then(Result::ok))
-}
-
-/// [`text`], saying why a regular file has none: `None` for anything that
-/// is not a regular file.
+/// A regular file's text within the text bound, or why it has none; `None`
+/// for anything that is not a regular file.
 pub fn text_or_why(
     reader: &dyn AuthenticatedObjects,
     entry: Option<EntryFacts>,

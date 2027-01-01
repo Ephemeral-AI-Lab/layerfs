@@ -4,7 +4,7 @@
 //! block, and the gaps share one table's budget.
 
 use layerfs_content::compare::text::{
-    diff_lines, lines, match_lines, match_lines_with_exactness, DiffLine, LineOp,
+    diff_lines, lines, match_lines_with_exactness, DiffLine, LineOp,
 };
 use layerfs_content::merge::merge3;
 
@@ -133,7 +133,7 @@ fn blame_keeps_the_lines_between_distant_edits() {
     // `file.blame` gives an unmatched old line to the newer version.
     let base = numbered(2000);
     let new = edited(&base, &[(200, "A"), (1300, "A")]);
-    let matched = match_lines(&refs(&base), &refs(&new));
+    let (matched, _) = match_lines_with_exactness(&refs(&base), &refs(&new));
     let unmatched: Vec<usize> = (0..matched.len())
         .filter(|&i| matched[i].is_none())
         .map(|i| i + 1)

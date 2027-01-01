@@ -1,11 +1,15 @@
 //! Independent full host-import oracle over public C1, C2 and C5 reads.
 use layerfs_content::{
-    filesystem::tree::attribute::{
-        portable::PortableMetadata,
-        read::{read_portable, AttributeReadWork},
+    filesystem::{
+        tree::{
+            attribute::{read_portable, AttributeReadWork, PortableMetadata},
+            directory::read::{list_after, DirectoryReadWork},
+            entries::TreeTable,
+        },
+        DirectoryRoot, FilesystemRootId,
     },
     inode_leaf::{InodeKind, InodeValue},
-    read_all, FilesystemRead, LogicalPath, ObjectId,
+    read_all, ObjectId,
 };
 use layerfs_history::{HistoryCatalog, LayerStackId};
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
@@ -286,11 +290,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let storage = Storage::new(handles.storage.clone())?;
     let provider = storage.reader()?;
-    let mut fs = FilesystemRead::new(
-        &provider,
-        layerfs_content::filesystem::root::FilesystemRootId(root),
-    )?;
-    let root_value = fs.resolve(&LogicalPath::root())?.value;
+    let tree = TreeTable::open(&provider, FilesystemRootId(root))?;
+    let root_value = tree
+        .value(&provider, tree.root_serial())?
+        .ok_or("missing root inode")?;
     let mut pending = VecDeque::from([(String::new(), root_value)]);
     let mut seen = BTreeSet::from([String::new()]);
     let mut attributes = AttributeReadWork::default();
@@ -300,7 +303,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut discovered_files = 0usize;
     while let Some((path, value)) = pending.pop_front() {
         let wanted = expected.get(&path).ok_or("unexpected actual path")?;
-        let logical = LogicalPath::new(&path)?;
         check_metadata(&provider, value, wanted, &path, &mut attributes, &mut memo)?;
         if value.kind != InodeKind::Directory {
             return Err(format!("listed non-directory for traversal: {path}").into());
@@ -308,9 +310,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         directories += 1;
         let mut after = None;
         loop {
-            let page = fs.list(&logical, after.as_ref(), 128, 16_384)?;
+            let page = list_after(
+                &provider,
+                DirectoryRoot(value.content_root),
+                after.as_ref(),
+                128,
+                16_384,
+                &mut DirectoryReadWork::default(),
+            )?;
             let serials: Vec<_> = page.entries.iter().map(|(_, serial)| *serial).collect();
-            let inodes = fs.lookup_inodes(&serials)?;
+            let inodes = tree.values(&provider, &serials)?;
             for ((name, _), inode) in page.entries.into_iter().zip(inodes) {
                 let child = if path.is_empty() {
                     name.as_str().to_owned()

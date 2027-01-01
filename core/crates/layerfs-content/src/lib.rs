@@ -28,20 +28,19 @@ pub(crate) mod verify;
 
 pub use error::{ContentError, ContentResult};
 pub use file::{
-    apply_edits, apply_indexed_edits_view, begin_whole_file_payload, construct_bytes,
+    apply_indexed_edits_view, begin_whole_file_payload, construct_bytes,
     construct_bytes_with_predecessor, construct_next_whole, construct_runs,
     construct_runs_with_predecessor, construct_stream, encode_whole_file_payload, read_all,
-    read_all_bounded, read_range, whole_file_payload, ConstructedFile, Edit, EditRequest,
-    EditSequence, EditSource, Extent, ExtentCursor, FileContent, FileRun, FileRuns, FileView,
-    IndexedEditRequest, IndexedEditSource, PredecessorBase, RunConstruction,
+    read_all_bounded, read_range, whole_file_payload, ConstructedFile, Edit, EditSequence, Extent,
+    ExtentCursor, FileContent, FileRun, FileRuns, FileView, IndexedEditRequest, IndexedEditSource,
+    PredecessorBase, RunConstruction,
 };
-pub use filesystem::tree::inode::InodeChange;
 pub use filesystem::{
     build_filesystem, build_filesystem_streamed_backed, build_filesystem_streamed_backed_timed,
     update_filesystem, update_filesystem_streamed_backed, update_filesystem_streamed_backed_timed,
     DirectoryRoot, DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemRead,
     FilesystemResources, FilesystemResult, FilesystemRoot, InodeIdentity, InodeScope, InodeUpdate,
-    LogicalPath, ObjectWork, PathName, Stat,
+    ObjectWork, PathName,
 };
 pub use object::inode_leaf;
 pub use object::{

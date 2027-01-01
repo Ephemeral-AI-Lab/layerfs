@@ -22,10 +22,9 @@ use layerfs_content::{
     },
 };
 use layerfs_history::{
-    AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitHistoryRequest, CommitId,
-    CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryCatalog, HistoryError,
-    LayerId, LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, Relation,
-    MAXIMUM_PAGE_RECORDS,
+    AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitId, CommitMeta,
+    CommitVia, ForkRequest, ForkSource, HistoryCatalog, HistoryError, LayerId, LayerStackRecord,
+    MergeCommit, MergeHead, MergeSide, NodeId, Relation,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_vfs::InodeSerials;
@@ -136,94 +135,6 @@ pub fn fork(
             "root",
             SdkValue::text(hex(snapshot.effective_root.as_bytes())),
         ),
-    ]))
-}
-
-/// A Branch's Commits, newest first, each as `project` shows it: one page of
-/// `limit` from `pos`, or strictly after `after` (keyset resume, avoiding
-/// O(N^2) rescanning). Each item is charged its encoded size against the
-/// `budget` bytes the answer leaves its items.
-pub fn list_commits(
-    store: &Arc<Store>,
-    branch: &layerfs_history::BranchRecord,
-    (limit, pos): (usize, u64),
-    after: Option<layerfs_history::CommitId>,
-    budget: usize,
-    project: impl Fn(&CommitRecord) -> SdkValue,
-) -> Answer {
-    let (start_commit, effective_pos) = match after {
-        Some(after_id) => {
-            let record = store
-                .published(|h| h.commit(after_id))
-                .map_err(args::published)?
-                .ok_or_else(|| {
-                    args::refuse("NoSuchCommit", "Commit does not exist", SdkValue::Null)
-                })?;
-            if record.stack != branch.stack {
-                return Err(args::refuse(
-                    "NoSuchCommit",
-                    "Commit is not in this project",
-                    SdkValue::Null,
-                ));
-            }
-            (record.parent, 0)
-        }
-        None => (branch.head_commit, pos),
-    };
-    let (mut cursor, mut seen, mut items, mut spent, mut more) = (None, 0u64, Vec::new(), 0, false);
-    let mut last_commit: Option<layerfs_history::CommitId> = None;
-    if start_commit.is_some() {
-        'pages: loop {
-            let page = store
-                .history()
-                .commit_history(&CommitHistoryRequest {
-                    branch: branch.id,
-                    start: start_commit,
-                    cursor,
-                    limit: MAXIMUM_PAGE_RECORDS,
-                })
-                .map_err(history)?;
-            for record in page.records {
-                if seen < effective_pos {
-                    seen += 1;
-                    continue;
-                }
-                if items.len() == limit {
-                    more = true;
-                    break 'pages;
-                }
-                let item = project(&record);
-                let cost = crate::filesystem::facts::value_bytes(&item) + 1;
-                if !args::admit(items.len(), limit, spent, cost, budget, || {
-                    format!("Commit {}", hex(record.id.as_slice()))
-                })? {
-                    more = true;
-                    break 'pages;
-                }
-                spent += cost;
-                last_commit = Some(record.id);
-                items.push(item);
-            }
-            match page.continuation {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-    }
-    // A keyed page continues by `nextAfter` alone: its position is not a count.
-    let next = args::next_page(pos, items.len(), more && after.is_none());
-    let next_after = if more {
-        last_commit
-            .map(|id| SdkValue::text(node_text(NodeId::Commit(id))))
-            .unwrap_or(SdkValue::Null)
-    } else {
-        SdkValue::Null
-    };
-    Ok(SdkValue::map([
-        ("items", SdkValue::List(items)),
-        ("hasMore", SdkValue::Bool(more)),
-        ("nextPagePos", next),
-        ("nextAfter", next_after),
     ]))
 }
 
@@ -740,7 +651,7 @@ pub fn publish(
             // is empty and there is more, as `overwrote_count` says.
             let (overwrote, more) = match layer.overwrote_count {
                 0 => (Vec::new(), false),
-                _ => overwritten(store, layer.id, 0, 50).unwrap_or((Vec::new(), true)),
+                _ => overwritten(store, layer.id).unwrap_or((Vec::new(), true)),
             };
             SdkValue::map([
                 ("kind", SdkValue::text("Added")),
@@ -833,28 +744,17 @@ fn up_to_date(layer: LayerId) -> SdkValue {
     ])
 }
 
-/// Up to `limit` Layers `layer` overwrote after `position`, newest first, and
-/// whether more follow.
-pub(crate) fn overwritten(
-    store: &Arc<Store>,
-    layer: LayerId,
-    position: u64,
-    limit: usize,
-) -> Result<(Vec<SdkValue>, bool), SdkRefusal> {
-    let mut items = Vec::new();
-    loop {
-        let want = (limit + 1 - items.len()).min(usize::from(MAXIMUM_PAGE_RECORDS));
-        let page = store
-            .history()
-            .overwritten(layer, position + items.len() as u64, want as u16)
-            .map_err(history)?;
-        let done = page.len() < want;
-        items.extend(page.iter().map(|id| SdkValue::text(hex(id.as_slice()))));
-        if done || items.len() > limit {
-            break;
-        }
-    }
-    let more = items.len() > limit;
-    items.truncate(limit);
-    Ok((items, more))
+/// The Layers a publication's answer names of those it overwrote, at most.
+const OVERWROTE: usize = 50;
+
+/// The newest [`OVERWROTE`] Layers `layer` overwrote, and whether more follow.
+fn overwritten(store: &Arc<Store>, layer: LayerId) -> Result<(Vec<SdkValue>, bool), SdkRefusal> {
+    let mut layers = store
+        .history()
+        .overwritten(layer, 0, OVERWROTE as u16 + 1)
+        .map_err(history)?;
+    let more = layers.len() > OVERWROTE;
+    layers.truncate(OVERWROTE);
+    let names = layers.iter().map(|id| SdkValue::text(hex(id.as_slice())));
+    Ok((names.collect(), more))
 }

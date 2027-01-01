@@ -36,10 +36,10 @@ pub use construction::validate::checked::{check, CheckedInput, FilesystemTopolog
 pub use name::bytes::NameBytes;
 pub use name::identity::{InodeIdentity, InodeScope};
 pub use name::number::{inode_number, inode_serial, InodeNumberRefusal, ROOT_INODE};
-pub use name::path::{LogicalPath, PathName};
+pub use name::path::PathName;
 pub use name::symlink::SymlinkTarget;
 pub use objects::{FilesystemObjects, FilesystemPhases, ObjectWork};
-pub use read::{DirectoryListing, FilesystemRead, FilesystemReadWork, Resolved, Stat};
+pub use read::{DirectoryListing, FilesystemRead, Resolved};
 pub use root::{profile_id, scope_for_seed, FilesystemRoot, FilesystemRootId};
 pub use topology::{qualify_root, QualificationWork, QualifiedRoot, RootContext};
 pub use tree::pages::{DirectoryRoot, SortedWork, MAXIMUM_SCRATCH_BYTES};

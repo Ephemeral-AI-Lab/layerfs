@@ -577,8 +577,8 @@ fn private_dir(path: &Path) {
         .unwrap();
 }
 
-/// Inits `source` as project `eq` with `main`, opens the Store with 64 KiB worst-case cache as the probe
-/// does and runs `scenario`; returns the Init facts and the transcript.
+/// Inits `source` as project `eq` with `main` and runs `scenario` with the
+/// 64 KiB probe cache. Returns the Init facts and the transcript.
 fn run_backend(
     backend: &Backend,
     work: &Path,
@@ -1024,8 +1024,8 @@ fn history(r: &mut Run) {
         };
         extra = vec![int("pageSize", 5), text("continuation", token)];
     }
-    let second = vec![int("page", 2), int("pageSize", 5)];
-    r.on(OK, "file.history", "/hist/a.txt", second);
+    let numbered = vec![int("page", 2), int("pageSize", 5)];
+    r.on(no("InvalidInput"), "file.history", "/hist/a.txt", numbered);
     let branch = vec![text("traversal", "branch")];
     r.on(OK, "file.history", "/hist/b.txt", branch);
     r.on(

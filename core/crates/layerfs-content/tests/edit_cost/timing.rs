@@ -8,10 +8,9 @@
 
 use crate::support;
 
-use layerfs_content::{
-    apply_edits, construct_bytes, ConstructionPolicy, ContentError, Edit, EditRequest, ObjectId,
-};
+use layerfs_content::{construct_bytes, ConstructionPolicy, ContentError, Edit, ObjectId};
 use layerfs_telemetry::timer::{NodeOutcome, Timing, TimingNode, TimingReport};
+use support::edits::{apply_edits, EditRequest};
 use support::{
     edits::Edits, edits::Parts, noise, patterned, read_back, Counted, CountingProvider, MemoryStore,
 };
@@ -86,11 +85,11 @@ fn a_real_edit_reports_its_scopes_without_a_database() {
     assert_ne!(tree.outcome(), NodeOutcome::Error);
     let top = child_names(tree);
     assert_eq!(top, vec!["edit.op".to_string()], "scopes: {top:?}");
-    let inner = child_names(&tree.children()[0]);
-    assert!(
-        inner.contains(&"edit.base".to_string()),
-        "scopes: {inner:?}"
+    assert_eq!(
+        child_names(&tree.children()[0]),
+        ["edit.base", "edit.apply"]
     );
+    let inner = child_names(&tree_of(&report));
     assert!(
         inner.contains(&"edit.split".to_string()),
         "the stored-tree split pass is timed: {inner:?}"
@@ -126,8 +125,12 @@ fn an_equal_replacement_reports_the_comparison_scope() {
     );
 }
 
+/// The product's own scope of the edit.
 fn tree_of(report: &TimingReport) -> TimingNode {
-    report.root().expect("recorded root").children()[0].clone()
+    let operation = &report.root().expect("recorded root").children()[0];
+    let edit = operation.children().last().expect("edit scope");
+    assert_eq!(edit.name(), "edit.apply");
+    edit.clone()
 }
 
 #[test]

@@ -8,10 +8,10 @@
 use crate::support;
 
 use layerfs_content::filesystem::construction::validate::checked::CLASSIFICATION_WINDOW_ROWS;
-use layerfs_content::filesystem::{FilesystemRead, FilesystemResources, FilesystemResult};
+use layerfs_content::filesystem::{FilesystemResources, FilesystemResult};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{ContentError, ObjectRole};
-use support::filesystem::{name_of, synthetic};
+use support::filesystem::{name_of, synthetic, TreeReader};
 use support::reference_records::{key, Records, PLACED, WALKED};
 use support::topology::{
     build_backed, build_resident, inode, listing, typed, update_backed, update_backed_in,
@@ -165,7 +165,7 @@ fn a_fresh_directory_with_an_empty_header_gets_a_real_empty_page() {
     let run = update_backed(&base.tree, &rows, resources());
     let result = accepted(&run);
     let store = run.folded(&base.tree);
-    let value = FilesystemRead::new(&store, result.root)
+    let value = TreeReader::new(&store, result.root)
         .expect("result")
         .resolve_child(base.d, &name_of("new"))
         .expect("the fresh directory is bound")
@@ -558,7 +558,7 @@ fn sparse_changes_across_many_directories_match_the_resident_route() {
     assert_eq!((work.territory_directories, work.territory_entries), (1, 1));
     assert_eq!(resident_root(&tree, &rows).root, result.root);
     let store = run.folded(&tree);
-    let mut read = FilesystemRead::new(&store, result.root).expect("result");
+    let read = TreeReader::new(&store, result.root).expect("result");
     assert_eq!(
         read.resolve_child(dirs[30], &name_of("inner"))
             .expect("moved")
@@ -928,7 +928,7 @@ fn inverting_a_parent_and_its_child_is_a_legal_move_without_a_base_walk() {
     assert_eq!(work.ancestry_steps, 2);
     assert_eq!((work.territory_directories, work.entries_examined), (0, 0));
     let store = run.folded(&base.tree);
-    let mut read = FilesystemRead::new(&store, result.root).expect("result");
+    let read = TreeReader::new(&store, result.root).expect("result");
     assert_eq!(
         read.resolve_child(ROOT, &name_of("e"))
             .expect("e under the root")

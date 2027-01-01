@@ -17,22 +17,22 @@
 //!   identically once programs join it;
 //! * the read cost: one page read reconstructs one chain of at most nine records.
 #[allow(dead_code)]
-#[path = "../support/edits.rs"]
+#[path = "../../../layerfs-content/tests/support/edits.rs"]
 mod edits;
 use crate::metadata;
+use crate::versions::construct_version;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use edits::{Edits, Parts};
+use edits::{apply_edits, EditRequest, Edits, Parts};
 use layerfs_content::filesystem::tree::directory::{
     apply_bindings, build_directory, list_after, DirectoryReadWork,
 };
 use layerfs_content::filesystem::{DirectoryRoot, FilesystemObjects, PathName};
 use layerfs_content::{
-    apply_edits, construct_bytes, construct_bytes_with_predecessor, ConstructionPolicy,
-    ContentResult, Edit, EditRequest, FinalizedConsumer, FinalizedObject, ObjectId,
-    PredecessorBase,
+    construct_bytes, ConstructionPolicy, ContentResult, Edit, FinalizedConsumer, FinalizedObject,
+    ObjectId, PredecessorBase,
 };
 use layerfs_storage::encoding::delta::program_page::BranchCounters;
 use layerfs_storage::{Storage, StoragePolicy, WriteOutcome};
@@ -319,7 +319,7 @@ fn construct(storage: &Storage, bytes: &[u8], base: Option<ObjectId>) -> (Object
     let reader = storage.reader().unwrap();
     let mut emitted = Emitted::default();
     let file = scope(|scope| {
-        construct_bytes_with_predecessor(
+        construct_version(
             policy,
             &policy.capacities(),
             bytes,

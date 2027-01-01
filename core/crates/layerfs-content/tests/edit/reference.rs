@@ -25,9 +25,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use layerfs_content::file::mapping::{decode_file_state, decode_node_with_context, ExtentNode};
-use layerfs_content::{
-    apply_edits, construct_bytes, ConstructionPolicy, Edit, EditRequest, ObjectId,
-};
+use layerfs_content::{construct_bytes, ConstructionPolicy, Edit, ObjectId};
+use support::edits::{apply_edits, EditRequest};
 use support::{disabled_scope, edits::Edits, edits::Parts, MemoryStore};
 
 /// Frozen oracle fixtures, produced by the sealed reference.

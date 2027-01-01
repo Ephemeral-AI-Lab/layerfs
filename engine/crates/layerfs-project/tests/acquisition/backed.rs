@@ -1,11 +1,13 @@
 //! Backed acquisition yields the root the whole-namespace constructor derives.
 #![cfg(unix)]
 use crate::support;
-use layerfs_content::filesystem::{scope_for_seed, FilesystemRootId};
+use layerfs_content::filesystem::tree::directory::read::{list_after, DirectoryReadWork};
+use layerfs_content::filesystem::tree::entries::TreeTable;
+use layerfs_content::filesystem::{scope_for_seed, DirectoryRoot, FilesystemRootId};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
     build_filesystem, DirectoryUpdate, DiscardingConsumer, FilesystemInput, FilesystemObjects,
-    FilesystemRead, FilesystemResources, InodeUpdate, LogicalPath,
+    FilesystemResources, InodeUpdate,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -118,41 +120,47 @@ fn wide_nested_aliased_root_equals_the_whole_namespace_constructor() {
 
     // Read the published tree back and restate it as one whole-namespace input.
     let reader = store.reader().unwrap();
-    let mut view = FilesystemRead::new(&reader, FilesystemRootId(initialized.root)).unwrap();
+    let tree = TreeTable::open(&reader, FilesystemRootId(initialized.root)).unwrap();
+    let inode = |serial| tree.value(&reader, serial).unwrap().expect("bound inode");
+    let resolve = |path: &str| {
+        let serial = tree.at(&reader, path).unwrap().expect(path);
+        (serial, inode(serial))
+    };
     let root_serial = initialized.root_serial;
     for (path, position) in &expected {
-        let resolved = view.resolve(&LogicalPath::new(path).unwrap()).unwrap();
         assert_eq!(
-            resolved.serial,
+            resolve(path).0,
             root_serial + position,
             "position of {path}"
         );
     }
-    let alias = view
-        .resolve(&LogicalPath::new("a/b/alias-two").unwrap())
-        .unwrap();
-    assert_eq!(alias.value.kind, InodeKind::RegularFile);
-    assert_eq!(alias.value.namespace_ref_count, 3);
-    let empty = view.resolve(&LogicalPath::new("empty").unwrap()).unwrap();
-    let other = view
-        .resolve(&LogicalPath::new("a/empty-too").unwrap())
-        .unwrap();
-    assert_eq!(empty.value.content_root, other.value.content_root);
-    assert_ne!(empty.serial, other.serial);
+    let (_, alias) = resolve("a/b/alias-two");
+    assert_eq!(alias.kind, InodeKind::RegularFile);
+    assert_eq!(alias.namespace_ref_count, 3);
+    let empty = resolve("empty");
+    let other = resolve("a/empty-too");
+    assert_eq!(empty.1.content_root, other.1.content_root);
+    assert_ne!(empty.0, other.0);
 
     let mut values: BTreeMap<u64, InodeValue> = BTreeMap::new();
     let mut directories = Vec::new();
     let mut pending = VecDeque::from([root_serial]);
-    values.insert(root_serial, view.resolve_inode(root_serial).unwrap().value);
+    values.insert(root_serial, inode(root_serial));
     while let Some(parent) = pending.pop_front() {
         let mut changes = Vec::new();
         let mut after = None;
         loop {
-            let page = view
-                .list_inode(parent, after.as_ref(), 100, 1 << 16)
-                .unwrap();
+            let page = list_after(
+                &reader,
+                DirectoryRoot(values[&parent].content_root),
+                after.as_ref(),
+                100,
+                1 << 16,
+                &mut DirectoryReadWork::default(),
+            )
+            .unwrap();
             for (name, serial) in page.entries {
-                let value = view.resolve_inode(serial).unwrap().value;
+                let value = inode(serial);
                 if values.insert(serial, value).is_none() && value.kind == InodeKind::Directory {
                     pending.push_back(serial);
                 }
@@ -166,10 +174,10 @@ fn wide_nested_aliased_root_equals_the_whole_namespace_constructor() {
         directories.push(DirectoryUpdate { parent, changes });
     }
     directories.sort_by_key(|directory| directory.parent);
-    let wide = view.resolve(&LogicalPath::new("wide").unwrap()).unwrap();
+    let (wide, _) = resolve("wide");
     let listed = directories
         .iter()
-        .find(|directory| directory.parent == wide.serial)
+        .find(|directory| directory.parent == wide)
         .unwrap();
     assert_eq!(listed.changes.len(), WIDE + 2);
     let serials: Vec<u64> = values.keys().copied().collect();
@@ -240,17 +248,28 @@ fn very_wide_directory_is_ordered_through_many_windows() {
     assert!(work.write_window_bytes <= 1024 * 1024);
 
     let reader = store.reader().unwrap();
-    let mut view = FilesystemRead::new(&reader, FilesystemRootId(initialized.root)).unwrap();
-    let parent = view.resolve(&LogicalPath::new("wide").unwrap()).unwrap();
-    assert_eq!(parent.serial, initialized.root_serial + 1);
+    let tree = TreeTable::open(&reader, FilesystemRootId(initialized.root)).unwrap();
+    let inode = |serial| tree.value(&reader, serial).unwrap().expect("bound inode");
+    let resolve = |path: &str| {
+        let serial = tree.at(&reader, path).unwrap().expect(path);
+        (serial, inode(serial))
+    };
+    let (parent, wide) = resolve("wide");
+    assert_eq!(parent, initialized.root_serial + 1);
     let (mut after, mut listed) = (None, 0usize);
     loop {
-        let page = view
-            .list_inode(parent.serial, after.as_ref(), 500, 1 << 16)
-            .unwrap();
+        let page = list_after(
+            &reader,
+            DirectoryRoot(wide.content_root),
+            after.as_ref(),
+            500,
+            1 << 16,
+            &mut DirectoryReadWork::default(),
+        )
+        .unwrap();
         for (name, serial) in page.entries {
             assert_eq!(name.as_bytes(), format!("s{listed:05}").as_bytes());
-            assert_eq!(serial, parent.serial + 1 + listed as u64);
+            assert_eq!(serial, parent + 1 + listed as u64);
             listed += 1;
         }
         match page.continuation {
@@ -260,7 +279,6 @@ fn very_wide_directory_is_ordered_through_many_windows() {
     }
     assert_eq!(listed, VERY_WIDE);
     let last = format!("wide/s{:05}", VERY_WIDE - 1);
-    let last = view.resolve(&LogicalPath::new(&last).unwrap()).unwrap();
-    assert_eq!(last.value.kind, InodeKind::Symlink);
+    assert_eq!(resolve(&last).1.kind, InodeKind::Symlink);
     println!("S9_BACKED_ACQUISITION_WIDE work={work:?}");
 }

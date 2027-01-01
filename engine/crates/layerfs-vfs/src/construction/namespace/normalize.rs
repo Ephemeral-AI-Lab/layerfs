@@ -323,7 +323,7 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
 ) -> ContentResult<Totals> {
     let (provider, shared, facts) = (builder.provider, builder.shared, builder.facts);
     let client = builder.base.client();
-    let mut base = FilesystemRead::new(client.as_ref(), builder.base.identity())?;
+    let base = FilesystemRead::new(client.as_ref(), builder.base.identity())?;
     let mut totals = Totals {
         headers,
         ..Totals::default()

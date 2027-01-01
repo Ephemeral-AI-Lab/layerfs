@@ -474,13 +474,8 @@ fn table_ops<T: Eq>(x: &[T], y: &[T], out: &mut impl OpSink) {
     out.push(LineOp::Added, n - j);
 }
 
-/// For each line of `a`, the index of its matching line of `b`.
-pub fn match_lines(a: &[&str], b: &[&str]) -> Vec<Option<usize>> {
-    match_lines_with_exactness(a, b).0
-}
-
-/// Return [`match_lines`] and whether it avoided a coarse fallback, from one
-/// traversal of the gaps.
+/// For each line of `a`, the index of its matching line of `b`, and whether the
+/// mapping avoided a coarse fallback, from one traversal of the gaps.
 /// A pure insertion or deletion is exact even when the table budget is spent.
 pub fn match_lines_with_exactness(a: &[&str], b: &[&str]) -> (Vec<Option<usize>>, bool) {
     let mut matched = vec![None; a.len()];

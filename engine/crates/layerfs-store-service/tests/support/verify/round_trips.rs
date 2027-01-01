@@ -55,10 +55,8 @@ pub const PROJECT: &str = "rt";
 pub const BRANCH: &str = "work";
 /// The SDK Store service's reader capacity (`layerfs-store-service/src/service.rs`).
 pub const CALLS: usize = layerfs_store_service::CALLS;
-/// Small worst-case object cache (64 KiB) for harness tests that stress cache
-/// eviction and small-cache fallbacks. This is NOT the SDK service's cache;
-/// production `StoreService` and `StoreService::open_postgres` use
-/// [`layerfs_store_service::SDK_CACHE_BYTES`] (16 MiB).
+/// The 64 KiB cache exercises eviction and small-cache fallbacks.
+/// Use [`layerfs_store_service::SDK_CACHE_BYTES`] for production counts.
 pub const CACHE_BYTES: usize = 64 * 1024;
 
 /// One session group's counted work: connects, round trips, statements and

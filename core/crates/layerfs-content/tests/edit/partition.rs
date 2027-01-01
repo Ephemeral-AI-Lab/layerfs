@@ -11,12 +11,10 @@ use layerfs_content::file::mapping::{
     build_streaming, decode_file_state, decode_node_with_context, emit_file_state, encode_node,
     ChildDescriptor, ExtentBuilder, ExtentNode, ExtentSlice, NodeSummary, MAX_ENTRIES,
 };
-use layerfs_content::{
-    apply_edits, ConstructedFile, ConstructionPolicy, Edit, EditRequest, EditSource, ObjectId,
-    ObjectRole,
-};
+use layerfs_content::{ConstructedFile, ConstructionPolicy, Edit, ObjectId, ObjectRole};
 use std::collections::BTreeSet;
 use support::edit_runs::{Piece, Sparse};
+use support::edits::{apply_edits, EditRequest};
 use support::{disabled_scope, edits::Edits, MemoryStore};
 
 /// A mapping subtree as nested vectors.

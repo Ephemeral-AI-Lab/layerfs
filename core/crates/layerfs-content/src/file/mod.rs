@@ -19,8 +19,8 @@ pub use content::{
     ConstructedFile, FileContent,
 };
 pub use edit::{
-    apply_edits, apply_indexed_edits_view, Edit, EditCounters, EditRequest, EditSequence,
-    EditSource, IndexedEditRequest, IndexedEditSource,
+    apply_indexed_edits_view, Edit, EditCounters, EditSequence, IndexedEditRequest,
+    IndexedEditSource,
 };
 pub use mapping::{Extent, ExtentBuilder, ExtentCursor, PredecessorBase, ReadCounters};
 pub use read::{content_digest, read_all, read_all_bounded, read_range};

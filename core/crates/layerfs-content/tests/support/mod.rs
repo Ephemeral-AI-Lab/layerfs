@@ -8,6 +8,7 @@
 pub mod edit_runs;
 pub mod edits;
 pub mod filesystem;
+pub mod versions;
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};

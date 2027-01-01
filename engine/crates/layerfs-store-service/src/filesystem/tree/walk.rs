@@ -288,6 +288,15 @@ impl<'a> Walker<'a> {
         walker.resume(after, inclusive)
     }
 
+    /// The walk of a search or an export of a Store that takes a round trip
+    /// for each demand: pages of up to [`WIDE_DIRECTORY_WINDOW`] names, and
+    /// the folders it comes to next read together ([`REACH`]).
+    pub fn wide(mut self) -> Self {
+        self.window = WIDE_DIRECTORY_WINDOW;
+        self.reach = Some(REACH);
+        self
+    }
+
     /// Does not descend into the folder `path`, the entry [`Self::next`]
     /// just answered: a folder a search leaves out is not read.
     pub fn skip(&mut self, path: &str) {
@@ -303,7 +312,7 @@ impl<'a> Walker<'a> {
 
     /// Leave out excluded entries after checking their bindings but before
     /// making a frame. The same predicate keeps them out of read-ahead.
-    pub(in crate::filesystem) fn next_leaving(
+    pub fn next_leaving(
         &mut self,
         excluded: &impl Fn(&str) -> bool,
     ) -> Result<Option<(String, EntryFacts)>, SdkRefusal> {
@@ -564,8 +573,7 @@ pub fn walk_excluding_after<'a>(
 ) -> Result<(), SdkRefusal> {
     let mut walker = Walker::from_entry_after(memo, snap, path, entry, within, after, inclusive)?;
     if wide {
-        walker.window = WIDE_DIRECTORY_WINDOW;
-        walker.reach = Some(REACH);
+        walker = walker.wide();
     }
     if walker
         .stack
