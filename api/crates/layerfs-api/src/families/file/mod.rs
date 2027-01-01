@@ -15,28 +15,24 @@ mod rm;
 mod stat;
 mod write;
 
-use crate::dispatch::Calls;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::data::file::Guard;
 
-/// Its calls, in the order help lists them.
-pub(crate) fn calls() -> Calls {
-    &[
-        read::CALL,
-        stat::CALL,
-        list::CALL,
-        glob::CALL,
-        grep::CALL,
-        history::CALL,
-        blame::CALL,
-        write::CALL,
-        edit::CALL,
-        rm::CALL,
-        mkdir::CALL,
-        mv::CALL,
-        cp::CALL,
-        apply::CALL,
-    ]
+calls! {
+    read::CALL => Host, Immediate;
+    stat::CALL => Host, Immediate;
+    list::CALL => Host, Immediate;
+    glob::CALL => Host, Immediate;
+    grep::CALL => Host, Immediate;
+    history::CALL => Host, Immediate;
+    blame::CALL => Host, Immediate;
+    write::CALL => Host, Immediate;
+    edit::CALL => Host, Immediate;
+    rm::CALL => Host, Immediate;
+    mkdir::CALL => Host, Immediate;
+    mv::CALL => Host, Immediate;
+    cp::CALL => Host, Immediate;
+    apply::CALL => Host, Immediate;
 }
 
 /// The text argument `name`, when given.

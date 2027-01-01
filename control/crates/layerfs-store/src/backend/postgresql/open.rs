@@ -9,7 +9,7 @@
 use crate::admin::open::args::{OpenArgs, PgSelection};
 use crate::admin::record::identity as stores;
 use crate::admin::record::identity::{Identity, Kind};
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, refused, unavailable, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::{OpenRefusal, StoreService};
 use std::path::Path;
@@ -30,7 +30,7 @@ pub fn setting_of(given: Option<&str>) -> Result<String, SdkRefusal> {
 
 /// The schema a call names: `[a-z_][a-z0-9_]*`, at most 63 bytes.
 pub fn schema_of(schema: Option<&str>) -> Result<String, SdkRefusal> {
-    let schema = schema.ok_or_else(|| refused("InvalidInput", "postgresql.schema is required"))?;
+    let schema = schema.ok_or_else(|| invalid_input("postgresql.schema is required"))?;
     let valid = !schema.is_empty()
         && schema.len() <= 63
         && schema
@@ -41,22 +41,16 @@ pub fn schema_of(schema: Option<&str>) -> Result<String, SdkRefusal> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     if !valid {
-        return Err(refused(
-            "InvalidInput",
-            format!("a PostgreSQL schema is [a-z_][a-z0-9_]*, at most 63 bytes, not {schema:?}"),
-        ));
+        return Err(invalid_input(format!(
+            "a PostgreSQL schema is [a-z_][a-z0-9_]*, at most 63 bytes, not {schema:?}"
+        )));
     }
     Ok(schema.to_owned())
 }
 
 /// The URL a call names, required.
 pub fn url_of(url: Option<&str>) -> Result<&str, SdkRefusal> {
-    url.ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            "postgresql.url is required (passed per call, never stored)",
-        )
-    })
+    url.ok_or_else(|| invalid_input("postgresql.url is required (passed per call, never stored)"))
 }
 
 pub fn selection(url: &str, schema: &str, sync: &str) -> layerfs_persistence::PostgresSelection {
@@ -123,7 +117,7 @@ pub fn no_session(error: &layerfs_storage::port::PersistenceError) -> Option<Sdk
         "Rejected" => "the server refused the session: the database does not exist, or the user or password is wrong",
         _ => return None,
     };
-    Some(refused("Unavailable", message))
+    Some(unavailable(message))
 }
 
 /// A held session's open (#819 P-B) that the server refused before a
@@ -244,7 +238,7 @@ pub fn sandbox_store(open: &OpenArgs) -> Result<Option<layerfs_protocol::DaemonS
         synchronous_commit,
     } = identity.kind
     else {
-        return Err(refused("InvalidInput", "not a PostgreSQL Store"));
+        return Err(invalid_input("not a PostgreSQL Store"));
     };
     // the caller resolved the URL and rewrote it for the Sandbox's machine
     // (#535 §7.4); the daemon dials the same server as this side
@@ -370,13 +364,12 @@ fn resolve_postgres<'a>(
         synchronous_commit,
     } = &identity.kind
     else {
-        return Err(refused("InvalidInput", "not a PostgreSQL Store"));
+        return Err(invalid_input("not a PostgreSQL Store"));
     };
     let url = postgresql
         .and_then(|given| given.url.as_deref())
         .ok_or_else(|| {
-            refused(
-                "InvalidInput",
+            invalid_input(
                 "a PostgreSQL Store call needs postgresql.url (passed per call, never stored)",
             )
         })?;

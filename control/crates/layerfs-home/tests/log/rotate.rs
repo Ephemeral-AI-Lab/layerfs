@@ -1,11 +1,9 @@
 //! Log rotation (layerfs-project#180): a log past its size moves once to
 //! `<name>.1.<extension>`, replacing an older one. `rotate` renames a log
-//! no process holds, before its writer opens it; `rotate_in_place` copies
-//! and empties a log other writers hold open, so none of them is left
-//! writing into the rotated file. The size is the caller's argument, so
-//! these use a small one; production passes `ROTATE_AT`.
+//! no process holds, before its writer opens it. The size is the caller's
+//! argument, so these use a small one; production passes `ROTATE_AT`.
 #![cfg(unix)]
-use layerfs_home::log::rotate::{rotate, rotate_in_place, rotated, ROTATE_AT};
+use layerfs_home::log::rotate::{rotate, rotated, ROTATE_AT};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -56,7 +54,6 @@ fn the_size_is_16_mib_and_the_rotated_name_keeps_the_extension() {
             "/layerfs/data/log/worker.1.log",
         ),
         ("log/leases.jsonl", "log/leases.1.jsonl"),
-        ("machine/vm/forward.log", "machine/vm/forward.1.log"),
         ("run/lfs-x/daemon.log", "run/lfs-x/daemon.1.log"),
         ("trace/calls.jsonl", "trace/calls.1.jsonl"),
         ("plain", "plain.1"),
@@ -112,40 +109,4 @@ fn a_log_is_renamed_before_its_writer_opens_it_never_under_it() {
         "the run before, past the size\n",
         "the run before is whole in the rotated file"
     );
-}
-
-#[test]
-fn a_shared_log_rotates_in_place_under_the_writers_that_hold_it() {
-    let scratch = Scratch::new("in-place");
-    let log = scratch.0.join("forward.log");
-    let old = scratch.0.join("forward.1.log");
-    // no log, then one at the size: nothing happens
-    assert!(!rotate_in_place(&log, 8).unwrap());
-    let mut first = appender(&log);
-    first.write_all(b"12345678").unwrap();
-    assert!(!rotate_in_place(&log, 8).unwrap());
-    assert!(!old.exists());
-    // a forward that runs holds the log; a second one starts past the size
-    first.write_all(b"\nfirst forward: a warning\n").unwrap();
-    fs::write(&old, "the oldest\n").unwrap();
-    let held = fs::metadata(&log).unwrap().ino();
-    assert!(rotate_in_place(&log, 8).unwrap());
-    assert_eq!(text(&old), "12345678\nfirst forward: a warning\n");
-    assert_eq!(fs::metadata(&log).unwrap().len(), 0);
-    assert_eq!(
-        fs::metadata(&log).unwrap().ino(),
-        held,
-        "the log is emptied, never renamed"
-    );
-    // both writers, the one that ran and the one that starts, append to the
-    // log itself, from its new end; neither writes into the rotated file
-    let mut second = appender(&log);
-    second.write_all(b"second forward: up\n").unwrap();
-    first.write_all(b"first forward: still here\n").unwrap();
-    assert_eq!(
-        text(&log),
-        "second forward: up\nfirst forward: still here\n"
-    );
-    assert_eq!(text(&old), "12345678\nfirst forward: a warning\n");
-    assert_eq!(first.metadata().unwrap().ino(), held);
 }

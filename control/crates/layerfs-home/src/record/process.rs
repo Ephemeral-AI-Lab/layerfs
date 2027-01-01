@@ -1,5 +1,5 @@
-//! This process as a record names it (an `op`'s owner, a Store lease, a
-//! forward): its id, kernel start time and boot, so a reused id does not
+//! This process as a record names it (an `op`'s owner or a Store lease):
+//! its id, kernel start time and boot, so a reused id does not
 //! keep a record alive (moved from the Store leases, layerfs-project#103).
 //! The facts come from `layerfs_os::process`, not a driver (#112).
 use layerfs_os::process::LocalProcess;
@@ -57,18 +57,7 @@ pub fn alive(pid: u32) -> bool {
 
 /// This process's PID-namespace inode, when the platform names one. A pid is
 /// meaningful only inside the namespace that recorded it.
-fn pid_namespace() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let target = std::fs::read_link("/proc/self/ns/pid").ok()?;
-        let text = target.to_str()?;
-        text.strip_prefix("pid:[")?.strip_suffix(']')?.parse().ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
+use layerfs_os::process::pid_namespace;
 
 /// Whether a compaction's recorded owner (`pid`, kernel start time, boot id
 /// and PID namespace) is provably a process this kernel still runs. Every fact

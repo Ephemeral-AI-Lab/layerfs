@@ -60,6 +60,7 @@ pub(crate) fn set(
     }
     let changes = (new != old).then(|| Changes {
         inodes: vec![new.clone()],
+        mode_before: Some(old.mode),
         ..Changes::default()
     });
     Ok(Some((changes, new)))

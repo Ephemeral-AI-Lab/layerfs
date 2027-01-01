@@ -5,7 +5,7 @@ Only `layerfs` calls. Pass the caller in LAYERFS_CALLER. <build> is <build-store
   setup  <build> --source <store>/<name> --image I [--toolchain 1.96.0] [--cargo-config F] [--env K=V]...
                           [--build 'test --locked --workspace --tests --no-run ...'] [--check 'clippy ...']
                           once per project: record the settings, build `main` cold, save it. --limit S: a test program is stopped
-                          after S seconds (600). --replace: the same with other settings, all given again, in place of the old
+                          after S seconds (120 by default). --replace: the same with other settings, all given again, in place of the old
   keep   <build>          stay and keep the saved build current: whenever `main` moved, build and check it, save it, and run
                           every test program on it, reporting failures that are new. One per project; end it with kill <pid>
   main   <build>          the same build and save once, without the tests; nothing to do = exit 0
@@ -19,7 +19,7 @@ Only `layerfs` calls. Pass the caller in LAYERFS_CALLER. <build> is <build-store
   round  <build> <task> [--both]  build everything; --both: first the check, which finds errors sooner, then the build
   files  <build> <task> [<text>]        the source files this build compiles, those whose path holds <text>: a file behind a feature
                                         the settings leave out is not among them
-  run    <build> <task> '<command>'     any other command in the source, with the build's environment (what it writes in the source is dropped)
+  run    <build> <task> '<command>' [--check]   any other command in the source, with the build's environment (what it writes in the source is dropped)
   done   <build> <task>   end the task's Sandbox. When `main` now holds exactly what the task built in full and checked, its build
                           becomes the saved one; otherwise it is discarded, which is normal
   status <build> [<task>] [--all]   the saved build, how far `main` is ahead of it, and what fails there since when; with a published
@@ -28,6 +28,7 @@ Only `layerfs` calls. Pass the caller in LAYERFS_CALLER. <build> is <build-store
 
 import argparse
 import base64
+import functools
 import gzip
 import hashlib
 import json
@@ -38,7 +39,9 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
+DEFAULT_LIMIT = 120
 LFS = os.environ.get("LAYERFS", "layerfs")
 SRC, TGT = "build-src", "build-target"
 ROOT, HOME = "/layerfs/workspaces", "/layerfs/home"
@@ -76,7 +79,7 @@ def resume():
 
 def lfs(*args, stdin=None, ok=()):
     """One call. `busy` and `read again` had no effect, so it is tried again; any other refusal stops the command."""
-    for wait in (1, 2, 4, 8, 0):
+    for wait in (0,) if args[:2] == ("workspace", "unmount") else (1, 2, 4, 8, 0):
         HELD["calls"] += 1
         try:
             p = subprocess.run(
@@ -95,21 +98,34 @@ def lfs(*args, stdin=None, ok=()):
         raise Refused("layerfs %s: %s" % (" ".join(args[:4]), said[-600:]))
 
 
-def run(ws, command, env=None, stdin=None):
+def check(ws, command, **kwargs):
+    """Designate just this command as a check. All housekeeping keeps the ordinary issue tag."""
+    tag = os.environ.get("LAYERFS_LOGS_TAG", "")
+    env = None
+    if re.fullmatch(r"gh:[A-Za-z0-9._-]+:\d+", tag) and os.environ.get("LAYERFS_LOGS") != "0":
+        if len(tag.encode()) > 122:
+            raise Refused("leave six bytes in the issue tag for :check")
+        env = dict(os.environ, LAYERFS_LOGS_TAG=tag + ":check")
+    return run(ws, command, proc_env=env, **kwargs)
+
+
+def run(ws, command, env=None, stdin=None, proc_env=None):
     args = ["workspace", "exec", ws, command]
     for k, v in (env or {}).items():
         args += ["--env", "%s=%s" % (k, v)]
     if stdin is not None:
         args.append("--stdin")
-    p = subprocess.run([LFS, *args], input=stdin, text=True, capture_output=True)
+    p = subprocess.run([LFS, *args], input=stdin, text=True, capture_output=True, env=proc_env)
     return p.returncode, p.stdout, p.stderr
 
 
-def long(ws, command, env=None):
+def long(ws, command, env=None, *, execute=run, stdin=None):
     """`run` for an answer of any size: LayerFS answers only the last 1 MiB of an output, so it is fetched in pieces."""
-    rc, _, err = run(
-        ws, "( %s\n) > ~/long; rc=$?; gzip -c ~/long | base64 -w0 > ~/long.gz; exit $rc" % command, env=env
+    rc, _, err = execute(
+        ws, "( %s\n) > ~/long; rc=$?; gzip -c ~/long | base64 -w0 > ~/long.gz; exit $rc" % command, env=env, stdin=stdin
     )
+    if rc not in (0, 1, 2) and execute is check:
+        raise Refused(f"test command interrupted (exit {rc}): {err[-600:]}")
     parts, size = [], 1000000
     while not parts or len(parts[-1]) == size:
         parts.append(must(ws, "tail -c +%d ~/long.gz | head -c %d; true" % (len(parts) * size + 1, size)))
@@ -192,19 +208,17 @@ def pinned(project, branch, at=None):
     return "build-" + at[:14]
 
 
+@functools.lru_cache(maxsize=1)
+def unmount_options():
+    """Older CLIs require explicit flags for the same disposable workspace cleanup."""
+    help_text = subprocess.check_output([LFS, "workspace", "unmount", "--help"], text=True)
+    return ("--discard", "--force") if "--discard" in help_text else ()
+
+
 def drop(box, name):
-    """Unmount one of ours. A test may leave a process behind; it would hold the mount for minutes, so it is ended."""
+    """Destroy our Workspace and its uncommitted output, including any running commands."""
     ws = "%s:%s" % (box, name)
-    for wait in (0, 1, 3):
-        try:
-            return lfs("workspace", "unmount", ws, "--discard", ok=("not mounted", "NotFound"))
-        except Refused as e:
-            if "Busy" not in str(e):
-                raise
-            print("note: a command left a process running in %s; ending it" % name)
-            lfs("workspace", "cancel", ws, ok=("NotFound",))
-            time.sleep(wait)
-    lfs("workspace", "unmount", ws, "--discard", "--force")
+    lfs("workspace", "unmount", ws, *unmount_options(), ok=("not mounted", "NotFound", "NotMounted"))
 
 
 def sandbox(conf, box, ok=()):
@@ -272,7 +286,7 @@ def note_times(ws, seen, times):
     order = sorted(times.items(), key=lambda x: (*map(int, x[1].split(".")), x[0]))
     must(
         ws,
-        "cd %s/%s; mkdir -p .task; rm -f .task/build .task/check .task/part; cat > rust-times.new; mv rust-times.new rust-times"
+        "cd %s/%s; mkdir -p .task; rm -f .task/build .task/check; cat > rust-times.new; mv rust-times.new rust-times"
         % (ROOT, TGT),
         stdin="".join("%s\n" % x for x in [seen, *("%s\t%s" % (at, p) for p, at in order)]),
     )
@@ -318,22 +332,21 @@ def set_times(conf, ws, at):
         )
 
 
-def build(conf, box, branch, kind, part=None):
-    """Mount the source, set its times, build, unmount. <part> is the cargo options that pick a few targets: such a build is
-    never a pass."""
+def build(conf, box, branch, kind, execute=run):
+    """Mount the source, set its times, build, unmount."""
     ws, t0 = "%s:%s" % (box, SRC), time.time()
     drop(box, SRC)
     at = mount(conf["source"], line_of(conf["source"], branch), box, SRC)
     try:
         set_times(conf, ws, at)
-        base = must(ws, "cd %s/%s; rm -f .task/part; cat .task/base 2>/dev/null; true" % (ROOT, TGT)).strip()
+        base = must(ws, "cd %s/%s; cat .task/base 2>/dev/null; true" % (ROOT, TGT)).strip()
         paths = changed(conf["source"], at, base, times=False) if base else set()
-        words = picked(conf["build"], part) if part else conf[kind]
+        words = conf[kind]
         first, _, rest = words.partition(" -- ")
         n = jobs(conf, ws)
         line = cargo(conf, first) + " -j %d" % n + (" -- " + rest if rest else "")
         log = "%s/%s.log" % (HOME, kind)
-        rc, out, err = run(
+        rc, out, err = execute(
             ws,
             "%s > %s 2>&1; rc=$?; grep -c '^ *\\(Compiling\\|Checking\\)' %s; [ $rc = 0 ] || { grep -A14 -E '^error' %s | head -60 | grep . ; } || tail -40 %s; exit $rc"
             % (line, log, log, log, log),
@@ -353,7 +366,7 @@ def build(conf, box, branch, kind, part=None):
                 "the %s did not finish (exit %d), which says nothing about the source:\n%s"
                 % (kind, rc, (out + err)[-900:])
             )
-        if rc == 0 and not part:
+        if rc == 0:
             passes(ws, at, kind, *(["base"] if kind == "build" else []))
         count, _, detail = out.partition("\n")
         warned = (
@@ -364,7 +377,7 @@ def build(conf, box, branch, kind, part=None):
         print(
             "%s: %s in %.0f s, %s crates compiled with %d jobs, %d files changed since the last full build%s, source %s"
             % (
-                "part" if part else kind,
+                kind,
                 "ok" if rc == 0 else "FAILED (exit %d)" % rc,
                 time.time() - t0,
                 count.strip() or "?",
@@ -386,10 +399,7 @@ def build(conf, box, branch, kind, part=None):
                 stdin="\n".join(mine) + "\n",
             ).split()
             for p in [p for p in mine if p not in seen][:10]:
-                print(
-                    "WARNING: %s changed but nothing compiled it: %sis it behind a feature these settings leave out?"
-                    % (p, "a program you did not name? Or " if part else "")
-                )
+                print(f"WARNING: {p} changed but nothing compiled it: is it behind a feature these settings leave out?")
         return rc, at
     finally:
         drop(box, SRC)
@@ -721,8 +731,6 @@ def c_tests(a):
         conf = settings(a.build) if settings(a.build)["built"] == at else conf
         a.branch = pinned(conf["source"], conf.get("line", "main"), at)
         got = programs(conf, a, ["."], [], quiet=True)
-        if got is None:
-            return 1
         known = was.get("failing") or {}
         known = known if isinstance(known, dict) else dict.fromkeys(known)
         new, still, said = [x for x in got["failing"] if x not in known] if "failing" in was else [], [], ""
@@ -734,6 +742,8 @@ def c_tests(a):
         ):
             if names:
                 again = programs(conf, a, [re.escape(f) for f in names], args)
+                if again["missing"] or again["skipped"] or (again["code"] and not again["failing"]):
+                    raise Refused("could not confirm the new failures")
                 still, said = still + again["failing"], said + again["said"]
         # it also fails again when its program now dies or hangs, or when another test of a program that died fails now
         gone_ = {x.split(" ")[0] for x in still if " " not in x or " (" in x}
@@ -755,6 +765,7 @@ def c_tests(a):
             programs=got["programs"],
             passed=got["passed"],
             failed=len(failing),
+            skipped=len(got["skipped"]),
             failing=failing,
             new=new,
             flaky=flaky,
@@ -777,7 +788,7 @@ def c_tests(a):
             print("NEW FAILURE: %s" % x)
         if new:
             print("published since the last full run: %s" % (", ".join(who) or "?"), flush=True)
-        return int(bool(new))
+        return int(bool(new)) or (2 if got["skipped"] else 0)
     finally:
         end(a.task)
         clear(a.task)
@@ -836,7 +847,7 @@ def c_round(a):
             print("no check command is recorded for this project: only the build runs")
         kinds = ["build"]
     for kind in kinds:
-        rc, at = build(conf, a.task, a.branch or a.task, kind)
+        rc, _ = build(conf, a.task, a.branch or a.task, kind, execute=check)
         if rc:
             return rc
     return 0
@@ -882,170 +893,63 @@ def chosen(names, wanted):
     return [f for f in names if any(w in (".", f) or alike(w, f) or alike(w, f.split("/", 1)[1]) for w in wanted)]
 
 
-def programs(conf, a, wanted, args, quiet=False):
-    """Build what is not built yet of the wanted test programs, and run them. None: it did not compile."""
-    ws, t0 = "%s:%s" % (a.task, SRC), time.time()
-    branch = a.branch or a.task
+def programs(conf, a, wanted, args, quiet=False, doc=False):
+    """One mount and one check, from Cargo's build through the last selected test."""
+    ws, t0 = f"{a.task}:{SRC}", time.time()
     drop(a.task, SRC)
-    at = mount(conf["source"], branch, a.task, SRC)
+    at = mount(conf["source"], a.branch or a.task, a.task, SRC)
     try:
-        all_, names = targets(conf, ws)
-    finally:
-        drop(a.task, SRC)
-    if not wanted:
-        print("\n".join(sorted(all_)))
-        return {}
-    unknown = [w for w in wanted if not chosen(all_, [w])]
-    if unknown:
-        raise Refused("no test program is called %s; the names: test <build> <task>" % " or ".join(unknown))
-    todo = chosen(all_, wanted)
-    good = passed(a.task, "build")
-    part = None if len(todo) == len(all_) else " ".join(sorted(set().union(*(all_[f] for f in todo))))
-    same = "%s %s" % (at, part)  # the very same programs of the very same Commit were built last: only run them
-    if (
-        not (good and not changed(conf["source"], at, good, times=False))
-        and must("%s:%s" % (a.task, TGT), "cat .task/part 2>/dev/null; true").strip() != same
-    ):
-        rc, at = build(conf, a.task, branch, "build", part)
-        if rc:
-            return None
-        if part:
-            must("%s:%s" % (a.task, TGT), "echo %s > .task/part" % shlex.quote("%s %s" % (at, part)))
-    if mount(conf["source"], branch, a.task, SRC) != at:
-        drop(a.task, SRC)
-        raise Refused("the task's Branch moved during this step: run it again")
-    try:
+        names, todo, words = {}, [], conf["build"]
+        if doc:
+            words = picked(words, "--doc")
+        else:
+            all_, names = targets(conf, ws)
+            if not wanted:
+                print("\n".join(sorted(all_)))
+                return {"code": 0}
+            unknown = [w for w in wanted if not chosen(all_, [w])]
+            if unknown:
+                raise Refused(
+                    "no test program is called " + " or ".join(unknown) + ", list them with test <build> <task>"
+                )
+            todo = chosen(all_, wanted)
+            if len(todo) != len(all_):
+                words = picked(words, " ".join(sorted(set().union(*(all_[f] for f in todo)))))
         set_times(conf, ws, at)
-        env, words = env_of(conf), picked(conf["build"], part) if part else conf["build"]
-        # Cargo names the programs it built and the package each belongs to; everything is built already
-        rc, out, err = long(
-            ws,
-            cargo(conf, words)
-            + ' --message-format=json 2>~/programs.err | grep \'"executable":"\' | grep \'"test":true\'; exit ${PIPESTATUS[0]}',
-            env=env,
-        )
-        if rc:
-            raise Refused("cargo could not name the test programs:\n" + err[-600:])
-        files = {}
-        for m in map(json.loads, out.splitlines()):
-            name = "%s/%s" % (names.get(m["manifest_path"]), m["target"]["name"])
-            if m["profile"]["test"] and name in todo:
-                files[os.path.basename(m["executable"])] = name
-        lacking = sorted(set(todo) - set(files.values()))
-        if lacking and (part or not files):
-            raise Refused("cargo built no program for %s" % ", ".join(lacking[:10]))
-        if lacking:
-            print("NOT RUN, for the project's settings do not build them: %s" % ", ".join(lacking))
-        # cargo runs them itself, so folder, environment and .cargo/config.toml are the project's own; the runner it is
-        # given skips every program that was not asked for
-        runner = r"""#!/bin/bash
-p=$1; shift; b=$(basename "$p"); grep -qxF "$b" ~/selected || exit 0
-timeout LIMIT "$p" "$@" > ~/test.$b.log 2>&1; rc=$?
-if [ $rc != 0 ]; then
-  echo "BAD $b $rc"
-  sed -nE "s#^test (.*) [.][.][.] FAILED\$#LOST $b \1#p" ~/test.$b.log | sed 's# - should panic$##'
-  [ -n "$QUIET" ] || tail -30 ~/test.$b.log
-fi
-echo "RAN $b"
-sed -nE "s#^test result: .*[.] ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored.*#RESULT \1 \2 \3#p" ~/test.$b.log
-"""
-        limit = conf.get("limit") or 600
-        must(ws, "cat > ~/runner; chmod 755 ~/runner", stdin=runner.replace("LIMIT", str(limit)))
-        must(ws, "cat > ~/selected", stdin="\n".join(files) + "\n")
-        words = words.replace("--no-run", "") + ' --config \'target."cfg(all())".runner="%s/runner"\' -- %s' % (
-            HOME,
-            " ".join(shlex.quote(x) for x in args),
-        )
-        rc, out, err = run(
-            ws, cargo(conf, words) + " 2>~/cargo-test.err", env={**env, **({"QUIET": "1"} if quiet else {})}
-        )
-        got, said, lost = {"programs": 0, "passed": 0, "failed": 0, "ignored": 0}, [], {}
-        for line in out.splitlines():
-            word, _, rest = line.partition(" ")
-            b, _, what = rest.partition(" ")
-            if word == "RAN" and rest in files:
-                got["programs"] += 1
-            elif word == "RESULT":
-                for k, x in zip(("passed", "failed", "ignored"), rest.split()):
-                    got[k] += int(x)
-            elif word == "BAD" and b in files:
-                how = {"101": "", "124": "(stopped after %d s)" % limit}.get(
-                    what, "(exit %s)" % what
-                )  # 101: tests failed
-                lost[files[b]] = [how] if how else []
-                said.append(("FAILED %s %s" % (files[b], how)).rstrip())
-            elif word == "LOST" and b in files:
-                lost[files[b]].append(what)
-            else:
-                said.append(line)
-        if got["programs"] != len(files):
-            raise Refused(
-                "only %d of %d programs ran:\n%s" % (got["programs"], len(files), must(ws, "tail -20 ~/cargo-test.err"))
-            )
-        got["failing"] = sorted(x for f, tests in lost.items() for x in ([f + " " + one for one in tests] or [f]))
-        got["said"] = "\n".join(said)
-        if not quiet and said:
+        request = {
+            "cargo": shlex.split(cargo(conf, words)) + ["-j", str(jobs(conf, ws))],
+            "names": names,
+            "todo": todo,
+            "args": args,
+            "limit": conf.get("limit") or DEFAULT_LIMIT,
+            "quiet": quiet,
+            "doc": doc,
+        }
+        must(ws, "cat > ~/rust_test.py", stdin=Path(__file__).with_name("rust_test.py").read_text())
+        rc, out, err = long(ws, "python3 -B ~/rust_test.py", env=env_of(conf), execute=check, stdin=json.dumps(request))
+        if not out:
+            raise Refused(f"Cargo tests did not finish (exit {rc}):\n{err[-6000:]}")
+        got = json.loads(out)
+        if got["said"] and (not quiet or got["missing"]):
             print(got["said"])
         print(
-            "%d programs, %d failed; %d tests passed, %d failed, %d ignored; %.0f s, source %s"
-            % (len(files), len(lost), got["passed"], got["failed"], got["ignored"], time.time() - t0, at[:14]),
+            f"{got['programs']} programs, {got['passed']} tests passed, {got['failed']} failed, {got['ignored']} ignored"
+            f"; {time.time() - t0:.0f} s, source {at[:14]}" + (" INCOMPLETE" if rc == 2 else ""),
             flush=True,
         )
+        if quiet and (got["missing"] or not (got["passed"] or got["failing"])):
+            raise Refused(f"incomplete test run (exit {rc})")
+        if not doc and len(todo) == len(all_) and not got["missing"]:
+            passes(ws, at, "build", "base")
+        got["code"] = rc
         return got
     finally:
         drop(a.task, SRC)
 
 
-def doc_tests(conf, a, args):
-    ws, t0 = "%s:%s" % (a.task, SRC), time.time()
-    drop(a.task, SRC)
-    at = mount(conf["source"], a.branch or a.task, a.task, SRC)
-    try:
-        set_times(conf, ws, at)
-        rc, out, err = run(
-            ws,
-            cargo(
-                conf,
-                picked(conf["build"], "--doc").replace("--no-run", "")
-                + " -j %d -- %s" % (jobs(conf, ws), " ".join(map(shlex.quote, args))),
-            )
-            + " > ~/doc.log 2>&1; rc=$?; [ $rc = 0 ] || tail -60 ~/doc.log; grep '^test result' ~/doc.log | sed 's/^/=/'; exit $rc",
-            env=env_of(conf),
-        )
-        if rc >= 124:
-            raise Refused("the documentation tests did not finish (exit %d):\n%s" % (rc, (out + err)[-900:]))
-        if rc and "no library targets found" in out:
-            print("no library here, so no documentation tests")
-            return 0
-        count = [
-            sum(int(m) for m in re.findall(r"^=.* (\d+) %s;" % k, out, re.MULTILINE))
-            for k in ("passed", "failed", "ignored")
-        ]
-        print(
-            "\n".join([l for l in out.splitlines() if not l.startswith("=")] + [""]).lstrip("\n")
-            + "documentation tests: %d passed, %d failed, %d ignored; %.0f s, source %s"
-            % (*count, time.time() - t0, at[:14])
-        )
-        if not rc and not count[0]:
-            print("FAILED: no test ran")
-        return rc or int(not count[0])
-    finally:
-        drop(a.task, SRC)
-
-
 def c_test(a):
-    conf = settings(a.build)
-    if a.doc:
-        return doc_tests(conf, a, [x for x in [a.name, *a.args, *a.after] if x])
-    got = programs(conf, a, [x for x in [a.name, *a.args] if x], a.after)
-    if got is None or got == {}:
-        return int(got is None)
-    if got["failing"]:
-        return 1
-    if not got["passed"]:
-        print("FAILED: no test ran; the filter matches nothing")
-        return 1
-    return 0
+    wanted = [x for x in [a.name, *a.args] if x]
+    return programs(settings(a.build), a, wanted, wanted + a.after if a.doc else a.after, doc=a.doc)["code"]
 
 
 def c_files(a):
@@ -1069,11 +973,12 @@ def c_run(a):
     try:
         set_times(conf, ws, at)
         # should anything cut this off, `set_times` finds the mark and refuses to build on what is left
-        must(ws, "cd %s/%s/.task; rm -f build check part ~/wrote; touch running ~/before" % (ROOT, TGT))
-        rc, out, err = run(
+        must(ws, "cd %s/%s/.task; rm -f build check ~/wrote; touch running ~/before" % (ROOT, TGT))
+        execute = check if a.check else run
+        rc, out, err = execute(
             ws,
             "exec 2>&1\n( %s\n)\nrc=$?; find . -path ./.git -prune -o \\( -newer ~/before -o -cnewer ~/before \\) -printf '%%P\\n' > ~/wrote.new; mv ~/wrote.new ~/wrote; exit $rc"
-            % " ".join([a.name or "true", *a.args, *(["--", *a.after] if a.after else [])]),
+            % " ".join([a.name, *a.args, *(["--", *a.after] if a.after else [])]),
             env={**env_of(conf), **({"RUSTUP_TOOLCHAIN": conf["toolchain"]} if conf["toolchain"] else {})},
         )
         lost, wrote, _ = long(ws, "cat ~/wrote")
@@ -1152,6 +1057,8 @@ def c_status(a):
             "last full test run: source %s, %d programs, %d tests passed, %d failed"
             % (m["tested"][:14], m["programs"], m["passed"], len(failing))
         )
+        if m.get("skipped"):
+            print(f"INCOMPLETE: {m['skipped']} skip reports in the last run")
         for x, how in failing.items():
             if how:
                 print(
@@ -1193,7 +1100,7 @@ def c_status(a):
         )
 
 
-def main():
+def arguments(argv, run=False):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=[k[2:] for k in globals() if k.startswith("c_")])
     p.add_argument("build")
@@ -1211,19 +1118,35 @@ def main():
     p.add_argument("--doc", action="store_true")
     p.add_argument("--both", action="store_true")
     p.add_argument("--build", dest="build_words", default="test --locked --workspace --tests --no-run")
-    p.add_argument("--check", nargs="?", const="yes")
+    if run:
+        p.add_argument("--check", action="store_true")
+    else:
+        p.add_argument("--check", nargs="?", const="yes")
     p.add_argument("--no-tests", action="store_true")
     p.add_argument("--all", action="store_true")
     p.add_argument("--replace", action="store_true")
-    p.add_argument("--limit", type=int, default=600)
+    p.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
+    a = p.parse_intermixed_args(argv)
+    # setup takes a lint command and round accepts a flag. Only run needs
+    # strict flag parsing so that a following shell command stays positional.
+    if a.command == "run" and not run:
+        return arguments(argv, run=True)
+    if run and not (a.name or "").strip():
+        p.error("run requires a command")
+    return a
+
+
+def main():
     argv = sys.argv[1:]
     cut = argv.index("--") if "--" in argv else len(argv)
-    a = p.parse_intermixed_args(argv[:cut])
+    a = arguments(argv[:cut])
     a.after = argv[cut + 1 :]
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # not under nohup
         signal.signal(signal.SIGHUP, stop)
+    if os.environ.get("LAYERFS_LOGS_TAG", "").endswith(":check"):
+        sys.exit("pass the base issue tag to rust_build.py, which marks individual checks")
     if not os.environ.get("LAYERFS_CALLER"):
         sys.exit("set LAYERFS_CALLER")
     if (
@@ -1249,4 +1172,5 @@ def main():
         sys.exit("STOPPED: %s" % e)
 
 
-main()
+if __name__ == "__main__":
+    main()

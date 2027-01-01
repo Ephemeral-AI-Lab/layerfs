@@ -23,6 +23,9 @@ use std::time::Duration;
 pub const SEED: &[(&str, &[u8])] = &[("/seed", b"seed\n")];
 /// The lane wait (and the lost-backend termination bound) of the service.
 pub const LOCK_TIMEOUT_MS: u32 = 5_000;
+/// The same for a test that waits it out.
+#[allow(dead_code)]
+pub const WAITED_OUT_MS: u32 = 2_000;
 
 /// A TCP gate in front of the fault proxy: counts every connection attempt
 /// and, while refusing, closes each one at once.
@@ -100,12 +103,17 @@ pub struct Rig {
 }
 
 pub fn rig(label: &str) -> Option<Rig> {
+    rig_with(label, LOCK_TIMEOUT_MS)
+}
+
+/// [`rig`], its service with this `lock_timeout`.
+pub fn rig_with(label: &str, lock_timeout_ms: u32) -> Option<Rig> {
     let store = TestStore::postgres(label, SEED)?;
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, _) = FaultProxy::start(&url);
     let gate = FrontGate::start(proxy.port);
     let (gated, _) = proxied_url(&url, gate.port);
-    let selection = store.with_lock_timeout(&store.selection_via(&gated), LOCK_TIMEOUT_MS);
+    let selection = store.with_lock_timeout(&store.selection_via(&gated), lock_timeout_ms);
     let service = Service::open(&store, selection);
     let writer = rig_writer(&proxy);
     Some(Rig {
@@ -397,6 +405,26 @@ pub fn lose_mount(rig: &Rig, twin: BranchId, branch: BranchId, k: u64) {
     assert!(error.contains("UnknownOutcome"), "unknown: {error}");
 }
 
+/// PostgreSQL 18 reports a changed transaction setting (ParameterStatus)
+/// before ReadyForQuery. Keep the actual message indices for fault injection.
+pub fn reports_transaction_status(store: &TestStore) -> bool {
+    let version: i32 = store
+        .admin()
+        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .unwrap()
+        .get(0);
+    version >= 180_000
+}
+
+pub fn assert_commit_tail(store: &TestStore, kinds: &str) {
+    let tail = if reports_transaction_status(store) {
+        "CSZ"
+    } else {
+        "CZ"
+    };
+    assert!(kinds.ends_with(tail), "the flight: {kinds}");
+}
+
 /// The server messages of one warm Commit on a twin Branch (the twin's
 /// third Commit, once its statements are prepared on the writer).
 pub fn commit_flight(rig: &Rig, twin: BranchId) -> u64 {
@@ -411,7 +439,7 @@ pub fn commit_flight(rig: &Rig, twin: BranchId) -> u64 {
     let window = rig.proxy.disarm();
     rig.service.unmount(workspace);
     let kinds: String = window.log.iter().map(|(_, kind)| *kind).collect();
-    assert!(kinds.ends_with("CZ"), "the flight: {kinds}");
+    assert_commit_tail(&rig.store, &kinds);
     window.seen
 }
 
@@ -473,7 +501,7 @@ pub fn lose_commit_backend(
             window.fired,
             window.log
         );
-        assert!(workspace.has_retained());
+        assert!(workspace.broken().is_some());
         let backend = window.fired.and_then(|fired| fired.pid);
         return (old, k, backend.expect("the lost Commit's backend"));
     }

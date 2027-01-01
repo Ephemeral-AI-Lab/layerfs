@@ -66,7 +66,7 @@ fn records_are_private_guarded_and_spill_to_a_nameless_file() {
     );
     assert_eq!(a.get(key(1, 2)).unwrap(), Some(b"two".to_vec()));
     assert_eq!(a.get(key(1, 3)).unwrap(), Some(Vec::new()));
-    assert!(!a.contains(key(2, 1)).unwrap());
+    assert!(a.get(key(2, 1)).unwrap().is_none());
     assert_eq!(b.get(key(1, 1)).unwrap(), None, "records are per merge");
     // A failed guard changes nothing and reports the deciding record.
     let refused = a
@@ -87,13 +87,13 @@ fn records_are_private_guarded_and_spill_to_a_nameless_file() {
             actual: Some(b"two".to_vec()),
         }
     );
-    assert!(a.contains(key(1, 1)).unwrap());
+    assert!(a.get(key(1, 1)).unwrap().is_some());
     assert_eq!(
-        a.first_keys(1, None).unwrap(),
+        a.keys_after(1, None).unwrap(),
         vec![[1; 32], [2; 32], [3; 32]]
     );
     assert_eq!(
-        a.first_keys(1, Some([1; 32])).unwrap(),
+        a.keys_after(1, Some([1; 32])).unwrap(),
         vec![[2; 32], [3; 32]]
     );
     assert_eq!(a.keys_after(1, Some([2; 32])).unwrap(), vec![[3; 32]]);
@@ -268,11 +268,11 @@ fn step(records: &mut MergeRecords, n: u32) -> Answer {
                 .get_many(&[key(1, k), key(1, k / 2), key(1, 255)])
                 .unwrap(),
         ),
-        5 => Answer::Contains(records.contains(key(1, k)).unwrap()),
+        5 => Answer::Contains(records.get(key(1, k)).unwrap().is_some()),
         _ => Answer::Keys(if n % 2 == 0 {
             records.keys_after(1, Some([k; 32])).unwrap()
         } else {
-            records.first_keys(1, Some([k; 32])).unwrap()
+            records.keys_after(1, None).unwrap()
         }),
     }
 }
@@ -321,6 +321,41 @@ fn a_merge_past_the_resident_bound_answers_as_a_resident_one() {
     assert!(names(t.path()).is_empty());
 }
 
+/// Different kinds share the resident budget. A replacement charges only
+/// its growth, and the first byte reaching the limit opens the spill file.
+#[test]
+fn co_resident_kinds_spill_at_the_exact_byte_limit() {
+    let t = Temp::new("merge-records-limit");
+    let scratch = MergeScratch::local(t.path().to_path_buf());
+    let mut records = scratch.begin();
+    // The backing charges 48 bytes per key in addition to the payload.
+    let step = 64 * 1024;
+    let payload = vec![7; step - 48];
+    for n in 1..RESIDENT_BYTES / step {
+        let change = put(u8::try_from(n).unwrap(), &payload);
+        let applied = records.apply(vec![change]).unwrap();
+        assert_eq!(applied, EditRecordApply::Applied);
+    }
+    let other = key(2, 1);
+    let mut expected = EditRecordExpected::Missing;
+    for len in payload.len() - 1..=payload.len() + 1 {
+        let value = vec![8; len];
+        let change = EditRecordChange {
+            key: other,
+            expected,
+            value: Some(value.clone()),
+        };
+        let applied = records.apply(vec![change]).unwrap();
+        assert_eq!(applied, EditRecordApply::Applied);
+        assert_eq!(records.work().spills, u64::from(len >= payload.len()));
+        assert_eq!(records.get(other).unwrap().as_ref(), Some(&value));
+        expected = EditRecordExpected::ExactBytes(value);
+    }
+    assert_eq!(records.get(key(1, 1)).unwrap(), Some(payload));
+    assert_eq!(records.end().spills, 1);
+    assert!(names(t.path()).is_empty());
+}
+
 /// A key of `kind` numbered `n`, in key order.
 fn wide(kind: u32, n: u32) -> EditRecordKey {
     let mut key = [0; 32];
@@ -361,9 +396,8 @@ fn every_spill_statement_reads_the_key_index() {
                 .collect();
             assert_eq!(records.apply(changes).unwrap(), EditRecordApply::Applied);
         }
-        // Both windows over the whole kind (the buffer written first): every
-        // key after a bound, and every key but one. Then point reads, of the
-        // file.
+        // The window over the whole kind (the buffer written first), then point
+        // reads, of the file.
         let (mut after, mut walked) = (None, 0);
         loop {
             let page = records.keys_after(1, after).unwrap();
@@ -372,8 +406,6 @@ fn every_spill_statement_reads_the_key_index() {
             after = Some(*last);
         }
         assert_eq!(walked, (0..size).filter(|n| n % 3 != 0).count());
-        let first = records.first_keys(1, Some(wide(1, 1).key)).unwrap();
-        assert!(!first.is_empty() && !first.contains(&wide(1, 1).key));
         let probes: Vec<_> = (0..size).step_by(97).map(|n| wide(1, n)).collect();
         let values: Vec<_> = probes
             .chunks(64)
@@ -388,8 +420,8 @@ fn every_spill_statement_reads_the_key_index() {
             };
             assert_eq!(value, &wanted, "record {n}");
         }
-        assert!(records.contains(wide(1, 1)).unwrap());
-        assert!(!records.contains(wide(1, size + 1)).unwrap());
+        assert!(records.get(wide(1, 1)).unwrap().is_some());
+        assert!(records.get(wide(1, size + 1)).unwrap().is_none());
         let work = records.end();
         assert!(
             work.spills == 1 && work.flushes > 1 && work.reads > 0,

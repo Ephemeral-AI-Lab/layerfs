@@ -51,14 +51,7 @@ const WORKSPACE: Form = Form::of(
 const DAEMON: Form = Form::of(
     &["store", "workspaces"],
     &["mounted", "ended", "message"],
-    &[
-        "store",
-        "workspaces",
-        "started",
-        "mounted",
-        "ended",
-        "message",
-    ],
+    &["store", "workspaces", "mounted", "ended", "message"],
 );
 const FORM: Form = Form::of(
     &["state"],
@@ -128,10 +121,9 @@ pub(crate) const CALL: Call = call(
 .with(&[Section::own("stats", &STATS_KEYS).shaped(&STATS)]);
 
 /// Runs `sandbox.get`. Its state starts from records; a Sandbox they say
-/// is ready (or lost, or not answering) is asked for its Workspaces once,
-/// on its usual route, and the answer decides: ready, `broken` `lost` or
-/// `not_answering`, or `unknown` when its machine does not answer. The
-/// record is written only when that changes why it is broken. `--with
+/// is ready is asked for its Workspaces once, on its usual route, and the
+/// answer decides: ready, `broken` `lost` or
+/// not_answering`, or `unknown` when its machine does not answer. `--with
 /// stats` reads the daemon's capacity model, one more bounded call, only
 /// for a ready Sandbox; the section is null for any other.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
@@ -158,7 +150,6 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
                 "workspaces",
                 (daemon.workspaces).map_or(SdkValue::Null, |k| SdkValue::Int(i64::from(k))),
             ),
-            ("started", SdkValue::Bool(daemon.started)),
             (
                 "mounted",
                 daemon.mounted.map_or(SdkValue::Null, SdkValue::Int),
@@ -227,7 +218,11 @@ fn workspace(listed: &ListedWorkspace) -> SdkValue {
             ("caller", field(command, "caller")),
         ])
     });
-    let state = activity(item.get_text("activity").unwrap_or("idle"), &listed.ws);
+    let state = activity(
+        item.get_text("activity").unwrap_or("idle"),
+        item.get_bool("broken"),
+        &listed.ws,
+    );
     state.write(SdkValue::map([
         ("workspace", SdkValue::text(&listed.ws)),
         ("branch", field(item, "branch")),

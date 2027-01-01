@@ -8,15 +8,16 @@
 use crate::admin::open::args::PgSelection;
 use crate::admin::record::store::{StoreKind, StoreRecord};
 use crate::backend::postgresql::connect::SCHEMA;
+use crate::Result;
 use layerfs_home::disk;
 use layerfs_home::names::StoreName;
-use layerfs_home::reply::outcome::{public_code, refused, with_next, NEXT};
+use layerfs_home::reply::outcome::{
+    conflict, invalid_input, not_found, public_code, refused, unavailable, with_next, NEXT,
+};
 use layerfs_persistence::diagnostic::ConnectionStep;
 use layerfs_persistence::PostgresAccess;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The PostgreSQL Store `name`'s record: `NotFound` when there is none,
 /// `InvalidInput` for a sqlite Store, which has no connection.
@@ -24,9 +25,7 @@ pub fn postgresql_record(home: &Path, name: &str) -> Result<StoreRecord> {
     let record = StoreRecord::of(home, name)?;
     match record.kind()? {
         StoreKind::Postgresql => Ok(record),
-        StoreKind::Sqlite => Err(refused(
-            "InvalidInput",
-            format!(
+        StoreKind::Sqlite => Err(invalid_input(format!(
                 "Store {name} is a sqlite Store, which has no connection; `layerfs store remove {name}` deletes it"
             ),
         )),
@@ -131,7 +130,7 @@ fn binding_of(access: &PostgresAccess, postgresql: &PgSelection) -> Result<Optio
 /// identity's).
 fn another(record: &StoreRecord, step: ConnectionStep) -> SdkRefusal {
     let message = format!("{ANOTHER_STORE} {}", record.name());
-    at_step(refused("Unavailable", message), step)
+    at_step(unavailable(message), step)
 }
 
 /// The check of one machine's connection, run on the side that dials it:
@@ -251,10 +250,9 @@ fn current(
 ) -> Result<StoreRecord> {
     let record = StoreRecord::read(home_dir, name)?.filter(|r| r.binding() == binding);
     record.ok_or_else(|| {
-        refused(
-            "Conflict",
-            format!("Store {name} changed while {doing}; run the call again"),
-        )
+        conflict(format!(
+            "Store {name} changed while {doing}; run the call again"
+        ))
     })
 }
 
@@ -292,10 +290,9 @@ pub fn detach(
     let _store = crate::admin::record::store::lock(home_dir, name)?;
     let record = StoreRecord::of(home_dir, name)?;
     if !record.is_attached(machine) {
-        return Err(refused(
-            "NotFound",
-            format!("machine {machine} is not attached to Store {name}"),
-        ));
+        return Err(not_found(format!(
+            "machine {machine} is not attached to Store {name}"
+        )));
     }
     idle(home_dir)?;
     record.with_attached(machine, false).write(home_dir)?;

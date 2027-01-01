@@ -27,7 +27,7 @@ use layerfs_storage::{
     StoragePolicy,
 };
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{assert_reached, flight, steps, this_turn, Fault, FaultProxy};
+use support::pg::fault_proxy::{assert_reached, flight, steps, Fault, FaultProxy, Take};
 use support::{pg, Temp};
 
 const BINDING: &[u8] = b"acquisition-units-818";
@@ -458,7 +458,7 @@ fn sweep(tag: &str, fault: Fault) {
             flight(&clean.log),
             clean.answer
         );
-        for at in this_turn(tag, steps(&clean.log, fault)) {
+        for at in Take::Whole.of(tag, steps(&clean.log, fault)) {
             sample(
                 &schema,
                 &proxy,

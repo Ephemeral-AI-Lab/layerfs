@@ -5,7 +5,7 @@
 use crate::support;
 
 use layerfs_history::HistoryError;
-use layerfs_persistence::internals::{io_error, peak_temp_bytes, receipt};
+use layerfs_persistence::internals::{io_error, peak_temp_bytes, receipt, ReceiptFacts};
 use layerfs_persistence::{CompactKeptWaste, CompactPath, CompactResidue};
 
 /// §7 step 3 on a bounded filesystem: `ENOSPC`, `EDQUOT` and `EFBIG` are the
@@ -73,20 +73,20 @@ fn delta_base_references_are_capped_and_the_cap_is_reported() {
 /// does not claim there was no waste (there were 100 dead bytes).
 #[test]
 fn a_rebuild_without_free_pages_explains_no_free_pages() {
-    let receipt = receipt(
-        CompactPath::Rebuild,
-        1,
-        2,
-        100,
-        10,
-        0,
-        64,
-        CompactKeptWaste::default(),
-        64,
-        CompactResidue::default(),
-        1_000,
-        2,
-    );
+    let receipt = receipt(ReceiptFacts {
+        path: CompactPath::Rebuild,
+        generation_before: 1,
+        generation_after: 2,
+        dead_bytes: 100,
+        logical_discarded: 10,
+        sqlite_reusable: Some(0),
+        physical_shrink: 64,
+        kept_waste: CompactKeptWaste::default(),
+        peak_temp_bytes: 64,
+        residue: CompactResidue::default(),
+        total_stored: 1_000,
+        history_rows: 2,
+    });
     assert!(receipt
         .zero_reasons
         .iter()
@@ -104,20 +104,27 @@ fn a_rebuild_without_free_pages_explains_no_free_pages() {
 /// is `no-shrink`, never the misleading `no-waste`.
 #[test]
 fn a_rebuild_with_waste_but_no_shrink_explains_no_shrink() {
-    let receipt = receipt(
-        CompactPath::Rebuild,
-        1,
-        2,
-        100,
-        10,
-        4_096,
-        0,
-        CompactKeptWaste::default(),
-        64,
-        CompactResidue::default(),
-        1_000,
-        2,
-    );
+    let receipt = receipt(ReceiptFacts {
+        path: CompactPath::Rebuild,
+        generation_before: 1,
+        generation_after: 2,
+        dead_bytes: 100,
+        logical_discarded: 10,
+        sqlite_reusable: Some(4_096),
+        physical_shrink: 0,
+        kept_waste: CompactKeptWaste::default(),
+        peak_temp_bytes: 64,
+        residue: CompactResidue::default(),
+        total_stored: 1_000,
+        history_rows: 2,
+    });
+    assert_eq!(receipt.backend_reusable, 4_096);
+    assert_eq!(receipt.dead_bytes_refined, 100);
+    assert_eq!(receipt.dead_bytes_bound, 100);
+    assert!(!receipt
+        .zero_reasons
+        .iter()
+        .any(|zero| zero.field == "backendReusable"));
     assert!(receipt
         .zero_reasons
         .iter()
@@ -204,10 +211,14 @@ fn a_sized_fresh_file_loads_and_is_cut_back_to_its_page_count() {
              CREATE TABLE pack(pack_id INTEGER PRIMARY KEY, body BLOB NOT NULL);",
         )
         .unwrap();
-    let schema_only = std::fs::metadata(&staged).unwrap().len();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&staged)
+        .unwrap();
+    let schema_only = file.metadata().unwrap().len();
 
     // Sized for 1 MiB and a part of a page; the load below writes far less.
-    reserve(&staged, 1024 * 1024 + 100, PAGE).unwrap();
+    reserve(&file, 1024 * 1024 + 100, PAGE).unwrap();
     let sized = std::fs::metadata(&staged).unwrap().len();
     if cfg!(target_os = "macos") {
         assert_eq!(sized, 1024 * 1024, "whole pages only");
@@ -215,7 +226,7 @@ fn a_sized_fresh_file_loads_and_is_cut_back_to_its_page_count() {
         assert_eq!(sized, schema_only, "only macOS sizes the file");
     }
     // A size the file already has is never cut.
-    reserve(&staged, PAGE, PAGE).unwrap();
+    reserve(&file, PAGE, PAGE).unwrap();
     assert_eq!(std::fs::metadata(&staged).unwrap().len(), sized);
 
     connection
@@ -236,12 +247,26 @@ fn a_sized_fresh_file_loads_and_is_cut_back_to_its_page_count() {
         "the load is smaller than its size"
     );
 
-    assert_eq!(trim(&staged, pages, PAGE).unwrap(), pages * PAGE);
+    assert_eq!(trim(&file, pages, PAGE).unwrap(), pages * PAGE);
     assert_eq!(std::fs::metadata(&staged).unwrap().len(), pages * PAGE);
     // Nothing to cut the second time, and a count past the file cuts nothing.
-    assert_eq!(trim(&staged, pages, PAGE).unwrap(), pages * PAGE);
-    assert_eq!(trim(&staged, pages + 8, PAGE).unwrap(), pages * PAGE);
+    assert_eq!(trim(&file, pages, PAGE).unwrap(), pages * PAGE);
+    assert_eq!(trim(&file, pages + 8, PAGE).unwrap(), pages * PAGE);
 
+    // A pathname replacement must never receive a resize intended for
+    // the inode that SQLite loaded.
+    std::fs::rename(&staged, temp.join("original.sqlite")).unwrap();
+    std::fs::File::create(&staged)
+        .unwrap()
+        .set_len((pages + 1) * PAGE)
+        .unwrap();
+    assert_eq!(trim(&file, pages, PAGE).unwrap(), pages * PAGE);
+    assert_eq!(
+        std::fs::metadata(&staged).unwrap().len(),
+        (pages + 1) * PAGE
+    );
+    std::fs::rename(temp.join("original.sqlite"), &staged).unwrap();
+    drop(file);
     let reopened = Connection::open(&staged).unwrap();
     let check: String = reopened
         .query_row("PRAGMA integrity_check", params![], |row| row.get(0))

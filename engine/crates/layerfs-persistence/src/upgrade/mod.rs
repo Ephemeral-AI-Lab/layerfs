@@ -9,10 +9,10 @@ pub(crate) use chain::{run, Step};
 
 pub use dispatch::{
     postgresql_format, postgresql_format_evidence, sqlite_format, sqlite_format_evidence,
-    upgrade_postgresql, upgrade_sqlite,
+    upgrade_postgresql, upgrade_sqlite, upgrade_sqlite_bound,
 };
 pub use types::{
     Format, FormatEvidence, FormatStatus, UpgradeError, UpgradeOutcome, UpgradeReport,
-    UpgradeRequest, UpgradeWork, NEWER, POSTGRESQL_LATEST, POSTGRESQL_PHASES, SQLITE_LATEST,
-    SQLITE_PHASES,
+    UpgradeRequest, UpgradeWork, NEWER, POSTGRESQL_BEFORE_2_0, POSTGRESQL_LATEST,
+    POSTGRESQL_PHASES, SQLITE_LATEST, SQLITE_PHASES,
 };

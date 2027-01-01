@@ -186,7 +186,10 @@ fn a_shrink_that_discards_one_page_leaves_nothing_to_clean() {
     for (written, to, kept) in [(1_024, 0, 0), (56 << 10, 5, 1), (9_000, 4_096, 1)] {
         file.write(0, &pattern(written, 9));
         file.resize(to);
-        assert!(db.maintenance_idle().unwrap(), "{written} to {to}");
+        assert!(
+            db.resources().unwrap().counts.maintenance_targets == 0,
+            "{written} to {to}"
+        );
         counts(kept, 0);
         file.check();
         file.resize(100_000);
@@ -199,7 +202,7 @@ fn a_shrink_that_discards_one_page_leaves_nothing_to_clean() {
     // More than a page is queued under a step, and the step stays live.
     file.write(0, &pattern(WRITE_WINDOW, 5));
     file.resize(3 * CELL_BYTES as u64);
-    assert!(!db.maintenance_idle().unwrap());
+    assert!(db.resources().unwrap().counts.maintenance_targets != 0);
     let mut cursor = MaintenanceCursor::default();
     while let Some(step) = db.maintain(cursor).unwrap() {
         cursor = step.cursor;
@@ -210,7 +213,7 @@ fn a_shrink_that_discards_one_page_leaves_nothing_to_clean() {
     file.check();
     // The next small shrink below it takes both away.
     file.resize(7);
-    assert!(db.maintenance_idle().unwrap());
+    assert!(db.resources().unwrap().counts.maintenance_targets == 0);
     counts(1, 0);
     file.resize(200_000);
     file.check();

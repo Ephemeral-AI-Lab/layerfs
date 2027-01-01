@@ -1,7 +1,7 @@
 //! Byte forms of the merge's spilled entries.
 
-use crate::compare::tree::EntryFacts;
 use crate::error::{ContentError, ContentResult};
+use crate::filesystem::tree::entries::EntryFacts;
 use crate::object::inode_leaf::{decode_inode_value, encode_inode_value, INODE_VALUE_BYTES};
 
 const ENTRY_BYTES: usize = 8 + INODE_VALUE_BYTES;

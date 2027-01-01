@@ -1,6 +1,6 @@
 //! Direct connection operations, each one counted short job on the calling thread.
 use crate::{OwnerClient, OwnerError, ServiceClass};
-use layerfs_overlay::{BaseSource, CapturedReader, FileRead};
+use layerfs_overlay::{BaseSource, CapturedReader};
 use layerfs_vfs::Route;
 impl OwnerClient {
     pub fn acquire_diagnostic_source(
@@ -66,17 +66,6 @@ impl OwnerClient {
     ) -> Result<Vec<u8>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
             db.reader_symlink(reader, serial)
-        })
-    }
-    pub fn file_read(
-        &self,
-        route: Route,
-        read: FileRead,
-        offset: u64,
-        length: u32,
-    ) -> Result<Option<layerfs_overlay::LocalRead>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.read_file(read, offset, length)
         })
     }
     pub fn captured_read(

@@ -141,13 +141,13 @@ pub enum KernelDirectoryAttribute {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelCookieOffer {
     pub(crate) directory: KernelDirectory,
+    /// The base its names are read from.
+    pub(crate) base: [u8; 32],
     pub(crate) after: Vec<u8>,
     pub(crate) first: u64,
     pub(crate) published: Published,
     /// The entries this reply hands handles out for; empty for a READDIR.
     pub(crate) handled: Vec<KernelCookieEntry>,
-    /// The mount records regular files' names (a writeback mount).
-    pub(crate) naming: bool,
 }
 /// What an offer found among the handle's published replies.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,12 +167,6 @@ impl KernelCookieOffer {
     /// The first number of the fresh range.
     pub const fn first(&self) -> u64 {
         self.first
-    }
-    /// Whether the mount records regular files' names, so
-    /// [`Self::adopt`] needs theirs; a default mount needs directories'
-    /// names alone.
-    pub const fn records_names(&self) -> bool {
-        self.naming
     }
     /// Whether publishing this offer retires the handle's earlier replies.
     /// Such an offer is published even when its reply accepted no name.
@@ -210,7 +204,7 @@ pub struct KernelCookieEntry {
     pub serial: u64,
     /// A directory's parent and name are recorded with its reference.
     pub directory: bool,
-    /// A writeback mount records a regular file's name.
+    /// So is the name of anything else, by whether it is a regular file.
     pub regular: bool,
     pub name: Vec<u8>,
 }

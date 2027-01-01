@@ -21,7 +21,7 @@ pub struct Overlay {
     /// Whether statements record more than their plain counts (`measure`).
     pub(crate) measured: Cell<bool>,
     pub(crate) payload_work: Cell<crate::PayloadWork>,
-    pub(crate) quarantined: Cell<bool>,
+    pub(crate) broken: Cell<bool>,
     /// Connection-local readiness hints, never namespace/owner data. False is
     /// established only by an exact empty ready query; enqueue/release marks
     /// possible work. A rolled-back enqueue can leave only a false positive.
@@ -34,6 +34,8 @@ pub struct Overlay {
     /// when a job fails, so it is exact:
     /// while false no orphan row and no orphan-domain inode row exists.
     pub(crate) orphan_seen: Cell<bool>,
+    /// Whether an installed merge is not followed yet (`namespace/places.rs`).
+    pub(crate) unfollowed: Cell<bool>,
     /// Whether this engine has ever written a reference piece. Set before
     /// the only statement that inserts one and restored when a job fails, so
     /// while it is false no piece row exists and no path issues a piece
@@ -87,11 +89,13 @@ pub(crate) struct InodeRow {
     pub write: RowWrite,
 }
 impl InodeRow {
-    const ALL: &'static [usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
-    pub const INSERT: RowWrite = (sql::INODE_INSERT, Self::ALL);
+    const ALL: &'static [usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    /// The mode below is a fact of the first write alone.
+    const FIRST: &'static [usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    pub const INSERT: RowWrite = (sql::INODE_INSERT, Self::FIRST);
     pub const UPDATE: RowWrite = (sql::INODE_UPDATE, Self::ALL);
-    pub const FILE: RowWrite = (sql::INODE_UPDATE_FILE, &[0, 1, 3, 4, 5, 6, 7, 14]);
-    pub const DIRECTORY: RowWrite = (sql::INODE_UPDATE_DIRECTORY, &[0, 1, 4, 5, 10, 11, 14]);
+    pub const FILE: RowWrite = (sql::INODE_UPDATE_FILE, &[0, 1, 3, 4, 5, 6, 7, 13]);
+    pub const DIRECTORY: RowWrite = (sql::INODE_UPDATE_DIRECTORY, &[0, 1, 4, 5, 10, 13]);
 }
 impl Overlay {
     /// Creates fresh disposable state once. An existing path is refused.
@@ -167,15 +171,13 @@ impl Overlay {
     }
     /// Whether an uncertain outcome closed this engine to every later job and
     /// maintenance step. It is never cleared.
-    pub fn quarantined(&self) -> bool {
-        self.quarantined.get()
+    pub fn broken(&self) -> bool {
+        self.broken.get()
     }
-    /// Whether a maintenance turn may find work: the connection-local hints
-    /// that live `maintain` consults. False is exact; true can
-    /// be a false positive that the next turn clears. Releases that still
-    /// wait for others are no reason for a turn (`releases_waiting`).
+    /// Only tell the owner about runnable work. The hint survives every
+    /// capture and the last reader release makes the same queue visible.
     pub fn maintenance_pending(&self) -> bool {
-        self.maintenance_ready.get()
+        self.maintenance_ready.get() && !self.maintenance_held()
     }
     /// Codec/composed-window copies from the same exclusive owner scope.
     pub fn payload_work(&self) -> crate::PayloadWork {
@@ -204,8 +206,8 @@ impl Overlay {
         Ok((pages, free))
     }
     pub(crate) fn available(&self) -> OverlayResult<()> {
-        if self.quarantined.get() {
-            Err(OverlayError::Quarantined)
+        if self.broken.get() {
+            Err(OverlayError::Broken)
         } else {
             Ok(())
         }
@@ -358,12 +360,12 @@ impl Overlay {
         )
     }
     /// The failure of a write that is not a statement. An unsafe database
-    /// state quarantines the connection, as it does for a statement.
+    /// state breaks the connection, as it does for a statement.
     pub(crate) fn failed(&self, cause: OverlayError) -> OverlayError {
         if !cause.unsafe_database_state() {
             return cause;
         }
-        // Only a writing job can defer quarantine for capacity classification.
+        // Only a writing job can defer breaking it for capacity classification.
         // Its caller must still establish a whole-job rollback before returning
         // NoSpace. Read failures and non-capacity I/O stay uncertain.
         if self.writing() && cause.capacity_io() {
@@ -371,7 +373,7 @@ impl Overlay {
                 Ok(true) => return cause,
                 Ok(false) => {}
                 Err(observation) => {
-                    self.quarantined.set(true);
+                    self.broken.set(true);
                     return OverlayError::Uncertain {
                         cause: Box::new(cause),
                         completion: Some(Box::new(observation)),
@@ -379,7 +381,7 @@ impl Overlay {
                 }
             }
         }
-        self.quarantined.set(true);
+        self.broken.set(true);
         OverlayError::Uncertain {
             cause: Box::new(cause),
             completion: None,
@@ -414,7 +416,7 @@ impl Overlay {
         match self.allocation.state() {
             Ok(state) => Ok(state),
             Err(cause) => {
-                self.quarantined.set(true);
+                self.broken.set(true);
                 Err(OverlayError::Uncertain {
                     cause: Box::new(cause),
                     completion: None,
@@ -460,7 +462,7 @@ impl Overlay {
                 Err(cause) if cause.is_sqlite_full() || cause.capacity_io() => cause,
                 Err(cause) => {
                     self.transaction.set(Transaction::None);
-                    self.quarantined.set(true);
+                    self.broken.set(true);
                     return Err(OverlayError::Uncertain {
                         cause: Box::new(cause),
                         completion: None,
@@ -476,14 +478,14 @@ impl Overlay {
         };
         self.transaction.set(Transaction::None);
         self.forget_rows();
-        if self.quarantined.get() {
+        if self.broken.get() {
             return Err(failed);
         }
         if begun && !self.connection.is_autocommit() {
             // One rollback attempt, only when SQLite has not already rolled
             // back the transaction. A failed rollback retains both causes.
             if let Err(completion) = self.execute(StatementKind::Rollback, "ROLLBACK", &[], 0) {
-                self.quarantined.set(true);
+                self.broken.set(true);
                 return Err(OverlayError::Uncertain {
                     cause: Box::new(failed),
                     completion: Some(Box::new(completion)),
@@ -505,7 +507,7 @@ impl Overlay {
         }
         if wrote {
             if let Err(observation) = self.allocation.state() {
-                self.quarantined.set(true);
+                self.broken.set(true);
                 return Err(OverlayError::Uncertain {
                     cause: Box::new(failed),
                     completion: Some(Box::new(observation)),

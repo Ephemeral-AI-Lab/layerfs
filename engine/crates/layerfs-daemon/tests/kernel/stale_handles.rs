@@ -27,15 +27,27 @@ fn merged(rig: &Rig, a: &ReadyMount) {
     );
     let done = rig.commit(a.token).expect("A commits");
     assert!(
-        matches!(done.reply, Reply::MergeCommitted(_)),
+        matches!(
+            done.reply,
+            Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            }
+        ),
         "A's Commit merges: {:?}",
         done.reply
     );
 }
-/// No request of the mount was retained: it is not terminal.
+/// The mount serves on: not broken, still mounted and no request answered
+/// terminally. `active` is a moment's count and is not asserted.
 fn serving(rig: &Rig, a: &ReadyMount, what: &str) {
-    let work = rig.harness.status(a.token).kernel.unwrap().work.unwrap();
-    assert_eq!(work.retained, 0, "{what}: {work:?}");
+    let status = rig.harness.status(a.token);
+    assert!(status.broken.is_none(), "{what}: {:?}", status.broken);
+    let kernel = status.kernel.unwrap();
+    assert!(kernel.mounted, "{what}: {kernel:?}");
+    let work = rig.harness.mount_work(a.token);
+    assert_eq!(work.terminal, 0, "{what}: {work:?}");
 }
 /// The held process waits for its release, then runs `checks` in its cwd;
 /// a failed check is reported on its standard error.

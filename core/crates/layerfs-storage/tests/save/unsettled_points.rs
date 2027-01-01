@@ -3,7 +3,7 @@
 //! the winner lies so deep that the record still fits on it, or at the cap.
 //! What is stored is asked of the records: the depth of the chain below each,
 //! and that each reads back on a handle of its own.
-use crate::overlapped_waves::{payloads, Peered, Step};
+use crate::overlapped_waves::{payloads, Peered};
 use crate::own_records::{handled, sent_depths, stored_depth};
 use crate::unsettled_bases::{
     all_read_back, cap, chain, chunk, empty, on, other_stores, unlike_chunks, version,
@@ -47,13 +47,13 @@ enum Theirs {
 fn at(point: Point, theirs: Theirs) {
     let store = empty();
     let (handle, script) = Peered::new(store.clone());
-    script.steps.lock().unwrap().push_back(Step::Gate);
     let storage = Storage::new(handle).unwrap();
     let depth = match theirs {
         Theirs::Below(below) | Theirs::TheFileToo(below) => cap() - below,
         Theirs::Nothing => cap(),
     };
     let base = version(depth);
+    *script.gated.lock().unwrap() = Some(base.id());
     let file = on(version(depth + 1), &base);
     if let Theirs::TheFileToo(_) = theirs {
         let theirs = vec![file.clone()];

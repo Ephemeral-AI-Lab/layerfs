@@ -3,9 +3,7 @@ use super::directories::{CookieStore, CookieUndo, DirectoryState, OpenDisposals}
 use super::files::FileReferences;
 use super::journal::{JournalMap, OwnerTable};
 use crate::custody::orphan::{Left, Orphan, MAX_DEFERRED_ORPHANS};
-use crate::{
-    BaseSource, CapturedReader, FileRead, Inode, KernelMount, LookupOwner, OpenFile, OperationOwner,
-};
+use crate::{BaseSource, CapturedReader, Inode, KernelMount, OpenFile, OperationOwner};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -20,6 +18,9 @@ pub(crate) struct KernelReference {
 /// knows it, its parent and its name in that parent when it was recorded.
 #[derive(Clone)]
 pub(crate) struct KernelParent {
+    /// Whether it is known to be there. After a merge took it away, only a LOOKUP
+    /// tells where it went, if the folder that holds it now is new here too.
+    pub known: bool,
     pub owner: u64,
     pub parent: u64,
     pub name: Box<[u8]>,
@@ -39,7 +40,6 @@ pub(crate) struct OrphanMap {
     /// Payloads present at job entry plus new deferrals this job. A removed
     /// slot remains charged until its undo entry is settled.
     reserved: usize,
-    peak_deferred: usize,
 }
 impl OrphanMap {
     pub fn defer(&mut self, key: i64, mut inode: Inode, left: Left) -> bool {
@@ -49,7 +49,6 @@ impl OrphanMap {
         self.reserved += 1;
         inode.inherited_cutoff = inode.size;
         inode.entries = 0;
-        inode.subdirs = 0;
         self.deferred.put(
             key,
             DeferredOrphan {
@@ -68,24 +67,6 @@ impl OrphanMap {
         let row = self.deferred.rows.get(&key);
         row.map_or(Left::Unknown, |row| row.left)
     }
-    pub fn mark_queued(&mut self, key: i64) {
-        if let Some(row) = self
-            .deferred
-            .rows
-            .get(&key)
-            .filter(|row| row.left != Left::Unknown)
-        {
-            // Share the existing inode with undo. Each payload can lose
-            // fast-release eligibility once before it is removed.
-            self.deferred.put(
-                key,
-                DeferredOrphan {
-                    inode: row.inode.clone(),
-                    left: Left::Unknown,
-                },
-            );
-        }
-    }
     pub fn materialized(&mut self, key: i64) {
         self.deferred.remove(key);
     }
@@ -97,7 +78,6 @@ impl OrphanMap {
         self.owners.commit();
         self.deferred.commit();
         self.reserved = self.deferred_count();
-        self.peak_deferred = self.peak_deferred.max(self.reserved);
     }
     pub fn rollback(&mut self) {
         self.owners.rollback();
@@ -107,9 +87,6 @@ impl OrphanMap {
     pub fn deferred_count(&self) -> usize {
         self.deferred.rows.len()
     }
-    pub fn peak_deferred(&self) -> usize {
-        self.peak_deferred
-    }
 }
 #[derive(Default)]
 pub(crate) struct OpenState {
@@ -117,9 +94,8 @@ pub(crate) struct OpenState {
     /// has any. Each is one reference on its file, recorded nowhere else.
     pub kernel: JournalMap<u64, KernelReference>,
     pub parents: JournalMap<u64, KernelParent>,
-    /// A writeback mount's names of the regular files it references, by
-    /// serial (`kernel/names.rs`); `naming` holds the owner of the mount
-    /// that records them.
+    /// The mount's names of the files it references, by serial
+    /// (`kernel/names.rs`); `naming` holds the owner of a writeback mount.
     pub names: crate::kernel::names::NameTable,
     pub naming: JournalMap<(), u64>,
     /// Set when such a mount's file open for writing gains a name (a rename
@@ -129,8 +105,6 @@ pub(crate) struct OpenState {
     pub files: OwnerTable<(u64, i64), OpenFile>,
     /// Writable descriptors of a writeback mount, counted by (mount, serial).
     pub kernel_writers: JournalMap<(u64, u64), u64>,
-    pub reads: OwnerTable<i64, FileRead>,
-    pub lookups: OwnerTable<i64, LookupOwner>,
     /// The references that are no lookup row of the mount. No row is empty.
     pub custody: JournalMap<i64, FileReferences>,
     pub orphans: OrphanMap,
@@ -142,14 +116,12 @@ pub(crate) struct OpenState {
     /// The last file finished with no descriptor: serial, content sequence
     /// and followed state, so its next chunked append resumes. One slot.
     pub resumable: JournalMap<(), (i64, i64, crate::generation::captured::digest::Digesting)>,
-    pub waits: JournalMap<(i64, i64), ()>,
     /// One attached/revoked mount, restored by whole-job rollback.
     pub mount: Option<(KernelMount, bool)>,
     /// Directory handles by owner; requests are (kernel mount owner, request).
     pub directories: OwnerTable<(u64, u64), DirectoryState>,
     pub operations: OwnerTable<i64, OperationOwner>,
     pub captured: OwnerTable<i64, CapturedReader>,
-    pub captured_generations: JournalMap<i64, u64>,
     pub sources: JournalMap<(u64, i64), BaseSource>,
     pub cookies: BTreeMap<u64, CookieStore>,
     pub cookie_undo: Vec<CookieUndo>,
@@ -164,18 +136,14 @@ impl OpenState {
         self.replaced.commit();
         self.files.commit();
         self.kernel_writers.commit();
-        self.reads.commit();
-        self.lookups.commit();
         self.custody.commit();
         self.orphans.commit();
         self.forgotten.commit();
         self.digests.commit();
         self.resumable.commit();
-        self.waits.commit();
         self.directories.commit();
         self.operations.commit();
         self.captured.commit();
-        self.captured_generations.commit();
         self.sources.commit();
         self.commit_cookies();
     }
@@ -187,18 +155,14 @@ impl OpenState {
         self.replaced.rollback();
         self.files.rollback();
         self.kernel_writers.rollback();
-        self.reads.rollback();
-        self.lookups.rollback();
         self.custody.rollback();
         self.orphans.rollback();
         self.forgotten.rollback();
         self.digests.rollback();
         self.resumable.rollback();
-        self.waits.rollback();
         self.directories.rollback();
         self.operations.rollback();
         self.captured.rollback();
-        self.captured_generations.rollback();
         self.sources.rollback();
         self.rollback_cookies();
     }

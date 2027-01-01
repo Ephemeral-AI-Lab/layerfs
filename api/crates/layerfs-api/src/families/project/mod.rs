@@ -9,19 +9,14 @@ mod list;
 mod stats;
 mod verify;
 
-use crate::dispatch::Calls;
-
-/// Its calls, in the order help lists them.
-pub(crate) fn calls() -> Calls {
-    &[
-        init::CALL,
-        list::CALL,
-        get::CALL,
-        stats::CALL,
-        doctor::CALL,
-        verify::CALL,
-        export::CALL,
-        delete::CALL,
-        hide_path::CALL,
-    ]
+calls! {
+    init::CALL => Direct, Cooperative;
+    list::CALL => Direct, Immediate;
+    get::CALL => Direct, Immediate;
+    stats::CALL => Host, Immediate;
+    doctor::CALL => Direct, Cancellable;
+    verify::CALL => Direct, Cancellable;
+    export::CALL => Direct, Cooperative;
+    delete::CALL => Direct, Immediate;
+    hide_path::CALL => Host, Immediate;
 }

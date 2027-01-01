@@ -8,7 +8,7 @@ use super::{
     backing::Backing,
 };
 use crate::OwnerWork;
-use layerfs_overlay::{Overlay, ProfileConfig};
+use layerfs_overlay::{Overlay, OverlayError, ProfileConfig};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -17,26 +17,13 @@ use std::{
 };
 
 enum Slot {
-    Starting([u8; 32]),
-    Live {
-        owner: Arc<Mutex<Option<Owner>>>,
-        incarnation: [u8; 32],
-    },
-    Retiring {
-        incarnation: [u8; 32],
-    },
-    Failed {
-        cause: Arc<OwnerError>,
-        incarnation: [u8; 32],
-    },
-}
-pub(super) enum CleanupTarget {
-    Client(OwnerClient),
-    Queued,
-    Gone,
+    Starting,
+    Live(Owner),
+    Retiring(Option<Arc<OwnerError>>),
 }
 struct State {
-    slots: BTreeMap<i64, Slot>,
+    // The incarnation stays fixed as the slot changes hands.
+    slots: BTreeMap<i64, ([u8; 32], Slot)>,
     next: i64,
     stopping: bool,
     retired: OwnerWork,
@@ -97,12 +84,31 @@ pub(crate) fn start(path: &Path, profile: ProfileConfig, config: OwnerConfig) ->
             profile: actual,
         })
     })();
+    if let (true, Err(cause)) = (reported, &result) {
+        // A later start makes the file again.
+        remove_unopened(path, cause);
+    }
     crate::OwnerStart {
         result,
         startup,
         creation_reported: reported,
         elapsed_ns: started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
     }
+}
+
+/// Deletes the file of an open that failed with `cause`: nothing uses it.
+/// False when a file stays: `path` was taken before, or the deletion failed.
+fn remove_unopened(path: &Path, cause: &OwnerError) -> bool {
+    use std::io::ErrorKind;
+    let taken = matches!(cause, OwnerError::Overlay(OverlayError::Io(error))
+        if error.kind() == ErrorKind::AlreadyExists);
+    !taken
+        && std::fs::remove_file(path)
+            .or_else(|error| match error.kind() {
+                ErrorKind::NotFound => Ok(()),
+                _ => Err(error),
+            })
+            .is_ok()
 }
 
 impl Workspaces {
@@ -115,35 +121,36 @@ impl Workspaces {
             return Err(OwnerError::Stopped);
         }
         match state.slots.get(&namespace) {
-            Some(Slot::Live { owner, .. }) => owner
-                .lock()
-                .map_err(|_| OwnerError::Stopped)?
-                .as_ref()
-                .map(Owner::client)
-                .ok_or(OwnerError::Stopped),
-            Some(Slot::Failed { cause, .. }) => Err(OwnerError::Retained(cause.clone())),
+            Some((_, Slot::Live(owner))) => Ok(owner.client()),
             _ => Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Stale)),
         }
     }
+    /// A refused close or unlink retains its slot and original file custody.
+    /// Only proven deletion can answer Gone for an admitted Workspace.
     fn fail(&self, namespace: i64, cause: OwnerError) -> OwnerError {
+        eprintln!("LAYERFS_OVERLAY_KEPT namespace {namespace}: {cause}");
         let cause = Arc::new(cause);
         if let Ok(mut state) = self.state.lock() {
-            let incarnation = match state.slots.get(&namespace) {
-                Some(Slot::Starting(incarnation))
-                | Some(Slot::Live { incarnation, .. })
-                | Some(Slot::Retiring { incarnation, .. })
-                | Some(Slot::Failed { incarnation, .. }) => *incarnation,
-                None => [0; 32],
-            };
-            state.slots.insert(
-                namespace,
-                Slot::Failed {
-                    cause: cause.clone(),
-                    incarnation,
-                },
-            );
+            match state.slots.get_mut(&namespace) {
+                Some((_, Slot::Retiring(failure))) => *failure = Some(cause.clone()),
+                Some((_, Slot::Starting)) => {
+                    state.slots.remove(&namespace);
+                }
+                _ => {}
+            }
         }
         OwnerError::Retained(cause)
+    }
+    /// The failure of an open whose namespace nobody has seen: its file is
+    /// deleted and its slot free again. A file that stays is logged (`fail`).
+    fn unopened(&self, namespace: i64, path: &Path, cause: OwnerError) -> OwnerError {
+        if !remove_unopened(path, &cause) {
+            return self.fail(namespace, cause);
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.slots.remove(&namespace);
+        }
+        OwnerError::Retained(Arc::new(cause))
     }
     pub(super) fn open(self: &Arc<Self>, incarnation: [u8; 32]) -> Result<OwnerClient, OwnerError> {
         if incarnation == [0; 32] {
@@ -167,21 +174,7 @@ impl Workspaces {
             if state.stopping {
                 return Err(OwnerError::Stopped);
             }
-            if state.slots.values().any(|slot| match slot {
-                Slot::Starting(stored)
-                | Slot::Live {
-                    incarnation: stored,
-                    ..
-                }
-                | Slot::Retiring {
-                    incarnation: stored,
-                    ..
-                }
-                | Slot::Failed {
-                    incarnation: stored,
-                    ..
-                } => *stored == incarnation,
-            }) {
+            if state.slots.values().any(|(id, _)| *id == incarnation) {
                 return Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Invalid(
                     "duplicate incarnation",
                 )));
@@ -193,7 +186,7 @@ impl Workspaces {
             state.next = namespace
                 .checked_add(1)
                 .ok_or(OwnerError::IdentityExhausted)?;
-            state.slots.insert(namespace, Slot::Starting(incarnation));
+            state.slots.insert(namespace, (incarnation, Slot::Starting));
             namespace
         };
         let path = self
@@ -205,11 +198,15 @@ impl Workspaces {
         let owner =
             match Owner::start_copy(&path, &self.template, self.profile, shared.clone()).result {
                 Ok(owner) => owner,
-                Err(cause) => return Err(self.fail(namespace, cause)),
+                Err(cause) => return Err(self.unopened(namespace, &path, cause)),
             };
-        let backing = match Backing::new(path, namespace, incarnation, Arc::downgrade(self)) {
+        let backing = match Backing::new(path.clone(), namespace, incarnation, Arc::downgrade(self))
+        {
             Ok(backing) => Arc::new(backing),
-            Err(cause) => return Err(self.fail(namespace, OwnerError::Io(cause))),
+            Err(cause) => {
+                drop(owner);
+                return Err(self.unopened(namespace, &path, OwnerError::Io(cause)));
+            }
         };
         shared
             .state
@@ -221,20 +218,14 @@ impl Workspaces {
             .lock()
             .map_err(|_| OwnerError::Stopped)?
             .slots
-            .insert(
-                namespace,
-                Slot::Live {
-                    owner: Arc::new(Mutex::new(Some(owner))),
-                    incarnation,
-                },
-            );
+            .insert(namespace, (incarnation, Slot::Live(owner)));
         Ok(client)
     }
     pub(super) fn cleanup(
         &self,
         namespace: i64,
         incarnation: [u8; 32],
-    ) -> Result<CleanupTarget, OwnerError> {
+    ) -> Result<bool, OwnerError> {
         let state = self.state.lock().map_err(|_| OwnerError::Stopped)?;
         if state.stopping {
             return Err(OwnerError::Stopped);
@@ -242,43 +233,31 @@ impl Workspaces {
         if namespace <= 0 || namespace >= state.next || incarnation == [0; 32] {
             return Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Stale));
         }
-        match state.slots.get(&namespace) {
-            Some(Slot::Live {
-                owner,
-                incarnation: stored,
-            }) if *stored == incarnation => owner
-                .lock()
-                .map_err(|_| OwnerError::Stopped)?
-                .as_ref()
-                .map(Owner::client)
-                .map(CleanupTarget::Client)
-                .ok_or(OwnerError::Stopped),
-            Some(Slot::Retiring {
-                incarnation: stored,
-                ..
-            }) if *stored == incarnation => Ok(CleanupTarget::Queued),
-            Some(Slot::Failed { cause, .. }) => Err(OwnerError::Retained(cause.clone())),
-            None => Ok(CleanupTarget::Gone),
-            _ => Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Stale)),
-        }
+        let client = match state.slots.get(&namespace) {
+            None => return Ok(true),
+            Some((id, Slot::Retiring(failure))) if *id == incarnation => {
+                return match failure {
+                    Some(cause) => Err(OwnerError::Retained(cause.clone())),
+                    None => Ok(false),
+                };
+            }
+            Some((id, Slot::Live(owner))) if *id == incarnation => owner.client(),
+            _ => return Err(OwnerError::Overlay(OverlayError::Stale)),
+        };
+        // Preserve a live owner's observation failure outside the roster lock.
+        drop(state);
+        client.observe_cleanup(None, namespace, incarnation)
     }
     fn clients(&self) -> Result<Vec<OwnerClient>, OwnerError> {
         let state = self.state.lock().map_err(|_| OwnerError::Stopped)?;
-        state
+        Ok(state
             .slots
             .values()
-            .filter_map(|slot| match slot {
-                Slot::Live { owner, .. } => Some(
-                    owner
-                        .lock()
-                        .map_err(|_| OwnerError::Stopped)
-                        .and_then(|owner| {
-                            owner.as_ref().map(Owner::client).ok_or(OwnerError::Stopped)
-                        }),
-                ),
+            .filter_map(|(_, slot)| match slot {
+                Slot::Live(owner) => Some(owner.client()),
                 _ => None,
             })
-            .collect()
+            .collect())
     }
     pub fn diagnostics(&self) -> Result<OwnerWork, OwnerError> {
         let mut total = self.state.lock().map_err(|_| OwnerError::Stopped)?.retired;
@@ -314,34 +293,26 @@ impl Workspaces {
     fn retire_with(&self, namespace: i64, terminal: bool) -> Result<(), OwnerError> {
         let owner = {
             let mut state = self.state.lock().map_err(|_| OwnerError::Stopped)?;
-            let Some(Slot::Live { owner, incarnation }) = state.slots.get(&namespace) else {
-                return Err(OwnerError::Stopped);
-            };
-            let incarnation = *incarnation;
-            let owner = owner
-                .lock()
-                .map_err(|_| OwnerError::Stopped)?
-                .take()
-                .ok_or(OwnerError::Stopped)?;
-            let backing = owner
-                .client
-                .connection()?
-                .state
-                .lock()
-                .map_err(|_| OwnerError::Stopped)?
+            let (_, slot) = state.slots.get_mut(&namespace).ok_or(OwnerError::Stopped)?;
+            match std::mem::replace(slot, Slot::Retiring(None)) {
+                Slot::Live(owner) => owner,
+                other => {
+                    *slot = other;
+                    return Err(OwnerError::Stopped);
+                }
+            }
+        };
+        // The exact owner is ours. No other namespace waits for this lock.
+        let client = owner.client();
+        if terminal {
+            let shared = client.connection()?;
+            let state = shared.state.lock().map_err(|_| OwnerError::Stopped)?;
+            state
                 .backing
                 .as_ref()
                 .ok_or(OwnerError::Stopped)?
-                .clone();
-            if terminal {
-                backing.terminal();
-            }
-            state
-                .slots
-                .insert(namespace, Slot::Retiring { incarnation });
-            owner
-        };
-        let client = owner.client();
+                .terminal();
+        }
         let result = owner.stop();
         let mut observed = client.diagnostics()?;
         observed.closed_namespaces = 0;
@@ -358,25 +329,25 @@ impl Workspaces {
     pub fn deleted(
         &self,
         namespace: i64,
-        _incarnation: [u8; 32],
+        incarnation: [u8; 32],
         result: Result<(), (std::io::Error, std::fs::File)>,
     ) {
-        if let Ok(mut state) = self.state.lock() {
-            match result {
-                Ok(()) => {
+        match result {
+            Ok(()) => {
+                if let Ok(mut state) = self.state.lock() {
+                    if !matches!(
+                        state.slots.get(&namespace),
+                        Some((id, Slot::Retiring(None))) if *id == incarnation
+                    ) {
+                        return;
+                    }
                     state.slots.remove(&namespace);
                     state.retired.closed_namespaces =
                         state.retired.closed_namespaces.saturating_add(1);
                 }
-                Err((cause, backing)) => {
-                    state.slots.insert(
-                        namespace,
-                        Slot::Failed {
-                            cause: Arc::new(OwnerError::Deletion { cause, backing }),
-                            incarnation: _incarnation,
-                        },
-                    );
-                }
+            }
+            Err((cause, backing)) => {
+                self.fail(namespace, OwnerError::Deletion { cause, backing });
             }
         }
     }
@@ -390,8 +361,8 @@ impl Workspaces {
             state
                 .slots
                 .iter()
-                .filter_map(|(namespace, slot)| {
-                    matches!(slot, Slot::Live { .. }).then_some(*namespace)
+                .filter_map(|(namespace, (_, slot))| {
+                    matches!(slot, Slot::Live(_)).then_some(*namespace)
                 })
                 .collect::<Vec<_>>()
         };

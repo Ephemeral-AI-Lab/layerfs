@@ -56,13 +56,6 @@ pub const PORTABLE_ATTRIBUTE_DOMAIN: &str = "portable";
 /// read path can return. The constant is derived from that maximum rather than
 /// restated, so the two cannot drift apart.
 pub const MAXIMUM_ATTRIBUTE_VALUE_BYTES: usize = crate::file::cdc::MAXIMUM_CHUNK_BYTES;
-/// Largest keys one attribute-key listing may return.
-///
-/// A declared operation bound, not a format bound: the attribute grammar bounds a
-/// page, not a tree, so without this a single `attribute_keys` call would own an
-/// unbounded name set built from the whole tree. The figure matches the read-wave
-/// ceiling, so one listing cannot outgrow one read wave.
-pub const MAXIMUM_ATTRIBUTE_KEYS: usize = 4_096;
 /// Rows one directory leaf may hold at the page ceiling.
 ///
 /// A page is a fixed header plus one row per entry, and a row is never shorter

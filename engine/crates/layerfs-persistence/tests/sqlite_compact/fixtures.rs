@@ -1308,6 +1308,21 @@ fn rebuild_fixture() -> (Temp, SqliteHandles, FixtureIds) {
     (temp, handles, ids)
 }
 
+pub(super) fn table_rows(path: &Path) -> crate::compact_tables::Rows {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut tables = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")
+        .unwrap();
+    let names = tables.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    names
+        .map(|name| {
+            let name = name.unwrap();
+            let sql = format!("SELECT count(*) FROM \"{}\"", name.replace('"', "\"\""));
+            (name, db.query_row(&sql, [], |row| row.get(0)).unwrap())
+        })
+        .collect()
+}
+
 fn rebuild_case() -> Json {
     let (temp, handles, ids) = rebuild_fixture();
     let path = store_path(&temp);
@@ -1374,7 +1389,18 @@ fn rebuild_case() -> Json {
     );
 
     let reusable_before = free_page_bytes(&path);
+    let before_rows = table_rows(&path);
     let receipt = handles.compact(&request(0x72)).unwrap();
+    crate::compact_tables::check(
+        before_rows,
+        table_rows(&path),
+        &[
+            ("store_totals", 1, 1),
+            ("inode_value_block", 7, 4), // copy blocks with a retained ordinal
+            ("merge_operation", 0, 0),   // never copy merge scratch
+            ("merge_record", 0, 0),
+        ],
+    );
     assert_eq!(receipt.path, CompactPath::Rebuild);
     assert_eq!(receipt.generation_before, generation_before);
     assert_eq!(receipt.generation_after, generation_before + 1);

@@ -31,6 +31,13 @@ impl CanonicalClient {
     }
     /// Remembers the lengths of `ids`, those not remembered yet in one demand.
     pub(crate) fn provide_lengths(&self, ids: &[ObjectId]) -> WorkspaceResult<()> {
+        self.load_lengths(ids, None)
+    }
+    pub(super) fn load_lengths(
+        &self,
+        ids: &[ObjectId],
+        requested: Option<ObjectId>,
+    ) -> WorkspaceResult<()> {
         let Some(provider) = self.lengths.as_ref().filter(|_| !self.resident) else {
             return Ok(());
         };
@@ -48,7 +55,14 @@ impl CanonicalClient {
         if wanted.is_empty() {
             return Ok(());
         }
-        let values = provider.file_lengths(&wanted)?;
+        let values = match requested {
+            Some(root) => provider.sibling_lengths(&wanted, root)?,
+            None => provider
+                .file_lengths(&wanted)?
+                .into_iter()
+                .map(Some)
+                .collect(),
+        };
         if values.len() != wanted.len() {
             return Err(ContentError::BatchCardinality {
                 requested: wanted.len(),
@@ -56,8 +70,16 @@ impl CanonicalClient {
             }
             .into());
         }
+        if wanted
+            .iter()
+            .zip(&values)
+            .any(|(&id, value)| Some(id) == requested && value.is_none())
+        {
+            return Err(ContentError::MissingObject.into());
+        }
         let mut state = self.state()?;
         for (id, length) in wanted.into_iter().zip(values) {
+            let Some(length) = length else { continue };
             let evictions = state.cache.remember_length(id, length).unwrap_or(0);
             state.work.evictions = state.work.evictions.saturating_add(evictions);
         }

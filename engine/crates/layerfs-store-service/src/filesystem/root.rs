@@ -8,9 +8,11 @@ use crate::filesystem::cache::Cached;
 use crate::history::MAIN;
 use crate::lookup::{self as args, branch_node, invalid, refuse, short, Answer};
 use crate::store::{PortError, Store, StorePorts};
-use layerfs_content::compare::{as_text, EntryFacts, TreeTable, MAXIMUM_TEXT_BYTES};
+use layerfs_content::compare::{as_text, MAXIMUM_TEXT_BYTES};
 use layerfs_content::filesystem::name::path::PathName;
-use layerfs_content::filesystem::{FilesystemRootId, SymlinkTarget};
+use layerfs_content::filesystem::tree::directory;
+use layerfs_content::filesystem::tree::entries::{EntryFacts, TreeTable};
+use layerfs_content::filesystem::{DirectoryRoot, FilesystemRootId, SymlinkTarget};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError, ObjectId};
 use layerfs_history::{BranchRecord, LayerStackRecord, NodeId, PathRemovalRecord, ReadContext};
@@ -315,6 +317,51 @@ pub fn find(
     })
 }
 
+/// A guard's checked paths share one parent listing per immutable tree.
+/// A missing parent or a non-directory has no listing, even for later names.
+pub(super) fn find_siblings<'a>(
+    reader: &dyn AuthenticatedObjects,
+    trees: [&TreeTable; 2],
+    path: &'a str,
+    previous: &mut Option<(&'a str, [Option<DirectoryRoot>; 2])>,
+) -> Result<[Option<EntryFacts>; 2], SdkRefusal> {
+    let split = path
+        .rsplit_once('/')
+        .and_then(|(prefix, leaf)| Some((prefix, PathName::new(leaf).ok()?)));
+    let Some((prefix, name)) = split else {
+        return Ok([find(reader, trees[0], path)?, find(reader, trees[1], path)?]);
+    };
+    let mut listings = [None; 2];
+    let mut entries = [None; 2];
+    // Finish the head lookup before even opening the previous parent.
+    for (side, tree) in trees.into_iter().enumerate() {
+        listings[side] = match *previous {
+            Some((parent, roots)) if parent == prefix => roots[side],
+            _ => find(reader, tree, prefix)?
+                .filter(|entry| entry.value.kind == InodeKind::Directory)
+                .map(|entry| DirectoryRoot(entry.value.content_root)),
+        };
+        if let Some(root) = listings[side] {
+            entries[side] = child(reader, tree, root, &name)?;
+        }
+    }
+    *previous = Some((prefix, listings));
+    Ok(entries)
+}
+
+/// Resolve one binding of a directory already reached in this snapshot.
+pub(super) fn child(
+    reader: &dyn AuthenticatedObjects,
+    tree: &TreeTable,
+    root: DirectoryRoot,
+    name: &PathName,
+) -> Result<Option<EntryFacts>, SdkRefusal> {
+    match directory::lookup(reader, root, name).map_err(args::content)? {
+        Some(serial) => facts(reader, tree, serial),
+        None => Ok(None),
+    }
+}
+
 /// The shared path walk. `strict` refuses a symlink component before the last
 /// instead of reading past it as an absent path; any other non-directory
 /// component makes the rest of the walk absent, because it cannot contain the
@@ -351,6 +398,14 @@ fn find_with(
             }
         }
     }
+    facts(reader, tree, serial)
+}
+
+fn facts(
+    reader: &dyn AuthenticatedObjects,
+    tree: &TreeTable,
+    serial: u64,
+) -> Result<Option<EntryFacts>, SdkRefusal> {
     Ok(tree
         .value(reader, serial)
         .map_err(args::content)?
@@ -390,26 +445,8 @@ pub fn kind_name(kind: InodeKind) -> &'static str {
 /// Logical size of a file or symlink's content; a directory is 0. A regular
 /// file's length is Store metadata: no payload or delta chain is read. A
 /// symlink's is its target's length, as a mounted Workspace reports it, not
-/// the length of the object that stores the target.
-pub fn size(reader: &StorePorts, entry: &EntryFacts) -> Result<u64, SdkRefusal> {
-    match entry.value.kind {
-        InodeKind::Directory => Ok(0),
-        InodeKind::RegularFile => reader
-            .file_lengths(&[entry.value.content_root])
-            .map_err(args::failed)?
-            .pop()
-            .ok_or_else(|| args::failed("missing file length")),
-        InodeKind::Symlink => {
-            layerfs_content::AuthenticatedObjects::read_canonical(reader, entry.value.content_root)
-                .and_then(|canonical| SymlinkTarget::decode(&canonical))
-                .map(|target| target.as_bytes().len() as u64)
-                .map_err(args::content)
-        }
-    }
-}
-
-/// [`size`] through the call's caches (#818 R4): a file's length state and
-/// a symlink's target can come from a pack the call already holds.
+/// the length of the object that stores the target. Either can come from a
+/// pack the call already holds (#818 R4).
 pub fn size_in(cached: &Cached, entry: &EntryFacts) -> Result<u64, SdkRefusal> {
     match entry.value.kind {
         InodeKind::Directory => Ok(0),
@@ -445,17 +482,8 @@ impl NoText {
     }
 }
 
-/// A regular file's text within the text bound; `None` for anything else, a
-/// binary file or a larger one.
-pub fn text(
-    reader: &dyn AuthenticatedObjects,
-    entry: Option<EntryFacts>,
-) -> Result<Option<String>, SdkRefusal> {
-    Ok(text_or_why(reader, entry)?.and_then(Result::ok))
-}
-
-/// [`text`], saying why a regular file has none: `None` for anything that
-/// is not a regular file.
+/// A regular file's text within the text bound, or why it has none; `None`
+/// for anything that is not a regular file.
 pub fn text_or_why(
     reader: &dyn AuthenticatedObjects,
     entry: Option<EntryFacts>,

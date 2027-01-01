@@ -29,8 +29,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-/// One entry, applied to the unpacked tree: a whiteout, or a file, directory,
-/// symbol link or hard link inside it.
+/// One entry of a layer, applied to the unpacked tree: a whiteout, or an entry
+/// to [`place`].
 pub(super) fn apply(
     root: &Path,
     entry: &Entry,
@@ -43,6 +43,16 @@ pub(super) fn apply(
     if entry.kind == Kind::Regular && name.starts_with(b".wh.") {
         return whiteout(root, parent, &name[b".wh.".len()..]);
     }
+    place(root, entry, data)
+}
+
+/// One entry, written as what it is: a file, directory, symbol link or hard
+/// link inside the root. A `.wh.` name is an ordinary one here.
+pub(super) fn place(
+    root: &Path,
+    entry: &Entry,
+    data: &mut dyn io::Read,
+) -> Result<(), RuntimeError> {
     let target = beneath_root(root, &entry.path)?;
     match &entry.kind {
         Kind::Directory => make_directory(&target, entry.mode),
@@ -74,8 +84,15 @@ pub(super) fn apply(
 
 /// Applies `.wh.`/`.wh..wh..opq` to `root`: the named entry, or everything in
 /// the directory, is hidden from the layers below. A whiteout with nothing
-/// below it removes nothing.
+/// below it removes nothing. `name` is what follows `.wh.`: an empty one, `.`
+/// and `..` name no entry of the directory and are refused before anything is
+/// looked up or removed.
 fn whiteout(root: &Path, parent: &Path, name: &[u8]) -> Result<(), RuntimeError> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+        return Err(refuse(
+            "the image archive's whiteout names no entry of its directory",
+        ));
+    }
     // a whiteout hides what a lower layer placed; it never creates the
     // directory it names, so a layer that only hides a path changes nothing
     let Some(directory) = beneath_existing(root, parent)? else {
@@ -100,9 +117,6 @@ fn whiteout(root: &Path, parent: &Path, name: &[u8]) -> Result<(), RuntimeError>
     if name.starts_with(b".wh..wh.") {
         // aufs bookkeeping of an opaque directory's own metadata: not content
         return Ok(());
-    }
-    if name.is_empty() || name.contains(&b'/') {
-        return Err(refuse("the image archive's whiteout name"));
     }
     let hidden = directory.join(OsStr::from_bytes(name));
     match fs::symlink_metadata(&hidden) {

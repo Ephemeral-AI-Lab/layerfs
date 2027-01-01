@@ -1,5 +1,5 @@
 //! Linux FUSE mount tests of Workspaces mounted with the kernel writeback
-//! cache (`AttachWith { writeback: true }`), one module per topic.
+//! cache (`Attach { writeback: true }`), one module per topic.
 #![cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/complete/bytes.rs"]
@@ -53,7 +53,7 @@ pub const PAGE: usize = 4096;
 /// The Workspace's acknowledged local mutation revision: it moves when the
 /// daemon receives a write, not when the kernel caches one.
 pub fn revision(rig: &rig::Rig, token: WorkspaceToken) -> i64 {
-    rig.harness.status(token).local.expect("local row").revision
+    rig.harness.local(token).revision
 }
 /// The payload of a regular file of a published tree.
 pub fn file<'a>(flat: &'a Flat, path: &str) -> &'a [u8] {
@@ -89,8 +89,16 @@ pub fn published(rig: &rig::Rig, token: WorkspaceToken, what: &str) -> Flat {
 pub fn published_any(rig: &rig::Rig, done: &Success, what: &str) -> Flat {
     use layerfs_history::CommitOutcome;
     let outcome = match &done.reply {
-        Reply::Committed(outcome) => outcome,
-        Reply::MergeCommitted(merged) => &merged.outcome,
+        Reply::Committed {
+            outcome,
+            merged: None,
+            folded: false,
+        } => outcome,
+        Reply::Committed {
+            outcome,
+            merged: Some(_),
+            folded: false,
+        } => outcome,
         other => panic!("{what}: {other:?}"),
     };
     let root = match outcome {

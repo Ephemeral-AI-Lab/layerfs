@@ -34,12 +34,12 @@
 //! upstream connect that fails ends only that connection (its client sees
 //! it end, as with a server that cannot be reached), and one that hangs
 //! holds no other dial; the proxy keeps accepting.
-/// Which cases a run takes: a fault proxy's sweeps take turns over their steps.
+/// Which steps a run of a fault sweep takes.
 #[allow(dead_code)]
-#[path = "../../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
-pub mod turn;
+#[path = "../../../../../../core/crates/layerfs-storage/tests/support/take.rs"]
+pub mod take;
 #[allow(unused_imports)]
-pub use turn::this_turn;
+pub use take::Take;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -96,6 +96,9 @@ struct State {
     released: bool,
     /// While set, every new connection is closed at once ([`FaultProxy::refuse`]).
     refusing: bool,
+    /// Set for good: the new connections still answered before one logs in
+    /// and then hears nothing ([`FaultProxy::silent`]).
+    silent: Option<u32>,
     /// Counts a reply's consecutive rows as one message ([`FaultProxy::rows_as_one`]).
     rows_as_one: bool,
     /// Optional per-round-trip latency injected on `ReadyForQuery` (`Z`) and
@@ -181,7 +184,10 @@ impl FaultProxy {
                     let (up_from, up_to) =
                         (client.try_clone().unwrap(), server.try_clone().unwrap());
                     std::thread::spawn(move || forward(up_from, up_to));
-                    back(server, client, state, connection, &admin);
+                    back(server, client, state.clone(), connection, &admin);
+                    // Keep the stable index and PID for the trace, but release
+                    // the socket used by cut() even on an injected early return.
+                    state.lock().unwrap().clients[connection] = None;
                 });
             }
         });
@@ -255,6 +261,14 @@ impl FaultProxy {
         self.shared.lock().unwrap().refusing = down;
     }
 
+    /// From now on every new connection, after the first `spared`, logs in and
+    /// then hears nothing of what the server answers; connections already made
+    /// are untouched.
+    #[allow(dead_code)]
+    pub fn silent(&self, spared: u32) {
+        self.shared.lock().unwrap().silent = Some(spared);
+    }
+
     /// Sets an optional per-round-trip delay injected on server replies
     /// (`ReadyForQuery` / `Authentication`) to measure remote-latency scaling
     /// (e.g. +2 ms or +10 ms RTT, #274). Zero disables the delay.
@@ -297,6 +311,15 @@ fn back(
     let mut buffer = vec![0u8; 1 << 16];
     let mut pending: Vec<u8> = Vec::new();
     let mut passthrough = false;
+    let silent = match &mut shared.lock().unwrap().silent {
+        Some(0) => true,
+        Some(spared) => {
+            *spared -= 1;
+            false
+        }
+        None => false,
+    };
+    let mut logged_in = false;
     // Bytes delivered from the fault on, not yet a whole message.
     let mut tail: Vec<u8> = Vec::new();
     loop {
@@ -304,9 +327,10 @@ fn back(
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
-        if shared.lock().unwrap().cut[connection] {
+        if shared.lock().unwrap().cut[connection] || (silent && logged_in) {
             continue;
         }
+        logged_in |= buffer[..read].ends_with(b"Z\0\0\0\x05I");
         if passthrough {
             delivered(&shared, &mut tail, &buffer[..read]);
             if client.write_all(&buffer[..read]).is_err() {
@@ -483,10 +507,10 @@ pub fn flight(log: &[(usize, char)]) -> String {
 ///
 /// This holds only where a faulted run sends what the clean one sent up to
 /// the fault: a sweep that selects steps checks it ([`assert_reached`]).
-/// `standalone/writer_reopen_sweep.rs` cannot, so it faults every message.
+/// `standalone/writer_reopen_sweep.rs` cannot, so its steps are all the messages.
 ///
 /// `LAYERFS_SWEEP_ALL=1` keeps every message: run it once when a flight's
-/// messages change, with `LAYERFS_TEST_TURN=all` or on each turn ([`turn`]).
+/// messages change, with every step taken ([`take`]).
 #[allow(dead_code)]
 pub fn steps(log: &[(usize, char)], fault: Fault) -> Vec<u64> {
     if std::env::var_os("LAYERFS_SWEEP_ALL").is_some_and(|all| all == "1") {

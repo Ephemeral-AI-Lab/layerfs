@@ -29,6 +29,7 @@ fn progress_functions_are_declared_by_their_calls() {
             "sandbox.remove",
             "sandbox.doctor",
             "workspace.exec",
+            "workspace.commit",
             "workspace.doctor",
             "machine.load_image",
             "machine.start",
@@ -59,7 +60,7 @@ fn progress_functions_are_declared_by_their_calls() {
                 .count()
         })
         .sum();
-    assert_eq!(functions, 23);
+    assert_eq!(functions, 24);
 }
 
 #[test]

@@ -7,16 +7,11 @@ mod merge;
 mod publish;
 mod remove;
 
-use crate::dispatch::Calls;
-
-/// Its calls, in the order help lists them.
-pub(crate) fn calls() -> Calls {
-    &[
-        list::CALL,
-        get::CALL,
-        fork::CALL,
-        merge::CALL,
-        publish::CALL,
-        remove::CALL,
-    ]
+calls! {
+    list::CALL => Host, Immediate;
+    get::CALL => Host, Immediate;
+    fork::CALL => Host, Immediate;
+    merge::CALL => Host, Immediate;
+    publish::CALL => Host, Immediate;
+    remove::CALL => Host, Immediate;
 }

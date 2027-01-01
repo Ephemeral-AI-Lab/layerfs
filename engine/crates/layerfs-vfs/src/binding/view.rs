@@ -19,21 +19,16 @@ pub struct ViewStat {
     pub metadata: PortableMetadata,
     pub namespace_refs: u64,
     pub logical_len: u64,
-    /// Bindings of a directory that are directories: its POSIX link count
-    /// is two more while it has a name. Zero for other kinds.
-    pub subdirs: u64,
 }
 impl ViewStat {
-    /// The facts of a base inode. `subdirs` is the derived child-directory
-    /// count of a directory and zero for any other kind.
-    pub fn of_base(v: BaseStat, subdirs: u64) -> Self {
+    /// The facts of a base inode.
+    pub fn of_base(v: BaseStat) -> Self {
         Self {
             serial: v.serial,
             kind: v.value.kind,
             metadata: v.metadata,
             namespace_refs: v.value.namespace_ref_count,
             logical_len: v.logical_len,
-            subdirs,
         }
     }
 }
@@ -57,7 +52,6 @@ impl From<Inode> for ViewStat {
             },
             namespace_refs: v.nlink,
             logical_len: v.size,
-            subdirs: v.subdirs,
         }
     }
 }
@@ -98,11 +92,7 @@ impl SourceView {
             return Ok(value.into());
         }
         let inherited = match self.base.stat(serial) {
-            Ok(value) if value.value.kind == InodeKind::Directory => {
-                let subdirs = self.base.subdirs(value.value)?;
-                Some(ViewStat::of_base(value, subdirs))
-            }
-            Ok(value) => Some(ViewStat::of_base(value, 0)),
+            Ok(value) => Some(ViewStat::of_base(value)),
             Err(WorkspaceError::Content(ContentError::PathNotFound)) => None,
             Err(error) => return Err(error),
         };

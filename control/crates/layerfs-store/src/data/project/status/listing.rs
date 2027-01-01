@@ -53,14 +53,15 @@ pub(super) fn listed_catalog(
 }
 
 /// The `project.list` worker op: Store `store`'s live projects, in name
-/// order, under `root` (the worker's own root). The caller intersects the
-/// answer with its own home entries (`project.list`, `project.get`).
+/// order, under `root` (the worker's own root). The caller adds matching
+/// metadata from its home entries (`project.list`, `project.get`).
 pub fn list_projects(root: &Path, frame: &ListingFrame) -> Outcome {
     let store = frame.store.as_str();
     let store_record = frame
         .store_record
         .clone()
         .ok_or_else(|| refused("InvalidInput", "project.list needs the Store's record"))?;
+    let _lease = crate::admin::open::lease::hold_worker(root, store)?;
     let open = OpenArgs::in_root(root, store, Some(store_record));
     let projects = service::with_service(&open, |service| listed(service, frame.stats))?;
     Ok(ListingReply { projects }.encode())

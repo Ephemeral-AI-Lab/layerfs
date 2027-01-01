@@ -9,25 +9,20 @@ mod lifecycle;
 mod maintenance;
 mod status;
 
-use crate::dispatch::Calls;
-
-/// Its calls, in the order help lists them.
-pub(crate) fn calls() -> Calls {
-    &[
-        status::list::CALL,
-        status::get::CALL,
-        lifecycle::create::CALL,
-        lifecycle::connect::CALL,
-        lifecycle::disconnect::CALL,
-        lifecycle::attach::CALL,
-        lifecycle::detach::CALL,
-        lifecycle::r#move::CALL,
-        lifecycle::remove::CALL,
-        maintenance::compact::CALL,
-        maintenance::upgrade::CALL,
-        maintenance::repair_mount_holders::CALL,
-        status::tree::CALL,
-        status::doctor::CALL,
-        status::verify::CALL,
-    ]
+calls! {
+    status::list::CALL => Direct, Immediate;
+    status::get::CALL => Host, Immediate;
+    lifecycle::create::CALL => Direct, Immediate;
+    lifecycle::connect::CALL => Direct, Immediate;
+    lifecycle::disconnect::CALL => Direct, Immediate;
+    lifecycle::attach::CALL => Direct, Immediate;
+    lifecycle::detach::CALL => Direct, Immediate;
+    lifecycle::r#move::CALL => Direct, Cooperative;
+    lifecycle::remove::CALL => Direct, Immediate;
+    maintenance::compact::CALL => Direct, Cooperative;
+    maintenance::upgrade::CALL => Direct, Cooperative;
+    maintenance::repair_mount_holders::CALL => Direct, Immediate;
+    status::tree::CALL => Direct, Immediate;
+    status::doctor::CALL => Direct, Cancellable;
+    status::verify::CALL => Direct, Cancellable;
 }

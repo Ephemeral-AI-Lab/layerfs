@@ -6,6 +6,7 @@ pub(crate) mod file_control;
 pub(crate) mod headroom;
 pub(crate) mod heads;
 pub(crate) mod identity;
+pub(crate) mod lost;
 pub(crate) mod reclamation;
 pub(crate) mod seal;
 #[cfg(target_os = "macos")]

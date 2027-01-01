@@ -3,7 +3,7 @@
 //! request, on a connection the client kept alive from an earlier reply or
 //! a new one.
 use crate::backup::bucket::driver::{
-    check_metadata, open_span, Driver, Listed, Metadata, Span, Stat, MAX_LIST_PAGES,
+    check_metadata, open_span, Driver, Listed, Metadata, Span, Stat, UploadCheck, MAX_LIST_PAGES,
 };
 use crate::backup::bucket::error::{local, RemoteError};
 use crate::backup::bucket::limits::Limits;
@@ -169,23 +169,19 @@ pub(crate) fn metadata_headers(metadata: &Metadata) -> BTreeMap<String, String> 
         .collect()
 }
 
-impl crate::backup::bucket::driver::sealed::Sealed for S3Client {}
-
-impl Driver for S3Client {
-    fn limits(&self) -> Limits {
-        self.config.limits
-    }
-
-    fn upload_file(
+impl crate::backup::bucket::driver::sealed::Sealed for S3Client {
+    fn put(
         &self,
         name: &str,
         path: &Path,
         span: Option<Span>,
         metadata: &Metadata,
+        expected: Option<(u64, [u8; 32])>,
     ) -> Result<(), RemoteError> {
         let object = self.config.object_path(name)?;
         check_metadata(metadata)?;
         let (mut file, span) = open_span(path, span)?;
+        let mut check = UploadCheck::new(span, expected)?;
         let limits = self.config.limits;
         if span.length > limits.max_file {
             return Err(RemoteError::TooLarge {
@@ -194,9 +190,12 @@ impl Driver for S3Client {
             });
         }
         if span.length > self.config.part_size || span.length > limits.max_request {
-            return multipart::upload(self, &object, &mut file, span, metadata);
+            return multipart::upload(self, &object, &mut file, span, metadata, check.as_mut());
         }
-        let payload = hash_span(&mut file, span)?;
+        let payload = match expected {
+            Some((_, digest)) => digest,
+            None => hash_span(&mut file, span)?,
+        };
         let mut headers = metadata_headers(metadata);
         headers.insert(
             "content-type".to_owned(),
@@ -204,6 +203,7 @@ impl Driver for S3Client {
         );
         let body = Body::File {
             file: &mut file,
+            check: check.as_mut(),
             span,
         };
         let reply = self.send("PUT", &object, &[], headers, body, payload, None)?;
@@ -211,6 +211,12 @@ impl Driver for S3Client {
             200 => Ok(()),
             _ => Err(refused(&reply)),
         }
+    }
+}
+
+impl Driver for S3Client {
+    fn limits(&self) -> Limits {
+        self.config.limits
     }
 
     fn download_file(

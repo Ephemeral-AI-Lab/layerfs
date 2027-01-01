@@ -114,7 +114,7 @@ pub fn sandbox(home: &Path, name: &str, machine: &str, generation: &str, _stoppe
     write_record(
         &paths::sandbox_record(home, name),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t(name)),
             ("id", t(name)),
             ("machine", t(machine)),
@@ -216,7 +216,13 @@ pub fn remove_sandbox(home: &Path, name: &str) -> Vec<String> {
 struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
+    fn drain(
+        &self,
+        _: &layerfs_sandbox::route::machine::Host,
+        _: &str,
+        _: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 fn local(

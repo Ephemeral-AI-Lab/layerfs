@@ -499,6 +499,8 @@ fn project_init_name_collision_reports_holder_and_source() {
     assert_eq!(holder.get_text("name"), Some("api"));
     assert_eq!(holder.get_text("state"), Some("live"));
     assert_eq!(store_taken.detail.get_text("source"), Some("store"));
+    let found = ok(&home, "project.get", &[("project", t("shop/api"))]);
+    assert_eq!(found.get("commit"), first.get("commit"));
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(folder);

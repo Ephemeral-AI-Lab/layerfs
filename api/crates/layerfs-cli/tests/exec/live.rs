@@ -169,14 +169,7 @@ fn native_exec_keeps_large_binary_output_cancellation_and_effects_on_closed_stdo
     assert_eq!(closed.status.code(), Some(0));
     let kept = std::fs::read(Path::new(mounted.get_text("path").unwrap()).join("kept")).unwrap();
     assert_eq!(kept, b"effect\n");
-    call(
-        &home,
-        "workspace.unmount",
-        &[
-            ("workspace", t("s1:one")),
-            ("discard", SdkValue::Bool(true)),
-        ],
-    );
+    call(&home, "workspace.unmount", &[("workspace", t("s1:one"))]);
     call(&home, "sandbox.remove", &[("sandbox", t("s1"))]);
     layerfs_api::close_idle(std::time::Duration::ZERO);
     std::fs::remove_dir_all(home).unwrap();

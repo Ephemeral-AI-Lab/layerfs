@@ -12,7 +12,7 @@ fn visit(result: Result<(), OverlayError>) -> ServiceError {
         reason: "kernel read visit did not produce a usable original answer",
         original: Arc::new(KernelObservation::<KernelReadDecision> {
             decision: None,
-            result: result.map(|()| None),
+            result,
             open_candidate: None,
             directory_candidate: None,
         }),

@@ -25,15 +25,6 @@ impl NodeOutcome {
             Err(_) => Self::Error,
         }
     }
-
-    /// Fixed-width name used by both presentations.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Error => "error",
-            Self::Unknown => "unknown",
-        }
-    }
 }
 
 /// Whether a finished report measured everything it was asked to record.

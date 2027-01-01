@@ -41,10 +41,10 @@ use std::collections::BTreeSet;
 
 use super::places::{each_key, each_serial};
 use super::walk::{is_directory, listing, Ctx};
-use crate::compare::tree::{join, EntryFacts};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::directory::read::lookup;
+use crate::filesystem::tree::entries::{join, EntryFacts};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::merge::decide::entries::{split, BASE, OURS, THEIRS};
 use crate::merge::plan::spill::{

@@ -14,6 +14,32 @@ use std::time::Duration;
 use writes::*;
 
 #[test]
+fn an_opaque_request_id_does_not_alias_a_hex_attempt() {
+    let home = prepare(&["work"]);
+    warm(&home);
+    let exchange = home.dial_writes();
+    let id = "+a000000000000000000000000000000";
+    let mut socket = exchange.socket();
+    socket
+        .write_all(&content_frames(&exchange, id, b"x"))
+        .unwrap();
+    read_go(socket, id);
+    assert!(raw_answer(socket).get("ok").is_some());
+    let key = "0a000000000000000000000000000000";
+    let missing = refused(
+        &home.paths.home,
+        &["commit", "get", "shop/api", "--attempt", key],
+        b"",
+        "NotFound",
+    );
+    assert_eq!(
+        missing.get("detail").unwrap().get_text("code"),
+        Some("NoSuchCommit")
+    );
+    drain(&home);
+}
+
+#[test]
 fn every_write_streams_through_the_worker_as_one_commit() {
     let home = prepare(&["work"]);
     warm(&home);
@@ -315,6 +341,12 @@ fn lost_inputs_and_unread_answers_leave_inspectable_evidence() {
         b"after\n",
     );
     assert_eq!(commits(path, "shop/api", "work"), before + 2);
+    let id = unread.get_text("request_id").unwrap();
+    let found = ok(path, &["commit", "get", "shop/api", "--attempt", id], b"");
+    assert_eq!(
+        found.get_text("commit").unwrap(),
+        unread.get("outcome").unwrap().get_text("head").unwrap()
+    );
     assert_eq!(retained(path).len(), 1);
     // the record names the request and why it was kept (the host machine
     // has no worker node, so no doctor lists it: layerfs-project#227 §1.1)

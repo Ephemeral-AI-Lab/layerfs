@@ -14,7 +14,6 @@ mod repeated;
 mod walk;
 
 pub(crate) use align::Aligner;
-pub(crate) use build::build_streaming_with_predecessor;
 pub use build::{build_streaming, emit_empty_leaf, emit_file_state, ExtentBuilder, MappingBuild};
 pub use codec::{
     begin_chunk_object, chunk_canonical_len, chunk_id, decode_chunk_payload, decode_file_state,
@@ -28,7 +27,6 @@ pub use node::{
     MAX_NODE_OBJECT_BYTES, MIN_ENTRIES,
 };
 pub use predecessor::PredecessorBase;
-pub(crate) use predecessor::PredecessorCursor;
 pub(crate) use read::read_shared_range;
 pub use read::{
     read_range, read_range_within, PageCache, RangeCursor, ReadCounters, ReadStream,

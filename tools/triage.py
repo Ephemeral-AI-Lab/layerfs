@@ -15,6 +15,8 @@ GitHub API and judges the body with the contribute-to-layerfs evidence check.
     python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --number 1234 [--dry-run]
     python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --pull-head <sha> [--dry-run]
     python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --pulls-updated-within 60 [--dry-run]
+    python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --claim-comment <comment id> [--dry-run]
+    python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --release-stale-claims 2880 [--dry-run]
 
 What it does (docs/policy/code-review.md#issue-intake-and-planning):
 
@@ -24,11 +26,21 @@ What it does (docs/policy/code-review.md#issue-intake-and-planning):
   what fails, edited in place on every later run.
 - `cannot-run` for a `Cannot run LayerFS` issue; `awaiting-approval` for a
   feature request until a maintainer or an owner (LAYERFS_P0_OWNERS)
-  comments `Implementation approval`.
+  comments `Implementation approval`, and for a `change` until an owner does.
 - The labels on the body's `Proposed labels:` line that exist: the priority
   when the item has none, the type when it has none, the topics when it has
   none. A proposed `P0` is never applied to an issue (the owner sets it).
   Labels a person has set are never replaced.
+
+A maintainer claims an open pull request for review with a `/claim` comment
+(`--claim-comment ID`, the comment's id, so its body never reaches the shell)
+and gives it back with `/unclaim`. A `/claim` assigns the commenter when the
+pull request has no assignee, or when its claim is stale: 2 days (48 hours)
+since the latest `assigned` event with no `Review record` and no comment from
+the assignee since then. A fresh claim, or one held by an owner
+(LAYERFS_P0_OWNERS), is left alone and one reply, edited in place, names who
+holds it. The scheduled run also releases stale claims
+(`--release-stale-claims 2880`), except those held by an owner (#1648).
 
 A closed item is left alone. Exits 0 when it is done, 2 when a call failed.
 Python 3 standard library only.
@@ -88,7 +100,7 @@ def last_labeller(repo, number, name):
 
 
 def approved(comments, owners):
-    """Whether a maintainer or an owner has answered the feature request.
+    """Whether a maintainer or an owner has answered the request.
 
     An owner counts by login: a private member of the organization is
     `CONTRIBUTOR` to the workflow's token, so its association alone would
@@ -168,7 +180,12 @@ def plan(repo, number, item, existing, comments, p0_labeller, owners):
         after.add("needs-evidence")
     if route == "cannot-run":
         after.add("cannot-run")
-    if route == "feature" and not is_pr and not approved(comments, owners):
+    proposed = set(evidence.proposed_labels(item.get("body") or "") or [])
+    # A `change`, by its label or its body, waits for an owner; a maintainer's yes does not count.
+    change = "change" in labels | proposed
+    waits = route == "feature" or change or "feat" in proposed
+    counted = [c for c in comments if (c.get("user") or {}).get("login") in owners] if change else comments
+    if waits and not is_pr and not approved(counted, owners):
         after.add("awaiting-approval")
     after |= from_proposal(item.get("body") or "", existing, after, is_pr)
     mine = next((c for c in comments if (c.get("body") or "").startswith(MARKER)), None)
@@ -239,6 +256,191 @@ def triage(repo, number, owners, dry_run):
     return 0
 
 
+CLAIM_MARKER = "<!-- layerfs-claim -->"
+CLAIM_STALE_MINUTES = 2880  # 2 days
+WRITE = ("admin", "maintain", "write")
+
+
+def stamp(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def login_of(thing):
+    return ((thing or {}).get("user") or {}).get("login") or ""
+
+
+def assignees_of(item):
+    return [a["login"] for a in item.get("assignees") or [] if a and a.get("login")]
+
+
+def claim_command(body):
+    """`claim` or `unclaim` when the comment starts with that command, else None."""
+    text = (body or "").lstrip()
+    for command in ("claim", "unclaim"):
+        word = "/" + command
+        if text == word or (text.startswith(word) and text[len(word)].isspace()):
+            return command
+    return None
+
+
+def maintainer(repo, comment, owners):
+    """Whether the comment's author may claim: a maintainer association, an owner, or write access."""
+    login = login_of(comment)
+    if comment.get("author_association") in MAINTAINERS or login in owners:
+        return True
+    if not login:
+        return False
+    try:
+        answer = gh(f"repos/{repo}/collaborators/{urllib.parse.quote(login, safe='')}/permission")
+    except evidence.Refused as error:
+        if "404" in str(error) or "Not Found" in str(error):
+            return False
+        raise
+    return (answer or {}).get("permission") in WRITE
+
+
+def latest_assigned(repo, number, assignees):
+    """When the current claim began: the latest `assigned` event, or None when there is none."""
+    current = {name.lower() for name in assignees}
+    events = [
+        e
+        for e in every(f"repos/{repo}/issues/{number}/events?per_page=100")
+        if e.get("event") == "assigned" and e.get("created_at")
+    ]
+    mine = [e for e in events if ((e.get("assignee") or {}).get("login") or "").lower() in current] or events
+    return max((stamp(e["created_at"]) for e in mine), default=None)
+
+
+def progressed(comments, assignees, since):
+    """Whether a `Review record` or a comment by a current assignee came at or after `since`."""
+    holders = {name.lower() for name in assignees}
+    for comment in comments:
+        if not comment.get("created_at") or stamp(comment["created_at"]) < since:
+            continue
+        body = comment.get("body") or ""
+        # the bot's own replies name the rule; they are not progress
+        if body.startswith((MARKER, CLAIM_MARKER)):
+            continue
+        if "Review record" in body or login_of(comment).lower() in holders:
+            return True
+    return False
+
+
+def stale(repo, number, assignees, owners, now, minutes=CLAIM_STALE_MINUTES):
+    """(is the claim stale, when it began). A claim held by an owner is never stale."""
+    if {name.lower() for name in assignees} & {owner.lower() for owner in owners}:
+        return False, latest_assigned(repo, number, assignees)
+    since = latest_assigned(repo, number, assignees)
+    if since is None or now - since < timedelta(minutes=minutes):
+        return False, since
+    comments = every(f"repos/{repo}/issues/{number}/comments?per_page=100")
+    return not progressed(comments, assignees, since), since
+
+
+def say_claim(repo, number, comments, text, dry_run):
+    """Post or edit in place the one claim reply, so repeated refusals do not pile up."""
+    text = CLAIM_MARKER + "\n\n" + text
+    mine = next((c for c in comments if (c.get("body") or "").startswith(CLAIM_MARKER)), None)
+    if mine is not None and mine.get("body") == text:
+        print(f"#{number}: claim reply already says this")
+        return
+    if dry_run:
+        print(f"#{number}: would {'edit' if mine else 'post'} claim reply: {text!r}")
+    elif mine is not None:
+        gh("-X", "PATCH", f"repos/{repo}/issues/comments/{mine['id']}", data={"body": text})
+    else:
+        gh("-X", "POST", f"repos/{repo}/issues/{number}/comments", data={"body": text})
+
+
+def claim(repo, comment_id, owners, dry_run, now=None):
+    """Answer one `/claim` or `/unclaim` comment on a pull request; 0 when done, 2 when a call failed."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        comment = gh(f"repos/{repo}/issues/comments/{comment_id}")
+        command = claim_command(comment.get("body"))
+        if command is None:
+            print(f"comment {comment_id} is not a /claim or /unclaim: left alone")
+            return 0
+        number = int(comment["issue_url"].rstrip("/").rsplit("/", 1)[1])
+        item = gh(f"repos/{repo}/issues/{number}")
+        if "pull_request" not in item or item.get("state") != "open":
+            print(f"#{number} is not an open pull request: /{command} left alone")
+            return 0
+        who = login_of(comment)
+        if not maintainer(repo, comment, owners):
+            print(f"#{number}: /{command} by {who or 'unknown'}, not a maintainer: ignored")
+            return 0
+        holders = assignees_of(item)
+        if command == "unclaim":
+            if who.lower() not in {h.lower() for h in holders}:
+                print(f"#{number}: {who} is not assigned: nothing to unclaim")
+                return 0
+            print(f"#{number}: /unclaim removes {who} from {holders}")
+            if not dry_run:
+                gh("-X", "DELETE", f"repos/{repo}/issues/{number}/assignees", data={"assignees": [who]})
+            return 0
+        if [h.lower() for h in holders] == [who.lower()]:
+            print(f"#{number}: already claimed by {who}")
+            return 0
+        if holders:
+            old, since = stale(repo, number, holders, owners, now)
+            if not old:
+                names = ", ".join(f"@{h}" for h in holders)
+                at = f" at {since.strftime('%Y-%m-%dT%H:%M:%SZ')}" if since else ""
+                owner_held = {h.lower() for h in holders} & {o.lower() for o in owners}
+                why = " for owner confirmation" if owner_held else ""
+                text = (
+                    f"@{who}: this pull request is claimed by {names}{at}{why}. "
+                    "A claim is stale after 2 days (48 hours) without a `Review record` or a comment from its assignee."
+                )
+                print(f"#{number}: /claim by {who} refused; held by {holders}")
+                comments = every(f"repos/{repo}/issues/{number}/comments?per_page=100")
+                say_claim(repo, number, comments, text, dry_run)
+                return 0
+            print(f"#{number}: /claim by {who} takes over the stale claim of {holders}")
+        else:
+            print(f"#{number}: /claim assigns {who}")
+        if not dry_run:
+            gh("-X", "PATCH", f"repos/{repo}/issues/{number}", data={"assignees": [who]})
+    except evidence.Refused as error:
+        print(f"error: comment {comment_id}: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def release_stale_claims(repo, minutes, owners, dry_run, now=None):
+    """Clear the assignees of open pull requests whose claim is `minutes` old without progress."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        pulls = every(f"repos/{repo}/pulls?state=open&per_page=100")
+    except evidence.Refused as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    assigned = [p for p in pulls if assignees_of(p)]
+    print(f"{len(assigned)} of {len(pulls)} open pull requests have assignees")
+    lowered = {o.lower() for o in owners}
+    status = 0
+    for pull in assigned:
+        number, holders = pull["number"], assignees_of(pull)
+        if {h.lower() for h in holders} & lowered:
+            print(f"#{number}: assigned to an owner {holders}: kept (owner handoff)")
+            continue
+        try:
+            old, since = stale(repo, number, holders, owners, now, minutes)
+            if since is None:
+                print(f"#{number}: assigned to {holders}, no assigned event: kept")
+            elif not old:
+                print(f"#{number}: claim by {holders} since {since.isoformat()} is fresh or has progress: kept")
+            else:
+                print(f"#{number}: claim by {holders} since {since.isoformat()} is stale: {'would release' if dry_run else 'released'}")
+                if not dry_run:
+                    gh("-X", "DELETE", f"repos/{repo}/issues/{number}/assignees", data={"assignees": holders})
+        except evidence.Refused as error:
+            print(f"error: #{number}: {error}", file=sys.stderr)
+            status = 2
+    return status
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="label and comment on issues and pull requests")
     parser.add_argument("--repo", required=True)
@@ -255,11 +457,29 @@ def main(argv=None):
         metavar="MINUTES",
         help="every open pull request updated in the last MINUTES (the scheduled run)",
     )
+    which.add_argument(
+        "--claim-comment",
+        type=int,
+        metavar="ID",
+        help="answer the /claim or /unclaim comment with this id on an open pull request",
+    )
+    which.add_argument(
+        "--release-stale-claims",
+        type=int,
+        metavar="MINUTES",
+        help="release claims on open pull requests MINUTES old without progress (2880: 2 days)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print what would change; change nothing")
     args = parser.parse_args(argv)
     owners = {name.strip() for name in os.environ.get("LAYERFS_P0_OWNERS", "").split(",") if name.strip()}
     if args.number is not None:
         return triage(args.repo, args.number, owners, args.dry_run)
+    if args.claim_comment is not None:
+        return claim(args.repo, args.claim_comment, owners, args.dry_run)
+    if args.release_stale_claims is not None:
+        if args.release_stale_claims < 0:
+            parser.error("--release-stale-claims takes minutes, 0 or more")
+        return release_stale_claims(args.repo, args.release_stale_claims, owners, args.dry_run)
     try:
         pulls = every(f"repos/{args.repo}/pulls?state=open&sort=updated&direction=desc&per_page=100")
     except evidence.Refused as error:

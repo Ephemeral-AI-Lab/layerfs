@@ -5,12 +5,10 @@
 //! (`Remedy::proven`). Needs a filesystem that carries a sqlite Store (the
 //! privileged Linux container's ext4 `/tmp`) and an isolated PostgreSQL
 //! database for the shared Store proof. Missing prerequisites fail the proof.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(target_os = "linux")]
 #[path = "../support/postgres_url.rs"]
 mod postgres_url;
-#[path = "../support/store_holders.rs"]
-mod store_holders;
+use crate::store_holders;
 use layerfs_inspect::doctor::probe::store::mount_holders::REMEDY;
 use layerfs_inspect::doctor::verdict::{Status, Verdict};
 use layerfs_inspect::node::kind::Kind;

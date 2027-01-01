@@ -176,7 +176,7 @@ fn record(fx: &Fixture, runtime: &'static str, process: Recorded) {
         &paths::sandbox_record(&fx.data, "s1"),
         &SdkValue::map([
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t("box")),
             ("id", t("s1")),
             ("runtime", t(runtime)),

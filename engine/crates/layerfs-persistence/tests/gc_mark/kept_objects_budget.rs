@@ -19,7 +19,7 @@ use support::marks::{leaf, publish_files, retain, same_under_both_budgets, small
 /// stride doubles ([`SEALED`]).
 const EXTENTS: usize = 14;
 /// The items a sealed list remembers a key of every 128th of under the least
-/// budget: it has 16 keys (`src/gc/spill/sort.rs`, `MARKS` and `STRIDE`).
+/// budget: it has 16 keys (`src/storage/spill/sort.rs`, `MARKS` and `STRIDE`).
 const SEALED: usize = 16 * 128;
 
 /// 68,000 payload objects in 17 packs. Three in four of the first eleven

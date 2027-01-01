@@ -1,24 +1,19 @@
 //! Merge build records an older process left in a SQLite Store file's
 //! `merge_*` tables, and the lease sweep a writable open runs to remove them.
 //! No merge writes these tables any more: a merge's records stay in its
-//! process and spill to a private local file (`storage/merge_spill.rs`).
+//! process and spill to a private local file (`storage/spill/merge_rows.rs`).
 //! The tables, this sweep, the doctor's check and compaction's checks go
 //! together with the next Store format step; until then the sweep keeps
 //! rows a merge of an older process left from blocking compaction.
 use crate::backend::{error::BackendError, Session, Transaction};
-use crate::storage::merge_records::MERGE_LEASE;
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::storage::spill::merge_records::MERGE_LEASE;
 
 /// Records one removal job deletes.
 const REMOVE_ROWS: i64 = 4096;
 const REMOVE: &str = "DELETE FROM merge_record WHERE operation=?1 AND (kind,key) IN
     (SELECT kind,key FROM merge_record WHERE operation=?1 ORDER BY kind,key LIMIT ?2)";
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as i64)
-}
+use layerfs_os::clock::wrapping_ms as now_ms;
 
 fn changes(tx: &Transaction<'_>) -> Result<i64, BackendError> {
     tx.mapped("SELECT changes()", &[], 0, 1, |row| {

@@ -12,8 +12,7 @@
 //!   by the external catalog wrapper of `support/history_boundary.rs`.
 //! - F3: external catalog boundary scope; not a kernel SQLite I/O failure. The
 //!   wrapper performs the real publication and reports an unknown outcome;
-//!   the next Commit request's one resolution finds that Commit as the head
-//!   and installs it (finding #5).
+//!   the mount is broken and a later request cannot settle that outcome.
 //! - F4: external catalog boundary scope. The wrapper performs the real
 //!   publication and then reserves every free admission registration of the
 //!   local owner through its public `submit_when_available`, submitting
@@ -68,7 +67,8 @@ use layerfs_history::{
 use layerfs_overlay::{Capture, CapturedReader, OperationOwner};
 use layerfs_persistence::{SqliteHandles, SqlitePersistenceProfile};
 use layerfs_protocol::daemon::{
-    Activity, ControlCode, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+    AbortDisposition, Activity, CommitKnowledge, ControlCode, ForcedCleanup, ReadyMount, Reply,
+    Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage, StorageError};
 use model::{assert_same, Flat, Model, FILE};
@@ -158,7 +158,7 @@ mod storage_boundary {
             let Some(writer) = self
                 .armed
                 .swap(false, Ordering::SeqCst)
-                .then(|| HeldWriter::acquire(&self.database))
+                .then(|| HeldWriter::acquire_with_lane(&self.database, true))
             else {
                 return self.inner.publish(batch);
             };
@@ -382,11 +382,13 @@ impl Fx {
             .service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-                branch: self.harness.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(self.harness.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
         let token = match &bound.reply {
-            Reply::Bound { token, binding } => {
+            Reply::Mounted { token, binding, .. } => {
                 assert_eq!(
                     binding.effective_root, root,
                     "a fresh bind selects the published root"
@@ -400,8 +402,11 @@ impl Fx {
         let flat = model::canonical(operation.client(), root);
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
-        let closed = self.harness.try_unmount(token).unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(token));
+        let closed = self.harness.release(token).unwrap();
+        assert!(matches!(
+            closed.reply,
+            Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+        ));
         flat
     }
     /// `clean`: no mount and no custody remains, so the serving assembly is
@@ -445,7 +450,7 @@ impl Fx {
 fn quiet(harness: &Harness, token: WorkspaceToken) {
     let mut last = None;
     until("connection quiescent", || {
-        let work = harness.status(token).kernel.unwrap().work.unwrap();
+        let work = harness.mount_work(token);
         let now = (work.active, work.completed);
         let settled = work.active == 0 && last == Some(now);
         last = Some(now);
@@ -629,11 +634,10 @@ impl Case {
         let bound = fx.harness.status(ready.token);
         assert_eq!(bound.activity, Activity::Idle);
         println!(
-            "{name} STAGED how={how} route=execute_control(Request::Commit) mount={} changes_by=bash uid={COMMAND} gid={COMMAND} paths={} bound_head={:?} epoch={}",
+            "{name} STAGED how={how} route=execute_control(Request::Commit) mount={} changes_by=bash uid={COMMAND} gid={COMMAND} paths={} bound_head={:?}",
             ready.directory,
             before.len(),
-            bound.binding.branch.head_commit,
-            bound.epoch
+            bound.binding.branch.head_commit
         );
         Self {
             name,
@@ -717,7 +721,11 @@ impl Case {
             }
         };
         let record = match &done.reply {
-            Reply::Committed(CommitOutcome::Committed { record, .. }) => (**record).clone(),
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { record, .. },
+                merged: None,
+                folded: false,
+            } => (**record).clone(),
             other => {
                 expect!(
                     self.checks,
@@ -774,8 +782,8 @@ impl Case {
 
         Some(record)
     }
-    /// Normal terminal unmount; true when the product unmounted.
-    fn unmount(&mut self) -> bool {
+    /// Terminal unmount; true when the product unmounted.
+    fn unmount(&mut self, unknown: bool) -> bool {
         let name = self.name;
         let token = self.token();
         let directory = self.ready.directory.clone();
@@ -784,16 +792,51 @@ impl Case {
             Ok(done) => {
                 let receipt = format!("{:?}", done.kernel);
                 let gone = mount_entry(&directory).is_none() && !Path::new(&directory).exists();
+                let Reply::ForceUnmounted(closed) = &done.reply else {
+                    panic!("{name}: unexpected teardown reply: {:?}", done.reply);
+                };
+                let outcome = closed.as_ref();
+                let commit = if unknown {
+                    CommitKnowledge::Unknown
+                } else {
+                    CommitKnowledge::Absent
+                };
+                let deferred =
+                    unknown && done.kernel.is_none() && outcome.cleanup == ForcedCleanup::Held;
                 expect!(
                     self.checks,
-                    done.reply == Reply::Unmounted(token) && receipt.contains("Drained") && gone,
-                    "{name}: normal unmount: reply={:?} mount_gone={gone} receipt={}",
+                    closed.token == token
+                        && outcome.commit == commit
+                        && outcome.abort == AbortDisposition::Written
+                        && outcome.cleanup != ForcedCleanup::Unobserved
+                        && done.observation_failure.is_none()
+                        && (done.kernel.as_ref()).is_none_or(|drained| {
+                            (drained.work.active, drained.work.retained) == (0, 0)
+                        })
+                        && (deferred || receipt.contains("Drained"))
+                        && gone,
+                    "{name}: unmount: reply={:?} mount_gone={gone} receipt={}",
                     done.reply,
                     brief(&receipt)
                 );
+                if deferred {
+                    let backing = self
+                        .fx
+                        .fixture
+                        .directory
+                        .join(format!("{}.sqlite", token.namespace));
+                    let harness = &self.fx.harness;
+                    let client = harness.owner.client();
+                    until("unknown Commit namespace released after detach", || {
+                        harness.service.workspaces() == Some(0)
+                            && !backing.try_exists().unwrap()
+                            && client
+                                .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
+                                .unwrap()
+                    });
+                }
                 println!(
-                    "{name} UNMOUNT normal=Unmounted drained={} mount_table_entry_gone={gone}",
-                    receipt.contains("Drained")
+                    "{name} UNMOUNT reply=ForceUnmounted deferred={deferred} mount_table_entry_gone={gone}"
                 );
                 true
             }
@@ -801,7 +844,7 @@ impl Case {
                 expect!(
                     self.checks,
                     false,
-                    "{name}: normal unmount after a settled failure: {}",
+                    "{name}: unmount after a settled failure: {}",
                     brief(&failure)
                 );
                 false
@@ -866,7 +909,7 @@ impl Case {
         let parent = self.bound.binding.branch.head_commit;
         let later = self.later_exact(&mount, parent);
 
-        let unmounted = self.unmount();
+        let unmounted = self.unmount(false);
         let directory = self.ready.directory.clone();
         if mount_entry(&directory).is_some() {
             let done = Process::new("umount").arg(&directory).output().unwrap();
@@ -895,15 +938,9 @@ impl Case {
         drop(mounted);
         checks.done(name);
     }
-    /// An unknown publication outcome whose Commit did land (finding #5):
-    /// custody stays after the failure (`Uncertain`, both owners kept) and
-    /// the mount keeps serving; the next Commit request runs the one
-    /// resolution, which reads the head, finds exactly this Commit and
-    /// installs it, so that Commit is admitted, publishes over it (no second
-    /// publication of the same changes) and is exact; unmount is normal.
-    fn resolved_tail(mut self, left: Left, failure: Box<CommitFailure>) {
+    /// Verify the landed root independently of the broken mount.
+    fn unknown_tail(mut self, left: Left, failure: Box<CommitFailure>) {
         let name = self.name;
-        let mount = root(&self.ready).to_path_buf();
         expect!(
             self.checks,
             left.original,
@@ -930,33 +967,41 @@ impl Case {
         );
         drop(failure);
         let status = self.status();
-        let captured = status.local.as_ref().and_then(|local| local.captured);
+        let captured = (self.fx.harness.try_local(self.token())).and_then(|local| local.captured);
         expect!(
             self.checks,
             status.activity == Activity::Uncertain
                 && status.published.is_none()
                 && status.binding == self.bound.binding
-                && captured == Some(left.capture.generation.number()),
+                && status.broken.is_some()
+                && status.local.is_none()
+                && captured.is_none(),
             "{name}: registry after the failure: activity={:?} published={:?} captured={captured:?}",
             status.activity,
             status.published
         );
-        let after = still_serving(&mount, &self.before, name);
-        println!(
-            "{name} MOUNT same_view_after_failure=true new_write_served=true paths={}",
-            after.len()
-        );
-
-        // A discarding unmount of this default mount is refused for the
-        // custody before any effect; the machine's unmount record relies on
-        // this code and phase to send the next call.
-        let refused = self.fx.harness.try_unmount(self.token());
+        let refused = self.commit();
         expect!(
             self.checks,
-            matches!(&refused, Err(Failure::Custody(refusal))
-                if refusal.code == ControlCode::Unknown && refusal.phase == "admission"),
-            "{name}: discard over retained custody: {}",
+            matches!(&refused, Err(Failure::Kernel(error))
+                if error.code == ControlCode::Failed && error.phase == "workspace:broken"),
+            "{name}: later Commit must refuse without repair: {}",
             brief(&refused)
+        );
+        let after = self.status();
+        assert_eq!(
+            (
+                after.activity,
+                &after.binding,
+                &after.published,
+                &after.broken
+            ),
+            (
+                status.activity,
+                &status.binding,
+                &status.published,
+                &status.broken
+            )
         );
 
         // An independent session: the Branch head is one Commit of the
@@ -991,32 +1036,7 @@ impl Case {
             &format!("{name}: the landed candidate, fresh bind"),
         );
 
-        // The next Commit request resolves the custody and is admitted: it
-        // publishes the write made since, over the landed Commit, and
-        // installs exactly the tree the mount shows.
-        let head = landed.map(|record| record.id);
-        let later = self.later_exact(&mount, head);
-        expect!(
-            self.checks,
-            later
-                .as_ref()
-                .is_some_and(|record| record.root != candidate),
-            "{name}: the later Commit carries the write made after the failure: {later:?}"
-        );
-        passed(
-            &bash_in(
-                COMMAND,
-                &mount,
-                "set -euo pipefail; cat README.md target/debug/app > /dev/null",
-            ),
-            "reads after the resolution",
-        );
-        println!(
-            "{name} RESOLVED landed={head:?} later_parent=landed later_root_differs={} mount_served_throughout=true",
-            later.as_ref().is_some_and(|record| record.root != candidate)
-        );
-
-        let unmounted = self.unmount();
+        let unmounted = self.unmount(true);
         let directory = self.ready.directory.clone();
         if mount_entry(&directory).is_some() {
             let done = Process::new("umount").arg(&directory).output().unwrap();
@@ -1094,10 +1114,9 @@ fn f2_store_busy_at_publication_is_settled_and_releases_both_owners() {
 
 /// F3. Lost History acknowledgement. External catalog boundary scope; not a
 /// kernel SQLite I/O failure: the wrapper performs the real publication and
-/// then reports an unknown outcome. Custody stays until the next Commit
-/// request, whose one resolution finds the landed Commit and installs it.
+/// then reports an unknown outcome. Only a fresh observer sees the publication.
 #[test]
-fn f3_unknown_history_outcome_is_resolved_by_the_next_commit_and_the_mount_still_serves() {
+fn f3_unknown_history_outcome_stops_the_mount_without_later_repair() {
     let mut case = Case::start(
         "F3",
         "external catalog boundary scope; not a kernel SQLite I/O failure (support/history_boundary.rs Boundary::LostAcknowledgement: real publication, then UnknownOutcome)",
@@ -1115,7 +1134,7 @@ fn f3_unknown_history_outcome_is_resolved_by_the_next_commit_and_the_mount_still
         left.phase,
         left.published
     );
-    case.resolved_tail(left, failure);
+    case.unknown_tail(left, failure);
 }
 
 /// F5. A definite failure inside the producer: real Store Busy. A change

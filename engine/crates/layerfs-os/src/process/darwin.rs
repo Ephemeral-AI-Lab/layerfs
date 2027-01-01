@@ -142,6 +142,14 @@ pub fn boot() -> io::Result<u128> {
     Ok(*BOOT.get_or_init(|| boot))
 }
 
+/// Whether two ids [`boot`] gave can name different boots: only two
+/// `kern.bootsessionuuid` ids (128 bits, fixed for one boot) can. A
+/// `kern.boottime` fallback (under 2^64) moves when the clock is set, so
+/// one boot can give two of them, and it never proves another boot.
+pub fn boots_comparable(a: u128, b: u128) -> bool {
+    a >> 64 != 0 && b >> 64 != 0
+}
+
 fn uuid(text: &str) -> Option<u128> {
     let text = text.trim_end_matches('\0').trim();
     let hex: String = text.chars().filter(|c| *c != '-').collect();

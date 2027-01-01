@@ -503,19 +503,6 @@ pub struct CommitHistoryRequest {
     pub limit: u16,
 }
 
-/// Publication read of one stack's Layer history.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LayerHistoryRequest {
-    /// Stack whose publications are walked.
-    pub stack: LayerStackId,
-    /// Immutable starting Layer; absent means the live stack head.
-    pub start: Option<LayerId>,
-    /// Continuation returned by a previous page.
-    pub cursor: Option<Vec<u8>>,
-    /// Records requested; one to 128.
-    pub limit: u16,
-}
-
 /// Successful result of one Commit publication.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommitOutcome {

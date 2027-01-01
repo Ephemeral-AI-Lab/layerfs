@@ -17,6 +17,7 @@ impl Application {
         connection: &mut Connection,
         manifest: StoreManifest,
         slot: usize,
+        fence: Option<layerfs_protocol::duplex::fence::Fence>,
     ) -> Result<bool, ConnectionFailure> {
         let admitted = {
             let mut state = self.state.lock();
@@ -67,6 +68,8 @@ impl Application {
             })?;
             return Ok(false);
         }
+        // Only an admitted Store transfer may outlive the reserved handshake.
+        drop(fence);
         let l = self.setup.limits;
         let settings = StoreSettings {
             workspace_capacity: l.namespaces as usize,

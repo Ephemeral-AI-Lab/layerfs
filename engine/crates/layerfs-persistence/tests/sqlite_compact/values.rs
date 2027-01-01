@@ -314,9 +314,7 @@ fn assert_doctor_clean(handles: &SqliteHandles) {
 }
 
 fn staged(store: &Path) -> PathBuf {
-    let mut name = store.as_os_str().to_os_string();
-    name.push(".compact");
-    PathBuf::from(name)
+    crate::artifacts::staged_target(store)
 }
 
 #[test]

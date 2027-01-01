@@ -48,37 +48,20 @@ pub(super) fn page(
             for (maximum, id) in children {
                 let canonical = reader.read_canonical(id)?;
                 let child = decode_inode_page(&canonical)?;
-                let (rows, first, last) = match &child {
-                    InodePage::Leaf { entries } => {
-                        for (serial, _) in entries {
-                            InodeIdentity::new(inode_scope, *serial)?;
-                        }
-                        (
-                            entries.len(),
-                            entries.first().map(|row| row.0),
-                            entries.last().map(|row| row.0),
-                        )
-                    }
+                let bounds = match &child {
+                    InodePage::Leaf { entries } => child_keys(entries, inode_scope, child.level())?,
                     InodePage::Branch { children, .. } => {
-                        for (serial, _) in children {
-                            InodeIdentity::new(inode_scope, *serial)?;
-                        }
-                        (
-                            children.len(),
-                            children.first().map(|row| row.0),
-                            children.last().map(|row| row.0),
-                        )
+                        child_keys(children, inode_scope, child.level())?
                     }
                 };
-                if !filled_page(rows, child.level()) {
-                    return Err(ContentError::NonCanonicalPagePartition);
-                }
-                if child.level().checked_add(1) != Some(level) || last != Some(maximum) {
-                    return Err(ContentError::InvalidRecord("inode child summary"));
-                }
-                if first.is_some_and(|first| first <= previous) {
-                    return Err(ContentError::NonCanonicalOrdering);
-                }
+                super::children::check_child(
+                    bounds,
+                    child.level(),
+                    level,
+                    Some(&previous),
+                    &maximum,
+                    "inode child summary",
+                )?;
                 count = count
                     .checked_add(child.subtree_count())
                     .ok_or(ContentError::LengthOverflow)?;
@@ -90,6 +73,20 @@ pub(super) fn page(
             Ok(())
         }
     }
+}
+
+fn child_keys<V>(
+    rows: &[(u64, V)],
+    scope: InodeScope,
+    level: u8,
+) -> ContentResult<Option<(&u64, &u64)>> {
+    for (serial, _) in rows {
+        InodeIdentity::new(scope, *serial)?;
+    }
+    if !filled_page(rows.len(), level) {
+        return Err(ContentError::NonCanonicalPagePartition);
+    }
+    Ok(super::children::bounds(rows))
 }
 
 pub(super) fn root(

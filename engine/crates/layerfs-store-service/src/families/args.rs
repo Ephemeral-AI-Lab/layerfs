@@ -119,12 +119,7 @@ fn context_target(args: &SdkValue) -> Option<(HistoryName, String, ContextTarget
     use crate::history::resolve::FULL;
     let project = HistoryName::new(args.get_text("project")?).ok()?;
     let name = match args.get_text("commit") {
-        Some(text)
-            if text.len() == FULL
-                && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            text
-        }
+        Some(text) if text.len() == FULL && text.bytes().all(|c| c.is_ascii_hexdigit()) => text,
         Some(_) => return None,
         None => args.get_text("branch")?,
     };
@@ -172,12 +167,7 @@ pub fn pinned(
     use crate::history::resolve::{commit, FULL};
     match args.get_text("commit") {
         // a full id opens by itself, a Commit or a publication of main
-        Some(text)
-            if text.len() == FULL
-                && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            Ok(None)
-        }
+        Some(text) if text.len() == FULL && text.bytes().all(|c| c.is_ascii_hexdigit()) => Ok(None),
         Some(text) => Ok(Some(commit(&service.store, stack, text)?.text())),
         None => Ok(None),
     }
@@ -194,12 +184,12 @@ pub fn flag(args: &SdkValue, name: &str, default: bool) -> Result<bool, SdkRefus
 
 /// The required absolute path argument `name`, checked.
 pub fn path(args: &SdkValue, name: &str) -> Result<String, SdkRefusal> {
-    run::path(text(args, name)?)
+    crate::filesystem::path::path(text(args, name)?)
 }
 
 /// The `path` argument, checked; `/` when absent.
 pub fn optional_path(args: &SdkValue) -> Result<String, SdkRefusal> {
-    run::path(args.get_text("path").unwrap_or("/"))
+    crate::filesystem::path::path(args.get_text("path").unwrap_or("/"))
 }
 
 /// A positive line number argument; `default` when absent or null.
@@ -228,7 +218,21 @@ fn mode(change: &SdkValue) -> Result<Option<u32>, SdkRefusal> {
 /// streamed source; without one it is refused where it is applied. A
 /// declared byte length (`streamed: n`) is refused: no route sends one.
 pub fn change(change: &SdkValue) -> Arg<Change<'_>> {
-    let kind = text(change, "op")?;
+    parse_change(change, text(change, "op")?)
+}
+
+/// The old single-change map appended the method after all supplied fields.
+/// An explicit first op, even a malformed one, still wins. Keep parse failures
+/// inside Listed so the engine preserves project and branch refusal order.
+pub(super) fn commit_single(service: &StoreService, args: &SdkValue, kind: &str) -> Answer {
+    let one = match args.get("op") {
+        None => parse_change(args, kind),
+        Some(_) => change(args),
+    };
+    commit_from(service, args, run::Changes::Listed(&[one]))
+}
+
+fn parse_change<'a>(change: &'a SdkValue, kind: &str) -> Arg<Change<'a>> {
     let p = |name| path(change, name);
     Ok(match kind {
         "write" => match (
@@ -343,6 +347,16 @@ fn commit_from(service: &StoreService, args: &SdkValue, changes: run::Changes<'_
         text(args, "branch"),
         changes,
         run::WriteOptions {
+            // Only the host worker supplies this private field. An invalid
+            // identity must not silently publish under another attempt.
+            attempt: match args.get("_host_attempt") {
+                None => None,
+                Some(SdkValue::Bytes(bytes)) => Some(
+                    layerfs_history::CommitAttempt::from_slice(bytes)
+                        .map_err(|_| invalid("host attempt must be 16 bytes"))?,
+                ),
+                Some(_) => return Err(invalid("host attempt must be 16 bytes")),
+            },
             message: args.get_text("message"),
             caller: args.get_text("caller"),
             expected: args.get_text("expected"),

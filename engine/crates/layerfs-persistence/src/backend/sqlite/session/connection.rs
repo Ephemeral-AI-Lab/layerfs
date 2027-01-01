@@ -160,8 +160,8 @@ pub struct SqlWork {
     /// PostgreSQL only: wall time spent opening new server connections,
     /// including lane, mount-peer, reopen, diagnostic and pooler-probe dials.
     pub connect_ns: u64,
-    /// PostgreSQL only: short-lived connections opened by `Connector::one_row`
-    /// (transaction-pooler probes), counted separately from `connects`.
+    /// PostgreSQL only: short-lived connections opened by `Connector::ask`
+    /// (transaction-pooler probes, lost backends ended), counted separately from `connects`.
     pub probe_connects: u64,
     /// PostgreSQL only: times a quarantined writer session opened a new
     /// connection and settled what the closed one left (`session/reopen.rs`).

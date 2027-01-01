@@ -5,7 +5,7 @@
 //! found with work that follows the changed inodes times their depth, not the
 //! tree. An inode is named by the path a breadth-first walk from the root would
 //! reach first: the fewest components, then name order component by component,
-//! which is the order [`locate`](crate::compare::tree::locate) lists in.
+//! which is the order [`locate`](crate::filesystem::tree::entries::locate) lists in.
 //!
 //! The answer is complete only when every inode on the way has as many checked
 //! bindings as its reference count. Otherwise, or past the depth and path
@@ -16,10 +16,10 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use crate::compare::tree::TreeTable;
 use crate::compare::BindingHints;
 use crate::error::ContentResult;
 use crate::filesystem::name::path::PathName;
+use crate::filesystem::tree::entries::TreeTable;
 use crate::object::{AuthenticatedObjects, ObjectId};
 use layerfs_telemetry::timer::TimingScope;
 
@@ -28,8 +28,8 @@ const DEPTH: usize = 4096;
 /// Paths of one inode beyond which a climb gives up.
 const PATHS: usize = 1024;
 
-/// One inode's paths, each as its components from the root.
-type Paths = Rc<Vec<Vec<PathName>>>;
+/// The folder and the name of each place that binds one inode.
+type Bindings = Rc<[(u64, PathName)]>;
 
 /// What naming from recorded bindings did, summed over its calls (#352).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -75,35 +75,73 @@ impl AuthenticatedObjects for Counted<'_> {
     }
 }
 
-/// Climbs one tree's recorded bindings; each inode's paths are found once.
+/// Climbs one tree's recorded bindings; each inode's are checked once.
 struct Climb<'r> {
     reader: &'r dyn AuthenticatedObjects,
     hints: &'r dyn BindingHints,
     tree: &'r TreeTable,
-    /// Paths per inode; `None` when an inode cannot be named completely.
-    paths: HashMap<u64, Option<Paths>>,
+    /// The checked `(parent, name)` bindings of each inode met.
+    known: HashMap<u64, Bindings>,
+    climbed: u64,
     bindings: u64,
 }
 
 impl Climb<'_> {
-    /// Every path of `serial`, or `None` when its bindings, or an ancestor's,
-    /// are not all recorded.
-    fn paths(&mut self, serial: u64, depth: usize) -> ContentResult<Option<Paths>> {
+    /// The components of the path of `serial` that a breadth-first walk
+    /// reaches first, or `None` when its bindings, or a folder's above it, are
+    /// not all recorded, or past the bounds.
+    fn path(&mut self, serial: u64) -> ContentResult<Option<Vec<PathName>>> {
         if serial == self.tree.root_serial() {
-            return Ok(Some(Rc::new(vec![Vec::new()])));
+            return Ok(Some(Vec::new()));
         }
-        if let Some(known) = self.paths.get(&serial) {
-            return Ok(known.clone());
-        }
-        let found = self.climb(serial, depth)?;
-        self.paths.insert(serial, found.clone());
-        Ok(found)
-    }
-
-    fn climb(&mut self, serial: u64, depth: usize) -> ContentResult<Option<Paths>> {
-        if depth >= DEPTH {
+        let Some(bindings) = self.bindings_of(serial)? else {
+            return Ok(None);
+        };
+        if bindings.len() > PATHS {
             return Ok(None);
         }
+        let mut first: Option<Vec<PathName>> = None;
+        for (parent, name) in bindings.iter() {
+            let Some(mut path) = self.folder(*parent)? else {
+                return Ok(None);
+            };
+            path.push(name.clone());
+            if (first.as_ref()).is_none_or(|first| (path.len(), &path) < (first.len(), first)) {
+                first = Some(path);
+            }
+        }
+        Ok(first)
+    }
+
+    /// The components of the only path of a folder. Each folder met keeps its
+    /// parent and name, not its path, and the way up is a loop: a tree can be
+    /// deeper than a thread's stack allows (#1691).
+    fn folder(&mut self, folder: u64) -> ContentResult<Option<Vec<PathName>>> {
+        let (mut names, mut at) = (Vec::new(), folder);
+        while at != self.tree.root_serial() {
+            if names.len() + 1 == DEPTH {
+                return Ok(None);
+            }
+            let Some(bindings) = self.bindings_of(at)? else {
+                return Ok(None);
+            };
+            let [(parent, name)] = &bindings[..] else {
+                return Ok(None);
+            };
+            names.push(name.clone());
+            at = *parent;
+        }
+        names.reverse();
+        Ok(Some(names))
+    }
+
+    /// The recorded bindings of `serial` this tree holds, or `None` when some
+    /// of its bindings are not recorded.
+    fn bindings_of(&mut self, serial: u64) -> ContentResult<Option<Bindings>> {
+        if let Some(known) = self.known.get(&serial) {
+            return Ok(Some(known.clone()));
+        }
+        self.climbed += 1;
         let Some(value) = self.tree.value(self.reader, serial)? else {
             return Ok(None);
         };
@@ -117,25 +155,13 @@ impl Climb<'_> {
         if (checked.len() as u64) < value.namespace_ref_count.max(1) {
             return Ok(None);
         }
-        let mut out = Vec::new();
-        for (parent, name) in checked {
-            let Some(above) = self.paths(parent, depth + 1)? else {
-                return Ok(None);
-            };
-            for path in above.iter() {
-                if out.len() == PATHS {
-                    return Ok(None);
-                }
-                let mut path = path.clone();
-                path.push(name.clone());
-                out.push(path);
-            }
-        }
-        Ok(Some(Rc::new(out)))
+        let checked: Bindings = checked.into_iter().collect();
+        self.known.insert(serial, checked.clone());
+        Ok(Some(checked))
     }
 }
 
-/// The path [`locate`](crate::compare::tree::locate) would give each wanted
+/// The path [`locate`](crate::filesystem::tree::entries::locate) would give each wanted
 /// inode in `tree`, found from `hints` with work that follows the wanted
 /// inodes times their depth; `None` when one of them cannot be named
 /// completely from `hints` (the caller then uses `locate`). `work` gains what
@@ -155,13 +181,14 @@ pub fn name_from_hints(
         reader: &counted,
         hints,
         tree,
-        paths: HashMap::new(),
+        known: HashMap::new(),
+        climbed: 0,
         bindings: 0,
     };
     let named = name_all(&mut climb, wanted);
     work.add(&NamingWork {
         inodes: wanted.len() as u64,
-        climbed: climb.paths.len() as u64,
+        climbed: climb.climbed,
         bindings: climb.bindings,
         reads: counted.reads.get(),
     });
@@ -174,13 +201,7 @@ fn name_all(
 ) -> ContentResult<Option<BTreeMap<u64, String>>> {
     let mut named = BTreeMap::new();
     for serial in wanted {
-        let Some(paths) = climb.paths(*serial, 0)? else {
-            return Ok(None);
-        };
-        let Some(first) = paths
-            .iter()
-            .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
-        else {
+        let Some(first) = climb.path(*serial)? else {
             return Ok(None);
         };
         let path = if first.is_empty() {

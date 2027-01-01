@@ -4,9 +4,8 @@ mod diff;
 mod get;
 mod list;
 
-use crate::dispatch::Calls;
-
-/// Its calls, in the order help lists them.
-pub(crate) fn calls() -> Calls {
-    &[list::CALL, get::CALL, diff::CALL]
+calls! {
+    list::CALL => Host, Immediate;
+    get::CALL => Host, Immediate;
+    diff::CALL => Host, Immediate;
 }

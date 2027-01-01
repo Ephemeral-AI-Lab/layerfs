@@ -3,7 +3,9 @@
 //! frame it travels in to a worker, `{ op, args: { store, store_record?,
 //! ... } }`, encoded by the caller and decoded once in the worker.
 use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::values::take_field;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::borrow::Cow;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -61,6 +63,8 @@ pub enum StoreStep {
     Retire,
     /// Deletes the Store's whole directory on the machine.
     Remove,
+    /// Check the binding before issuing a one-operation removal fingerprint.
+    PrepareRemove,
     /// Writes the project entries a worker keeps beside the Store, rebuilt
     /// from the Store file it holds, by the record sent with the step:
     /// after a move installs the file there, and in the repair a move to
@@ -94,9 +98,10 @@ impl StoreStep {
             Self::Read { .. } => "read",
             Self::Write { .. } => "write",
             Self::Verify { .. } => "verify",
-            Self::Install => "install",
+            Self::Install => "install-copy",
             Self::Retire => "retire",
-            Self::Remove => "remove",
+            Self::Remove => "remove-copy",
+            Self::PrepareRemove => "prepare-remove",
             Self::Entries => "entries",
         }
     }
@@ -123,46 +128,77 @@ impl StepFrame {
         }
     }
 
+    /// Bind this step to the original move or explicit removal.
+    pub fn placement(mut self, id: &str) -> Self {
+        self.store_record = Some(layerfs_home::disk::with_field(
+            self.store_record.unwrap_or_default(),
+            "placement",
+            SdkValue::text(id),
+        ));
+        self
+    }
+
+    pub(super) fn owner(&self) -> Result<&str> {
+        self.store_record
+            .as_ref()
+            .and_then(|r| r.get_text("placement"))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| refused("Conflict", "missing Store copy identity"))
+    }
+
     /// The `store.file` frame.
     pub fn encode(&self) -> SdkValue {
+        self.clone().into_encoded()
+    }
+
+    /// Encode a consumed step, moving the write chunk into the frame.
+    pub fn into_encoded(self) -> SdkValue {
+        let placed = self
+            .store_record
+            .as_ref()
+            .is_some_and(|record| record.get("placement").is_some());
+        let op = match self.step {
+            StoreStep::Snapshot if placed => "snapshot-copy",
+            StoreStep::Read { staged: false, .. } if placed => "read-copy",
+            StoreStep::Write { .. } if placed => "write-copy",
+            StoreStep::Verify { .. } if placed => "verify-copy",
+            StoreStep::Entries if placed => "entries-copy",
+            _ => self.step.name(),
+        };
         let int = |n: u64| SdkValue::Int(n as i64);
-        let mut fields = vec![("store", SdkValue::text(&self.store))];
-        if let Some(record) = &self.store_record {
-            fields.push(("store_record", record.clone()));
+        let mut fields = vec![("store", SdkValue::text(self.store))];
+        if let Some(record) = self.store_record {
+            fields.push(("store_record", record));
         }
-        match &self.step {
+        match self.step {
             StoreStep::Read {
                 offset,
                 len,
                 staged,
             } => {
-                fields.extend([("offset", int(*offset)), ("len", int(*len))]);
-                if *staged {
+                fields.extend([("offset", int(offset)), ("len", int(len))]);
+                if staged {
                     fields.push(("staged", SdkValue::Bool(true)));
                 }
             }
             StoreStep::Write { offset, bytes } => {
-                fields.extend([
-                    ("offset", int(*offset)),
-                    ("bytes", SdkValue::Bytes(bytes.clone())),
-                ]);
+                fields.extend([("offset", int(offset)), ("bytes", SdkValue::Bytes(bytes))]);
             }
             StoreStep::Verify {
                 bytes,
                 sha256,
                 heads,
             } => {
-                let text = |t: &Option<String>| t.as_deref().map(SdkValue::text);
                 fields.extend([
                     ("bytes", bytes.map(SdkValue::Int).unwrap_or_default()),
-                    ("sha256", text(sha256).unwrap_or_default()),
-                    ("heads", text(heads).unwrap_or_default()),
+                    ("sha256", SdkValue::opt_text(sha256)),
+                    ("heads", SdkValue::opt_text(heads)),
                 ]);
             }
             _ => {}
         }
         SdkValue::map([
-            ("op", SdkValue::text(self.step.name())),
+            ("op", SdkValue::text(op)),
             ("args", layerfs_home::reply::values::map_of(fields)),
         ])
     }
@@ -171,52 +207,73 @@ impl StepFrame {
     /// refused it: no step name, no Store, a bad Store name, an unknown
     /// step, then each step's arguments.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        let op = frame
-            .get_text("op")
-            .ok_or_else(|| refused("InvalidInput", "Store step name"))?;
         let args = frame.get("args").unwrap_or(&SdkValue::Null);
+        Self::from_args(frame.get_text("op"), Cow::Borrowed(args))
+    }
+
+    /// Decode the worker's received frame without copying its write chunk.
+    pub fn decode_owned(mut frame: SdkValue) -> Result<Self> {
+        let args = take_field(&mut frame, "args").unwrap_or_default();
+        Self::from_args(frame.get_text("op"), Cow::Owned(args))
+    }
+
+    fn from_args(op: Option<&str>, mut args: Cow<'_, SdkValue>) -> Result<Self> {
+        let op = op.ok_or_else(|| refused("InvalidInput", "Store step name"))?;
         let store = args
             .get_text("store")
             .ok_or_else(|| refused("InvalidInput", "a Store step names its Store"))?;
         layerfs_home::names::StoreName::parse(store)?;
+        let store = store.to_owned();
         let step = match op {
             "stat" => StoreStep::Stat,
             "create" => StoreStep::Create,
             "heads" => StoreStep::Heads,
             "compact-op" => StoreStep::CompactOp,
-            "snapshot" => StoreStep::Snapshot,
+            "snapshot" | "snapshot-copy" => StoreStep::Snapshot,
             "stage" => StoreStep::Stage,
             "unstage" => StoreStep::Unstage,
-            "read" => StoreStep::Read {
-                offset: int(args, "offset")?,
-                len: int(args, "len")?,
+            "read" | "read-copy" => StoreStep::Read {
+                offset: int(&args, "offset")?,
+                len: int(&args, "len")?,
                 staged: matches!(args.get("staged"), Some(SdkValue::Bool(true))),
             },
-            "write" => {
-                let offset = int(args, "offset")?;
-                let Some(SdkValue::Bytes(bytes)) = args.get("bytes") else {
+            "write" | "write-copy" => {
+                let offset = int(&args, "offset")?;
+                let bytes = match &mut args {
+                    Cow::Borrowed(args) => args
+                        .get("bytes")
+                        .filter(|value| matches!(value, SdkValue::Bytes(_)))
+                        .cloned(),
+                    Cow::Owned(args) => take_field(args, "bytes"),
+                };
+                let Some(SdkValue::Bytes(bytes)) = bytes else {
                     return Err(refused("InvalidInput", "`bytes` must be bytes"));
                 };
-                StoreStep::Write {
-                    offset,
-                    bytes: bytes.clone(),
-                }
+                StoreStep::Write { offset, bytes }
             }
-            "verify" => StoreStep::Verify {
+            "verify" | "verify-copy" => StoreStep::Verify {
                 bytes: args.get_int("bytes"),
                 sha256: args.get_text("sha256").map(str::to_owned),
                 heads: args.get_text("heads").map(str::to_owned),
             },
-            "install" => StoreStep::Install,
-            "retire" => StoreStep::Retire,
-            "remove" => StoreStep::Remove,
-            "entries" => StoreStep::Entries,
+            // Different verbs prevent older workers ignoring a guard. Retire is local.
+            "install-copy" => StoreStep::Install,
+            "prepare-remove" => StoreStep::PrepareRemove,
+            "remove-copy" => StoreStep::Remove,
+            "entries" | "entries-copy" => StoreStep::Entries,
             _ => return Err(refused("InvalidInput", format!("no Store step {op}"))),
         };
-        Ok(Self {
-            store: store.to_owned(),
+        let frame = Self {
+            store,
             store_record: args.get("store_record").cloned(),
             step,
-        })
+        };
+        if op.ends_with("-copy") {
+            frame.owner()?;
+            if matches!(frame.step, StoreStep::Read { staged: true, .. }) {
+                return Err(refused("Conflict", "a Store copy cannot read a backup"));
+            }
+        }
+        Ok(frame)
     }
 }

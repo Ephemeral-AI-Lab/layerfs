@@ -129,7 +129,7 @@ A remedy is a declared entry, never free text.
 
 | Finding | `no_fix_reason` because |
 | --- | --- |
-| `workspace.activity`: an uncertain outcome, a mount that a failed request stopped, or retained custody (Ephemeral-AI-Lab/layerfs#747) | no call gives up custody |
+| `workspace.activity`: an uncertain outcome, a mount that a failed request stopped, or retained custody (Ephemeral-AI-Lab/layerfs#747) | `workspace unmount` is not proven to clear it; a broken Workspace's unmount loses its uncommitted changes, so it stays a manual call; a retained teardown may still be running, so its detach outcome (the `ForceUnmounted` receipt's `abort`, `commit` and `cleanup`, which carries no counters since #469) is inspected before another unmount |
 | `project.manifest`: a missing manifest in the home's record (Ephemeral-AI-Lab/layerfs#749) | no call restores it |
 | `project.manifest`: a missing or incomplete entry on the machine a sqlite Store is on (a Store moved there before `store move` wrote the entries) | no proof test yet; the reason names `layerfs store move <store> <machine>` to the machine the Store is already on, which rebuilds the entries from the Store file there (a Workspace mount of the project there writes its entry too) |
 | `daemon.store_session` | `sandbox remove` of that Sandbox leaves its mount holder, which the `store.mount_holders` remedy then settles |

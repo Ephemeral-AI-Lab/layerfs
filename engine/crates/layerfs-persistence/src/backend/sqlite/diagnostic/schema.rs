@@ -166,9 +166,8 @@ fn reappend_caller(scratch: &rusqlite::Connection) -> Result<(), BackendError> {
         .map_err(rows::error)
 }
 
-/// The live schema's caller column, as `ALTER TABLE` writes it. Not the
-/// frozen `ADD_AUTHOR`: step 3 -> 4's append keeps `author` byte for byte,
-/// and this build's doctor re-appends the renamed column.
+/// The live schema's caller column, as `ALTER TABLE` writes it: an earlier
+/// release appended it as `author` and then renamed it.
 const ADD_CALLER: &str = "ALTER TABLE \"commit\" ADD COLUMN caller TEXT \
 CHECK(caller IS NULL OR length(CAST(caller AS BLOB)) BETWEEN 1 AND 255)";
 

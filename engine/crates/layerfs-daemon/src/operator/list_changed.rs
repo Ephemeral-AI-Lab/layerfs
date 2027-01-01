@@ -1,5 +1,4 @@
 //! `backend.daemon.workspace.list_changed`: what a Commit would capture now.
-use super::list_changes::selected;
 use crate::workspace::status::changed::{Changed, Page, Position, ROWS};
 use crate::workspace::Service;
 use layerfs_protocol::daemon::{Answer as ControlAnswer, Reply};
@@ -50,11 +49,14 @@ const EMPTY_PAGES: usize = 16;
 /// The activity is observed just before the read: its word (as the Status
 /// record's `activity` prints), the phase its operation is in (null when
 /// none runs) and when it began. It rides here, not in the Status record,
-/// so that record keeps the bytes other builds read.
+/// so that record keeps the bytes other builds read. A broken Workspace
+/// answers an empty, `partial` list: its changes are lost.
 pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
     let mut page = page(args).map_err(args::failed)?;
-    let workspace = selected(service, args)?;
-    let activity = service.operator_activity(text(args, "path")?);
+    let workspace = service
+        .operator_workspace(text(args, "path")?)
+        .map_err(|e| args::failed(format!("{e:?}")))?;
+    let activity = service.operator_activity(&workspace);
     let under = args.get_text("under");
     let (word, phase, since) = match activity {
         Some((activity, phase, since)) => (
@@ -64,6 +66,17 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
         ),
         None => (SdkValue::Null, SdkValue::Null, SdkValue::Null),
     };
+    // A broken Workspace's changes are lost and its overlay reads nothing:
+    // an empty, partial list, beside the Status record that says broken.
+    if workspace.broken().is_some() {
+        let found = Changed {
+            entries: Vec::new(),
+            partial: true,
+            next: None,
+            held: false,
+        };
+        return Ok(answer(found, [&word, &phase, &since]));
+    }
     let asked = page.as_ref().map(|read| read.rows);
     let mut empty = 0;
     // whether a Commit held changes at any page this call read
@@ -86,6 +99,12 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
         }
         found.partial |= held;
         let mut answer = answer(found, [&word, &phase, &since]);
+        // A folded writeback merge can leave the local and bound roots equal.
+        if matches!(workspace.has_pending_merge(), Ok(true)) {
+            if let SdkValue::Map(fields) = &mut answer {
+                fields.push(("pendingMerge".to_owned(), SdkValue::Bool(true)));
+            }
+        }
         if fits(&answer) {
             return Ok(answer);
         }

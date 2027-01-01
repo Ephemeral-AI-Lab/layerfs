@@ -3,8 +3,7 @@ use layerfs_content::ObjectId;
 use layerfs_history::{CommitOutcome, WorkspaceId};
 use layerfs_protocol::{
     daemon::{
-        Answer, Call, CleanupObservation, CommitControl, ControlCode, ControlRefusal, Reply,
-        Request, UnmountControl, WorkspaceToken,
+        Answer, Call, CommitControl, ControlCode, ControlRefusal, Reply, Request, WorkspaceToken,
     },
     duplex,
     sdk::SdkValue,
@@ -54,17 +53,14 @@ fn observed_reply_keeps_original_exact_token_validation() {
         wrong.namespace += 1;
         let answer = Answer {
             id: call.id,
-            reply: Reply::Cleanup {
-                token: wrong,
-                state: CleanupObservation::Gone,
-            },
+            reply: Reply::Drained(wrong),
         };
         channel.send.send(&answer.encode().unwrap()).unwrap();
     });
     let failed = control
         .call(Request::Observed {
             scope: [7; 32],
-            request: Box::new(Request::Cleanup(token())),
+            request: Box::new(Request::Drain(token())),
             traced: false,
         })
         .unwrap_err();
@@ -83,10 +79,14 @@ fn commit() -> CommitControl {
     }
 }
 fn unchanged() -> Reply {
-    Reply::Committed(CommitOutcome::UpToDate {
-        head: None,
-        root: ObjectId::for_bytes(b"root"),
-    })
+    Reply::Committed {
+        outcome: CommitOutcome::UpToDate {
+            head: None,
+            root: ObjectId::for_bytes(b"root"),
+        },
+        merged: None,
+        folded: false,
+    }
 }
 /// `workspace.commit --detail` (layerfs-project#343): one Commit inside one
 /// traced observation, its reply and telemetry apart. Telemetry the daemon
@@ -117,7 +117,7 @@ fn a_traced_commit_answers_its_own_reply_and_telemetry() {
                 call.request,
                 Request::Observed {
                     scope: [7; 32],
-                    request: Box::new(Request::Commit(commit())),
+                    request: Box::new(Request::Commit(commit(), None)),
                     traced: true,
                 }
             );
@@ -130,17 +130,27 @@ fn a_traced_commit_answers_its_own_reply_and_telemetry() {
     let mut workspace = layerfs_sandbox::internal::workspace(&mut control);
     for told in [Some(telemetry), None] {
         let (reply, given) = workspace.commit_traced(commit(), [7; 32]).unwrap();
-        assert!(matches!(reply, CommitReply::Committed(_)), "{reply:?}");
+        assert!(
+            matches!(
+                reply,
+                CommitReply::Committed {
+                    merged: None,
+                    folded: false,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
         assert_eq!(given, told);
     }
     let failure = workspace.commit_traced(commit(), [7; 32]).unwrap_err();
-    assert_eq!(failure.request, Request::Commit(commit()));
+    assert_eq!(failure.request, Request::Commit(commit(), None));
     assert!(
         matches!(failure.cause, layerfs_sandbox::OperationCause::Remote(ref cause) if *cause == refusal)
     );
     // no answer: the outcome of a Commit that was sent is unknown
     let failure = workspace.commit_traced(commit(), [7; 32]).unwrap_err();
-    assert_eq!(failure.request, Request::Commit(commit()));
+    assert_eq!(failure.request, Request::Commit(commit(), None));
     assert!(
         matches!(failure.cause, layerfs_sandbox::OperationCause::Exchange(_)),
         "{failure:?}"
@@ -153,7 +163,7 @@ fn a_traced_commit_answers_its_own_reply_and_telemetry() {
 fn an_untraced_commit_refuses_a_traced_reply() {
     let (mut control, worker) = pair(|mut channel| {
         let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
-        assert_eq!(call.request, Request::Commit(commit()));
+        assert_eq!(call.request, Request::Commit(commit(), None));
         let answer = Answer {
             id: call.id,
             reply: Reply::Observed {
@@ -186,7 +196,7 @@ fn an_untraced_observation_refuses_a_traced_reply() {
     let failed = control
         .call(Request::Observed {
             scope: [7; 32],
-            request: Box::new(Request::Commit(commit())),
+            request: Box::new(Request::Commit(commit(), None)),
             traced: false,
         })
         .unwrap_err();
@@ -197,18 +207,19 @@ fn an_untraced_observation_refuses_a_traced_reply() {
     worker.join().unwrap();
 }
 #[test]
-fn unmount_force_selects_one_original_request_without_unknown_relinquishment() {
+fn detach_sends_the_ticket_returned_by_revocation() {
     let (mut control, worker) = pair(|mut channel| {
-        for force in [false, true] {
+        for (ticket, busy) in [(7, false), (9, true)] {
             let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
-            let reply = if force {
-                assert_eq!(
-                    call.request,
-                    Request::ForceUnmount {
-                        token: token(),
-                        relinquish_unknown: false
-                    }
-                );
+            assert_eq!(call.request, Request::RevokeForUnmount(token()));
+            let answer = Answer {
+                id: call.id,
+                reply: Reply::Revoked(token(), ticket),
+            };
+            channel.send.send(&answer.encode().unwrap()).unwrap();
+            let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
+            assert_eq!(call.request, Request::DetachRevoked(token(), ticket));
+            let reply = if busy {
                 Reply::Refused(ControlRefusal {
                     code: ControlCode::Busy,
                     phase: "force:admission".into(),
@@ -217,15 +228,7 @@ fn unmount_force_selects_one_original_request_without_unknown_relinquishment() {
                     detail: "original owner retained".into(),
                 })
             } else {
-                // The plain facade unmount discards uncommitted changes.
-                assert_eq!(
-                    call.request,
-                    Request::Unmount(UnmountControl {
-                        token: token(),
-                        discard: true,
-                    })
-                );
-                Reply::Unmounted(token())
+                Reply::Unmounted(token(), layerfs_protocol::daemon::CommitKnowledge::Absent)
             };
             channel
                 .send
@@ -233,17 +236,50 @@ fn unmount_force_selects_one_original_request_without_unknown_relinquishment() {
                 .unwrap();
         }
     });
+    let mut api = layerfs_sandbox::internal::workspace(&mut control);
+    let ticket = api.revoke_for_unmount(token()).unwrap();
     assert_eq!(
-        layerfs_sandbox::internal::workspace(&mut control)
-            .unmount(token(), false)
-            .unwrap(),
-        None
+        api.detach_revoked(token(), ticket).unwrap(),
+        layerfs_sandbox::Unmounted::Closed
     );
-    let failure = layerfs_sandbox::internal::workspace(&mut control)
-        .unmount(token(), true)
-        .unwrap_err();
+    let ticket = api.revoke_for_unmount(token()).unwrap();
+    let failure = api.detach_revoked(token(), ticket).unwrap_err();
     assert!(
         matches!(failure.cause, layerfs_sandbox::OperationCause::Remote(ref cause) if cause.code == ControlCode::Busy && cause.phase == "force:admission")
     );
     worker.join().unwrap();
+}
+/// A failed Attach is released only by a Close that kept no Commit
+/// knowledge: an exact-token `Unmounted` carrying `Unknown` or `Published`
+/// does not fit `ReleaseUnattached`, keeps the original reply and fences the
+/// channel. `DetachRevoked` still answers all three.
+#[test]
+fn detach_revoked_accepts_every_commit_knowledge() {
+    use layerfs_protocol::daemon::CommitKnowledge;
+    let published = || {
+        let Reply::Committed { outcome, .. } = unchanged() else {
+            unreachable!()
+        };
+        CommitKnowledge::Published(Box::new(outcome))
+    };
+    for knowledge in [CommitKnowledge::Unknown, published()] {
+        let sent = knowledge.clone();
+        let (mut control, worker) = pair(move |mut channel| {
+            let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
+            assert_eq!(call.request, Request::DetachRevoked(token(), 5));
+            let answer = Answer {
+                id: call.id,
+                reply: Reply::Unmounted(token(), sent),
+            };
+            channel.send.send(&answer.encode().unwrap()).unwrap();
+        });
+        assert_eq!(
+            layerfs_sandbox::internal::workspace(&mut control)
+                .detach_revoked(token(), 5)
+                .unwrap(),
+            layerfs_sandbox::Unmounted::ClosedWithCommit(knowledge)
+        );
+        assert!(!control.is_failed());
+        worker.join().unwrap();
+    }
 }

@@ -55,9 +55,9 @@ fn a_full_pool_refuses_the_next_client_with_its_counts() {
     assert_eq!(refusal.code, "Capacity", "{refusal:?}");
     let detail = &refusal.detail;
     assert_eq!(detail.get_text("resource"), Some("daemon_control_slot"));
-    assert_eq!(detail.get_int("pool_vacant"), Some(0));
-    assert_eq!(detail.get_int("reserved_vacant"), Some(1));
-    assert_eq!(detail.get_int("retained"), Some(3));
+    assert!(detail.get("pool_vacant").is_none(), "{detail:?}");
+    assert!(detail.get("reserved_vacant").is_none(), "{detail:?}");
+    assert!(detail.get("retained").is_none(), "{detail:?}");
     assert_eq!(detail.get_text("admission"), Some("no-pool-slot"));
     // nothing was attempted, so a later open is safe
     assert!(detail.get_bool("retryable"));
@@ -65,7 +65,6 @@ fn a_full_pool_refuses_the_next_client_with_its_counts() {
         refusal.message.contains("no vacant control slot"),
         "{refusal:?}"
     );
-    assert!(refusal.message.contains("3 retained"), "{refusal:?}");
 }
 
 #[test]

@@ -1,14 +1,10 @@
-//! One daemon a Sandbox's home record names (`daemons`, records layout 4):
+//! One daemon a Sandbox's home record names (`daemons`, records layout 5):
 //! the Store it serves, the Workspaces it holds at most (K, read when it
-//! starts), whether its start is known to have finished (`starting` is
-//! written under the home lock before the mount that starts it is sent, so
-//! a Store in-use check sees it from then on) and, where the home reaches
-//! that daemon directly (#535 G4), the forward of its port, and, for a
-//! PostgreSQL Store whose address or login changed since it was connected,
-//! which one its last mount dialled (`dials`, a token, never a login). One
-//! entry per Store: a Sandbox runs at most one daemon of each Store. As the Sandbox
-//! record does, it keeps unknown, null and mistyped fields as read.
-use super::daemon::Forward;
+//! starts) and, for a PostgreSQL Store whose address or login changed since
+//! it was connected, which one its last mount dialled (`dials`, a token,
+//! never a login). One entry per Store: a Sandbox runs at most one daemon
+//! of each Store. As the Sandbox record does, it keeps unknown, null and
+//! mistyped fields as read.
 use layerfs_home::record::fields::{self, Fields};
 use layerfs_protocol::sdk::SdkValue;
 
@@ -17,23 +13,14 @@ use layerfs_protocol::sdk::SdkValue;
 enum Field {
     Store(String),
     Workspaces(i64),
-    State(String),
-    Forward(Forward),
     Dials(String),
 }
-
-/// A daemon whose start was sent and whose outcome is not yet recorded.
-pub const STARTING: &str = "starting";
-/// A daemon whose start the mount that started it answered.
-pub const STARTED: &str = "started";
 
 impl fields::Field for Field {
     fn decode(name: &str, value: &SdkValue) -> Option<Self> {
         Some(match name {
             "store" => Self::Store(fields::text(value)?),
             "workspaces" => Self::Workspaces(fields::int(value)?),
-            "state" => Self::State(fields::text(value)?),
-            "forward" => Self::Forward(Forward::decode(value)?),
             "dials" => Self::Dials(fields::text(value)?),
             _ => return None,
         })
@@ -43,8 +30,6 @@ impl fields::Field for Field {
         match self {
             Self::Store(_) => "store",
             Self::Workspaces(_) => "workspaces",
-            Self::State(_) => "state",
-            Self::Forward(_) => "forward",
             Self::Dials(_) => "dials",
         }
     }
@@ -52,8 +37,7 @@ impl fields::Field for Field {
     fn encode(&self) -> SdkValue {
         match self {
             Self::Workspaces(n) => SdkValue::Int(*n),
-            Self::Forward(forward) => forward.encode(),
-            Self::Store(text) | Self::State(text) | Self::Dials(text) => SdkValue::text(text),
+            Self::Store(text) | Self::Dials(text) => SdkValue::text(text),
         }
     }
 }
@@ -65,14 +49,22 @@ pub struct DaemonEntry {
 }
 
 impl DaemonEntry {
-    /// The entry of the daemon of Store `store` a mount is about to start,
-    /// holding at most `workspaces` Workspaces: `starting`.
-    pub fn starting(store: &str, workspaces: u32) -> Self {
+    /// The entry a mount adds before it knows whether the daemon of Store
+    /// `store` runs. A successful mount adds its Workspaces limit, which
+    /// also tells another mount's pre-placement refusal to keep the entry.
+    pub fn pending(store: &str) -> Self {
+        Self {
+            fields: Fields::of([Field::Store(store.to_owned())]),
+        }
+    }
+
+    /// The entry of the running daemon of Store `store`, holding at most
+    /// `workspaces` Workspaces.
+    pub fn new(store: &str, workspaces: u32) -> Self {
         Self {
             fields: Fields::of([
                 Field::Store(store.to_owned()),
                 Field::Workspaces(i64::from(workspaces)),
-                Field::State(STARTING.to_owned()),
             ]),
         }
     }
@@ -110,17 +102,9 @@ impl DaemonEntry {
             .and_then(|n| u32::try_from(n).ok())
     }
 
-    /// Whether its start's outcome is not recorded yet.
-    pub fn is_starting(&self) -> bool {
-        self.fields.get(|f| match f {
-            Field::State(text) => Some(text.as_str()),
-            _ => None,
-        }) != Some(STARTED)
-    }
-
-    /// The entry of a daemon whose start finished.
-    pub fn started(mut self) -> Self {
-        self.fields.set(Field::State(STARTED.to_owned()));
+    /// The entry with its running daemon's Workspaces limit.
+    pub fn with_workspaces(mut self, workspaces: u32) -> Self {
+        self.fields.set(Field::Workspaces(i64::from(workspaces)));
         self
     }
 
@@ -138,20 +122,6 @@ impl DaemonEntry {
         if let Some(revision) = revision {
             self.fields.set(Field::Dials(revision.to_owned()));
         }
-        self
-    }
-
-    /// The forward of its daemon's port to this host (#535 G4), if any.
-    pub fn forward(&self) -> Option<&Forward> {
-        self.fields.get(|f| match f {
-            Field::Forward(forward) => Some(forward),
-            _ => None,
-        })
-    }
-
-    /// The entry with the forward of its daemon's port.
-    pub fn with_forward(mut self, forward: Forward) -> Self {
-        self.fields.set(Field::Forward(forward));
         self
     }
 }

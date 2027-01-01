@@ -60,7 +60,7 @@ pub struct WireFailure {
 /// answer that carries it is uncertain (`attempted: true`), never resent.
 pub const OUTCOME_UNKNOWN: &str = "the request was sent; its outcome is not known";
 /// The cause [`WireFailure::container_stopped`] reports.
-pub(crate) const STOPPED: &str = "exact stopped container observation";
+const STOPPED: &str = "exact stopped container observation";
 /// The cause [`WireFailure::identity_changed`] reports.
 pub(crate) const IDENTITY_CHANGED: &str = "saved local daemon identity changed; mounts retained";
 impl WireFailure {
@@ -78,6 +78,18 @@ impl WireFailure {
             observed_container: None,
             requested_container: None,
         })
+    }
+    #[cfg(unix)]
+    pub(crate) fn requested(id: super::ContainerId, cause: RuntimeError) -> Box<Self> {
+        let mut failure = Self::local(cause);
+        failure.requested_container = Some(id);
+        failure
+    }
+    #[cfg(unix)]
+    pub(crate) fn stopped(id: super::ContainerId) -> Box<Self> {
+        let mut failure = Self::requested(id, RuntimeError::Protocol(STOPPED));
+        failure.observed_container = Some(id);
+        failure
     }
     /// The exact requested Sandbox is intact but not running: its daemon
     /// exited, so nothing it held survives.

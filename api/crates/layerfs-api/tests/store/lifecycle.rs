@@ -227,9 +227,11 @@ fn a_gone_pushers_uncertain_op_is_ready_and_settles_into_last_op() {
         record(&home).get("op").is_some(),
         "read-only checks keep op unchanged"
     );
-    // Taking a lease settles the dead op into `last_op` without refusing `Unresolved`.
+    let before = record(&home);
     let held = lease::hold(&home, "shop").unwrap();
     drop(held);
+    assert_eq!(record(&home), before);
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     let settled = record(&home);
     assert_eq!(settled.get("op"), None, "{settled:?}");
     let last_op = settled.get("last_op").expect("last_op");
@@ -378,6 +380,21 @@ fn a_live_read_is_blocked_first_even_with_a_dead_op() {
         !paths::machine_dir(&home, "vm").join("start.lock").exists(),
         "no start was attempted"
     );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn removal_preserves_an_unreadable_store_with_an_unsettled_move() {
+    let home = home_with_stopped(SdkValue::Null);
+    for (skew, uncertain) in [(0, false), (1, false), (1, true)] {
+        set_op(&home, this_process_pushing(skew, uncertain));
+        let before = record(&home);
+        for method in ["store.disconnect", "store.remove"] {
+            let error = refusal(&home, method, &[("store", t("shop"))]);
+            assert_eq!(error.code, "Busy", "{method}");
+            assert_eq!(record(&home), before);
+        }
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -582,7 +599,7 @@ fn a_move_names_what_holds_the_store_and_needs_room_on_the_target() {
         &paths::sandbox_record(&home, "t1"),
         &SdkValue::map([
             ("v", SdkValue::Int(1)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("t1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             (
@@ -648,12 +665,10 @@ fn call_ok(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
     call(home, name, args).unwrap_or_else(|(code, message)| panic!("{name}: {code}: {message}"))
 }
 
-/// C3: `store remove` waits for a step another call holds on its Store
-/// (`store/.<name>.steps.lock`) before it takes the home lock, so a call
-/// that takes the home lock (`store.create`) answers at once meanwhile, and
-/// the remove completes once the step ends.
+/// A contended removal answers before the step ends and leaves the
+/// home free for unrelated work. A fresh removal can then succeed.
 #[test]
-fn a_remove_waiting_for_a_step_holds_no_home_lock() {
+fn a_remove_refuses_a_live_step_without_holding_the_home_lock() {
     let (home, root) = home_with_shop();
     let steps = paths::store_steps_lock(&home, "shop");
     let step = layerfs_home::lock::entity::take(&steps, Duration::from_secs(5), "the test's step")
@@ -669,22 +684,99 @@ fn a_remove_waiting_for_a_step_holds_no_home_lock() {
         let home = home.clone();
         std::thread::spawn(move || call(&home, "store.remove", &[("store", t("shop"))]))
     };
-    // the remove reaches its wait for the step
-    std::thread::sleep(Duration::from_millis(500));
     let created = call(&home, "store.create", &[("name", t("other"))]);
-    let waits = !remover.is_finished();
-    let _ = answered.send(());
-    let while_held = holder.join().unwrap();
     let removed = remover.join().unwrap();
-    assert!(
-        while_held,
-        "store.create waited for the home lock while the remove waited for the step"
-    );
-    assert!(waits, "the remove did not wait for the step");
+    let _ = answered.send(());
+    assert!(holder.join().unwrap(), "remove waited for the held step");
+    assert_eq!(removed.unwrap_err().0, "Busy");
+    assert!(paths::store_file(&home, "shop").is_file());
     created.unwrap();
-    removed.unwrap();
+    call(&home, "store.remove", &[("store", t("shop"))]).unwrap();
     assert!(!paths::store_dir(&home, "shop").exists());
     assert!(paths::store_dir(&home, "other").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn remove_discovers_dead_restore_staging_without_a_leftover_entry() {
+    let (home, root) = home_with_shop();
+    let make = |tag: &str, store: &str| {
+        let dir = home.join("store").join(format!(".restore-{tag}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("store-name"), store).unwrap();
+        std::fs::write(dir.join("lock"), b"").unwrap();
+        std::fs::write(dir.join("store.sqlite"), b"download").unwrap();
+        dir
+    };
+    let unnamed = make("unnamed", "shop");
+    std::fs::remove_file(unnamed.join("store-name")).unwrap();
+    let dead = make("dead", "shop");
+    let other = make("other", "different");
+    let live = make("live", "shop");
+    let lock = std::fs::File::open(live.join("lock")).unwrap();
+    assert!(layerfs_home::lock::flock::try_lock(&lock, true).unwrap());
+    let args = SdkValue::map([("bucket", t("b")), ("file", t("shop"))]);
+    set_op(
+        &home,
+        SdkValue::map([
+            ("id", t("op-restore-dead")),
+            ("name", t("backup.restore")),
+            ("phase", t("download")),
+            ("args", args),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
+            ("started", SdkValue::Int(1)),
+            ("updated", SdkValue::Int(1)),
+            ("uncertain", SdkValue::Bool(false)),
+        ]),
+    );
+    let recovered = layerfs_store::admin::record::settle::settle_dead(&home, "shop")
+        .unwrap()
+        .unwrap();
+    assert!(recovered.op().is_none());
+    assert!(recovered.leftovers().is_empty());
+    assert!(recovered.link("b").unwrap().failed());
+    let broken = make("broken", "shop");
+    let path = broken.join("lock");
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(other.join("lock"), &path).unwrap();
+    let failed = call(&home, "store.remove", &[("store", t("shop"))]).unwrap_err();
+    assert_eq!(failed.0, "Failed", "{failed:?}");
+    assert!(paths::store_file(&home, "shop").is_file());
+    assert!(broken.join("store.sqlite").is_file());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(path, b"").unwrap();
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!broken.exists());
+    assert!(!dead.exists());
+    for kept in [live, other, unnamed] {
+        assert_eq!(
+            std::fs::read(kept.join("store.sqlite")).unwrap(),
+            b"download"
+        );
+    }
+    drop(lock);
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn remove_preserves_store_when_unrecorded_staging_cannot_be_cleaned() {
+    use std::os::unix::fs::PermissionsExt;
+    if layerfs_home::lock::flock::euid() == 0 {
+        crate::invariants::not_run("a read-only folder does not stop uid 0");
+        return;
+    }
+    let (home, root) = home_with_shop();
+    let staging = stuck_restore_folder(&home, "unrecorded", "shop");
+    let failed = call(&home, "store.remove", &[("store", t("shop"))]).unwrap_err();
+    assert_eq!(failed.0, "Failed", "{failed:?}");
+    assert!(paths::store_file(&home, "shop").is_file());
+    assert!(paths::store_record(&home, "shop").is_file());
+    let mode = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(staging.join("stuck"), mode).unwrap();
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!staging.exists());
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -891,7 +983,7 @@ fn a_remove_refused_after_deleting_a_leftover_copy_names_it() {
     .unwrap();
     let copy = paths::store_file(&spare, "shop");
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    std::fs::write(&copy, b"an earlier move's copy").unwrap();
+    snapshot_copy(&home, &root, &spare);
     let entry = SdkValue::map([
         ("kind", t("store_copy")),
         ("on", t("spare")),
@@ -945,7 +1037,7 @@ fn a_remove_refused_after_the_hosts_leftover_copy_went_names_it() {
         &[("store", t("shop")), ("machine", t("box"))],
     );
     let copy = paths::store_file(&home, "shop");
-    std::fs::write(&copy, b"an earlier move's copy").unwrap();
+    snapshot_copy(&home, &root, &home);
     let entry = SdkValue::map([
         ("kind", t("store_copy")),
         ("on", t(host)),
@@ -1083,9 +1175,15 @@ fn a_restore_folder_naming_no_store_holds_no_remove() {
         &home::with_field(record(&home), "leftovers", SdkValue::List(vec![entry])),
     )
     .unwrap();
+    let empty = home.join("store/.restore-readonly");
+    std::fs::create_dir(&empty).unwrap();
+    std::fs::write(empty.join("lock"), b"").unwrap();
+    std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o500)).unwrap();
     let nameless = stuck_restore_folder(&home, "nameless", "shop");
     std::fs::remove_file(nameless.join("store-name")).unwrap();
     let removed = call(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(empty.join("lock").exists());
     std::fs::set_permissions(
         nameless.join("stuck"),
         std::fs::Permissions::from_mode(0o700),
@@ -1101,4 +1199,20 @@ fn a_restore_folder_naming_no_store_holds_no_remove() {
     );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn snapshot_copy(home: &Path, active: &Path, target: &Path) {
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    std::fs::copy(
+        paths::store_file(active, "shop"),
+        paths::store_file(target, "shop"),
+    )
+    .unwrap();
+    let frame = StepFrame {
+        store: "shop".to_owned(),
+        store_record: Some(record(home)),
+        step: StoreStep::Snapshot,
+    }
+    .placement("op-gone");
+    layerfs_store::backend::sqlite::step_run::run(target, &frame).unwrap();
 }

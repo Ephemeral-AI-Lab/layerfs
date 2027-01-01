@@ -4,7 +4,7 @@
 //! reads stays. Public engine API only.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{kernel_close_open_file, kernel_open_file, Temp};
 use std::sync::Arc;
 
 const DIRECTORY: u64 = 50;
@@ -29,7 +29,6 @@ fn node(serial: u64, kind: InodeKind, size: u64, nlink: u64) -> Inode {
         inherited_cutoff: 0,
         born: 0,
         entries: u64::from(kind == InodeKind::Directory),
-        subdirs: 0,
     }
 }
 fn directory() -> Inode {
@@ -242,9 +241,7 @@ fn an_unlinked_open_file_leaves_no_digest_after_its_last_close() {
     put(&db, 100, "f");
     assert_eq!(rows(&db).1, 1);
     let source = db.acquire_base_source(2).unwrap();
-    let open = db
-        .open_file(source, 1, &file(100, BYTES.len() as u64), true)
-        .unwrap();
+    let open = kernel_open_file(&db, 1, &file(100, BYTES.len() as u64), true);
     let publication = db
         .apply(
             source,
@@ -256,7 +253,7 @@ fn an_unlinked_open_file_leaves_no_digest_after_its_last_close() {
         .unwrap();
     db.reply_attempted(publication).unwrap();
     db.release_base_source(source).unwrap();
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     // The tombstone in the active generation stays until a Commit retires it.
     let capture = db.capture().unwrap();
     db.install(capture, [3; 32]).unwrap();

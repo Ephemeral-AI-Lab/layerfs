@@ -592,7 +592,10 @@ mint the ordered `p1:<home id>.worker:<milliseconds>:<nonce>` incarnation,
 write it into the machine's record and pass it to the launched worker as
 `LAYERFS_WORKER_INCARNATION`; the new worker's start sweep closes every
 Sandbox record of the previous incarnation on the worker's side (it ends
-their recorded processes and removes their run folders and records). After
+their recorded processes and removes their run folders and records; one an
+earlier build recorded is never signalled, and goes when its processes are
+proven gone, so its name can be created again after an update; one of the
+retired docker backend stays until a create of its name). After
 the new worker answers, the Stores on that machine are reconciled with the
 token only when `worker.ping` reports the same value. A start that cannot
 confirm the old worker is refused `Failed` before any token is minted, and
@@ -601,8 +604,8 @@ settles no intent.
 It answers `outcome: "started"` with `closed`, the Sandboxes it closed
 (always present on a start that replaced a worker, `[]` when there were
 none), and `left`, one sentence for each Sandbox it skipped or could not
-close (a Sandbox folder whose record cannot be read, one an operation in
-another process holds). It is never refused because Sandboxes exist or
+close (the built-in host environment, or a Sandbox folder whose record
+cannot be read). It is never refused because Sandboxes exist or
 Workspaces are mounted on the machine: they are ephemeral, and an admitted
 Store write still finishes as the worker's drain lets it. Leftovers of
 earlier builds (a Sandbox folder with no record or an unreadable one, the
@@ -679,11 +682,16 @@ provider, does not call the worker, commit or unmount Workspaces one by
 one, and closes this home's Sandboxes on the machine by their records; it
 answers `closed` and `unknown_workspaces` (Workspaces whose state could not
 be confirmed; these are not saved Commits), the first 20 with its count past
-those. On the host machine it ends only this home's recorded Sandbox
-runtimes and commands, without opening the Store or calling the daemon, and
-the machine stays `ready`. A provider failure or uncertain outcome is
-reported, never replayed or turned into success
-([`force_stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/force_stop.rs)).
+those. The host machine, which has no provider, is the exception: it
+closes this home's host Sandboxes by their records in this process,
+records the machine `stopped` (no new host mount until `machine start`)
+and, when the host worker's control endpoint exists, sends it `drain`; a
+forced stop goes on when the drain fails. A Store or host environment still in use is `InUse`
+naming the holders, with the forced answer in `detail.forced_outcome`; the
+machine is `stopped` all the same. A provider failure or uncertain outcome
+is reported, never replayed or turned into success
+([`force_stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/force_stop.rs),
+[`host.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/host.rs)).
 A lost reply keeps `op` (`uncertain: true`, unowned) without blocking reads or writes as `Unresolved`, and settles into `last_op` on the next machine write (`fix: layerfs machine stop <machine>`).
 
 ```console

@@ -20,15 +20,15 @@
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::service::with_service;
 use crate::data::branch::branch_named;
+use crate::Result;
 use layerfs_history::{
-    GcAuditAfter, GcIntent, GcIntentKind, GcScopeKind, Liveness, MountHolderView,
+    BranchId, GcAuditAfter, GcIntent, GcIntentKind, GcScopeKind, HistoryCatalog, Liveness,
+    MountHolderView,
 };
-use layerfs_home::reply::outcome::{failed, refused};
+use layerfs_home::reply::outcome::{conflict, failed, in_use, invalid_input, not_found};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_protocol::sdk::{hex, unhex};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::history::gc_admission;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The actions the call takes.
 pub const ACTIONS: [&str; 6] = [
@@ -78,7 +78,7 @@ impl Repair {
             ("action".to_owned(), text(&self.action)),
             (
                 "op".to_owned(),
-                self.op.map_or(SdkValue::Null, |op| text(&hex(&op))),
+                SdkValue::opt_text(self.op.map(|op| hex(&op))),
             ),
             ("legacy".to_owned(), SdkValue::Bool(self.legacy)),
             ("force".to_owned(), SdkValue::Bool(self.force)),
@@ -95,7 +95,7 @@ impl Repair {
         let named = |name: &str| {
             args.get_text(name)
                 .map(str::to_owned)
-                .ok_or_else(|| refused("InvalidInput", format!("a Store repair names its {name}")))
+                .ok_or_else(|| invalid_input(format!("a Store repair names its {name}")))
         };
         Ok(Self {
             project: named("project")?,
@@ -121,7 +121,7 @@ pub fn op_of(text: Option<&str>) -> Result<Option<[u8; 16]>> {
         Some(text) => unhex(text)
             .and_then(|bytes| bytes.try_into().ok())
             .map(Some)
-            .ok_or_else(|| refused("InvalidInput", "op must be 16 bytes of hex")),
+            .ok_or_else(|| invalid_input("op must be 16 bytes of hex")),
     }
 }
 
@@ -132,19 +132,17 @@ pub fn op_of(text: Option<&str>) -> Result<Option<[u8; 16]>> {
 /// `settle_legacy`.
 pub fn repair_at(open: &OpenArgs, request: &Repair) -> Result<SdkValue> {
     if !ACTIONS.contains(&request.action.as_str()) {
-        return Err(refused(
-            "InvalidInput",
-            format!("action must be one of {}", ACTIONS.join(", ")),
-        ));
+        return Err(invalid_input(format!(
+            "action must be one of {}",
+            ACTIONS.join(", ")
+        )));
     }
     if request.expect_dead
         && (!matches!(request.action.as_str(), "settle" | "release")
             || request.force
             || request.legacy)
     {
-        return Err(refused(
-            "InvalidInput",
-            "--expect-dead applies to settle and release and cannot be combined with --force or --legacy",
+        return Err(invalid_input("--expect-dead applies to settle and release and cannot be combined with --force or --legacy",
         ));
     }
     if request.action == "audit" {
@@ -152,7 +150,9 @@ pub fn repair_at(open: &OpenArgs, request: &Repair) -> Result<SdkValue> {
     }
     let branch = branch_named(open, &request.project, &request.branch)?;
     crate::admin::route::place_view::scoped(open, || {
-        with_service(open, |service| holders(service, branch, request))
+        with_service(open, |service| {
+            holders(service.store.history(), branch, request)
+        })
     })
 }
 
@@ -190,7 +190,7 @@ fn audit_after(after: Option<&SdkValue>) -> Result<Option<GcAuditAfter>> {
     let Some(after) = after else {
         return Ok(None);
     };
-    let malformed = || refused("InvalidInput", "the audit cursor is malformed");
+    let malformed = || invalid_input("the audit cursor is malformed");
     let SdkValue::Text(text) = after else {
         return Err(malformed());
     };
@@ -206,25 +206,14 @@ fn audit_after(after: Option<&SdkValue>) -> Result<Option<GcAuditAfter>> {
 /// Init, merge and removal operations at the Branch or its project.
 /// The same read-only preview as the repair call, on an already opened catalog.
 pub fn preview_catalog(
-    catalog: &dyn layerfs_history::HistoryCatalog,
-    branch: layerfs_history::BranchId,
+    catalog: &dyn HistoryCatalog,
+    branch: BranchId,
     limit: u32,
 ) -> Result<SdkValue> {
-    page(
-        catalog,
-        &intents(catalog, branch)?,
-        &Repair {
-            action: "preview".to_owned(),
-            limit,
-            ..Repair::default()
-        },
-    )
+    page(catalog, &intents(catalog, branch)?, "preview", limit, None)
 }
 
-fn intents(
-    catalog: &dyn layerfs_history::HistoryCatalog,
-    branch: layerfs_history::BranchId,
-) -> Result<Vec<GcIntent>> {
+fn intents(catalog: &dyn HistoryCatalog, branch: BranchId) -> Result<Vec<GcIntent>> {
     let operation = |intent: &GcIntent| {
         matches!(
             intent.kind,
@@ -245,16 +234,12 @@ fn intents(
     Ok(mounts)
 }
 
-fn holders(
-    service: &layerfs_store_service::StoreService,
-    branch: layerfs_history::BranchId,
-    request: &Repair,
-) -> Result<SdkValue> {
-    let catalog = service.store.history();
+fn holders(catalog: &dyn HistoryCatalog, branch: BranchId, request: &Repair) -> Result<SdkValue> {
     let mounts = intents(catalog, branch)?;
+    let Repair { limit, after, .. } = request;
     let action = request.action.as_str();
     if matches!(action, "list" | "preview") {
-        return page(catalog, &mounts, request);
+        return page(catalog, &mounts, action, *limit, after.as_ref());
     }
     if action == "settle_legacy" {
         let mut settled = 0i64;
@@ -271,48 +256,51 @@ fn holders(
     }
     let op = request
         .op
-        .ok_or_else(|| refused("InvalidInput", format!("{action} needs the holder op")))?;
+        .ok_or_else(|| invalid_input(format!("{action} needs the holder op")))?;
     let shown = hex(&op);
-    let found = (mounts.iter().find(|intent| intent.op_id == op)).ok_or_else(|| {
-        refused(
-            "NotFound",
-            format!("no holder {shown} at this Branch or its project"),
-        )
-    })?;
+    let index = mounts
+        .binary_search_by_key(&op, |intent| intent.op_id)
+        .map_err(|_| not_found(format!("no holder {shown} at this Branch or its project")))?;
+    let found = &mounts[index];
     let noun = found.kind.as_str();
-    if request.expect_dead {
+    let settling = action == "settle";
+    if settling && request.legacy && !legacy(found) {
+        return Err(invalid_input(
+            "this holder is not a legacy mount row; --legacy settles only those",
+        ));
+    }
+    if request.expect_dead || (settling && !request.force && !request.legacy) {
         let judged =
             gc_admission::liveness(catalog, std::slice::from_ref(found)).map_err(failed)?;
-        if judged.first() != Some(&Liveness::Dead) {
-            return Err(refused(
-                "Conflict",
-                format!("{noun} holder {shown} is no longer proven dead"),
-            ));
+        if request.expect_dead && judged.first() != Some(&Liveness::Dead) {
+            return Err(conflict(format!(
+                "{noun} holder {shown} is no longer proven dead"
+            )));
+        }
+        if judged.first() == Some(&Liveness::Live) {
+            return Err(in_use(format!(
+                "{noun} holder {shown} still looks live: nothing proves its owner gone; \
+                     settle it with --force once you know it is"
+            )));
         }
     }
-    let state = match action {
-        "settle" => {
-            settle(catalog, found, request)?;
-            "uncertain"
+    let (state, changed) = if settling {
+        ("uncertain", catalog.gc_mark_uncertain(&op))
+    } else {
+        if !found.uncertain {
+            return Err(conflict(format!(
+                "{noun} holder {shown} is not settled: settle it before release"
+            )));
         }
-        _ => {
-            if !found.uncertain {
-                return Err(refused(
-                    "Conflict",
-                    format!("{noun} holder {shown} is not settled: settle it before release"),
-                ));
-            }
-            let operator = operator_label(&request.operator)?;
-            let evidence = format!("action=release;operator={operator};op={shown}");
-            if !catalog.gc_release_done(&op, &evidence).map_err(failed)? {
-                return Err(refused(
-                    "NotFound",
-                    format!("{noun} holder {shown} was already released"),
-                ));
-            }
-            "done"
-        }
+        let operator = operator_label(&request.operator)?;
+        let evidence = format!("action=release;operator={operator};op={shown}");
+        ("done", catalog.gc_release_done(&op, &evidence))
     };
+    if !changed.map_err(failed)? {
+        return Err(not_found(format!(
+            "{noun} holder {shown} was already released"
+        )));
+    }
     Ok(SdkValue::map([
         ("action", SdkValue::text(action)),
         ("operation", SdkValue::text(shown)),
@@ -320,74 +308,33 @@ fn holders(
     ]))
 }
 
-/// Marks `found` uncertain. A holder the owner check and place view still
-/// find `live` is refused `InUse` unless forced; `--legacy` settles only a
-/// mount row without owner or place evidence, which nothing can judge. A row its
-/// owner (or another operator) released since the listing is `NotFound`,
-/// as a second release is.
-fn settle(
-    catalog: &dyn layerfs_history::HistoryCatalog,
-    found: &GcIntent,
-    request: &Repair,
-) -> Result<()> {
-    let noun = found.kind.as_str();
-    if request.legacy && !legacy(found) {
-        return Err(refused(
-            "InvalidInput",
-            "this holder is not a legacy mount row; --legacy settles only those",
-        ));
-    }
-    if !(request.force || request.legacy || request.expect_dead) {
-        let judged =
-            gc_admission::liveness(catalog, std::slice::from_ref(found)).map_err(failed)?;
-        if judged.first() == Some(&Liveness::Live) {
-            return Err(refused(
-                "InUse",
-                format!(
-                    "{noun} holder {} still looks live: nothing proves its owner gone; \
-                     settle it with --force once you know it is",
-                    hex(&found.op_id)
-                ),
-            ));
-        }
-    }
-    if !catalog.gc_mark_uncertain(&found.op_id).map_err(failed)? {
-        return Err(refused(
-            "NotFound",
-            format!("{noun} holder {} was already released", hex(&found.op_id)),
-        ));
-    }
-    Ok(())
-}
-
 /// One page of holders after the cursor's op, each judged now.
 fn page(
-    catalog: &dyn layerfs_history::HistoryCatalog,
+    catalog: &dyn HistoryCatalog,
     mounts: &[GcIntent],
-    request: &Repair,
+    action: &str,
+    limit: u32,
+    after: Option<&SdkValue>,
 ) -> Result<SdkValue> {
-    let after = match &request.after {
-        Some(SdkValue::Text(text)) => op_of(Some(text))?,
-        _ => None,
+    // intents() returns distinct rows in op order. Keep the page borrowed.
+    let start = match after {
+        Some(SdkValue::Text(text)) => {
+            op_of(Some(text))?.map_or(0, |op| mounts.partition_point(|intent| intent.op_id <= op))
+        }
+        _ => 0,
     };
-    let mut left = mounts
-        .iter()
-        .filter(|intent| after.is_none_or(|after| intent.op_id > after));
-    let shown: Vec<GcIntent> = left
-        .by_ref()
-        .take(request.limit as usize)
-        .cloned()
-        .collect();
-    let next = match (left.next(), shown.last()) {
-        (Some(_), Some(last)) => SdkValue::text(hex(&last.op_id)),
+    let remaining = &mounts[start..];
+    let shown = &remaining[..remaining.len().min(limit as usize)];
+    let next = match shown.last() {
+        Some(last) if shown.len() < remaining.len() => SdkValue::text(hex(&last.op_id)),
         _ => SdkValue::Null,
     };
-    let judged = gc_admission::liveness(catalog, &shown).map_err(failed)?;
+    let judged = gc_admission::liveness(catalog, shown).map_err(failed)?;
     let items = (shown.iter().zip(judged))
         .map(|(intent, liveness)| holder_row(intent, liveness))
         .collect();
     Ok(SdkValue::map([
-        ("action", SdkValue::text(&request.action)),
+        ("action", SdkValue::text(action)),
         ("items", SdkValue::List(items)),
         ("next", next),
     ]))
@@ -413,31 +360,27 @@ fn legacy(intent: &GcIntent) -> bool {
 /// `liveness` judged now and `safe` (true unless it still looks live: settle
 /// needs no force).
 fn holder_row(intent: &GcIntent, liveness: Liveness) -> SdkValue {
-    let holder = &MountHolderView::of(intent);
-    let text = |value: Option<&str>| SdkValue::opt_text(value);
+    let holder = MountHolderView::of(intent);
+    let status = holder.state();
+    let legacy = intent.kind == GcIntentKind::Mount && holder.legacy();
+    let text = SdkValue::opt_text;
     let workspace = holder.workspace.map(|ws| hex(&ws));
     SdkValue::map([
         ("operation", SdkValue::text(hex(&holder.op))),
         ("kind", SdkValue::text(intent.kind.as_str())),
-        ("branch", text(holder.branch.as_deref())),
-        ("project", text(holder.project.as_deref())),
-        ("workspace", text(workspace.as_deref())),
-        ("sandbox", text(holder.sandbox.as_deref())),
-        ("machine", text(holder.machine.as_deref())),
-        ("owner_runtime", text(holder.owner_runtime.as_deref())),
-        ("owner_boot", text(holder.owner_boot.as_deref())),
-        (
-            "machine_incarnation",
-            text(holder.machine_incarnation.as_deref()),
-        ),
-        (
-            "sandbox_generation",
-            text(holder.sandbox_generation.as_deref()),
-        ),
-        ("status", SdkValue::text(holder.state())),
+        ("branch", text(holder.branch)),
+        ("project", text(holder.project)),
+        ("workspace", text(workspace)),
+        ("sandbox", text(holder.sandbox)),
+        ("machine", text(holder.machine)),
+        ("owner_runtime", text(holder.owner_runtime)),
+        ("owner_boot", text(holder.owner_boot)),
+        ("machine_incarnation", text(holder.machine_incarnation)),
+        ("sandbox_generation", text(holder.sandbox_generation)),
+        ("status", SdkValue::text(status)),
         ("liveness", SdkValue::text(liveness_word(liveness))),
         ("safe", SdkValue::Bool(liveness != Liveness::Live)),
-        ("legacy", SdkValue::Bool(legacy(intent))),
+        ("legacy", SdkValue::Bool(legacy)),
     ])
 }
 
@@ -450,8 +393,7 @@ fn operator_label(operator: &str) -> Result<&str> {
         return Ok("local");
     }
     if operator.len() > 128 || operator.chars().any(char::is_control) {
-        return Err(refused(
-            "InvalidInput",
+        return Err(invalid_input(
             "operator must be at most 128 characters without control characters",
         ));
     }

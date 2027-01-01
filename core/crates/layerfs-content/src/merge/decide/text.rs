@@ -9,7 +9,7 @@
 
 use std::ops::Range;
 
-use crate::compare::text::{lines, match_lines, match_lines_compact, LineIndex, UNMATCHED};
+use crate::compare::text::{match_lines_compact, LineIndex, UNMATCHED};
 
 /// One conflicting chunk.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -38,15 +38,14 @@ pub const SEPARATOR: &str = "=======";
 /// Closing marker prefix.
 pub const CLOSE: &str = ">>>>>>> ";
 
-/// Merges `ours` and `theirs` against `base`, line by line.
-pub fn merge3(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> TextMerge {
-    let (Some(b), Some(o), Some(t)) = (
-        LineIndex::new(base),
-        LineIndex::new(ours),
-        LineIndex::new(theirs),
-    ) else {
-        return merge3_wide(base, ours, theirs, labels);
-    };
+/// Merges `ours` and `theirs` against `base`, line by line. `None` for a side
+/// of `u32::MAX` bytes or more, past what a [`LineIndex`] addresses.
+pub fn merge3(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> Option<TextMerge> {
+    let (b, o, t) = (
+        LineIndex::new(base)?,
+        LineIndex::new(ours)?,
+        LineIndex::new(theirs)?,
+    );
     let (mo, mt) = (match_lines_compact(&b, &o), match_lines_compact(&b, &t));
     // The merged text is sized before it is written: no line is copied twice
     // and the string never grows, so a large file costs the merge its bytes
@@ -59,63 +58,10 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> TextMe
         hunks: Vec::new(),
     };
     chunks(&b, &o, &t, &mo, &mt, labels, &mut out);
-    TextMerge {
+    Some(TextMerge {
         text: out.text,
         hunks: out.hunks,
-    }
-}
-
-/// [`merge3`] for a side of `u32::MAX` bytes or more, past what a
-/// [`LineIndex`] addresses: its lines are split and matched in `usize`.
-fn merge3_wide(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> TextMerge {
-    let (b, o, t) = (lines(base), lines(ours), lines(theirs));
-    let (mo, mt) = (match_lines(&b, &o), match_lines(&b, &t));
-    let mut out = Output {
-        text: String::with_capacity(ours.len().max(theirs.len())),
-        lines: 0,
-        hunks: Vec::new(),
-    };
-    let (mut bi, mut oi, mut ti) = (0, 0, 0);
-    let chunk = |out: &mut Output, (bi, oi, ti): (usize, usize, usize), (be, oe, te)| {
-        let (cb, co, ct): (&[&str], &[&str], &[&str]) = (&b[bi..be], &o[oi..oe], &t[ti..te]);
-        let owned = |side: &[&str]| {
-            side.iter()
-                .map(|line| (*line).to_owned())
-                .collect::<Vec<_>>()
-        };
-        if co == cb {
-            out.extend(ct);
-        } else if ct == cb || co == ct {
-            out.extend(co);
-        } else {
-            out.hunks.push(Hunk {
-                line: out.lines + 1,
-                ours: owned(co),
-                theirs: owned(ct),
-            });
-            out.marker(OPEN, labels[0]);
-            out.extend(co);
-            out.push(&[SEPARATOR]);
-            out.extend(ct);
-            out.marker(CLOSE, labels[1]);
-        }
-    };
-    for k in 0..b.len() {
-        let (Some(at_o), Some(at_t)) = (mo[k], mt[k]) else {
-            continue;
-        };
-        if at_o < oi || at_t < ti {
-            continue;
-        }
-        chunk(&mut out, (bi, oi, ti), (k, at_o, at_t));
-        out.push(&[b[k]]);
-        (bi, oi, ti) = (k + 1, at_o + 1, at_t + 1);
-    }
-    chunk(&mut out, (bi, oi, ti), (b.len(), o.len(), t.len()));
-    TextMerge {
-        text: out.text,
-        hunks: out.hunks,
-    }
+    })
 }
 
 /// The lines before a base line matched on both sides (`mo`, `mt`) are one
@@ -259,14 +205,6 @@ impl Write for Output {
             ours: ours.map(|at| o.get(at).to_owned()).collect(),
             theirs: theirs.map(|at| t.get(at).to_owned()).collect(),
         });
-    }
-}
-
-impl Output {
-    fn extend(&mut self, lines: &[&str]) {
-        for line in lines {
-            self.push(&[line]);
-        }
     }
 }
 

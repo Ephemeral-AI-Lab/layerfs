@@ -8,7 +8,11 @@
 use std::collections::BTreeMap;
 
 use layerfs_content::filesystem::construction::reference_count::backing::OrderingBacking;
-use layerfs_content::filesystem::{FilesystemObjects, FilesystemResources, PathName};
+use layerfs_content::filesystem::tree::directory::read::{list_after, lookup, DirectoryReadWork};
+use layerfs_content::filesystem::{
+    DirectoryListing, DirectoryRoot, FilesystemObjects, FilesystemRead, FilesystemResources,
+    FilesystemRootId, PathName, Resolved, SymlinkTarget,
+};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, FinalizedConsumer, FinalizedObject,
@@ -342,11 +346,98 @@ impl Session {
     }
 
     /// Reads one path inside the current root.
-    pub fn read(&self) -> ContentResult<layerfs_content::filesystem::FilesystemRead<'_>> {
-        layerfs_content::filesystem::FilesystemRead::new(
-            &self.store,
-            layerfs_content::filesystem::FilesystemRootId(self.root),
+    pub fn read(&self) -> ContentResult<TreeReader<'_>> {
+        TreeReader::new(&self.store, FilesystemRootId(self.root))
+    }
+}
+
+/// A published tree read by path and by serial, through the product's readers.
+pub struct TreeReader<'a> {
+    reader: &'a dyn AuthenticatedObjects,
+    read: FilesystemRead<'a>,
+}
+
+impl<'a> TreeReader<'a> {
+    /// Opens one checked root.
+    pub fn new(
+        reader: &'a dyn AuthenticatedObjects,
+        root: FilesystemRootId,
+    ) -> ContentResult<Self> {
+        let read = FilesystemRead::new(reader, root)?;
+        Ok(Self { reader, read })
+    }
+
+    /// The inodes of several serials, `None` where the table holds none.
+    pub fn lookup_inodes(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
+        self.read.lookup_inodes(serials)
+    }
+
+    /// The inode of one serial; an absent one is `PathNotFound`.
+    pub fn resolve_inode(&self, serial: u64) -> ContentResult<Resolved> {
+        let value = self.lookup_inodes(&[serial])?[0].ok_or(ContentError::PathNotFound)?;
+        Ok(Resolved { serial, value })
+    }
+
+    fn directory(&self, serial: u64) -> ContentResult<DirectoryRoot> {
+        let value = self.resolve_inode(serial)?.value;
+        assert_eq!(value.kind, InodeKind::Directory, "serial {serial}");
+        Ok(DirectoryRoot(value.content_root))
+    }
+
+    /// The inode bound to one name; an unbound name is `PathNotFound`.
+    pub fn resolve_child(&self, parent: u64, name: &PathName) -> ContentResult<Resolved> {
+        let serial = lookup(self.reader, self.directory(parent)?, name)?;
+        self.resolve_inode(serial.ok_or(ContentError::PathNotFound)?)
+    }
+
+    /// The inode at one path, the root's at the empty one.
+    pub fn resolve(&self, path: &str) -> ContentResult<Resolved> {
+        let mut found = self.resolve_inode(self.read.root().root_inode().serial())?;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            found = self.resolve_child(found.serial, &PathName::new(name)?)?;
+        }
+        Ok(found)
+    }
+
+    /// The inode value at one path.
+    pub fn stat(&self, path: &str) -> ContentResult<InodeValue> {
+        Ok(self.resolve(path)?.value)
+    }
+
+    /// One bounded listing page of the directory `serial`.
+    pub fn list_inode(
+        &self,
+        serial: u64,
+        after: Option<&PathName>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> ContentResult<DirectoryListing> {
+        list_after(
+            self.reader,
+            self.directory(serial)?,
+            after,
+            max_entries,
+            max_bytes,
+            &mut DirectoryReadWork::default(),
         )
+    }
+
+    /// One bounded listing page of the directory at one path.
+    pub fn list(
+        &self,
+        path: &str,
+        after: Option<&PathName>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> ContentResult<DirectoryListing> {
+        self.list_inode(self.resolve(path)?.serial, after, max_entries, max_bytes)
+    }
+
+    /// The target of the symlink at one path.
+    pub fn readlink(&self, path: &str) -> ContentResult<SymlinkTarget> {
+        let value = self.stat(path)?;
+        assert_eq!(value.kind, InodeKind::Symlink, "{path}");
+        SymlinkTarget::decode(&self.reader.read_canonical(value.content_root)?)
     }
 }
 

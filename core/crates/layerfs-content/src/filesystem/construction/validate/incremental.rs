@@ -49,7 +49,7 @@ struct Restated {
 
 pub(super) struct Classifier<'c, 's, 'b> {
     reader: &'c dyn AuthenticatedObjects,
-    input: &'c dyn OperationInput,
+    input: &'c OperationInput<'c>,
     topology: FilesystemTopology,
     state: &'c mut ValidationState,
     records: &'c mut TopologyRecords<'s, 'b>,
@@ -69,7 +69,7 @@ pub(super) struct Classifier<'c, 's, 'b> {
 impl<'c, 's, 'b> Classifier<'c, 's, 'b> {
     pub fn new(
         reader: &'c dyn AuthenticatedObjects,
-        input: &'c dyn OperationInput,
+        input: &'c OperationInput<'c>,
         topology: FilesystemTopology,
         state: &'c mut ValidationState,
         records: &'c mut TopologyRecords<'s, 'b>,

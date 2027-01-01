@@ -31,9 +31,9 @@ use crate::admin::host_worker::read::ReadMethod;
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::lease;
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
-use crate::admin::route::resolve::{self, Target};
+use crate::admin::route::resolve;
 use layerfs_home::names::{ProjectName, StoreName};
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{conflict, invalid_input, unsupported, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -52,7 +52,7 @@ pub const RETIRE: &str = "store.postgresql_retire";
 /// any session is taken.
 pub fn checks(args: &SdkValue) -> bool {
     let text = |name| args.get_text(name).is_some_and(|text| !text.is_empty());
-    let Some(method) = args.get_text("method").and_then(read_method) else {
+    let Some(method) = args.get_text("method").and_then(ReadMethod::of) else {
         return false;
     };
     let project_ok = match method.store_wide() {
@@ -69,99 +69,10 @@ pub fn checks(args: &SdkValue) -> bool {
             .all(text)
 }
 
-/// `method`'s argument and answer checks when this route serves it.
-fn read_method(method: &str) -> Option<ReadMethod> {
-    ReadMethod::of(method)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn routed(
-    home: &Path,
-    target: &Target,
-    method: &str,
-    fields: &[(String, SdkValue)],
-) -> Option<Outcome> {
-    use crate::admin::host_worker::read::{
-        record_direct, record_worker, record_worker_unavailable, DirectReason,
-    };
-    use layerfs_machine::route::HostPaths;
-
-    if !crate::admin::host_worker::read::cli() || layerfs_machine::in_process().is_none() {
-        return None;
-    }
-    let StoreRef::Postgres { .. } = &target.store_ref else {
-        return None;
-    };
-    let checked = read_method(method)?;
-    let fields = SdkValue::Map(fields.to_vec());
-    let worker = layerfs_home::names::HOST_MACHINE;
-    // a record connected before login revisions stays direct
-    let Some(revision) = target.record.login_revision() else {
-        record_direct(worker, method, DirectReason::NoLoginRevision);
-        return None;
-    };
-    if !checked.accepts(&fields) {
-        record_direct(worker, method, DirectReason::ArgumentsRejected);
-        return None;
-    }
-    if layerfs_machine::record::machine::MachineRecord::admit_host(home, worker).is_err() {
-        // a stopped host machine keeps PostgreSQL calls direct (§8.1)
-        record_direct(worker, method, DirectReason::HostStopped);
-        return None;
-    }
-    let saved = match crate::backend::postgresql::login::saved(&target.record) {
-        Ok(saved) => saved,
-        Err(refusal) => return Some(Err(refusal)),
-    };
-    let args = SdkValue::map([
-        ("method", SdkValue::text(method)),
-        ("store", SdkValue::text(&target.store)),
-        ("project", SdkValue::text(&target.project)),
-        ("fields", fields),
-        ("login_revision", SdkValue::text(revision)),
-        ("password", SdkValue::text(saved.password())),
-    ]);
-    let paths = match HostPaths::new(home) {
-        Ok(paths) => paths,
-        Err(error) => {
-            layerfs_home::secret::wipe::value(args);
-            return Some(Err(error));
-        }
-    };
-    if !paths.request_fits(OP, &args) {
-        // it goes direct: the copy of the password it carries goes now
-        layerfs_home::secret::wipe::value(args);
-        record_direct(worker, method, DirectReason::EnvelopeExceeded);
-        return None;
-    }
-    // None: no ready worker, so the read goes direct (#833); the copy of
-    // the password the request held went with it
-    match paths.call_validated(OP, args, |value| checked.valid_answer(value)) {
-        Some(outcome) => {
-            record_worker(&outcome);
-            Some(outcome)
-        }
-        None => {
-            record_worker_unavailable();
-            None
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn routed(
-    _home: &Path,
-    _target: &Target,
-    _method: &str,
-    _fields: &[(String, SdkValue)],
-) -> Option<Outcome> {
-    None
-}
-
 /// Runs one authenticated PostgreSQL read request on the host worker.
 pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
     harden();
-    let invalid = || refused("InvalidInput", "invalid host PostgreSQL read request");
+    let invalid = || invalid_input("invalid host PostgreSQL read request");
     let SdkValue::Map(envelope) = request else {
         return Err(invalid());
     };
@@ -169,16 +80,11 @@ pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
         return Err(invalid());
     }
     let method = request.get_text("method").ok_or_else(invalid)?;
-    let allowed = read_method(method).ok_or_else(|| {
-        refused(
-            "Unsupported",
-            "the host worker only serves file read, stat and list",
-        )
-    })?;
+    let allowed = ReadMethod::of(method)
+        .ok_or_else(|| unsupported("the host worker only serves file read, stat and list"))?;
     let Some(fields @ SdkValue::Map(_)) = request.get("fields").filter(|f| allowed.accepts(f))
     else {
-        return Err(refused(
-            "InvalidInput",
+        return Err(invalid_input(
             "invalid or unbounded PostgreSQL read arguments",
         ));
     };
@@ -207,12 +113,13 @@ pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
 pub(crate) fn serve_write(
     home: &Path,
     request: &SdkValue,
-    (method, fields): (&str, &SdkValue),
+    (method, fields, request_id): (&str, &SdkValue, &str),
     source: Option<&mut dyn layerfs_store_service::methods::Source>,
 ) -> Outcome {
     harden();
-    let invalid = || refused("InvalidInput", "invalid host PostgreSQL write request");
+    let invalid = || invalid_input("invalid host PostgreSQL write request");
     let (store, revision, mut open, fields) = prepared(home, request, fields, &invalid, false)?;
+    let fields = super::stream::with_attempt(fields, method, request_id);
     let run_call = |service: &layerfs_store_service::StoreService| {
         let lease = admit(home, &store, revision)?;
         let call = || match source {
@@ -269,7 +176,6 @@ fn prepared<'a>(
         .ok_or_else(invalid)
         .and_then(ProjectName::parse)?;
     resolve::target(home, &format!("{store}/{project}"))?;
-    crate::admin::record::settle::settle_dead(home, &store)?;
     let record = admitted(home, &store, revision)?;
     let dial = crate::backend::postgresql::login::dial_sent(&record, password)?;
     let selection = crate::backend::postgresql::connect::selection_at(&record, dial);
@@ -312,16 +218,14 @@ fn checked(
     let record = StoreRecord::of(home, store)?;
     record.unblocked()?;
     let StoreRef::Postgres { .. } = record.store_ref()? else {
-        return Err(refused(
-            "Unsupported",
-            format!("Store {store} is not a PostgreSQL Store"),
-        ));
+        return Err(unsupported(format!(
+            "Store {store} is not a PostgreSQL Store"
+        )));
     };
     if record.login_revision() != Some(revision) {
-        return Err(refused(
-            "Conflict",
-            format!("Store {store}'s login changed after this call read it; nothing was run"),
-        ));
+        return Err(conflict(format!(
+            "Store {store}'s login changed after this call read it; nothing was run"
+        )));
     }
     layerfs_machine::record::machine::MachineRecord::admit_host(
         home,
@@ -354,7 +258,7 @@ pub fn wipe_request(request: SdkValue) {
 /// of Store `store`'s held sessions, unless it is the record's current one:
 /// `{ closed }`, how many idle sessions closed.
 pub fn retire_request(home: &Path, request: &SdkValue) -> Outcome {
-    let invalid = || refused("InvalidInput", "a retire names its Store and revision");
+    let invalid = || invalid_input("a retire names its Store and revision");
     let store = request
         .get_text("store")
         .ok_or_else(invalid)

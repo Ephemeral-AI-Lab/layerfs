@@ -3,8 +3,9 @@
 Source in `<store>/<name>`; build output in a second Store, `<build-store>/<name>`. It holds one warm build of the source's `main`, with the
 package cache. Every task, on every machine, mounts that build, builds and runs only the test programs it needs, checks the whole workspace
 with the project's lint, publishes, and discards its output. One [builder](#the-builder) follows `main`: it builds everything once per
-change, saves it for the next tasks, and runs every test. All steps are in one script, [`rust_build.py`](rust_build.py): it makes only
-`layerfs` calls and needs `python3`, no `jq`. A coding agent needs [A task](#a-task) only.
+change, saves it for the next tasks, and runs every test. Keep [`rust_build.py`](rust_build.py) and [`rust_test.py`](rust_test.py)
+together. The first drives the LayerFS CLI on the host. The second runs Cargo tests in the Sandbox.
+Use Python 3.9 or newer on both. A coding agent needs [A task](#a-task) only.
 
 ## A task
 
@@ -16,7 +17,7 @@ layerfs branch fork $S <task> main
 rb start $B <task>                   # its own Sandbox, under a second
 layerfs file edit $S <task> ...      # each edit is a Commit; do several, then test once
 rb test $B <task> <program>...       # build and run the test programs of what you changed. Repeat edit and test until it passes
-rb run $B <task> 'cargo fmt --all --check'
+rb run $B <task> 'cargo fmt --all --check' --check
 layerfs branch merge $S <task> main  # take in what landed meanwhile
 rb round $B <task> --check           # the project's lint: proves that the whole workspace still compiles, tests too
 rb test $B <task> <program>...       # once more, on the final Commit
@@ -31,8 +32,11 @@ rb status $B <task>                  # later: have the full tests run on it, and
 - **What nobody has run when you publish:** the tests you did not name. Where a [builder](#the-builder) runs, it runs them on `main`
   afterwards. `status $B <task>` says whether it has. If something fails that names your Branch, repair it or take it back. For a change
   whose reach you cannot judge, run `test $B <task> .` first.
-- Read the last line of each step. `STOPPED:` or `FAILED` means it did not pass, and the exit code is not 0. A `test` line gives the number
-  of tests that ran.
+- Check the exit status. A test failure or timeout exits 1. A missing program, skipped check
+  (`NOT_RUN` or `SKIPPED`) or a filter that ran nothing leaves the run incomplete (exit 2).
+  The same verdict appears in the Workspace log. The totals come from the Rust test harness.
+- With a `gh:<repo>:<issue>` log tag, the helper adds `:check` to the individual build, lint and test commands.
+  Keep the base tag exported. For an arbitrary command, add `--check` after the command to mark it as a check.
 - **How long** (LayerFS, 28 crates): `test` after an edit 20-70 s the first time, 5-15 s after that, plus the tests themselves; lint 45-70
   s. A build may take minutes: start it detached, with a log.
 - **Is a failure yours?** `status` names what fails on `main` since a certain run, what it said, and the Branches published before that run
@@ -88,7 +92,8 @@ python3 rust_build.py setup <build-store>/<name> --source <store>/<name> --image
   with its features, for example `test --locked --workspace --all-features --tests --no-run`: code behind a feature that is not named is
   never compiled. `--check` is its lint command, here without the word `cargo`: `--all-targets` fails where benchmarks need nightly Rust.
   Without `--check` there is no lint step.
-- `--limit <seconds>` stops a test program that runs longer (600).
+- `setup --limit <seconds>` sets the timeout per test program. New setups and saved settings without a limit default to 120 seconds.
+  Existing positive limits stay in effect. For projects that need the old timeout, pass `--limit 600` at setup.
 - **Change the settings:** the same command with all settings and `--replace`. End a running builder first, start it again after. It builds
   anew; tasks already begun go on, and their builds are not saved. When it says that another build was saved meanwhile, nothing was
   recorded: run it again.

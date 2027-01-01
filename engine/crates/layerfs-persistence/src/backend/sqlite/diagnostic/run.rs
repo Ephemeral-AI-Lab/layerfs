@@ -149,56 +149,21 @@ impl SqliteHandles {
             &crate::backend::sqlite::session::transaction::Transaction<'_>,
         ) -> Result<T, BackendError>,
     ) -> Result<T, PersistenceError> {
-        let interrupt = self
-            .storage
+        self.storage
             .session
-            .state
-            .lock()
-            .map_err(|_| PersistenceError::Uncertain)?
-            .connection
-            .get_interrupt_handle();
-        std::thread::scope(|scope| {
-            let (done, ended) = std::sync::mpsc::channel::<()>();
-            // admitted before the SQL runs: without the watcher no deadline or
-            // cancel could cut the audit, so a thread the OS refuses is Capacity
-            let watcher = if options.deadline.is_some() || options.cancelled.is_some() {
-                Some(
-                    std::thread::Builder::new()
-                        .name("layerfs-sql-diag-watch".into())
-                        .spawn_scoped(scope, move || loop {
-                            if options.check().is_err() {
-                                interrupt.interrupt();
-                                break;
-                            }
-                            let wait = options.deadline.map_or(
-                                std::time::Duration::from_millis(20),
-                                |deadline| {
-                                    deadline
-                                        .saturating_duration_since(std::time::Instant::now())
-                                        .min(std::time::Duration::from_millis(20))
-                                },
-                            );
-                            match ended.recv_timeout(wait) {
-                                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    break
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            }
-                        })
-                        .map_err(|_| BackendError::Capacity)?,
-                )
-            } else {
-                None
-            };
-            let result = self.storage.session.run::<_, BackendError>(false, |tx| {
-                options.check()?;
-                body(tx)
-            });
-            drop(done);
-            if watcher.is_some_and(|thread| thread.join().is_err()) {
-                return Err(PersistenceError::Uncertain);
-            }
-            result.map_err(Into::into)
-        })
+            .run::<_, BackendError>(false, |tx| {
+                options.watch_sqlite(
+                    "layerfs-sql-diag-watch",
+                    tx.connection.get_interrupt_handle(),
+                    BackendError::Unknown,
+                    || {
+                        options.check()?;
+                        let value = body(tx)?;
+                        options.check()?;
+                        Ok(value)
+                    },
+                )?
+            })
+            .map_err(Into::into)
     }
 }

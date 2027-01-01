@@ -28,7 +28,7 @@ use layerfs_storage::{
     StoragePolicy,
 };
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{assert_reached, flight, steps, this_turn, Fault, FaultProxy};
+use support::pg::fault_proxy::{assert_reached, flight, steps, Fault, FaultProxy, Take};
 use support::{pg, Temp};
 
 const BINDING: &[u8] = b"acquisition-flights-818";
@@ -576,7 +576,7 @@ fn sample(
     }
 }
 
-fn sweep(tag: &str, fault: Fault) {
+fn sweep(tag: &str, fault: Fault, take: Take) {
     let Some(url) = pg::url() else { return };
     let (proxy, proxied_url) = FaultProxy::start(&url);
     let schema = pg::Schema::new(url, tag);
@@ -589,7 +589,7 @@ fn sweep(tag: &str, fault: Fault) {
             flight(&clean.log),
             clean.answer
         );
-        for at in this_turn(tag, steps(&clean.log, fault)) {
+        for at in take.of(tag, steps(&clean.log, fault)) {
             sample(
                 &schema,
                 &proxy,
@@ -604,10 +604,10 @@ fn sweep(tag: &str, fault: Fault) {
 
 #[test]
 fn flights_drop_at_every_message() {
-    sweep("i3b_flight_drop", Fault::Drop);
+    sweep("i3b_flight_drop", Fault::Drop, Take::Whole);
 }
 
 #[test]
 fn flights_kill_at_every_message() {
-    sweep("i3b_flight_kill", Fault::HoldKill);
+    sweep("i3b_flight_kill", Fault::HoldKill, Take::Listed);
 }

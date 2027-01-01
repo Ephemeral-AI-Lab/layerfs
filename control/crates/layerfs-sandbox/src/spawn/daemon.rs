@@ -189,3 +189,79 @@ impl LocalPaths {
         Ok(Self::at(environment.join("daemon").join(store)))
     }
 }
+
+impl crate::LocalRecord {
+    pub(crate) fn capture(
+        directory: &Path,
+        process: layerfs_os::process::LocalProcess,
+        port: u16,
+        labels: &[(String, String)],
+    ) -> Option<Self> {
+        Some(Self {
+            name: directory.file_name()?.to_str()?.to_owned(),
+            pid: process.pid,
+            start_time: process.start,
+            boot: process.boot,
+            port,
+            labels: labels.to_vec(),
+        })
+    }
+
+    pub(crate) fn process(&self) -> layerfs_os::process::LocalProcess {
+        layerfs_os::process::LocalProcess {
+            pid: self.pid,
+            start: self.start_time,
+            boot: self.boot,
+        }
+    }
+}
+
+/// A failed attempt still consumes that operation. A process that was
+/// never started needs no stop proof before its directory is removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Teardown {
+    Open,
+    StopAttempted,
+    Stopped,
+    DeleteAttempted,
+}
+
+impl Teardown {
+    pub(crate) fn can_delete(self, started: bool) -> bool {
+        self != Self::DeleteAttempted && (!started || self == Self::Stopped)
+    }
+}
+
+pub(crate) fn reap(child: &std::sync::Mutex<Option<std::process::Child>>) -> bool {
+    let mut child = child.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(started) = child.as_mut() {
+        if !matches!(started.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        *child = None;
+    }
+    true
+}
+
+/// Read a bounded suffix without following a replaced log symlink.
+pub(crate) fn log_tail(path: &Path, lines: u16, cap: usize) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)?;
+    let length = file.metadata()?.len();
+    let window = (cap as u64).saturating_mul(4).max(64 * 1024);
+    file.seek(SeekFrom::Start(length.saturating_sub(window)))?;
+    let mut bytes = Vec::new();
+    file.take(window).read_to_end(&mut bytes)?;
+    let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let start = (body.iter().enumerate().rev())
+        .filter(|(_, b)| **b == b'\n')
+        .nth(usize::from(lines).saturating_sub(1))
+        .map_or(0, |(i, _)| i + 1);
+    let tail = &bytes[start..];
+    Ok(tail[tail.len().saturating_sub(cap)..].to_vec())
+}

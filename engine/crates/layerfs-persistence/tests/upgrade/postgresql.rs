@@ -1,5 +1,5 @@
 //! `store upgrade` on PostgreSQL (#804 §5.2), engine level, on the frozen
-//! schema-3 fixture restored into a fresh database per test: the golden
+//! fixtures restored into a fresh database per test: the golden
 //! upgrade (A) with its counts (J), a working Store and the doctor's
 //! admission afterwards (B, D), refusals that change nothing (F), cancel
 //! (H) and the incarnation bump (I). NOT_RUN without
@@ -91,11 +91,6 @@ fn golden_upgrade_keeps_every_head_and_commit_in_two_round_trips() {
         return;
     };
     for (tag, folder, from, variant) in [
-        ("golden", "postgresql/v3", 3, "25c261b205"),
-        ("golden4", "postgresql/v4", 4, "4"),
-        ("golden4u", "postgresql/v4/4-upgraded", 4, "4-upgraded"),
-        ("golden5", "postgresql/v5", 5, "5"),
-        ("golden5u", "postgresql/v5/5-upgraded", 5, "5-upgraded"),
         ("golden6", "postgresql/v6", 6, "6"),
         ("golden6u", "postgresql/v6/6-upgraded", 6, "6-upgraded"),
         ("golden7", "postgresql/v7", 7, "7"),
@@ -229,7 +224,7 @@ fn upgraded_store_has_the_frozen_schema_takes_commits_and_passes_the_doctor() {
     assert_eq!(source, current);
     assert_eq!(
         definition,
-        layerfs_persistence::internals::postgresql_step_columns(true).1
+        layerfs_persistence::internals::postgresql_upgraded_columns(true)
     );
     assert!(definition.contains(
         "commit history_serial bigint NO\ncommit attempt bytea YES\ncommit caller text YES\n"
@@ -354,6 +349,9 @@ fn refusals_change_nothing() {
         )
     };
     for (tag, version, word) in [
+        ("v5", 5, layerfs_persistence::OLD_STORE_UPGRADER),
+        ("v4", 4, layerfs_persistence::OLD_STORE_UPGRADER),
+        ("v3", 3, layerfs_persistence::OLD_STORE_UPGRADER),
         ("v2", 2, "schema version 2"),
         ("v1", 1, "schema version 1"),
         ("newer", 9, "newer than this build"),
@@ -364,7 +362,12 @@ fn refusals_change_nothing() {
             unreachable!()
         };
         assert!(
-            text.contains(word) && !text.contains("outdated"),
+            text.contains(word)
+                && !text.contains("outdated")
+                && !text.contains("backup")
+                && text.contains("; if it is not in the home, connect it with that release first")
+                    == (3..=5).contains(&version)
+                && !text.contains(layerfs_persistence::GC_INTENT_COMMIT),
             "{tag}: {text}"
         );
     }
@@ -468,7 +471,7 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
         return;
     };
     // Set in `check`: message 2 is never sent.
-    let db = FixtureDb::restore_from(&admin, "cancel_check", "postgresql/v5");
+    let db = FixtureDb::restore_from(&admin, "cancel_check", "postgresql/v6");
     let digest = db.digest();
     let cancel = AtomicBool::new(false);
     let request = UpgradeRequest {
@@ -488,7 +491,7 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
     // holder of `branch`, which the assert reads after message 2's `NOWAIT`
     // locks succeeded): the cancel request stops it, 57014, and the server
     // rolled back.
-    let db = FixtureDb::restore_from(&admin, "cancel_wait", "postgresql/v5");
+    let db = FixtureDb::restore_from(&admin, "cancel_wait", "postgresql/v6");
     let mut holder = db.client();
     holder
         .batch_execute("BEGIN; LOCK TABLE branch IN ACCESS EXCLUSIVE MODE")
@@ -532,7 +535,7 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
         .query_one("SELECT schema_version FROM history_meta", &[])
         .unwrap()
         .get(0);
-    assert_eq!((digest, after), (5, 5));
+    assert_eq!((digest, after), (6, 6));
 }
 
 /// A cancel racing COMMIT: whatever the server answered is the answer, and
@@ -544,7 +547,7 @@ fn a_cancel_racing_commit_follows_the_server() {
     };
     let mut seen = (0, 0);
     for round in 0..4 {
-        let db = FixtureDb::restore_from(&admin, &format!("race{round}"), "postgresql/v5");
+        let db = FixtureDb::restore_from(&admin, &format!("race{round}"), "postgresql/v6");
         let digest = db.digest();
         let cancel = AtomicBool::new(false);
         let request = UpgradeRequest {

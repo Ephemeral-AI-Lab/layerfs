@@ -1,8 +1,8 @@
 //! Filesystem meanings are disjoint from the file editor's kind domains.
 use crate::filesystem::construction::input::view::OperationInput;
 use crate::filesystem::root::profile_id;
-use crate::{ConstructionRecordChange, ConstructionRecordExpected, ConstructionRecordKey};
 use crate::{ContentError, ContentResult, ObjectId};
+use crate::{EditRecordChange, EditRecordExpected, EditRecordKey};
 
 pub(super) const CONTEXT: u32 = 0x4653_0000;
 pub(super) const PARENT: u32 = CONTEXT + 1;
@@ -28,10 +28,10 @@ pub(crate) const BINDING_PROVISIONAL: u32 = CONTEXT + 0x31;
 pub(crate) const BINDING_CERTIFIED: u32 = CONTEXT + 0x32;
 pub(super) const WINDOW: usize = 65_536;
 
-pub(crate) fn key(kind: u32, serial: u64) -> ConstructionRecordKey {
+pub(crate) fn key(kind: u32, serial: u64) -> EditRecordKey {
     let mut key = [0; 32];
     key[24..].copy_from_slice(&serial.to_be_bytes());
-    ConstructionRecordKey { kind, key }
+    EditRecordKey { kind, key }
 }
 /// The serial a full enumerated key addresses; any other key shape is refused.
 pub(crate) fn serial(key: [u8; 32]) -> ContentResult<u64> {
@@ -48,7 +48,7 @@ pub(crate) fn serial(key: [u8; 32]) -> ContentResult<u64> {
     }
     Ok(serial)
 }
-pub(super) fn context(input: &dyn OperationInput) -> Vec<u8> {
+pub(super) fn context(input: &OperationInput<'_>) -> Vec<u8> {
     // The base-presence flag distinguishes None from a full all-zero identity.
     let mut value = Vec::with_capacity(106);
     value.extend_from_slice(&[1, u8::from(input.base().is_some())]);
@@ -63,13 +63,10 @@ pub(crate) fn change(
     serial: u64,
     old: Option<Vec<u8>>,
     value: Vec<u8>,
-) -> ConstructionRecordChange {
-    ConstructionRecordChange {
+) -> EditRecordChange {
+    EditRecordChange {
         key: key(kind, serial),
-        expected: old.map_or(
-            ConstructionRecordExpected::Missing,
-            ConstructionRecordExpected::ExactBytes,
-        ),
+        expected: old.map_or(EditRecordExpected::Missing, EditRecordExpected::ExactBytes),
         value: Some(value),
     }
 }

@@ -9,38 +9,139 @@ use crate::filesystem::{
 };
 use crate::object::inode_leaf::InodeValue;
 
-pub(crate) trait OperationInput {
-    fn base(&self) -> Option<FilesystemRootId>;
-    fn scope(&self) -> InodeScope;
-    fn root_serial(&self) -> u64;
-    fn resources(&self) -> FilesystemResources;
-    fn directory_rows(&self) -> usize;
-    fn inode_rows(&self) -> usize;
-    fn new_rows(&self) -> usize;
-    fn directories(&self) -> ContentResult<Box<dyn OperationDirectories<'_> + '_>>;
-    fn directory_for(&self, parent: u64) -> ContentResult<Option<DirectoryRow<'_>>>;
-    fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>>;
-    fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>>;
-    fn value_for(&self, serial: u64) -> ContentResult<Option<InodeValue>>;
-    /// The typed values of at most 64 serials, in the order asked.
-    fn values_for(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
-        serials
-            .iter()
-            .map(|serial| self.value_for(*serial))
-            .collect()
+/// Borrow the public input directly. Only directory access and batched
+/// lookups differ between the two sources.
+pub(crate) enum OperationInput<'a> {
+    Resident(&'a dyn PreparedRows),
+    Streamed(&'a dyn PreparedDirectoryStreams),
+}
+
+impl OperationInput<'_> {
+    pub fn base(&self) -> Option<FilesystemRootId> {
+        match self {
+            Self::Resident(rows) => rows.base(),
+            Self::Streamed(rows) => rows.base(),
+        }
     }
-    fn new_position(&self, serial: u64) -> ContentResult<Option<usize>>;
-    fn is_new(&self, serial: u64) -> ContentResult<bool> {
+    pub fn scope(&self) -> InodeScope {
+        match self {
+            Self::Resident(rows) => rows.scope(),
+            Self::Streamed(rows) => rows.scope(),
+        }
+    }
+    pub fn root_serial(&self) -> u64 {
+        match self {
+            Self::Resident(rows) => rows.root_serial(),
+            Self::Streamed(rows) => rows.root_serial(),
+        }
+    }
+    pub fn resources(&self) -> FilesystemResources {
+        match self {
+            Self::Resident(rows) => rows.resources(),
+            Self::Streamed(rows) => rows.resources(),
+        }
+    }
+    pub fn directory_rows(&self) -> usize {
+        match self {
+            Self::Resident(rows) => rows.directory_rows(),
+            Self::Streamed(rows) => rows.directory_rows(),
+        }
+    }
+    pub fn inode_rows(&self) -> usize {
+        match self {
+            Self::Resident(rows) => rows.inode_rows(),
+            Self::Streamed(rows) => rows.inode_rows(),
+        }
+    }
+    pub fn new_rows(&self) -> usize {
+        match self {
+            Self::Resident(rows) => rows.new_rows(),
+            Self::Streamed(rows) => rows.new_rows(),
+        }
+    }
+    pub fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>> {
+        match self {
+            Self::Resident(rows) => rows.inodes(),
+            Self::Streamed(rows) => rows.inodes(),
+        }
+    }
+    pub fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>> {
+        match self {
+            Self::Resident(rows) => rows.new_inodes(),
+            Self::Streamed(rows) => rows.new_inodes(),
+        }
+    }
+    pub fn value_for(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
+        match self {
+            Self::Resident(rows) => rows.value_for(serial),
+            Self::Streamed(rows) => rows.value_for(serial),
+        }
+    }
+    pub fn new_position(&self, serial: u64) -> ContentResult<Option<usize>> {
+        match self {
+            Self::Resident(rows) => rows.new_position(serial),
+            Self::Streamed(rows) => rows.new_position(serial),
+        }
+    }
+    pub fn is_new(&self, serial: u64) -> ContentResult<bool> {
         Ok(self.new_position(serial)?.is_some())
     }
-    /// Whether each of at most 64 serials is fresh, in the order asked.
-    fn are_new(&self, serials: &[u64]) -> ContentResult<Vec<bool>> {
-        serials.iter().map(|serial| self.is_new(*serial)).collect()
+    pub fn values_for(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
+        match self {
+            Self::Resident(rows) => serials.iter().map(|s| rows.value_for(*s)).collect(),
+            Self::Streamed(rows) => rows.values_for(serials),
+        }
+    }
+    pub fn are_new(&self, serials: &[u64]) -> ContentResult<Vec<bool>> {
+        match self {
+            Self::Resident(_) => serials.iter().map(|s| self.is_new(*s)).collect(),
+            Self::Streamed(rows) => rows.are_new(serials),
+        }
+    }
+    pub fn directories(&self) -> ContentResult<OperationDirectories<'_>> {
+        Ok(match self {
+            Self::Resident(rows) => OperationDirectories::Resident(rows.directories()?),
+            Self::Streamed(rows) => {
+                OperationDirectories::Streamed(*rows, rows.directory_headers()?)
+            }
+        })
+    }
+    pub fn directory_for(&self, parent: u64) -> ContentResult<Option<DirectoryRow<'_>>> {
+        match self {
+            Self::Resident(rows) => Ok(rows.directory_for(parent)?.map(DirectoryRow::resident)),
+            Self::Streamed(rows) => {
+                let header = rows.directory_header(parent)?;
+                if header.is_some_and(|header| header.parent != parent) {
+                    return Err(ContentError::InvalidRecord("directory header lookup"));
+                }
+                Ok(header.map(|header| DirectoryRow {
+                    header,
+                    changes: Changes::Streamed(*rows),
+                }))
+            }
+        }
     }
 }
 
-pub(crate) trait OperationDirectories<'a> {
-    fn next_row(&mut self) -> ContentResult<Option<DirectoryRow<'a>>>;
+/// Each pass owns just the source cursor, without boxing a second adapter.
+pub(crate) enum OperationDirectories<'a> {
+    Resident(Box<dyn DirectoryRowSource + 'a>),
+    Streamed(
+        &'a dyn PreparedDirectoryStreams,
+        Box<dyn DirectoryHeaderSource + 'a>,
+    ),
+}
+
+impl<'a> OperationDirectories<'a> {
+    pub fn next_row(&mut self) -> ContentResult<Option<DirectoryRow<'a>>> {
+        match self {
+            Self::Resident(rows) => Ok(rows.next_row()?.map(DirectoryRow::resident)),
+            Self::Streamed(input, headers) => Ok(headers.next_row()?.map(|header| DirectoryRow {
+                header,
+                changes: Changes::Streamed(*input),
+            })),
+        }
+    }
 }
 
 type ChangeIterator<'a> = Box<dyn Iterator<Item = ContentResult<(PathName, Option<u64>)>> + 'a>;
@@ -92,8 +193,7 @@ impl DirectoryRow<'_> {
         };
         Ok(Box::new(CheckedChanges {
             source,
-            expected: self.header.change_rows,
-            seen: 0,
+            remaining: self.header.change_rows,
             previous: None,
             ended: false,
         }))
@@ -133,8 +233,7 @@ impl DirectoryRow<'_> {
 
 struct CheckedChanges<'a> {
     source: Box<dyn DirectoryChangeSource + 'a>,
-    expected: u64,
-    seen: u64,
+    remaining: u64,
     previous: Option<PathName>,
     ended: bool,
 }
@@ -149,12 +248,12 @@ impl Iterator for CheckedChanges<'_> {
             Err(error) => Err(error),
             Ok(None) => {
                 self.ended = true;
-                return (self.seen != self.expected).then_some(Err(ContentError::InvalidRecord(
+                return (self.remaining != 0).then_some(Err(ContentError::InvalidRecord(
                     "directory change row count",
                 )));
             }
             Ok(Some((name, binding))) => {
-                if self.seen >= self.expected {
+                if self.remaining == 0 {
                     Err(ContentError::InvalidRecord("directory change row count"))
                 } else if self
                     .previous
@@ -165,7 +264,7 @@ impl Iterator for CheckedChanges<'_> {
                 } else if binding.is_some_and(|serial| !super::serial_in_range(serial)) {
                     Err(ContentError::InvalidRecord("inode serial"))
                 } else {
-                    self.seen += 1;
+                    self.remaining -= 1;
                     self.previous = Some(name.clone());
                     Ok((name, binding))
                 }
@@ -175,146 +274,5 @@ impl Iterator for CheckedChanges<'_> {
             self.ended = true;
         }
         Some(result)
-    }
-}
-
-pub(crate) struct ResidentInput<'a> {
-    input: &'a dyn PreparedRows,
-}
-impl<'a> ResidentInput<'a> {
-    pub fn new(input: &'a dyn PreparedRows) -> Self {
-        Self { input }
-    }
-}
-struct ResidentDirectories<'a> {
-    rows: Box<dyn DirectoryRowSource + 'a>,
-}
-impl<'a> OperationDirectories<'a> for ResidentDirectories<'a> {
-    fn next_row(&mut self) -> ContentResult<Option<DirectoryRow<'a>>> {
-        Ok(self.rows.next_row()?.map(DirectoryRow::resident))
-    }
-}
-impl OperationInput for ResidentInput<'_> {
-    fn base(&self) -> Option<FilesystemRootId> {
-        self.input.base()
-    }
-    fn scope(&self) -> InodeScope {
-        self.input.scope()
-    }
-    fn root_serial(&self) -> u64 {
-        self.input.root_serial()
-    }
-    fn resources(&self) -> FilesystemResources {
-        self.input.resources()
-    }
-    fn directory_rows(&self) -> usize {
-        self.input.directory_rows()
-    }
-    fn inode_rows(&self) -> usize {
-        self.input.inode_rows()
-    }
-    fn new_rows(&self) -> usize {
-        self.input.new_rows()
-    }
-    fn directories(&self) -> ContentResult<Box<dyn OperationDirectories<'_> + '_>> {
-        Ok(Box::new(ResidentDirectories {
-            rows: self.input.directories()?,
-        }))
-    }
-    fn directory_for(&self, parent: u64) -> ContentResult<Option<DirectoryRow<'_>>> {
-        Ok(self
-            .input
-            .directory_for(parent)?
-            .map(DirectoryRow::resident))
-    }
-    fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>> {
-        self.input.inodes()
-    }
-    fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>> {
-        self.input.new_inodes()
-    }
-    fn value_for(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
-        self.input.value_for(serial)
-    }
-    fn new_position(&self, serial: u64) -> ContentResult<Option<usize>> {
-        self.input.new_position(serial)
-    }
-}
-
-pub(crate) struct StreamedInput<'a> {
-    input: &'a dyn PreparedDirectoryStreams,
-}
-impl<'a> StreamedInput<'a> {
-    pub fn new(input: &'a dyn PreparedDirectoryStreams) -> Self {
-        Self { input }
-    }
-}
-struct StreamedDirectories<'a> {
-    input: &'a dyn PreparedDirectoryStreams,
-    headers: Box<dyn DirectoryHeaderSource + 'a>,
-}
-impl<'a> OperationDirectories<'a> for StreamedDirectories<'a> {
-    fn next_row(&mut self) -> ContentResult<Option<DirectoryRow<'a>>> {
-        Ok(self.headers.next_row()?.map(|header| DirectoryRow {
-            header,
-            changes: Changes::Streamed(self.input),
-        }))
-    }
-}
-impl OperationInput for StreamedInput<'_> {
-    fn base(&self) -> Option<FilesystemRootId> {
-        self.input.base()
-    }
-    fn scope(&self) -> InodeScope {
-        self.input.scope()
-    }
-    fn root_serial(&self) -> u64 {
-        self.input.root_serial()
-    }
-    fn resources(&self) -> FilesystemResources {
-        self.input.resources()
-    }
-    fn directory_rows(&self) -> usize {
-        self.input.directory_rows()
-    }
-    fn inode_rows(&self) -> usize {
-        self.input.inode_rows()
-    }
-    fn new_rows(&self) -> usize {
-        self.input.new_rows()
-    }
-    fn directories(&self) -> ContentResult<Box<dyn OperationDirectories<'_> + '_>> {
-        Ok(Box::new(StreamedDirectories {
-            input: self.input,
-            headers: self.input.directory_headers()?,
-        }))
-    }
-    fn directory_for(&self, parent: u64) -> ContentResult<Option<DirectoryRow<'_>>> {
-        let header = self.input.directory_header(parent)?;
-        if header.is_some_and(|header| header.parent != parent) {
-            return Err(ContentError::InvalidRecord("directory header lookup"));
-        }
-        Ok(header.map(|header| DirectoryRow {
-            header,
-            changes: Changes::Streamed(self.input),
-        }))
-    }
-    fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>> {
-        self.input.inodes()
-    }
-    fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>> {
-        self.input.new_inodes()
-    }
-    fn value_for(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
-        self.input.value_for(serial)
-    }
-    fn new_position(&self, serial: u64) -> ContentResult<Option<usize>> {
-        self.input.new_position(serial)
-    }
-    fn values_for(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
-        self.input.values_for(serials)
-    }
-    fn are_new(&self, serials: &[u64]) -> ContentResult<Vec<bool>> {
-        self.input.are_new(serials)
     }
 }

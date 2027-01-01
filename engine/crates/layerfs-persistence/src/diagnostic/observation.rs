@@ -1,5 +1,6 @@
 //! Audit options and streamed observations.
-use std::time::Instant;
+use crate::backend::error::BackendError;
+use std::time::{Duration, Instant};
 
 /// Requested coverage and deadline of one audit.
 #[derive(Clone, Copy, Debug, Default)]
@@ -13,6 +14,49 @@ pub struct Options<'a> {
 }
 
 impl Options<'_> {
+    /// Run with a watcher only while this caller owns the connection.
+    /// Joining before returning keeps interrupts out of cleanup and reuse.
+    pub(crate) fn watch_sqlite<T>(
+        self,
+        name: &str,
+        interrupt: rusqlite::InterruptHandle,
+        join_error: BackendError,
+        run: impl FnOnce() -> T,
+    ) -> Result<T, BackendError> {
+        if self.deadline.is_none() && self.cancelled.is_none() {
+            return Ok(run());
+        }
+        std::thread::scope(|scope| {
+            let (done, ended) = std::sync::mpsc::channel::<()>();
+            let watcher = std::thread::Builder::new()
+                .name(name.into())
+                .spawn_scoped(scope, move || loop {
+                    const POLL: Duration = Duration::from_millis(20);
+                    let wait = if self.check().is_err() {
+                        // SQLite clears an idle interrupt at the next statement.
+                        // Keep the stop effective without spinning on an expired deadline.
+                        interrupt.interrupt();
+                        POLL
+                    } else {
+                        self.deadline.map_or(POLL, |end| {
+                            end.saturating_duration_since(Instant::now()).min(POLL)
+                        })
+                    };
+                    if !matches!(
+                        ended.recv_timeout(wait),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                })
+                .map_err(|_| BackendError::Capacity)?;
+            let result = run();
+            drop(done);
+            watcher.join().map_err(|_| join_error)?;
+            Ok(result)
+        })
+    }
+
     pub(crate) fn check(&self) -> Result<(), crate::backend::error::BackendError> {
         if self.deadline.is_some_and(|d| Instant::now() >= d)
             || self

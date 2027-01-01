@@ -55,7 +55,7 @@ check(
 )
 rc, out = rb("round", bld, t)
 check("and the next one is right, without a false warning", rc == 0 and "WARNING" not in out, out)
-lfs("workspace", "unmount", t + ":build-target", "--discard")
+lfs("workspace", "unmount", t + ":build-target")
 rc, out = rb("done", bld, t)
 check(
     "done with its mount gone does not say saved, and leaves the Sandbox",

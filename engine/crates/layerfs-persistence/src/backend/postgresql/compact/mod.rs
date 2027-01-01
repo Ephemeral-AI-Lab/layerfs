@@ -12,13 +12,12 @@
 //!
 //! The module is split by phase: [`types`] (the §8 shapes), [`op`] (the mark
 //! and the op row), [`build`] (Phase A), [`swap`] (Phase B), [`cleanup`]
-//! (Phase C and leftover settling), [`sync`] (the §8 step-10 predicate),
-//! [`report`] (§11) and [`run`] (the orchestration on `PostgresHandles`).
+//! (Phase C and leftover settling), [`sync`] (the §8 step-10 predicate)
+//! and [`run`] (the orchestration on `PostgresHandles`).
 
 mod build;
 mod cleanup;
 mod op;
-mod receipt;
 pub(crate) mod repack;
 mod run;
 mod swap;
@@ -26,6 +25,5 @@ mod sync;
 mod types;
 
 pub use op::{decode_kept_waste, encode_kept_waste};
-pub use receipt::report;
 pub use sync::{effective_rank, standby_satisfied, sync_name, sync_rank, Replica};
-pub use types::{takes_rebuild_path, PostgresCompactError};
+pub use types::PostgresCompactError;

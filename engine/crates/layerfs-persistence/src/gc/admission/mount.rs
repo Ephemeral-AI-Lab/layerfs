@@ -269,6 +269,7 @@ pub(crate) fn register_separately(
                 session,
                 provider.catalog_id,
                 &advisory_keys(provider.catalog_id, intent),
+                intent.branch.as_deref(),
             )?;
             let mode = match intent.kind {
                 GcIntentKind::Mount => Mode::Admit,

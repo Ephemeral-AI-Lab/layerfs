@@ -6,25 +6,28 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::plan::{
     build,
-    codec::{put_entry, Cursor},
     spill::{Spill, SpillStack},
 };
 use super::rule::lww::Rules;
-use super::workspace_time::{File, Files};
+use super::workspace_time::Files;
 use crate::compare::{
-    bytes::same_content,
+    bytes::same_contents,
     changes::{ChangeWalk, Pair},
     pages::{Difference, ReadAhead},
-    tree::{binding_changes, inode_differences, EntryFacts, TreeTable},
+    tree::inode_differences,
     DifferenceWork,
 };
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::attribute::{portable_root, read_portable, AttributeReadWork};
+use crate::filesystem::tree::entries::TreeTable;
 use crate::filesystem::tree::pages::format::CompactInodes;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use crate::object::{AuthenticatedObjects, DiscardingConsumer, FinalizedConsumer};
-use crate::IndexedConstructionBacking;
+use crate::IndexedEditBacking;
+
+/// Files whose contents are compared together.
+const FILES: usize = 256;
 
 /// The destination-relative result of stamping the merge.
 pub struct BranchMergeTime {
@@ -65,7 +68,7 @@ pub fn stamp_branch_merge(
     after: FilesystemRootId,
     time: (i64, u32),
     context: Option<MergeTimeContext<'_>>,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<BranchMergeTime> {
     stamp(
@@ -89,7 +92,7 @@ pub fn stamp_publication(
     before: FilesystemRootId,
     after: FilesystemRootId,
     time: (i64, u32),
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<FilesystemRootId> {
     Ok(stamp(
@@ -168,6 +171,7 @@ fn restamp_sources(
     let reader = edit.reader;
     let mut merged = Probe::new(ours, result);
     let mut incoming = Probe::new(base, theirs);
+    let mut files: Vec<ChangedFile> = Vec::new();
     inode_differences(
         reader,
         Some(base),
@@ -180,24 +184,53 @@ fn restamp_sources(
             if ours_val.kind == InodeKind::Directory || edit.changed_inodes.contains_key(&serial) {
                 return Ok(());
             }
-            let changed_from_base = match base_val.filter(|b| b.kind == ours_val.kind) {
-                Some(b) => !edit.same_bytes(b, ours_val)?,
-                None => true,
-            };
-            if !changed_from_base || merged.at(reader, serial)?.is_some() {
-                return Ok(());
+            files.push((serial, base_val.copied(), *ours_val));
+            if files.len() == FILES {
+                restamp_files(
+                    edit,
+                    &std::mem::take(&mut files),
+                    &mut merged,
+                    &mut incoming,
+                )?;
             }
-            // Preserve destination time when both sides converged to identical bytes.
-            if let Some(t_val) = incoming.at(reader, serial)?.and_then(|&(_, _, t)| t) {
-                if t_val.kind == ours_val.kind && edit.same_bytes(ours_val, &t_val)? {
-                    return Ok(());
-                }
-            }
-            edit.changed_inodes.insert(serial, *ours_val);
             Ok(())
         },
-    )
+    )?;
+    restamp_files(edit, &files, &mut merged, &mut incoming)
 }
+
+/// Pass 2 for some of the files `ours` changed, in serial order.
+fn restamp_files(
+    edit: &mut Edit<'_, '_, '_, '_>,
+    files: &[ChangedFile],
+    merged: &mut Probe,
+    incoming: &mut Probe,
+) -> ContentResult<()> {
+    let reader = edit.reader;
+    // The files both sides changed: here `ours`' value is the old one.
+    let mut both: Vec<ChangedFile> = Vec::new();
+    for (&(serial, _, ours), same) in files.iter().zip(edit.kept_bytes(files)?) {
+        if same || merged.at(reader, serial)?.is_some() {
+            continue;
+        }
+        match incoming.at(reader, serial)?.and_then(|&(_, _, t)| t) {
+            Some(theirs) => both.push((serial, Some(ours), theirs)),
+            None => {
+                edit.changed_inodes.insert(serial, ours);
+            }
+        }
+    }
+    // Preserve destination time when both sides converged to identical bytes.
+    for (&(serial, ours, _), same) in both.iter().zip(edit.kept_bytes(&both)?) {
+        if let Some(ours) = ours.filter(|_| !same) {
+            edit.changed_inodes.insert(serial, ours);
+        }
+    }
+    Ok(())
+}
+
+/// A changed file: its serial, what the serial held before and what it holds.
+type ChangedFile = (u64, Option<InodeValue>, InodeValue);
 
 /// One row of an inode difference: the serial, then its left and right values.
 type Row = (u64, Option<InodeValue>, Option<InodeValue>);
@@ -243,7 +276,7 @@ fn stamp(
     after: FilesystemRootId,
     clock: Clock,
     context: Option<MergeTimeContext<'_>>,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<BranchMergeTime> {
     let (time, keep_replacement_time) = match clock {
@@ -268,6 +301,7 @@ fn stamp(
     let mut objects = FilesystemObjects::new_with_accepted(reader, consumer, reader);
     let mut edit = Edit::new(reader, &mut objects, timing, &spill);
     edit.keep_replacement_time = keep_replacement_time;
+    let mut files: Vec<ChangedFile> = Vec::new();
     inode_differences(
         reader,
         Some(&before_tree),
@@ -295,29 +329,16 @@ fn stamp(
                     }
                 }
                 InodeKind::RegularFile | InodeKind::Symlink => {
-                    if let Some(old) = old.filter(|old| old.kind == new.kind) {
-                        if edit.same_bytes(old, new)? {
-                            // A changed name can have already made this serial newer.
-                            if old.metadata_root != new.metadata_root
-                                && !edit.changed_inodes.contains_key(&serial)
-                                && !edit.plan.valued(serial)?
-                            {
-                                let prior = edit.metadata(old)?;
-                                edit.set_time(
-                                    serial,
-                                    *new,
-                                    (prior.mtime_seconds, prior.mtime_nanoseconds),
-                                )?;
-                            }
-                            return Ok(());
-                        }
+                    files.push((serial, old.copied(), *new));
+                    if files.len() == FILES {
+                        edit.stamp_files(&std::mem::take(&mut files))?;
                     }
-                    edit.record_changed(serial, *new);
                 }
             }
             Ok(())
         },
     )?;
+    edit.stamp_files(&files)?;
     edit.replaced(&before_tree, &result)?;
 
     let mut derived_serials = HashSet::new();
@@ -461,9 +482,9 @@ pub(super) struct Edit<'a, 'objects, 'records, 'spill> {
     pub(super) objects: &'objects mut FilesystemObjects<'a>,
     pub(super) timing: &'a TimingScope<'a, Active>,
     pub(super) plan: build::Plan<'spill, 'records>,
-    spill: &'spill Spill<'records>,
-    directories: SpillStack,
-    keep_replacement_time: bool,
+    pub(super) spill: &'spill Spill<'records>,
+    pub(super) directories: SpillStack,
+    pub(super) keep_replacement_time: bool,
     content_changed: bool,
     /// The files to stamp, by serial: one entry per changed file, so this
     /// map, like the two sets of `collect_derived_serials`, is sized by the
@@ -497,8 +518,31 @@ impl<'a, 'objects, 'records, 'spill> Edit<'a, 'objects, 'records, 'spill> {
 }
 
 impl Edit<'_, '_, '_, '_> {
-    fn same_bytes(&self, old: &InodeValue, new: &InodeValue) -> ContentResult<bool> {
-        same_content(self.reader, old, new, u64::MAX, self.timing.child("bytes"))
+    /// Whether each file holds the bytes its serial held before.
+    fn kept_bytes(&self, files: &[ChangedFile]) -> ContentResult<Vec<bool>> {
+        let pairs: Vec<_> = files
+            .iter()
+            .filter_map(|(_, old, new)| Some(((*old)?, *new)))
+            .collect();
+        let mut same = same_contents(self.reader, &pairs, self.timing)?.into_iter();
+        let same = |old: &Option<InodeValue>| old.is_some() && same.next() == Some(true);
+        Ok(files.iter().map(|(_, old, _)| old).map(same).collect())
+    }
+
+    /// Decides some of the files whose inodes differ.
+    fn stamp_files(&mut self, files: &[ChangedFile]) -> ContentResult<()> {
+        for (&(serial, old, new), same) in files.iter().zip(self.kept_bytes(files)?) {
+            let Some(old) = old.filter(|_| same) else {
+                self.record_changed(serial, new);
+                continue;
+            };
+            if old.metadata_root != new.metadata_root {
+                let prior = self.metadata(&old)?;
+                let time = (prior.mtime_seconds, prior.mtime_nanoseconds);
+                self.set_time(serial, new, time)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn metadata(
@@ -513,7 +557,7 @@ impl Edit<'_, '_, '_, '_> {
         )
     }
 
-    fn record_changed(&mut self, serial: u64, value: InodeValue) {
+    pub(super) fn record_changed(&mut self, serial: u64, value: InodeValue) {
         self.content_changed = true;
         self.changed_inodes.insert(serial, value);
     }
@@ -531,127 +575,17 @@ impl Edit<'_, '_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn defer_names(
+    /// Gives `new` the time `old` had, over any stamp it got before.
+    pub(super) fn keep_time(
         &mut self,
-        old_serial: u64,
-        old: InodeValue,
         serial: u64,
-        new: InodeValue,
-    ) -> ContentResult<()> {
-        let mut row = Vec::new();
-        put_entry(
-            &mut row,
-            &EntryFacts {
-                serial: old_serial,
-                value: old,
-            },
-        );
-        put_entry(&mut row, &EntryFacts { serial, value: new });
-        self.directories.push(self.spill, row)
-    }
-
-    /// Compares the names of every directory deferred, and of those they
-    /// defer in turn.
-    pub(super) fn replaced(&mut self, before: &TreeTable, after: &TreeTable) -> ContentResult<()> {
-        while let Some(bytes) = self.directories.pop(self.spill)? {
-            let mut row = Cursor(&bytes);
-            let old = row.entry()?.value;
-            let new = row.entry()?.value;
-            row.end()?;
-            self.replaced_names(before, after, old, new)?;
-        }
-        Ok(())
-    }
-
-    // A file can replace another file at a name without its own inode changing
-    // (for example, rename over an existing source file). Compare those
-    // bindings in windows, in addition to the changed inode records.
-    fn replaced_names(
-        &mut self,
-        before: &TreeTable,
-        after: &TreeTable,
         old: InodeValue,
         new: InodeValue,
     ) -> ContentResult<()> {
-        const WINDOW: usize = 256;
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        binding_changes(
-            self.reader,
-            Some(old.content_root),
-            Some(new.content_root),
-            &mut DifferenceWork::default(),
-            |_, old, new| {
-                if let (Some(old), Some(new)) = (old, new) {
-                    left.push(old);
-                    right.push(new);
-                    if left.len() == WINDOW {
-                        self.replacements(before, after, &left, &right)?;
-                        left.clear();
-                        right.clear();
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        self.replacements(before, after, &left, &right)
-    }
-
-    fn replacements(
-        &mut self,
-        before: &TreeTable,
-        after: &TreeTable,
-        left: &[u64],
-        right: &[u64],
-    ) -> ContentResult<()> {
-        if left.is_empty() {
-            return Ok(());
-        }
-        if let Some(files) = &mut self.files {
-            files.count(0, left.len())?;
-        }
-        let left_values = before.values(self.reader, left)?;
-        let values = after.values(self.reader, right)?;
-        for ((old, new), (&old_serial, &serial)) in left_values
-            .into_iter()
-            .zip(values)
-            .zip(left.iter().zip(right))
-        {
-            let (Some(old), Some(new)) = (old, new) else {
-                return Err(ContentError::InvalidRecord("merge time binding"));
-            };
-            if new.kind == InodeKind::Directory {
-                if old.kind == InodeKind::Directory {
-                    if old.content_root != new.content_root {
-                        self.defer_names(old_serial, old, serial, new)?;
-                    } else if self.keep_replacement_time {
-                        // Another directory with the same listing replaced it:
-                        // like a same-bytes file, keep the time seen on main.
-                        let prior = self.metadata(&old)?;
-                        let time = (prior.mtime_seconds, prior.mtime_nanoseconds);
-                        self.set_time(serial, new, time)?;
-                    }
-                }
-            } else if self.files.is_some() {
-                self.note(File {
-                    serial,
-                    was: old_serial,
-                    old: Some(old),
-                    new,
-                    replaced: true,
-                })?;
-            } else if !self.same_bytes(&old, &new)? {
-                self.record_changed(serial, new);
-            } else if self.keep_replacement_time && new.namespace_ref_count == 1 {
-                // This is the inode's only path. Override its provisional
-                // stamp with the time seen at the same path on main.
-                self.changed_inodes.remove(&serial);
-                let prior = self.metadata(&old)?;
-                let time = (prior.mtime_seconds, prior.mtime_nanoseconds);
-                let kept = with_time(self.reader, self.objects, new, time)?;
-                self.plan.value(serial, kept)?;
-            }
-        }
-        Ok(())
+        self.changed_inodes.remove(&serial);
+        let prior = self.metadata(&old)?;
+        let time = (prior.mtime_seconds, prior.mtime_nanoseconds);
+        let kept = with_time(self.reader, self.objects, new, time)?;
+        self.plan.value(serial, kept)
     }
 }

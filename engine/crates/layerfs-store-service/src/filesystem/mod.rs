@@ -6,6 +6,7 @@ pub mod change;
 pub mod compare;
 pub mod facts;
 pub mod paged;
+pub mod path;
 pub mod root;
 pub mod text;
 pub mod tree;

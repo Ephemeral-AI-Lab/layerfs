@@ -96,23 +96,14 @@ pub(super) enum Reached {
 
 impl HostPaths {
     /// Whether an intended request fits before selecting the host route.
-    /// A trial frame that carries a login, and its copy of `args`, are
-    /// overwritten before they are freed (#819 P-B).
+    /// Borrow arguments so a direct route keeps them without copying a login.
     pub fn request_fits(&self, op: &str, args: &SdkValue) -> bool {
         if !self.fits() {
             return false;
         }
         let placeholder = "0".repeat(CORRELATION_LEN);
-        let trial = request(op, args.clone(), &placeholder, &placeholder);
-        let secret = frame::carries_login(&trial);
-        let trial = layerfs_home::secret::wipe::Guard::new(trial, secret);
-        match frame::encode(trial.get(), HOST_MAX_REQUEST) {
-            Ok(frame) => {
-                frame::release(frame, secret);
-                true
-            }
-            Err(_) => false,
-        }
+        let trial = request(op, SdkValue::Null, &placeholder, &placeholder);
+        frame::request_fits(&trial, Some(args), HOST_MAX_REQUEST)
     }
 
     /// Selects the matching CLI for a lifecycle operation issued by an SDK.
@@ -234,7 +225,11 @@ impl HostPaths {
         let request = request(op, args.take(), &id, &"0".repeat(CORRELATION_LEN));
         let request = layerfs_home::secret::wipe::Guard::new(request, secret);
         let max = if control { MAX_HELLO } else { HOST_MAX_REQUEST };
-        frame::release(frame::encode(request.get(), max)?, secret);
+        // Preserve the encoder's exact refusal and precedence before dialing.
+        // Valid calls encode only after authenticating the worker generation.
+        if !frame::request_fits(request.get(), None, max) {
+            frame::release(frame::encode(request.get(), max)?, secret);
+        }
         let build = match &self.cli {
             Some((_, build)) => build.clone(),
             None => build_identity()?,

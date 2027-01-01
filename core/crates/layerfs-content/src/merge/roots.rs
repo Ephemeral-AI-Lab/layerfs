@@ -18,7 +18,7 @@ use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::pages::format::CompactInodes;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::object::{AuthenticatedObjects, FinalizedConsumer};
-use crate::IndexedConstructionBacking;
+use crate::IndexedEditBacking;
 
 /// Merges ours into theirs against the base.
 ///
@@ -43,7 +43,7 @@ pub fn merge_roots(
     consumer: &mut dyn FinalizedConsumer,
     input: &MergeInput<'_>,
     fresh: &mut dyn FnMut() -> ContentResult<u64>,
-    records: Option<&mut dyn IndexedConstructionBacking>,
+    records: Option<&mut dyn IndexedEditBacking>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<MergeOutcome> {
     if input.decide_from == WalkSide::Smaller && input.bound.is_some() {
@@ -105,7 +105,7 @@ pub fn merge_roots(
         None => &input.reuse_rules.expect("reuse checked").rules,
     };
     let mut resident = Resident::default();
-    let records: &mut dyn IndexedConstructionBacking = match records {
+    let records: &mut dyn IndexedEditBacking = match records {
         Some(records) => records,
         None => &mut resident,
     };
@@ -197,7 +197,7 @@ struct Walk<'w, 'a> {
     consumer: &'w mut dyn FinalizedConsumer,
     input: &'w MergeInput<'a>,
     fresh: &'w mut dyn FnMut() -> ContentResult<u64>,
-    records: &'w mut dyn IndexedConstructionBacking,
+    records: &'w mut dyn IndexedEditBacking,
     rules: &'w Rules,
     timing: &'w TimingScope<'w, Active>,
 }

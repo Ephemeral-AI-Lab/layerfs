@@ -263,3 +263,31 @@ fn reserved_metadata_and_missing_digest_are_refused() {
         Err(RemoteError::Missing)
     );
 }
+
+#[test]
+fn a_changed_source_replaces_neither_an_existing_whole_file_nor_its_manifest() {
+    for limit in [1024 * 1024, 400_000] {
+        let root = scratch("mutation");
+        let remote = folder(&root, limit, 300_000);
+        let path = root.join("input");
+        fs::write(&path, b"previous").unwrap();
+        let upload = || pieces::upload(&remote, "store", &path, &Metadata::new());
+        upload().unwrap();
+        let before = remote.stat("store").unwrap().unwrap();
+        let data = bytes(800_000, 1);
+        fs::write(&path, &data).unwrap();
+        let error = crate::outcomes::change_tail(&path, upload).unwrap_err();
+        assert!(matches!(error, RemoteError::Integrity(_)), "{error:?}");
+        assert_eq!(remote.stat("store").unwrap(), Some(before));
+        assert_eq!(download(&remote, "store", &root).unwrap(), b"previous");
+        assert!(!root.join("remote/objects/store.uploading").exists());
+        if limit < data.len() as u64 {
+            assert!(remote.stat(&piece_name("store", 0)).unwrap().is_some());
+            assert!(remote.stat(&piece_name("store", 2)).unwrap().is_none());
+        }
+        fs::write(&path, &data).unwrap();
+        upload().unwrap();
+        assert_eq!(download(&remote, "store", &root).unwrap(), data);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

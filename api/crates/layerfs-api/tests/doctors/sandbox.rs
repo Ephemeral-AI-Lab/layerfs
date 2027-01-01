@@ -46,7 +46,7 @@ fn native_home() -> PathBuf {
     write_entity(
         &paths::sandbox_record(&home, "sb"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("sb")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("sb")),
@@ -157,8 +157,6 @@ fn session(socket: std::net::TcpStream) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: [9; 32],
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("fixture-sqlite".into()),
-                store_sqlite: Some("fixture-sqlite".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Open,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),

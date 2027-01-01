@@ -1,9 +1,9 @@
 //! Original errors and exact failure knowledge, with no operation replay.
 use std::{fmt, io, mem::ManuallyDrop, sync::Mutex};
 
-/// Original checked-close refusal and its still-owned connection. Quarantine
-/// cannot replay close through Connection's destructor. The failed daemon/slot
-/// retains this custody; OS process exit ultimately releases the connection.
+/// Original checked-close refusal and its still-owned connection, which is
+/// never closed again through Connection's destructor. The failure keeps it;
+/// OS process exit ultimately releases the connection.
 pub struct CloseFailure {
     pub cause: rusqlite::Error,
     _connection: Mutex<ManuallyDrop<rusqlite::Connection>>,
@@ -46,7 +46,7 @@ pub enum OverlayError {
     /// Capture refused: a writeback mount's file open for writing gained a
     /// name since the Commit's drain began (`Overlay::watch_renames`).
     RenamedWhileOpen,
-    Quarantined,
+    Broken,
     Close(Box<CloseFailure>),
     /// A write I/O error on an identity-verified full device, returned only
     /// after the entire atomic job has been rolled back. Keeps SQLite's cause.

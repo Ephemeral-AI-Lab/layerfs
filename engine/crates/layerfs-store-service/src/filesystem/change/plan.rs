@@ -2,10 +2,9 @@
 //! what a streamed call took ahead ([`super::ahead`]), names every path it
 //! touches before any change applies, so the base reads of their walks are
 //! planned level by level: each level's directory pages as one grouped
-//! demand, and the children found, with the child-directory counts of
-//! those directories, as one inode wave. Two more demands then bring the
-//! lengths of the files named, when they are several, and the texts of
-//! those a change reads. The
+//! demand, and the children found as one inode wave. Two more demands then
+//! bring the lengths of the files named, when they are several, and the
+//! texts of those a change reads. The
 //! reads only fill the Workspace client's caches: every change still
 //! resolves its own paths, the overlay first, so the answers stay the
 //! walk's own. Planned only where the provider pays a round trip per

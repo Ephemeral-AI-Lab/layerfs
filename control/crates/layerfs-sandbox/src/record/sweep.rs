@@ -30,10 +30,14 @@
 //! runs (each Store's daemon, then the environment; each matched by its
 //! pid, start time and boot) is killed, then its run folder and its empty
 //! private root go ([`close_run`]: whole, outside the bounds below) and its
-//! record folder goes. What it cannot tell is a Sandbox's (a folder with no
-//! record, or one whose record cannot be read) it keeps, never deletes,
-//! and logs (`kept`); unknown folders in the run root are kept by the rules
-//! above.
+//! record folder goes. A Sandbox an earlier build recorded (another records
+//! layout) is never signalled: it is closed the same way when both init
+//! stages its record names are proven gone, and kept and logged otherwise.
+//! No daemon or command outlives the inner one, PID 1 of the namespace they
+//! run in. What it
+//! cannot tell is a Sandbox's (a folder with no record, or one whose record
+//! cannot be read) it keeps, never deletes, and logs (`kept`); unknown
+//! folders in the run root are kept by the rules above.
 //!
 //! A sweep is one attempt inside [`BOUNDS`] (20,000 directory entries or
 //! 2 s, the bounded walk the leftover listing used), and it never fails the
@@ -167,30 +171,45 @@ pub fn close_run(root: &Path, folder: &Path, daemon: &crate::record::DaemonRecor
     let Some(run) = recorded_run(&run_root, daemon) else {
         return swept;
     };
-    if let Some(mine) = run_folder(root, folder, daemon) {
-        if let Ok(device) = std::fs::symlink_metadata(&mine).map(|found| found.dev()) {
-            let outcome = remove_tree(&mine, device, &mut Budget::new(UNBOUNDED));
-            swept.note(root, "run_folder", mine, outcome);
+    match owned_device(&run, folder) {
+        Ok(Some(device)) => {
+            let outcome = remove_tree(&run, device, &mut Budget::new(UNBOUNDED));
+            swept.note(root, "run_folder", run.clone(), outcome);
+        }
+        Ok(None) => {}
+        Err(why) => {
+            swept.note(root, "run_folder", run, Err(why));
+            return swept;
         }
     }
-    if std::fs::symlink_metadata(&run)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        let mut private = run.into_os_string();
-        private.push(".root");
-        let private = PathBuf::from(private);
-        if let Some(outcome) = empty_root(&run_root, &private) {
-            swept.note(root, "empty_root", private, outcome);
-        }
+    #[cfg(feature = "sandbox-fault")]
+    crate::lifecycle::destroy::gate::reach("destroy:RunFolderDeleted");
+    if let Err(why) = absent(&run) {
+        swept.note(root, "run_folder", run, Err(why));
+        return swept;
+    }
+    let private = private_root(&run);
+    if let Some(outcome) = empty_root(&run_root, &private) {
+        swept.note(root, "empty_root", private.clone(), outcome);
+    }
+    if let Err(why) = absent(&private) {
+        swept.note(root, "empty_root", private, Err(why));
     }
     swept
 }
 
 /// The run folder of the name `daemon` records, in run root `run_root`
 /// (whether it is there or another side's is the caller's to tell: its
-/// `owner` marker, [`run_folder`]).
+/// `owner` marker, [`owned_device`]).
 fn recorded_run(run_root: &Path, daemon: &crate::record::DaemonRecord) -> Option<PathBuf> {
     Some(run_root.join(Path::new(daemon.directory()?).file_name()?))
+}
+
+/// The private root beside a recorded run folder.
+fn private_root(run: &Path) -> PathBuf {
+    let mut private = run.as_os_str().to_owned();
+    private.push(".root");
+    PathBuf::from(private)
 }
 
 /// Sweeps the run root of side root `root` inside [`BOUNDS`].
@@ -205,7 +224,7 @@ pub fn worker_start(root: &Path) -> Swept {
     let mut swept = Swept::default();
     for name in paths::names(&root.join("sandbox")).unwrap_or_default() {
         let folder = paths::sandbox_dir(root, &name);
-        let Ok(_guard) = layerfs_store::data::project::record::discovery::guard(&folder) else {
+        let Ok(_guard) = crate::record::discovery::guard(&folder) else {
             layerfs_home::disk::log_kept(root, "record", &folder, "its guard was not taken");
             continue;
         };
@@ -222,9 +241,26 @@ pub fn worker_start(root: &Path) -> Swept {
                 continue;
             }
         };
-        end_processes(&folder, &record);
-        if let Some(daemon) = record.daemon() {
-            swept.absorb(close_run(root, &folder, daemon));
+        // An earlier-layout record is not this binary's to signal (#1732
+        // layout 5): its Sandbox is closed only once nothing of it runs.
+        let runtime = if record.outdated() {
+            let Some(runtime) = ended_earlier(&record) else {
+                let why = "an earlier layout's record, not proven ended";
+                layerfs_home::disk::log_kept(root, "record", &folder, why);
+                continue;
+            };
+            Some(runtime)
+        } else {
+            end_processes(&folder, &record);
+            record.daemon().cloned()
+        };
+        if let Some(daemon) = &runtime {
+            let closed = close_run(root, &folder, daemon);
+            let failed = !closed.failed.is_empty();
+            swept.absorb(closed);
+            if failed {
+                continue;
+            }
         }
         let outcome = std::fs::remove_dir_all(&folder).map(|()| None);
         let outcome = outcome.map_err(|error| format!("{}: {error}", folder.display()));
@@ -421,6 +457,32 @@ fn daemonless(root: &Path, folder: &Path) -> bool {
     }
 }
 
+/// The runtime earlier-layout `record` names, once nothing of its Sandbox
+/// runs, as after the stop a `machine start` makes before its new worker
+/// (#1939): both its init stages are proven gone. The kernel ends every
+/// daemon and command of the Sandbox with the inner one, PID 1 of their
+/// namespace, so no daemon record is asked. `None` while a stage runs or
+/// cannot be told, and for the retired docker backend, whose container is
+/// not on this side.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ended_earlier(record: &SandboxRecord) -> Option<crate::record::DaemonRecord> {
+    let (docker, runtime) = record.obsolete_worker();
+    let outer = crate::record::reopen::recorded_process(&runtime).ok()?;
+    let (pid, start) = runtime.inner()?;
+    let inner = layerfs_os::process::LocalProcess {
+        pid,
+        start,
+        ..outer
+    };
+    (!docker && outer.gone() && inner.gone()).then_some(runtime)
+}
+
+/// Elsewhere nothing can be told.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ended_earlier(_record: &SandboxRecord) -> Option<crate::record::DaemonRecord> {
+    None
+}
+
 /// Kills each process the records of Sandbox folder `folder` name that
 /// still runs: each Store's daemon, then the environment (`record`'s), each
 /// matched by its recorded pid, start time and boot, so a reused pid is
@@ -441,15 +503,28 @@ fn end_processes(folder: &Path, record: &SandboxRecord) {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn end_processes(_folder: &Path, _record: &SandboxRecord) {}
 
-/// The run folder the Sandbox whose environment `daemon` records (its
-/// folder `folder`) names, in side root `root`'s run root, when that
-/// folder's `owner` marker names `folder`: only then is it this Sandbox's.
-fn run_folder(root: &Path, folder: &Path, daemon: &crate::record::DaemonRecord) -> Option<PathBuf> {
-    let run = recorded_run(&paths::run_root(root), daemon)?;
-    let found = std::fs::symlink_metadata(&run).ok()?;
-    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
-    let mine = owner(&run).and_then(|owner| canonical(&owner)) == canonical(folder);
-    (found.is_dir() && mine && canonical(folder).is_some()).then_some(run)
+// A skipped private root (for instance a mount) is not a completed removal.
+fn absent(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => Err("runtime root still exists after cleanup".to_owned()),
+    }
+}
+
+fn owned_device(run: &Path, folder: &Path) -> Result<Option<u64>, String> {
+    let found = match std::fs::symlink_metadata(run) {
+        Ok(found) if found.is_dir() => found,
+        Ok(_) => return Err("run root is not a directory".to_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let marked = owner(run).ok_or("cannot read run-folder owner")?;
+    let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|e| e.to_string());
+    if canonical(&marked)? != canonical(folder)? {
+        return Err("run folder belongs to another Sandbox".to_owned());
+    }
+    Ok(Some(found.dev()))
 }
 
 /// Whether the daemon a record names lives; `None` when it cannot be told.

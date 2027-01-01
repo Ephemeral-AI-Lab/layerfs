@@ -9,7 +9,7 @@ use crate::filesystem::construction::{
     serial_state::{rebuilt_root, DroppedParents, SerialState},
 };
 use crate::object::inode_leaf::InodeValue;
-use crate::{ConstructionRecordChange, ContentError, ContentResult};
+use crate::{ContentError, ContentResult, EditRecordChange};
 
 /// Rows of one job: one record each, inside the 64 keys of one read job and
 /// the 64 changes of one guarded job.
@@ -20,7 +20,7 @@ pub(super) const RELEASE_ROWS: usize = 21;
 
 pub(crate) struct IndexedReducer<'s, 'b> {
     pub state: &'s SerialState<'b>,
-    pub(super) input: &'s dyn OperationInput,
+    pub(super) input: &'s OperationInput<'s>,
     pub(super) dropped: &'s dyn DroppedParents,
     pub work: ReferenceWork,
     /// Rows written: every pass must meet exactly this many.
@@ -41,7 +41,7 @@ pub(crate) struct Transition {
 impl<'s, 'b> IndexedReducer<'s, 'b> {
     pub fn new(
         state: &'s SerialState<'b>,
-        input: &'s dyn OperationInput,
+        input: &'s OperationInput<'s>,
         dropped: &'s dyn DroppedParents,
     ) -> Self {
         Self {
@@ -120,7 +120,7 @@ impl<'s, 'b> IndexedReducer<'s, 'b> {
     pub fn apply_transition(
         &mut self,
         transition: Transition,
-        mut changes: Vec<ConstructionRecordChange>,
+        mut changes: Vec<EditRecordChange>,
     ) -> ContentResult<()> {
         let created = u64::from(transition.old.is_none());
         let touched = self

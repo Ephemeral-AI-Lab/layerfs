@@ -84,3 +84,29 @@ pub(crate) fn validate_unbound(
         _ => validate(object, provider, policy, scope, 1, timing),
     }
 }
+
+/// A stored child's keys must fill the parent's (previous, maximum] interval
+/// at the next level. Each codec checks its own fill and identities first.
+pub(super) fn check_child<K: Ord>(
+    bounds: Option<(&K, &K)>,
+    child_level: u8,
+    level: u8,
+    previous: Option<&K>,
+    maximum: &K,
+    summary: &'static str,
+) -> ContentResult<()> {
+    let Some((first, last)) = bounds else {
+        return Err(ContentError::InvalidRecord(summary));
+    };
+    if child_level.checked_add(1) != Some(level) || last != maximum {
+        return Err(ContentError::InvalidRecord(summary));
+    }
+    if previous.is_some_and(|prior| first <= prior) {
+        return Err(ContentError::NonCanonicalOrdering);
+    }
+    Ok(())
+}
+
+pub(super) fn bounds<K, V>(rows: &[(K, V)]) -> Option<(&K, &K)> {
+    Some((&rows.first()?.0, &rows.last()?.0))
+}

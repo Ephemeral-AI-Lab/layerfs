@@ -1,7 +1,7 @@
 //! Real kernel mounts: after random work, which takes old names again often,
 //! the list of changes is what a full comparison of the mounted tree with the
-//! tree of its Commit gives, while a Commit runs, after one failed, when the
-//! kernel forgot the folders and when the Store has no name on record.
+//! tree of its Commit gives, while a Commit runs, after one failed and when the
+//! kernel forgot the folders. A list may lack a change only when it says so.
 #![cfg(target_os = "linux")]
 use crate::changed_names::Mounted;
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,8 +95,9 @@ fn path(root: u64, places: &[BTreeMap<u64, (u64, &str)>], folder: u64) -> String
         .fold(String::new(), |path, name| path + "/" + name)
 }
 /// What must be listed of the changes from `base` to `now`, and what may be: a
-/// file that was touched and is the same again, or lost a link elsewhere, and
-/// the kind of the other one when two removed folders had one path.
+/// file that was touched and is the same again, or lost a link elsewhere, one
+/// more link of a changed file, and the kind of the other one when two removed
+/// folders had one path.
 fn compared(base: &Tree, now: &Tree, touched: &BTreeSet<u64>) -> (Listed, Listed) {
     let places = [now.places(), base.places()];
     let entry = |path: String, change: &str, node: &Node| {
@@ -137,6 +138,11 @@ fn compared(base: &Tree, now: &Tree, touched: &BTreeSet<u64>) -> (Listed, Listed
         };
         // A changed name of the inode is its entry.
         let same = then.mode == node.mode && then.text == node.text;
+        if !node.folder && (!same || touched.contains(&inode) || names.len() > 1) {
+            for (path, _) in names.iter().filter(|(_, unchanged)| *unchanged) {
+                may.insert(entry(path.clone(), "modified", node));
+            }
+        }
         if names.iter().any(|(_, unchanged)| !unchanged) || (same && node.folder) {
             continue;
         }
@@ -159,6 +165,8 @@ struct History {
     made: usize,
     base: Tree,
     touched: BTreeSet<u64>,
+    /// The lists that were whole, and those that said they lack a change.
+    lists: [usize; 2],
 }
 impl History {
     fn below(&mut self, limit: usize) -> usize {
@@ -269,21 +277,28 @@ impl History {
         let now = Tree::read(&self.mounted.path(""));
         let (must, may) = compared(&self.base, &now, &self.touched);
         let limit = [2, 3, 7, 40, 1000][self.below(5)];
-        let mut all = vec![self.mounted.pages(limit)];
-        let (entries, partial, _) = self.mounted.answer(None, None);
+        let mut all = vec![self.mounted.paged(limit)];
+        let (entries, partial, next) = self.mounted.answer(None, None);
         if must.len() + may.len() < 100 {
-            assert!(!partial);
-            all.push(entries);
+            assert!(next.is_none());
+            all.push((entries, partial));
         }
-        for entries in all {
+        for (entries, lacks) in all {
+            self.lists[usize::from(lacks)] += 1;
             let listed: Listed = entries.iter().cloned().collect();
             let paths: BTreeSet<_> = entries.iter().map(|(path, ..)| path).collect();
             assert_eq!(paths.len(), entries.len(), "listed twice: {entries:?}");
-            let missing: Vec<_> = must.difference(&listed).collect();
+            let other = |(path, change, kind): &(String, String, String)| {
+                let kind = if kind == "file" { "dir" } else { "file" };
+                let other = (path.clone(), change.clone(), kind.to_owned());
+                may.contains(&other) && listed.contains(&other)
+            };
+            let missing = must.difference(&listed).filter(|one| !other(one));
+            let missing: Vec<_> = missing.collect();
             let known = must.union(&may).cloned().collect();
             let wrong: Vec<_> = listed.difference(&known).collect();
             assert!(
-                missing.is_empty() && wrong.is_empty(),
+                (lacks || missing.is_empty()) && wrong.is_empty(),
                 "after {} changes, {limit} a page: missing {missing:?}, wrong {wrong:?}",
                 self.made
             );
@@ -318,16 +333,14 @@ fn a_random_history_is_listed_as_the_trees_differ() {
         made: 0,
         base,
         touched: BTreeSet::new(),
+        lists: [0; 2],
     };
-    for round in 0..160 {
+    for _ in 0..160 {
         for _ in 0..=history.below(5) {
             history.change();
         }
         if history.below(4) == 0 {
             history.mounted.forget();
-        }
-        if round == 80 {
-            history.mounted.empty_record();
         }
         history.check();
         match history.below(12) {
@@ -352,5 +365,7 @@ fn a_random_history_is_listed_as_the_trees_differ() {
             _ => {}
         }
     }
+    println!("lists whole, lists that lack a change: {:?}", history.lists);
+    assert!(history.lists[0] > 2 * history.lists[1]);
     history.mounted.end();
 }

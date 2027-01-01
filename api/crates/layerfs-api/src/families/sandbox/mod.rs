@@ -12,18 +12,13 @@ pub(crate) mod log;
 mod remove;
 mod tree;
 
-use crate::dispatch::Calls;
-
-/// Its calls, in the order help lists them.
-pub(crate) fn calls() -> Calls {
-    &[
-        create::CALL,
-        list::CALL,
-        get::CALL,
-        remove::CALL,
-        files::CALL,
-        log::CALL,
-        tree::CALL,
-        doctor::CALL,
-    ]
+calls! {
+    create::CALL => Direct, Immediate;
+    list::CALL => Direct, Immediate;
+    get::CALL => Direct, Immediate;
+    remove::CALL => Direct, Immediate;
+    files::CALL => Direct, Immediate;
+    log::CALL => Direct, Immediate;
+    tree::CALL => Direct, Immediate;
+    doctor::CALL => Direct, Cancellable;
 }

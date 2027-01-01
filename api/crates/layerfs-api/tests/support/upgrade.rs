@@ -19,14 +19,12 @@ pub const FIXTURES: &str = concat!(
     "/../../../fixtures/store-formats"
 );
 
-/// The SQLite schema-2 fixture file.
-pub fn sqlite_v2() -> PathBuf {
-    Path::new(FIXTURES).join("sqlite/v2/store.sqlite")
-}
+/// The SQLite fixture: a format 5 Store an earlier release upgraded.
+pub const SQLITE_FIXTURE: &str = "sqlite/v5/5-upgraded";
 
-/// The PostgreSQL schema-3 fixture dump.
-pub fn postgresql_v3() -> PathBuf {
-    Path::new(FIXTURES).join("postgresql/v3/store.sql")
+/// The PostgreSQL schema-6 fixture dump, the format LayerFS 2.0.0 wrote.
+pub fn postgresql_v6() -> PathBuf {
+    Path::new(FIXTURES).join("postgresql/v6/store.sql")
 }
 
 /// A fixture's manifest.
@@ -166,19 +164,14 @@ pub fn fields(value: &SdkValue) -> Vec<(String, SdkValue)> {
     }
 }
 
-/// A home whose Store `fx` on `native` is the frozen SQLite schema-2
-/// fixture: `store create fx`, its record bound to the fixture's binding,
-/// the fixture copied over the file (closed), and each project's minimal
-/// record. `None` (NOT_RUN) when the fixture is missing.
+/// A home whose Store `fx` on `native` is the frozen SQLite fixture
+/// ([`SQLITE_FIXTURE`]): `store create fx`, its record bound to the fixture's
+/// binding, the fixture copied over the file (closed), and each project's
+/// minimal record. `None` (NOT_RUN) when the fixture is missing.
 pub fn sqlite_fixture_home(tag: &str) -> Option<PathBuf> {
-    sqlite_fixture_home_from(tag, "sqlite/v2")
-}
-
-/// [`sqlite_fixture_home`] of the fixture in `folder` (for example
-/// `sqlite/v4`: the worker-driven upgrade tests start from it, so the
-/// rename step is covered through the worker route too).
-pub fn sqlite_fixture_home_from(tag: &str, folder: &str) -> Option<PathBuf> {
-    let fixture = Path::new(FIXTURES).join(folder).join("store.sqlite");
+    let fixture = Path::new(FIXTURES)
+        .join(SQLITE_FIXTURE)
+        .join("store.sqlite");
     if !fixture.exists() {
         eprintln!("NOT_RUN: {fixture:?} is missing");
         return None;
@@ -192,7 +185,7 @@ pub fn sqlite_fixture_home_from(tag: &str, folder: &str) -> Option<PathBuf> {
     let file = home.join("store/fx/store.sqlite");
     std::fs::copy(&fixture, &file).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    project_records(&home, "fx", &manifest(folder));
+    project_records(&home, "fx", &manifest(SQLITE_FIXTURE));
     Some(home)
 }
 
@@ -262,11 +255,11 @@ impl Postgres {
     }
 }
 
-/// A home whose Store `fx` is the frozen PostgreSQL schema-3 fixture in
+/// A home whose Store `fx` is the frozen PostgreSQL schema-6 fixture in
 /// database `db` of the test server: connected while the database was
 /// empty (so the record and login are this build's), then the schema
 /// replaced by the restored dump and the record bound to its binding.
-/// `store connect` itself refuses a schema-3 database (it opens it to list
+/// `store connect` itself refuses a schema-6 database (it opens it to list
 /// its projects).
 pub fn postgresql_fixture_home(server: &Postgres, tag: &str, db: &str) -> PathBuf {
     server.drop_database(db);
@@ -293,14 +286,14 @@ pub fn postgresql_fixture_home(server: &Postgres, tag: &str, db: &str) -> PathBu
         .client(db)
         .batch_execute("DROP SCHEMA layerfs CASCADE")
         .unwrap();
-    server.restore(db, &postgresql_v3());
+    server.restore(db, &postgresql_v6());
     let binding: Vec<u8> = server
         .client(db)
         .query_one("SELECT binding_key FROM layerfs.history_meta", &[])
         .unwrap()
         .get(0);
     rebind(&home, "fx", &binding);
-    project_records(&home, "fx", &manifest("postgresql/v3"));
+    project_records(&home, "fx", &manifest("postgresql/v6"));
     home
 }
 

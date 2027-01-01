@@ -1542,7 +1542,9 @@ fn round4_r1_upload_pool_lost_reply_resolves_via_pass_lane() {
     let schema = support::pg::Schema::new(url.clone(), "r4_r1_pool_lost");
     let binding = format!("r4-r1-pool-{}", schema.name).into_bytes();
     let mut sel = schema.selection();
-    sel.lock_timeout_ms = 5_000;
+    // The second Commit's backend waits for its lock only once the first has
+    // given up its own: well before the search for it ends, at 5 s.
+    sel.lock_timeout_ms = 2_000;
     let handles = Arc::new(
         PostgresHandles::create(
             &sel,

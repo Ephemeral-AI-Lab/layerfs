@@ -28,10 +28,7 @@ fn bytes_of_an_open_unsynced_descriptor_are_committed() {
     let ready = rig.mount_writeback(1);
     // The kernel may write a dirty page of a mount whenever it weighs it
     // (`support/hold_dirty.rs`).
-    let held = hold_dirty_pages(root(&ready));
-    if let Err(why) = &held {
-        println!("dirty pages not held: {why}");
-    }
+    let held = hold_dirty_pages(root(&ready)).expect("dirty-page setup");
     let mut writer = Writer::open(root(&ready), &["data"]);
     let before = revision(&rig, ready.token);
     let mut expected = pattern(3, 3 * PAGE + 11);
@@ -40,11 +37,13 @@ fn bytes_of_an_open_unsynced_descriptor_are_committed() {
     writer.write(0, 5 * PAGE, "past-the-end");
     expected.resize(5 * PAGE, 0);
     expected.extend_from_slice(b"past-the-end");
-    assert_eq!(
-        revision(&rig, ready.token),
-        before,
-        "the kernel holds the writes: the daemon received none"
-    );
+    if held.is_some() {
+        assert_eq!(
+            revision(&rig, ready.token),
+            before,
+            "the kernel holds the writes: the daemon received none"
+        );
+    }
     let tree = published(&rig, ready.token, "unsynced descriptor");
     same_bytes(file(&tree, "data"), &expected, "published after the drain");
     drop(writer);
@@ -64,22 +63,19 @@ fn stores_through_a_shared_mapping_without_msync_are_committed() {
     // The kernel may write a dirty page of a mount whenever it weighs it, so
     // the mount's share of the dirty limit is raised while the store has to
     // stay in the kernel (`support/hold_dirty.rs`).
-    let held = hold_dirty_pages(root(&ready));
-    let hold = match &held {
-        Ok(_) => "held".to_owned(),
-        Err(why) => format!("not held: {why}"),
-    };
-    println!("WB mapping: dirty pages {hold}");
+    let held = hold_dirty_pages(root(&ready)).expect("dirty-page setup");
     let before = revision(&rig, ready.token);
     let mut expected = pattern(3, 3 * PAGE + 11);
     let offset = 2 * PAGE - 3;
     let mut writer = MappedWriter::spawn(root(&ready), offset);
     expected[offset..offset + 12].copy_from_slice(b"mapped-store");
-    assert_eq!(
-        revision(&rig, ready.token),
-        before,
-        "no msync: nothing sent; dirty pages {hold}"
-    );
+    if held.is_some() {
+        assert_eq!(
+            revision(&rig, ready.token),
+            before,
+            "no msync: nothing sent"
+        );
+    }
     let tree = published(&rig, ready.token, "unsynced mapping");
     same_bytes(file(&tree, "data"), &expected, "published after the drain");
     assert!(writer.finish(), "the mapping child did not exit cleanly");

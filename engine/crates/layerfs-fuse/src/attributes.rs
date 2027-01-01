@@ -42,18 +42,12 @@ impl Identity {
             InodeKind::Symlink => FileType::Symlink,
         };
         let nlink = if kind == FileType::Directory {
-            // A directory's count is projected, not stored: 0 once it is
-            // removed; while it has a name (the root always has) its own
-            // name and its `.`, plus the `..` of each child directory. The
-            // namespace reference count is not part of it.
+            // Projected directory link count: 0 once a non-root directory is
+            // removed, else 1 (root included).
             if value.namespace_refs == 0 && value.serial != self.root {
                 0
             } else {
-                value
-                    .subdirs
-                    .checked_add(2)
-                    .and_then(|links| u32::try_from(links).ok())
-                    .ok_or(Errno::EOVERFLOW)?
+                1
             }
         } else {
             u32::try_from(value.namespace_refs).map_err(|_| Errno::EOVERFLOW)?

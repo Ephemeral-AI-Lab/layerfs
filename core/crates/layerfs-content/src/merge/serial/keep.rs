@@ -13,10 +13,11 @@ use super::names::{Listing, Mode, PathSlot};
 use super::places::each_key;
 use super::settle::{Place, LOST_FROM, LOST_INTO};
 use super::walk::{is_directory, listing, Change, Ctx};
-use crate::compare::tree::{binding_changes, join, same_value, EntryFacts};
+use crate::compare::tree::{binding_changes, same_value};
 use crate::compare::DifferenceWork;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
+use crate::filesystem::tree::entries::{join, EntryFacts};
 use crate::merge::decide::entries::{split, BASE};
 use crate::merge::plan::codec::{put_entry, Cursor};
 use crate::merge::plan::spill::{

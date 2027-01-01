@@ -2,13 +2,14 @@
 //! its operation and the answer, within absolute deadlines. A PostgreSQL
 //! request goes to the PostgreSQL queue and a streamed write to the write
 //! queue; the guest worker's connections are `layerfs-api`'s.
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{failed, invalid_input, refused, unavailable};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::time::{Duration, Instant};
 
 /// Absolute deadlines apply to host protocol I/O. A Store producer is never
-/// cancelled merely because the peer stops reading.
-const INGRESS: Duration = Duration::from_secs(5);
+/// cancelled merely because the peer stops reading. `LAYERFS_TEST_HOST_INGRESS_MS`
+/// (hidden, for tests only) shortens the wait for a request.
+pub const INGRESS: Duration = Duration::from_secs(5);
 const EGRESS: Duration = Duration::from_secs(5);
 
 /// Serves one Unix connection on a reserved host worker thread: its hello
@@ -125,7 +126,8 @@ fn read_host_request(
     } else {
         HOST_MAX_REQUEST
     };
-    read_host_frame(socket, max, Some(Instant::now() + INGRESS))
+    let ingress = layerfs_machine::test_wait("LAYERFS_TEST_HOST_INGRESS_MS", INGRESS);
+    read_host_frame(socket, max, Some(Instant::now() + ingress))
         .ok()
         .flatten()
 }
@@ -154,22 +156,16 @@ fn answer_host_request(
     let outcome = match refusal {
         Some(refusal) => Err(refusal),
         None => match (request.get_text("op"), request.get("args")) {
-            _ if request.get_text("generation") != Some(server.hello.generation.as_str()) => {
-                Err(refused(
-                    "Unavailable",
-                    "the request names another host worker generation",
-                ))
-            }
+            _ if request.get_text("generation") != Some(server.hello.generation.as_str()) => Err(
+                unavailable("the request names another host worker generation"),
+            ),
             (Some(op), Some(args @ SdkValue::Map(_))) => {
                 server.dispatch(management, op, args, admitted)
             }
-            _ => Err(refused(
-                "InvalidInput",
-                "the host request needs op and args",
-            )),
+            _ => Err(invalid_input("the host request needs op and args")),
         },
     };
-    reply(socket, request_id, traced, outcome)
+    reply(socket, request_id, traced, outcome).is_ok()
 }
 
 /// A `store.write` request with a valid id, this generation and a map of
@@ -232,21 +228,20 @@ fn held_write(
             traced: request.get_bool("trace_step"),
             postgresql,
         }),
-        Err(error) => Err(refused(
-            "Failed",
-            format!("cannot hold the write's connection: {error}; nothing was committed"),
-        )),
+        Err(error) => Err(failed(format_args!(
+            "cannot hold the write's connection: {error}; nothing was committed"
+        ))),
     })
 }
 
-/// Writes one request's answer, with its trace steps when traced; whether
-/// it was delivered.
+/// Return the original frame on failed delivery. Successful writes never
+/// need a second copy of the answer for possible recovery.
 pub(crate) fn reply(
     socket: &std::os::unix::net::UnixStream,
     request_id: &str,
     traced: bool,
     outcome: layerfs_home::reply::outcome::Outcome,
-) -> bool {
+) -> Result<(), SdkValue> {
     use layerfs_home::log::trace;
     use layerfs_machine::route::{write_host_frame, HOST_MAX_REPLY};
 
@@ -269,13 +264,10 @@ pub(crate) fn reply(
         trace::step("host_dispatch");
         fields.push(("steps".to_owned(), trace::steps_value(trace::steps_take())));
     }
-    write_host_frame(
-        socket,
-        &SdkValue::Map(fields),
-        HOST_MAX_REPLY,
-        Instant::now() + EGRESS,
-    )
-    .is_ok()
+    let frame = SdkValue::Map(fields);
+    write_host_frame(socket, &frame, HOST_MAX_REPLY, Instant::now() + EGRESS)
+        .map(|_| ())
+        .map_err(|_| frame)
 }
 
 /// Tells a held write's caller to send its input now (`{"request_id",

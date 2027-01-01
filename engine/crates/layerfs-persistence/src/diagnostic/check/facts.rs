@@ -114,12 +114,4 @@ pub(super) fn run(
     emit(observer,"store.history.facts.summary",if failed>0{Outcome::Fail}else if incomplete{Outcome::Unknown}else{Outcome::Pass},format!("{checked} persisted fact blobs streamed using owning codec grammar; {failed} malformed; no total text or decision count retained"));
     Ok(())
 }
-fn hex(bytes: &[u8]) -> String {
-    const D: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(D[(b >> 4) as usize] as char);
-        out.push(D[(b & 15) as usize] as char);
-    }
-    out
-}
+use layerfs_content::object::hex::hex;

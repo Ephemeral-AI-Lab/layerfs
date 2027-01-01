@@ -83,6 +83,11 @@ fn a_retired_or_absent_store_project_is_not_listed_or_got() {
             ],
         )
     };
+    init("removed");
+    let removed = [("project", t("shop/removed"))];
+    ok(&home, "project.delete", &removed);
+    let again = call(&home, "project.delete", &removed).unwrap_err();
+    assert_eq!(again.0, "NotFound", "{}", again.1);
     init("live");
     init("retired");
     let retired = ProjectRecord::read(&home, "shop", "retired")
@@ -141,6 +146,46 @@ fn a_retired_or_absent_store_project_is_not_listed_or_got() {
     // the short form: its Store and its state
     assert_eq!(live.get_text("store"), Some("shop"), "{live:?}");
     assert_eq!(live.get_text("state"), Some("ready"), "{live:?}");
+
+    // The cached Stack belongs to an earlier incarnation of this name.
+    write_record(
+        &paths::project_record(&home, "shop", "live"),
+        &SdkValue::map([
+            ("name", t("live")),
+            ("stack", t(&hex(&absent))),
+            ("created", SdkValue::Int(1)),
+        ]),
+    )
+    .unwrap();
+    let stale = ok(&home, "project.get", &[("project", t("shop/live"))]);
+    assert_eq!(stale.get("commit"), live.get("commit"));
+    assert_eq!(stale.get_text("reason"), Some("unresolved"));
+    assert_eq!(stale.get_text("fix"), None);
+
+    // Lose every index entry after a successful publication. Listing the
+    // Store still finds the stack, without rebuilding a manifest or index.
+    let dir = paths::store_dir(&home, "shop").join("project");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let recovered = ok(&home, "project.get", &[("project", t("shop/live"))]);
+    assert_eq!(recovered.get("commit"), live.get("commit"));
+    assert_eq!(recovered.get_text("state"), Some("broken"));
+    assert_eq!(recovered.get_text("reason"), Some("unresolved"));
+    assert_eq!(recovered.get_text("fix"), None);
+    let list = ok(&home, "project.list", &[("store", t("shop"))]);
+    let SdkValue::List(items) = list.get("items").unwrap() else {
+        panic!("{list:?}")
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].get_text("project"), Some("shop/live"));
+    assert_eq!(items[0].get("state"), recovered.get("state"));
+    assert_eq!(items[0].get("reason"), recovered.get("reason"));
+    let delete = call(&home, "project.delete", &[("project", t("shop/live"))]);
+    assert_eq!(delete.unwrap_err().0, "Unresolved");
+    assert_eq!(
+        ok(&home, "project.get", &[("project", t("shop/live"))]),
+        recovered
+    );
+    assert!(!dir.exists());
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(source);

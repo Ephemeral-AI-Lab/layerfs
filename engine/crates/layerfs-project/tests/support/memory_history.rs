@@ -1,11 +1,18 @@
 //! C5 in-memory Init authority; other operations are explicit refusals.
 use layerfs_history::*;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 #[derive(Default)]
 pub struct MemoryHistory {
-    stacks: Mutex<BTreeMap<LayerStackId, LayerStackRecord>>,
-    layers: Mutex<BTreeMap<LayerId, LayerRecord>>,
+    stacks: Arc<Mutex<BTreeMap<LayerStackId, LayerStackRecord>>>,
+    layers: Arc<Mutex<BTreeMap<LayerId, LayerRecord>>>,
     highwater: Mutex<BTreeMap<layerfs_content::ObjectId, u64>>,
+    /// The binding hints recorded, a batch at a time.
+    pub bindings: Mutex<Vec<Vec<BindingHint>>>,
+    /// The batch of binding hints that is refused `Busy`, from 0.
+    pub refuse_batch: Option<usize>,
     /// The `gc_register` answer is lost when set (F43R4-2).
     pub fail_register: bool,
     /// The `gc_release` answer is lost when set (F43R4-2).
@@ -35,6 +42,22 @@ impl HistoryCatalog for MemoryHistory {
         } else {
             Ok(())
         }
+    }
+    // It keeps no label to read; what an Init creates is seen by both.
+    fn held(&self, _holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+        Ok(Box::new(Self {
+            stacks: self.stacks.clone(),
+            layers: self.layers.clone(),
+            ..Self::default()
+        }))
+    }
+    fn record_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
+        let mut bindings = self.bindings.lock().unwrap();
+        if self.refuse_batch == Some(bindings.len()) {
+            return Err(HistoryError::Busy);
+        }
+        bindings.push(rows.to_vec());
+        Ok(())
     }
     fn initialize_layerstack(&self, r: &StackInitialization) -> HistoryResult<LayerStackRecord> {
         let mut stacks = self.stacks.lock().unwrap();
@@ -112,12 +135,6 @@ impl HistoryCatalog for MemoryHistory {
         &self,
         _request: &CommitHistoryRequest,
     ) -> HistoryResult<PageResult<CommitRecord>> {
-        Err(HistoryError::Unsupported("memory Init fixture operation"))
-    }
-    fn layer_history(
-        &self,
-        _request: &LayerHistoryRequest,
-    ) -> HistoryResult<PageResult<LayerRecord>> {
         Err(HistoryError::Unsupported("memory Init fixture operation"))
     }
     fn fork(&self, _request: &ForkRequest) -> HistoryResult<BranchSnapshot> {

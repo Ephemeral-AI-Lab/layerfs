@@ -131,7 +131,7 @@ test("workspace_cancel reaches a running exec while four workspace_exec calls ar
     const rest = await Promise.all(running.slice(1).map((one) => one.done));
     assert.ok(rest.every((answer) => answer.cancelled === true));
   } finally {
-    if (ws) await run("workspace_unmount", { workspace: ws, force: true }).catch(() => {});
+    if (ws) await run("workspace_unmount", { workspace: ws }).catch(() => {});
     await run("sandbox_remove", { sandbox: "s1", force: true }).catch(() => {});
     await server.close().catch(() => {});
     box.remove();

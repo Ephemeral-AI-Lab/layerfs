@@ -1,7 +1,7 @@
-//! Timing scopes, completed reports and their renderers.
+//! Timing scopes and completed reports.
 //!
 //! This entry module declares the timer modules and re-exports their public
-//! surface. Types, state, bounds, control flow and formatting live in the
+//! surface. Types, state, bounds and control flow live in the
 //! dedicated sibling modules.
 //!
 //! [`Timing`](crate::timer::Timing) starts or disables a recording and hands out
@@ -10,17 +10,12 @@
 //! [`run`](crate::timer::TimingScope::run) starts its timer, runs the operation
 //! and returns the unchanged `Result`. Child scopes are created from the handle
 //! that `run` passes to the operation, so a child can never outlive its parent's
-//! measured region. Measured data is rendered by
-//! [`write_text`](crate::timer::TimingReport::write_text) or
-//! [`write_json`](crate::timer::TimingReport::write_json).
+//! measured region.
 
-mod bounded_json;
-mod json;
 mod limits;
 mod recording;
 mod report;
 mod scope;
-pub(crate) mod text;
 pub mod waits;
 
 pub use recording::{MAX_DEPTH, MAX_LABEL_BYTES, MAX_NODES};

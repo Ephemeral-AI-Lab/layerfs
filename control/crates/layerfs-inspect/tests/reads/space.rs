@@ -17,21 +17,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::MutexGuard;
-use std::time::{Duration, Instant};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
-
-/// The test's turn, once no earlier test's helper is still running.
-fn serial() -> MutexGuard<'static, ()> {
-    let guard = crate::permits();
-    let started = Instant::now();
-    while layerfs_inspect::running() != 0 {
-        assert!(started.elapsed() < Duration::from_secs(15), "helpers");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    guard
-}
 
 fn t(s: &str) -> SdkValue {
     SdkValue::text(s)
@@ -81,7 +68,7 @@ fn daemon(directory: &Path) -> DaemonRecord {
 fn sandbox(home: &Path, name: &str, machine: &str, run: Option<&Path>) {
     let mut fields = vec![
         ("name", t(name)),
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", t(machine)),
         ("id", t(name)),
         ("runtime", t("process")),
@@ -176,7 +163,7 @@ fn refused(outcome: Result<SdkValue, SdkRefusal>) -> String {
 
 #[test]
 fn machine_space_counts_each_part_once_and_skips_mounts_and_private_roots() {
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("parts");
     let run = paths::run_root(&home);
     std::fs::create_dir_all(&run).unwrap();
@@ -346,7 +333,7 @@ fn a_folder_that_cannot_be_listed_is_counted_as_unreadable() {
         // root lists every folder: the case cannot be made here
         return;
     }
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("unreadable");
     let run = paths::run_root(&home);
     let up = run.join("layerfs-0a1b2c3d-up");
@@ -367,7 +354,7 @@ fn a_folder_that_cannot_be_listed_is_counted_as_unreadable() {
 
 #[test]
 fn a_request_with_a_bad_store_or_sandbox_name_is_refused() {
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("refused");
     for request in [
         SdkValue::map([("stores", SdkValue::List(vec![t("../x")]))]),

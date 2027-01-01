@@ -12,9 +12,14 @@ use layerfs_protocol::sdk::SdkValue;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommitReply {
     /// Published against the head the Workspace was bound to, or forced.
-    Committed(Box<CommitOutcome>),
-    /// Merged with a moved head, then published.
-    Merged(Box<MergedCommit>),
+    Committed {
+        /// The publication.
+        outcome: Box<CommitOutcome>,
+        /// The merge with a moved head made before publishing, if any.
+        merged: Option<Box<MergedCommit>>,
+        /// Publication confirmed but the local base was not advanced.
+        folded: bool,
+    },
     /// Refused for conflicts; nothing was published.
     Conflict(Box<ConflictReport>),
 }
@@ -28,16 +33,18 @@ impl WorkspaceApi<'_> {
         &mut self,
         token: WorkspaceToken,
     ) -> Result<CommitOutcome, Box<OperationFailure>> {
-        let request = Request::Commit(CommitControl {
-            token,
-            force: false,
-            message: None,
-            caller: None,
-            expected: None,
-        });
+        let request = Request::Commit(
+            CommitControl {
+                token,
+                force: false,
+                message: None,
+                caller: None,
+                expected: None,
+            },
+            None,
+        );
         match self.exchange(request.clone())? {
-            Reply::Committed(outcome) => Ok(outcome),
-            Reply::MergeCommitted(merged) => Ok(merged.outcome),
+            Reply::Committed { outcome, .. } => Ok(outcome),
             reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }
@@ -49,9 +56,8 @@ impl WorkspaceApi<'_> {
         &mut self,
         control: CommitControl,
     ) -> Result<CommitReply, Box<OperationFailure>> {
-        let request = Request::Commit(control);
-        let reply = self.exchange(request.clone())?;
-        answered(request, reply)
+        self.commit_attempt(control, None, None)
+            .map(|(reply, _)| reply)
     }
 
     /// [`Self::commit_with`] traced under the nonzero `scope`: the same one
@@ -62,16 +68,36 @@ impl WorkspaceApi<'_> {
         control: CommitControl,
         scope: [u8; 32],
     ) -> Result<(CommitReply, Option<SdkValue>), Box<OperationFailure>> {
-        let request = Request::Commit(control);
-        let (reply, telemetry) = exchange_traced(self.control, request.clone(), scope)?;
+        self.commit_attempt(control, None, Some(scope))
+    }
+
+    /// Carry an optional caller identity unchanged through traced and plain calls.
+    pub fn commit_attempt(
+        &mut self,
+        control: CommitControl,
+        attempt: Option<layerfs_history::CommitAttempt>,
+        scope: Option<[u8; 32]>,
+    ) -> Result<(CommitReply, Option<SdkValue>), Box<OperationFailure>> {
+        let request = Request::Commit(control, attempt);
+        let (reply, telemetry) = match scope {
+            Some(scope) => exchange_traced(self.control, request.clone(), scope)?,
+            None => (self.exchange(request.clone())?, None),
+        };
         Ok((answered(request, reply)?, telemetry))
     }
 }
 
 fn answered(request: Request, reply: Reply) -> Result<CommitReply, Box<OperationFailure>> {
     match reply {
-        Reply::Committed(outcome) => Ok(CommitReply::Committed(Box::new(outcome))),
-        Reply::MergeCommitted(merged) => Ok(CommitReply::Merged(merged)),
+        Reply::Committed {
+            outcome,
+            merged,
+            folded,
+        } => Ok(CommitReply::Committed {
+            outcome: Box::new(outcome),
+            merged,
+            folded,
+        }),
         Reply::Conflict(report) => Ok(CommitReply::Conflict(report)),
         reply => Err(OperationFailure::unexpected(request, reply)),
     }

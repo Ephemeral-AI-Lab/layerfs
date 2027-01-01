@@ -6,7 +6,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 use layerfs_content::compare::bytes::same_content;
-use layerfs_content::compare::{list_directory, BindingHints, TreeTable};
+use layerfs_content::compare::BindingHints;
+use layerfs_content::filesystem::tree::entries::{list_directory, TreeTable};
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::merge::{stamp_workspace_merge, Rules, WorkspaceMergeTime};
@@ -234,6 +235,7 @@ fn generated_merges_stamp_each_file_whose_content_is_new() {
     let (mut compared, mut refused) = (0, 0);
     for seed in 0..CASES {
         let store = Store::default();
+        store.lengths.set(seed % 4 < 2);
         let (mut rng, mut next) = (Rng(seed), ROOT);
         let mut base = base_model(&mut rng, &mut next);
         // Half the cases have rules.
