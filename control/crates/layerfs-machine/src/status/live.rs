@@ -12,9 +12,9 @@
 //! then is killed with its process group and reaped by the probe's thread.
 //!
 //! The record is written only when the state word or its recorded reason
-//! changed, and only that write moves the home's generation; when the probe
-//! answered is kept beside the record (`observed.json`), which the
-//! generation does not cover. A machine a live process holds, or whose record
+//! changed; when the probe answered is kept beside the record
+//! (`observed.json`), which is not a record. A machine a live process holds,
+//! or whose record
 //! still has a dead `create` `op`, is not probed: live reads never
 //! drop or settle `op`. Nor is a machine whose record alone makes it broken
 //! (a removed platform's, `unsupported`; an earlier build's with no
@@ -344,7 +344,7 @@ pub(super) fn observe(
                 let sandboxes = (related.sandboxes_on)(home, name)?.len();
                 let now = note(home, name, &found, sandboxes)?;
                 let at = disk::now_ms();
-                // when it was seen is not a record: no generation moves
+                // when it was seen is not a record: no record is written
                 let _ = observed::write(&file, at);
                 let state = now.recorded(sandboxes);
                 Some(Seen {

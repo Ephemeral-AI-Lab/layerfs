@@ -137,7 +137,7 @@ it").
 | Layout | Recognised by | Source |
 | --- | --- | --- |
 | Empty | no folder; or no `layerfs.json` and nothing but what 2.0's own layout allows before it: `layerfs.lock` (the home lock `open` takes first); the temporary `.layerfs.json.<pid>.<n>.tmp` it is renamed from (seen mid-write, or left by a killed process); the folders reserved for integrations, `runtime/`, `job/`, `stat/` and `preset/` ([Top-level names](#top-level-names); `@layerfs/runtime` makes `runtime/` before the first call), each a folder; and macOS's `.DS_Store`. `log/` is not in the set: every `log/*.jsonl` writer runs after the home is open | [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `detect`, `own_name`, `INTEGRATION` |
-| DataWithoutMarker | no `layerfs.json`, and the entries are a home's own data beside what `Empty` allows: `store/`, `machine/`, `sandbox/`, `backup/`, `secret/`, `trace/`, `log/`, `incoming/` and `generation` (a file; each other one a folder), with at least one `machine/`, `store/` or `sandbox/` record that decodes (`has_record`); those names with no such record are `Foreign` (layerfs-project#752, c6). Not a worker's root (`worker_root_shape` is told first) and never an `Empty` home: adopted only on purpose | same, `classify`, `DATA`, `data_without_marker` |
+| DataWithoutMarker | no `layerfs.json`, and the entries are a home's own data beside what `Empty` allows: `store/`, `machine/`, `sandbox/`, `backup/`, `secret/`, `trace/`, `log/`, `incoming/` and a legacy `generation` file (each other one a folder), with at least one `machine/`, `store/` or `sandbox/` record that decodes (`has_record`); those names with no such record are `Foreign` (layerfs-project#752, c6). Not a worker's root (`worker_root_shape` is told first) and never an `Empty` home: adopted only on purpose | same, `classify`, `DATA`, `data_without_marker` |
 | WorkerRoot | no `layerfs.json`, and the content of a machine's worker root: at least one of `store/`, `sandbox/` and the local backends' run root (`machine/<host>/run/`); `incoming/init-<16 hex>/` or `log/worker.log`; and none of `trace/`, `backup/` or `layerfs.json` (layerfs-project#752, c5) | same, `worker_root_shape`, `worker_root` |
 | Current (5) | `layerfs.json` with `layout: 5` and a 32-hex `id` | same, `LAYOUT_VERSION` |
 | Earlier (3, 4) | A valid layout 3 home is checked for legacy machine folders, placements, Sandbox runtimes and PostgreSQL attachments. An old host name or a custom machine occupying a reserved host name refuses the open before writing. Home doctor lists the paths together. On its first ordinary open, a compatible layout 3 or 4 home retains its id and adopts layout 5 under the home lock after its id and compatibility are checked again. Doctor only observes. | `legacy_host.rs` |
@@ -217,7 +217,6 @@ it is not a worker's root: it is `DataWithoutMarker`, adopted with
 | Checks names | each kind of name is a type checked once by `parse` | [`names.rs`](../../../../control/crates/layerfs-home/src/names.rs) |
 | Keeps secrets | saved PostgreSQL logins and bucket keys in `secret/<kind>/<name>.json`, put into an in-memory URL or request per call; worker secret and daemon keys in 0600 files | [`keys.rs`](../../../../control/crates/layerfs-home/src/secret/keys.rs), [`secret/saved.rs`](../../../../control/crates/layerfs-home/src/secret/saved.rs) |
 | Says a state | the one state of a machine, Store, project, Sandbox or Workspace: `ready`, `busy`, `stopped`, `blocked`, `broken` or `unknown`, each with its companion keys and no other (`op`, `blocked_by`, `reason` and `fix`, `observed_at`); `State::write` sets them on a result, and `State::blocks` gives what needs a thing its `blocked` state, naming the root of the block | [`state.rs`](../../../../control/crates/layerfs-home/src/reply/state.rs) |
-| Counts record changes | `generation`, a number that moves when a record of the home is written or removed ([below](#the-generation-counter)) | [`record/generation.rs`](../../../../control/crates/layerfs-home/src/record/generation.rs) |
 | Folds refusal codes | the fourteen public codes and the raised codes each holds; a refusal's `fix` line and the flat fields its next call needs | [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs) `CODES`, `FOLDS`, `with_fix`, `with_next` |
 | Streams events | one event stream and per-call `Stop` request per running call: progress (`phase`: `{ phase, done, total }`), a worker's events, command output | [`events.rs`](../../../../control/crates/layerfs-home/src/reply/events.rs) |
 | Names this process | pid, kernel start time and boot id, so a reused pid does not keep an `op` or lease alive | [`process.rs`](../../../../control/crates/layerfs-home/src/record/process.rs) |
@@ -317,7 +316,7 @@ is in the home; a worker's root that holds a sqlite Store's file keeps
 
 | Names | Whose | Source |
 | --- | --- | --- |
-| `layerfs.json`, `layerfs.lock`, `generation`, `machine/`, `store/`, `sandbox/`, `backup/`, `log/`, `trace/`, `run/` (`run/image-lock/<machine>/`, the image copy locks), `tmp/` (the private folders of this home's Store calls, overlay template and merge spill, when the system's temporary directory is not on a local disk, such as a `/tmp` on tmpfs; made only in a home that has its `layerfs.json` (or a machine worker's own root); each is locked by its process, and the next process to make one removes those whose process ended without closing) | LayerFS's: every path it builds in a home starts with one of them (`OWN`, with `secret/`) | [`disk/paths.rs`](../../../../control/crates/layerfs-home/src/disk/paths.rs), [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `OWN`, [`image/copy/lock.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/lock.rs) |
+| `layerfs.json`, `layerfs.lock`, a legacy `generation` file (recognised read-only, no longer written), `machine/`, `store/`, `sandbox/`, `backup/`, `log/`, `trace/`, `run/` (`run/image-lock/<machine>/`, the image copy locks), `tmp/` (the private folders of this home's Store calls, overlay template and merge spill, when the system's temporary directory is not on a local disk, such as a `/tmp` on tmpfs; made only in a home that has its `layerfs.json` (or a machine worker's own root); each is locked by its process, and the next process to make one removes those whose process ended without closing) | LayerFS's: every path it builds in a home starts with one of them (`OWN`, with `secret/`) | [`disk/paths.rs`](../../../../control/crates/layerfs-home/src/disk/paths.rs), [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `OWN`, [`image/copy/lock.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/lock.rs) |
 | `secret/` | LayerFS's PostgreSQL Store passwords (kind `login`) and bucket keys, `secret/<kind>/<name>.json` | [`secret/saved.rs`](../../../../control/crates/layerfs-home/src/secret/saved.rs) |
 | anything else, such as `dsh/` in a legacy home | not LayerFS's: never read, reported or moved; `home move` leaves it in the old folder (`left`) | [`home/relocate.rs`](../../../../control/crates/layerfs-inspect/src/home/relocate.rs) |
 | `runtime/`, `job/`, `stat/`, `preset/` | an integration's. LayerFS never reads a build from `runtime/` (dsh-layerfs's `runtime/<version>-<sha12>/` folders included): a CLI uses the bundle and host daemon beside itself ([Builds](../machines/workers-and-reach.md#where-the-bundle-and-the-host-daemon-come-from)), and no home or user cache holds a build for it (there is no `~/.cache/layerfs/bundle/` place). LayerFS creates none of them; made before the first call they leave the folder a new home ([Opening a home](#opening-a-home)), and neither the home doctor's records scan (four fixed folders) nor a leftover sweep (which never lists the home itself) lists, reads or reports them | [`doctor/probe/home/scan.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/home/scan.rs) `scan`, [`sweep.rs`](../../../../control/crates/layerfs-sandbox/src/record/sweep.rs) |
@@ -352,10 +351,6 @@ is in the home; a worker's root that holds a sqlite Store's file keeps
 | `machine/<host machine>/serve.lock` | the first host mount's create of the built-in host environment (`ensure_host`); concurrent first mounts wait on it | 60 s, `Busy` | [`lifecycle/create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) |
 | `machine/<host machine>/mount.lock` | a host mount of any Store, held shared from its admission (under the home lock, on a host machine that is not stopped) until its daemon is recorded; `machine stop` looks once whether one is held, after it recorded `stopped` | none | [`lifecycle/host_mount.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/host_mount.rs) |
 | `store/<s>/open/<pid>` | a lease: this process uses the Store | taken under the Store lock | [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs) |
-
-`generation` is an eighth lock file, a leaf: its `flock` is taken last, for
-one read and one write, and nothing is taken while it is held
-([the generation counter](#the-generation-counter)).
 
 Waits are readiness waits, not retries. Within one process, calls take
 turns before the file lock (a `flock` belongs to the open file
@@ -440,7 +435,7 @@ Nothing copies a home.
      sandbox/*/record.json      every text in daemon and environment
      sandbox/*/daemon/*/record.json  directory, inner, labels (layout 5)
      machine/*/run/*/owner      0600 file renamed over it
-   generation moves once            -> {home, left: what stayed}
+                                    -> {home, left: what stayed}
 ```
 
 | Fact | Consequence | Source |
@@ -455,26 +450,13 @@ Nothing copies a home.
 | The id in `layerfs.json` is cross-checked against every machine `vm_name` and every Sandbox daemon name, once the records scan gave a stable verdict (`home.layout`) | a replaced id, or a record copied from another home, fails `home.layout` as an error with no fix; a whole home is never moved aside for it. A copy carries the original's id and records, so it agrees and passes: this check cannot tell a copy from its original | [`doctor/probe/home/layout.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/home/layout.rs) `identity`, [`doctor/probe/home/host_identity.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/home/host_identity.rs) |
 | A process that keeps using the old path after the move (one that was waiting for the home lock) writes there | move a home only while nothing else uses it; the old folder, left with `home/` and clients' folders, is a [LayerFS root](#the-root-and-its-home): named as the root, it finds the moved `home/`; opened as a home, every call refuses it | `relocate.rs` `nothing_runs` |
 
-### The generation counter
+### Legacy generation file
 
-`<home>/generation` holds one decimal number. It moves by one each time a
-record of the home is written or removed, and never for a read, so a client
-that keeps what `home get --with tree` answered reads the records again only
-when `home.get`'s `generation` differs. It is not a version of any record
-and orders nothing: two changes may share one read.
-
-| Moves it | Where |
-| --- | --- |
-| a machine, Store, project, bucket, Sandbox or Workspace record written | `MachineRecord::write`, `StoreRecord::write`, `ProjectRecord::write`, `discovery::save_project`, `BucketRecord::write`, `SandboxRecord::write_in`, `WorkspaceRecord::write` |
-| one of those removed | the machine, Store, project, bucket, Sandbox and Workspace removals, and the rollbacks of a create that had published its record |
-
-A write moves it by calling `generation::moved(home)` (or `moved_above(path)`
-where the writer holds only a record's path), so a write opts out by not
-calling it: `layerfs.json`, secrets, a command's `exec` record, a lease, an
-observation a later package may keep in a file do not move it. Under a machine's worker root there is no `layerfs.json`, and
-nothing is counted. Counting is best effort under the file's own `flock`:
-a count that cannot be written changes no outcome. A reader takes no lock
-and reads 0 until the first change.
+Older builds kept `<home>/generation`, one decimal number moved on record
+writes. This build does not create, read or update it. It still recognises
+the name as a home's own entry for layout detection (`DataWithoutMarker`,
+`OWN`, `DATA`), and `home move` moves it with the other own entries when an
+older home has one.
 
 ### Traces and the call log
 
@@ -545,7 +527,7 @@ independent of `LAYERFS_TRACE`.
 | Sandbox name ending in `.root` | `InvalidInput`: `<name>.root` in the run root is another Sandbox's private root | [`create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) |
 | PostgreSQL Store whose password this home does not hold, or whose record names no `user` | `InvalidInput`; the first with the fix `layerfs store connect <store> <url> --password-stdin` | [`postgresql/login.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/login.rs) `dial`, `read` |
 | A folder that is not a LayerFS 2.0 home (a `layerfs.json` of another layout, or anything but `layerfs.lock`, the integration folders and `.DS_Store` with no `layerfs.json`) | `Unsupported`, fix `mv <home> <home>.old && layerfs home init`; nothing written ([Opening a home](#opening-a-home)) | [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `foreign` |
-| A home that lost its `layerfs.json` (its data with no marker: `store/`, `machine/`, `sandbox/`, `backup/`, `secret/`, `trace/`, `log/`, `incoming/`, `generation`) | `Unsupported`, fix `layerfs home init --adopt`; without `--adopt` nothing is written; with it only `layerfs.json` is written (the whole `home_id` the machine records keep, else the longest prefix older records agree on plus a random tail, or a fresh id), the data is never moved or rewritten, and the read only audit's findings are `warnings`; `home get` is `broken` `missing` with the same fix and `home.layout` fails with it (layerfs-project#752, c6) | [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `classify`, `DATA`, `data_without_marker`; [`init.rs`](../../../../control/crates/layerfs-inspect/src/home/init.rs) `init`, `adopted_id`, `audit` |
+| A home that lost its `layerfs.json` (its data with no marker: `store/`, `machine/`, `sandbox/`, `backup/`, `secret/`, `trace/`, `log/`, `incoming/`, and a legacy `generation` file) | `Unsupported`, fix `layerfs home init --adopt`; without `--adopt` nothing is written; with it only `layerfs.json` is written (the whole `home_id` the machine records keep, else the longest prefix older records agree on plus a random tail, or a fresh id), the data is never moved or rewritten, and the read only audit's findings are `warnings`; `home get` is `broken` `missing` with the same fix and `home.layout` fails with it (layerfs-project#752, c6) | [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `classify`, `DATA`, `data_without_marker`; [`init.rs`](../../../../control/crates/layerfs-inspect/src/home/init.rs) `init`, `adopted_id`, `audit` |
 | A machine's worker root (its data disk: worker data, `incoming/init-*` or `log/worker.log`, no `trace/`, `backup/` or `layerfs.json`) | `Unsupported`, fix `unset LAYERFS_ROOT`; `home get` is `broken` `unsupported`; `home.layout` fails and no records are read; nothing is written and the disk is never moved or initialized | [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `worker_root`, `worker_root_shape`, `worker_root_fix` |
 | A `layerfs.json` id that disagrees with a record's provider name | `home.layout` fails (error, no fix): the record path and the recorded and expected names are in the message, and a whole home is never moved aside for it; eight-hex legacy names compare only their first 8 digits (32 bits) | [`doctor/probe/home/host_identity.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/home/host_identity.rs) `mismatch`, [`names.rs`](../../../../control/crates/layerfs-home/src/names.rs) `matches_provider_name` |
 | Call log size | rotates past 16 MiB to the one `calls.1.jsonl` under a non-blocking `flock` on `calls.lock`; `home.clear_log` waits for that lock, truncates in place and removes the rotated file | [`calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs) |

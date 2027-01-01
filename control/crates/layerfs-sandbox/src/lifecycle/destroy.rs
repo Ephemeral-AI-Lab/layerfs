@@ -452,7 +452,6 @@ fn finish(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(failed(error)),
         }
-        layerfs_home::record::generation::moved_above(directory);
         stage("destroy:AfterRecordsDeletion");
         Ok(Destroyed { left, ending })
     })();
@@ -605,7 +604,6 @@ pub fn records_only(directory: &Path) -> Result<(), SdkRefusal> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(failed(error)),
     }
-    layerfs_home::record::generation::moved_above(directory);
     Ok(())
 }
 

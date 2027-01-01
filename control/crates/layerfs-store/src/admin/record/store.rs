@@ -730,7 +730,6 @@ pub(crate) fn forget_unread(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(failed(error)),
     }
-    layerfs_home::record::generation::moved(home);
     let file = paths::store_file(home, name);
     if !file.exists() {
         return Ok(Vec::new());

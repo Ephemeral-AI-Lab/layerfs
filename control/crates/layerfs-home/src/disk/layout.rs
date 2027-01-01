@@ -39,7 +39,8 @@ pub enum Layout {
     Empty,
     /// A folder holding a home's own data (`store/`, `machine/`,
     /// `sandbox/`, `backup/`, `secret/`, `trace/`, `log/`, `incoming/`,
-    /// `generation`) and no `layerfs.json`: a home that lost its marker.
+    /// and a legacy `generation` file) and no `layerfs.json`: a home that
+    /// lost its marker.
     /// It is refused ([`data_without_marker`]) until
     /// `layerfs home init --adopt` writes one, and never written before
     /// (layerfs-project#752, c6).
@@ -171,7 +172,8 @@ pub const INTEGRATION: [&str; 4] = ["runtime", "job", "stat", "preset"];
 /// The top-level entries a home of this build keeps: the data the layout
 /// owns. A folder with no `layerfs.json` holding any of them is a home
 /// that lost its marker, not an empty or a foreign folder
-/// (layerfs-project#752, c6). `generation` is a file; the rest are folders.
+/// (layerfs-project#752, c6). `generation` is a legacy file; the rest are
+/// folders.
 const DATA: [&str; 9] = [
     "store",
     "machine",
@@ -192,8 +194,8 @@ const RECORDED: [&str; 3] = ["machine", "store", "sandbox"];
 /// What a folder with no `layerfs.json` holds, from one `read_dir` pass:
 /// [`Unmarked::Empty`] when every entry is one a new home may hold before
 /// its marker ([`own_name`]); [`Unmarked::Data`] when the entries are those
-/// or a [`DATA`] entry, every data entry is a folder (`generation` may be a
-/// file), and at least one entity record decodes ([`has_record`]): names
+/// or a [`DATA`] entry, every data entry is a folder (legacy `generation`
+/// may be a file), and at least one entity record decodes ([`has_record`]): names
 /// alone such as `log/` or `backup/` prove nothing; [`Unmarked::Foreign`]
 /// otherwise. Any IO error is the caller's (a home listing the system
 /// refuses is [`unreadable`]).

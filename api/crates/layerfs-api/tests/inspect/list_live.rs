@@ -9,9 +9,9 @@
 //! it within 2 s is `broken` `not_answering`; one whose worker is of
 //! another build is `broken` `outdated`; one whose worker answers is ready,
 //! and the probe sends no request. Nothing is started. The record is
-//! written, moving the home's generation, only when the state word or its
-//! reason changes; when it was observed is kept beside it, and a
-//! records-only read answers both. An uncertain start whose owner is gone
+//! written only when the state word or its reason changes; when it was
+//! observed is kept beside it, and a records-only read answers both. An
+//! uncertain start whose owner is gone
 //! is settled by a live read (C13).
 //!
 //! Final review: a probe past the bound is stopped, its command killed with
@@ -171,8 +171,20 @@ fn record(home: &Path, name: &str) -> SdkValue {
         .unwrap()
 }
 
-fn generation(home: &Path) -> String {
-    std::fs::read_to_string(home.join("generation")).unwrap_or_default()
+fn record_bytes(home: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(paths::machine_record(home, name)).unwrap_or_default()
+}
+
+fn machine_records(home: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut names = paths::names(&home.join("machine")).unwrap_or_default();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let bytes = record_bytes(home, &name);
+            (name, bytes)
+        })
+        .collect()
 }
 
 fn log(tools: &Path) -> String {
@@ -204,7 +216,7 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     let up = endpoint(&home, "up", Meet::Answer);
 
     // records only: what the records say, no probe and no write
-    let moved = generation(&home);
+    let before = machine_records(&home);
     let list = call(&home, "machine.list", &[], false);
     for name in [
         "quiet",
@@ -219,8 +231,12 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     }
     assert_eq!(listed(&list, "docker").get_text("state"), Some("stopped"));
     assert_eq!(log(&tools), "", "a records-only list probed");
-    assert_eq!(generation(&home), moved);
+    assert_eq!(machine_records(&home), before);
 
+    let quiet_before = record_bytes(&home, "quiet");
+    let slow_before = record_bytes(&home, "slow");
+    let fwd_before = record_bytes(&home, "fwd");
+    let up_before = record_bytes(&home, "up");
     let begun = Instant::now();
     let list = call(&home, "machine.list", &[], true);
     let took = begun.elapsed();
@@ -251,9 +267,11 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     assert_eq!(listed(&list, "up").get_text("state"), Some("ready"));
     assert_eq!(fwd.join().unwrap(), None);
     assert_eq!(up.join().unwrap(), Some(false), "the probe sent a request");
-    // the two changes were written, and moved the generation; the
-    // unchanged and the unknown were not
-    assert_ne!(generation(&home), moved);
+    // the two changes were written; the unchanged and the unknown were not
+    assert_ne!(record_bytes(&home, "quiet"), quiet_before);
+    assert_eq!(record_bytes(&home, "slow"), slow_before);
+    assert_ne!(record_bytes(&home, "fwd"), fwd_before);
+    assert_eq!(record_bytes(&home, "up"), up_before);
     assert_eq!(record(&home, "quiet").get_text("state"), Some("stopped"));
     assert_eq!(
         record(&home, "fwd").get_text("reason"),
@@ -288,14 +306,14 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     assert_eq!(got.get_text("reason"), Some("not_answering"), "{got:?}");
     assert_eq!(got.get_text("observed_at"), forward.get_text("observed_at"));
     // a live read that finds what is recorded writes no record
-    let moved = generation(&home);
+    let before = machine_records(&home);
     let got = call(&home, "machine.get", &[("machine", "quiet")], true);
     assert_eq!(got.get_text("state"), Some("stopped"));
     let live = got.get("live").unwrap();
     assert_eq!(live.get("worker"), Some(&SdkValue::Null));
     let version = live.get_text("tool_version");
     assert_eq!(version, Some("limactl version 0.0-stand-in"), "{live:?}");
-    assert_eq!(generation(&home), moved);
+    assert_eq!(machine_records(&home), before);
 
     // a worker that refuses the secret, and one that never answers it, do
     // not answer; the silent one costs the host its 2 s limit, no more; a
@@ -331,13 +349,13 @@ fn list_and_get_answer_the_records_then_the_live_state() {
 
     // a live read that finds this build's worker mends the recorded
     // `outdated`: the record goes back to ready, with no `reason`
-    let moved = generation(&home);
+    let old_before = record_bytes(&home, "old");
     let fine = endpoint(&home, "old", Meet::Answer);
     let got = call(&home, "machine.get", &[("machine", "old")], true);
     assert_eq!(got.get_text("state"), Some("ready"), "{got:?}");
     let kept = record(&home, "old");
     assert_eq!(kept.get("reason"), None, "{kept:?}");
-    assert_ne!(generation(&home), moved);
+    assert_ne!(record_bytes(&home, "old"), old_before);
     assert_eq!(
         fine.join().unwrap(),
         Some(false),

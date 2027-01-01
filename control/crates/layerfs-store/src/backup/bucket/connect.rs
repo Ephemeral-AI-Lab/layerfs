@@ -153,7 +153,6 @@ pub fn disconnect(home: &Path, name: &BucketName) -> Outcome {
     )
     .map_err(failed)?;
     secret::remove(home, name)?;
-    layerfs_home::record::generation::moved(home);
     let (unlinked, count) = layerfs_home::reply::values::shown_names(&unlinked);
     Ok(SdkValue::map([
         ("ok", SdkValue::Bool(true)),

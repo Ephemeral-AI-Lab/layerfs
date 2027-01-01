@@ -1,7 +1,7 @@
 //! `home.move` (`relocate`): a legacy home at the LayerFS folder moves into
 //! its `home/`, client folders stay, the in-home paths records hold follow
 //! it, and anything that runs in the home refuses it before any effect.
-use layerfs_home::disk::{detect, ensure, Layout};
+use layerfs_home::disk::{detect, ensure, open, Layout};
 use layerfs_home::names::HOST_MACHINE;
 use layerfs_inspect::home::relocate::relocate;
 use layerfs_protocol::sdk::SdkValue;
@@ -143,6 +143,24 @@ fn a_legacy_home_moves_into_home_and_its_paths_follow() {
         std::fs::metadata(&owner).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_legacy_generation_file_moves_with_the_home_and_the_moved_home_opens() {
+    let folder = tempdir("generation");
+    let id = legacy(&folder);
+    write(&folder.join("generation"), "7");
+    let home = folder.join("home");
+    let answer = relocate(&folder, &home).unwrap();
+    let moved = texts(&answer, "moved");
+    assert!(moved.iter().any(|name| name == "generation"), "{moved:?}");
+    assert_eq!(
+        std::fs::read_to_string(home.join("generation")).unwrap(),
+        "7"
+    );
+    assert_eq!(open(&home).unwrap().id, id);
+    assert!(matches!(detect(&home).unwrap(), Layout::Current(_)));
     std::fs::remove_dir_all(folder).unwrap();
 }
 

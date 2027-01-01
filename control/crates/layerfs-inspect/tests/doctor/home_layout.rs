@@ -294,6 +294,22 @@ fn one_half_of_a_worker_root_is_not_a_worker_root() {
 }
 
 #[test]
+fn a_legacy_generation_file_alone_does_not_make_a_home_but_goes_with_one() {
+    let home = tempdir("generation-markerless");
+    std::fs::create_dir_all(home.join("machine/docker")).unwrap();
+    std::fs::write(
+        home.join("machine/docker/record.json"),
+        r#"{"name":"docker"}"#,
+    )
+    .unwrap();
+    std::fs::write(home.join("generation"), "3").unwrap();
+    assert_eq!(detect(&home).unwrap(), Layout::DataWithoutMarker);
+    std::fs::remove_file(home.join("machine/docker/record.json")).unwrap();
+    assert_eq!(detect(&home).unwrap(), Layout::Foreign);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
 fn a_home_s_folder_names_alone_are_not_a_home_that_lost_its_marker() {
     // a user's folder holding only common names such as `log/` or
     // `backup/` is foreign: adopt would otherwise make it a home

@@ -436,9 +436,6 @@ pub fn remove_folder(dir: &Path) -> Result<(), SdkRefusal> {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             Err(layerfs_home::reply::outcome::failed(error))
         }
-        _ => {
-            layerfs_home::record::generation::moved_above(dir);
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }

@@ -695,10 +695,10 @@ pub(crate) fn forget_binding(json: &Path) -> Result<()> {
     unlink_workspace(json)
 }
 
-/// Advance the generation only when this caller removed the Workspace record.
+/// Removes the Workspace record when it is still there.
 fn unlink_workspace(json: &Path) -> Result<()> {
     match fs::remove_file(json) {
-        Ok(()) => layerfs_home::record::generation::moved_above(json),
+        Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(failed(error)),
     }

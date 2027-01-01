@@ -133,7 +133,6 @@ pub fn relocate(home: &Path, to: &Path) -> Outcome {
             ),
         )
     })?;
-    layerfs_home::record::generation::moved(&to_real);
     let mut left = left_entries(&from_real, &names)?;
     // the new home itself, when it sits in the old folder, did not stay behind
     if to_real.parent() == Some(from_real.as_path()) {

@@ -5,8 +5,8 @@
 //! `reach.<machine>` a machine's, as its Sandboxes dial it. Each entry is
 //! `{ at, ok, latency_ms, server_version, error }`, the last one seen.
 //!
-//! It is not a record: a write never moves the home's generation and never
-//! fails the call that made it. Writers run after their Store I/O, under
+//! It is not a record: a write changes no entity record and never fails
+//! the call that made it. Writers run after their Store I/O, under
 //! the Store's lock, and write nothing once the Store is gone, so a late
 //! write never leaves a folder behind.
 use crate::admin::record::store::{lock, StoreKind, StoreRecord};

@@ -3,14 +3,13 @@
 //! `get` reads files only: no process, Docker, network, lock or log line, so a
 //! client can poll it, and it answers for a home that does not exist yet.
 //! What it answers is the call surface's (2.0): the home's `state` with
-//! its `reason` and `fix`, the build's `version`, the home's `generation`,
-//! and, only when asked, the platforms this computer supports (a probe)
+//! its `reason` and `fix`, the build's `version`, and, only when asked, the
+//! platforms this computer supports (a probe)
 //! and the tree of everything in the home ([`crate::tree::build`], every
 //! level: the home's records plus, for each Sandbox on a worker machine,
 //! one inspect `workspaces` read of that worker's Workspace records).
 use layerfs_home::disk::layout::{detect, Layout};
 use layerfs_home::disk::{read_record, with_field};
-use layerfs_home::record::generation;
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_home::reply::state::{Reason, State};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -74,9 +73,9 @@ pub(super) fn state(
 
 /// `home.get`: the home's path, `state` (with `reason`, `fix` and the
 /// sentence behind them as `message` when it is broken), the build's
-/// `version`, the home's `generation`, `layout` and `mode`, the Linux
-/// bundle and native daemon this build would use and whether they come from
-/// the same build, and the cache root. A home it cannot read is answered
+/// `version`, `layout` and `mode`, the Linux bundle and native daemon this
+/// build would use and whether they come from the same build, and the cache
+/// root. A home it cannot read is answered
 /// `broken`, not refused. `with` adds `platforms` and `tree`; the tree is
 /// null unless the home is ready (there are no records of this layout to
 /// read).
@@ -148,13 +147,6 @@ pub fn get(home: &Path, build: Build<'_>, with: With) -> Outcome {
     let mut value = state.write(SdkValue::map([
         ("home", SdkValue::text(shown)),
         ("version", SdkValue::text(env!("CARGO_PKG_VERSION"))),
-        (
-            "generation",
-            match ready {
-                true => SdkValue::Int(generation::read(home)),
-                false => SdkValue::Null,
-            },
-        ),
         ("message", SdkValue::opt_text(message)),
         ("layout", layout.map_or(SdkValue::Null, SdkValue::Int)),
         ("mode", mode(home).map_or(SdkValue::Null, SdkValue::text)),

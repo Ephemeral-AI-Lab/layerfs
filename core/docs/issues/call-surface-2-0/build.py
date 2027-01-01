@@ -68,7 +68,7 @@ COMPANION_SHAPES = {
     "reason": {"one_of": BROKEN_REASONS, "is": "why it is broken, as a code; the sentence is the long form's message"},
     "fix": {"is": "one runnable shell line; two commands are joined with &&"},
     "observed_at": {"is": "when LayerFS last knew its state: the last live read that answered, else when its record was last "
-                          "written; kept beside the record in an observation file that generation does not cover"},
+                          "written; kept beside the record in an observation file"},
 }
 
 # the closed list a caller can meet; all fourteen are codes the code uses today
@@ -1292,8 +1292,8 @@ def check_decisions(state, partial, totals):
          "is `backup list [--bucket B]`")
     need(lambda r: names(r, "positionals") == ["project", "ref"] and "from" in names(r, "options"), "commit.diff", "simplicity",
          "is `commit diff <project> <ref> [--from R]`")
-    need(lambda r: "generation" in (r.get("long") or []) and "changes" not in (r.get("long") or []), "home.get", "simplicity",
-         "answers `generation`, not `changes`")
+    need(lambda r: "generation" not in (r.get("long") or []) and "changes" not in (r.get("long") or []), "home.get", "simplicity",
+         "answers no `generation` or `changes`")
     if "sandbox.close" in calls:
         errors.append("sandbox.close: [decision simplicity] is renamed sandbox.remove")
     if partial or state["missing"]:
@@ -1688,7 +1688,6 @@ def render(S, fams, today, state, pairs_mod, draft):
     kept["learned"] = kept["learned"].replace(
         "Commits pinned with a flag (<code>--at</code>), not a trailing positional",
         "Commits pinned with a flag (<code>--at</code>), not a trailing positional; reads that don't answer a revision")
-    kept["cache"] = kept["cache"].replace("one home-wide change counter", "one home-wide counter (<code>generation</code> on <code>home.get</code>)")
     script = old[old.index("<script>"):]
 
     rows = [r for f in fams for r in f["calls"]]

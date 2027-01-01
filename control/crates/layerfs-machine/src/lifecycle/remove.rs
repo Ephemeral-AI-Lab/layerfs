@@ -121,7 +121,6 @@ fn take_down(
     }
     let _lock = home::take(&home)?;
     std::fs::remove_dir_all(paths::machine_dir(&home, name)).map_err(failed)?;
-    layerfs_home::record::generation::moved(&home);
     phases.end();
     Ok(removed(name, None))
 }
@@ -137,7 +136,6 @@ fn drop_record(home: &Path, name: &MachineName, reason: &str, related: Related) 
     record.not_running()?;
     (related.can_remove)(home, name)?;
     std::fs::remove_dir_all(paths::machine_dir(home, name)).map_err(failed)?;
-    layerfs_home::record::generation::moved(home);
     let message =
         format!("only its record was removed ({reason}); nothing on its host was touched");
     Ok(removed(name, Some(message)))
