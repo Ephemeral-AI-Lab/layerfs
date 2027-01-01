@@ -325,3 +325,120 @@ fn the_counts_stand_still_while_untouched_changes_are_given_back() {
     }
     assert!(steps >= 12, "{steps} steps");
 }
+
+/// The other live generation supplies a missing kind in one batch
+/// without per-name `LAYERS` statements, same-generation rows still win, and
+/// whiteouts return `None` with zero full-table scans (#1959).
+#[test]
+fn changed_name_kinds_cross_generations_without_per_name_queries() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([5; 32]).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    change(
+        &db,
+        source,
+        Changes {
+            directory_entries: vec![bind(1, "fallback", 101), bind(1, "same", 100)],
+            ..Changes::default()
+        },
+    );
+    change(
+        &db,
+        source,
+        Changes {
+            directory_entries: vec![DirectoryEntryChange {
+                parent: 1,
+                name: "whiteout".into(),
+                binding: Binding::Removed { inherited: true },
+            }],
+            ..Changes::default()
+        },
+    );
+    change(
+        &db,
+        source,
+        Changes {
+            inodes: vec![
+                Inode {
+                    kind: InodeKind::Directory,
+                    mode: 0o755,
+                    ..file(100)
+                },
+                Inode {
+                    kind: InodeKind::Symlink,
+                    mode: 0o777,
+                    ..file(102)
+                },
+            ],
+            ..Changes::default()
+        },
+    );
+    let capture = db.capture().unwrap();
+    change(
+        &db,
+        source,
+        Changes {
+            directory_entries: vec![bind(1, "active_to_sealed", 102), bind(1, "alias", 102)],
+            ..Changes::default()
+        },
+    );
+    change(
+        &db,
+        source,
+        Changes {
+            inodes: vec![file(100), file(101)],
+            ..Changes::default()
+        },
+    );
+    change(
+        &db,
+        source,
+        Changes {
+            directory_entries: vec![bind(1, "a", 103)],
+            ..Changes::default()
+        },
+    );
+    // Only the untouched binding fits. The other window already read
+    // "fallback", but it must not trigger an inode lookup for this page.
+    let before = db.diagnostics();
+    let first = db.changed_names(None, 1).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0.serial, Some(103));
+    assert_eq!(first[0].1, None);
+    let work = db.diagnostics().since(&before);
+    assert_eq!(work.statements[StatementKind::Inode as usize].attempts, 0);
+    assert_eq!(work.statements[StatementKind::Capture as usize].attempts, 2);
+
+    let before = db.diagnostics();
+    let names = db.changed_names(None, CHANGED_ROWS).unwrap();
+    assert_eq!(names.len(), 6);
+    let kinds: std::collections::BTreeMap<String, Option<InodeKind>> = names
+        .into_iter()
+        .map(|(entry, kind, _)| (String::from_utf8(entry.name).unwrap(), kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("a".to_owned(), None),
+            ("alias".to_owned(), Some(InodeKind::Symlink)),
+            ("active_to_sealed".to_owned(), Some(InodeKind::Symlink)),
+            ("fallback".to_owned(), Some(InodeKind::File)),
+            ("same".to_owned(), Some(InodeKind::Directory)),
+            ("whiteout".to_owned(), None),
+        ]
+        .into_iter()
+        .collect()
+    );
+    let work = db.diagnostics().since(&before);
+    assert_eq!(work.statements[StatementKind::Inode as usize].attempts, 1);
+    assert_eq!(work.statements[StatementKind::Capture as usize].attempts, 2);
+    assert_eq!(
+        work.statements
+            .iter()
+            .map(|s| s.fullscan_steps)
+            .sum::<u64>(),
+        0
+    );
+    db.resolve_failed_capture(capture).unwrap();
+}
