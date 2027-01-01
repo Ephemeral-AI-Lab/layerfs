@@ -197,10 +197,10 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         command,
     );
     let running = {
-        // No process may register between revocation and final settlement:
-        // every closing path marks the Workspace under the lock this start
-        // takes, before it stops commands. Never the Sandbox folder's turn,
-        // which mounts hold.
+        // No process may run on after the Workspace closed: a closing path
+        // marks it, then ends what is recorded; this records its handle, then
+        // looks for the mark (`Running::spawned`). Never the Sandbox folder's
+        // turn, which mounts hold.
         use layerfs_sandbox::record::unmount_guard;
         Running::start_checked(&state.directory, &state.id, &record, || {
             if !admission.is_current(&binding)? {

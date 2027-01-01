@@ -352,17 +352,15 @@ fn folders(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(entries(dir)?.into_iter().filter(|p| p.is_dir()).collect())
 }
 
-/// Removes `path`, then its `exec/` folder and its Workspace's folder when
-/// they hold nothing more.
+/// Removes `path`, then its `exec/` folder when it holds nothing more. Its
+/// Workspace's folder stays until the unmount, which may be marking it closed.
 pub fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(failed(error)),
         _ => {}
     }
     if let Some(exec) = path.parent() {
-        if fs::remove_dir(exec).is_ok() {
-            let _ = exec.parent().map(fs::remove_dir);
-        }
+        let _ = fs::remove_dir(exec);
     }
     Ok(())
 }
@@ -385,8 +383,8 @@ pub fn closed_marker(dir: &Path, workspace: &str) -> PathBuf {
     workspace_dir(dir, workspace).join("closed")
 }
 
-/// Marks Workspace `workspace` closing, under the Sandbox lock its caller
-/// holds, before its commands are stopped.
+/// Marks Workspace `workspace` closing, before its commands are stopped. It
+/// needs no lock.
 pub(crate) fn mark_closed(dir: &Path, workspace: &str) -> Result<()> {
     layerfs_home::disk::private_dir(&workspace_dir(dir, workspace))?;
     fs::File::create(closed_marker(dir, workspace)).map_err(failed)?;
@@ -448,14 +446,26 @@ impl Running {
         }
         let mut record = record.clone();
         record.cancel = crate::exec::pending::consume(&path)?.or(record.cancel);
+        // A removal of the Sandbox takes no lock either, and the mark goes with
+        // the folder. One made anew has another lock: nothing starts in it.
+        let stands = || match lock.is_current(&dir.join("lock"))? {
+            true => Ok(()),
+            false => Err(refused(
+                "NoSuchSandbox",
+                format!("Sandbox {sandbox} was removed as the command started"),
+            )),
+        };
+        stands()?;
         write_entity(&path, &record.encode())?;
+        let written = stands();
         drop(lock);
-        Ok(Self {
+        let running = Self {
             dir: dir.to_owned(),
             sandbox: sandbox.to_owned(),
             path,
             ended: false,
-        })
+        };
+        written.map(|()| running)
     }
 
     /// Records the command's stop handle once it is known and before the
@@ -466,21 +476,26 @@ impl Running {
     /// process that was to become the command.
     pub fn spawned(&self, stop: &Stop) -> std::io::Result<()> {
         let io = |refusal: SdkRefusal| std::io::Error::other(refusal.message);
-        let _sandbox = lock_in(&self.dir, &self.sandbox).map_err(io)?;
+        let lock = lock_in(&self.dir, &self.sandbox).map_err(io)?;
         let mut record = read(&self.path)
             .map_err(io)?
             .ok_or_else(|| std::io::Error::other("the command's record was removed"))?;
-        if record.cancel.is_some() || is_closed(&self.dir, &record.workspace).unwrap_or(true) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "the command was cancelled as it started",
-            ));
+        let stands = || lock.is_current(&self.dir.join("lock")).unwrap_or(false);
+        if record.cancel.is_none() && stands() {
+            if record.stop.as_ref() != Some(stop) {
+                record.stop = Some(stop.clone());
+                write_entity(&self.path, &record.encode()).map_err(io)?;
+            }
+            // After the handle is written: a close takes no lock, so it reads
+            // the handle or this finds its mark, or the Sandbox's folder gone.
+            if !is_closed(&self.dir, &record.workspace).unwrap_or(true) && stands() {
+                return Ok(());
+            }
         }
-        if record.stop.as_ref() == Some(stop) {
-            return Ok(());
-        }
-        record.stop = Some(stop.clone());
-        write_entity(&self.path, &record.encode()).map_err(io)
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "the command was cancelled as it started",
+        ))
     }
 
     /// Removes the record once the command ended: whether a cancel marked
@@ -495,14 +510,16 @@ impl Running {
     /// marked it, so an unconfirmed or raced cancel never drops custody of live
     /// descendants) so a later `workspace.cancel`, `workspace.unmount`, or
     /// `sandbox.remove` can still end lingering descendants; otherwise removes
-    /// it. Returns whether a cancel marked it.
+    /// it. Returns whether a cancel marked it or its Workspace is closing: a
+    /// record that is gone went with its Workspace, which ended the command.
     pub fn finish(mut self, keep_detached: bool) -> Result<bool> {
         self.ended = true;
         let _sandbox = lock_in(&self.dir, &self.sandbox)?;
         let Some(mut record) = read(&self.path)? else {
-            return Ok(false);
+            return Ok(true);
         };
-        let cancelled = record.cancel.is_some();
+        let cancelled =
+            record.cancel.is_some() || is_closed(&self.dir, &record.workspace).unwrap_or(false);
         if keep_detached && record.stop.is_some() {
             record.detached = true;
             write_entity(&self.path, &record.encode())?;
