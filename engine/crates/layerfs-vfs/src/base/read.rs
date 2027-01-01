@@ -656,7 +656,22 @@ impl BaseView {
         };
         let file = match batched {
             Some(canonical) => FileView::from_canonical(value.content_root, canonical)?,
-            None => self.file(value)?,
+            None => {
+                if value.kind == InodeKind::RegularFile && length > 0 {
+                    self.client.wait_if_fetching(value.content_root);
+                }
+                let file = self.file(value)?;
+                if value.kind == InodeKind::RegularFile && offset == 0 && length > 0 {
+                    let binding = (self.identity.0, serial);
+                    self.client.maybe_prefetch_large_siblings(
+                        binding,
+                        value.content_root,
+                        file.logical_len(),
+                        |numbers| self.numbered(numbers),
+                    );
+                }
+                file
+            }
         };
         let start = offset.min(file.logical_len());
         let end = start

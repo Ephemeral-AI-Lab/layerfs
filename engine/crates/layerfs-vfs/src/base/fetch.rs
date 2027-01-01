@@ -128,6 +128,11 @@ pub trait SiblingReads: Send + Sync {
     fn guessing(&self) -> Option<Arc<CanonicalClient>> {
         None
     }
+    /// Whether this Store pays a network round trip per demand and batches
+    /// sibling reads profitably (PostgreSQL, #384). SQLite returns `false`.
+    fn prefers_sibling_batches(&self) -> bool {
+        false
+    }
 }
 
 /// Makes a source over the same Store whose demands have custody of their
@@ -247,6 +252,7 @@ impl CanonicalClient {
         root: ObjectId,
         numbered: impl FnOnce(Range<u64>) -> Vec<(u64, ObjectId)>,
     ) -> ContentResult<Option<(Vec<ObjectId>, bool)>> {
+        let pg_preferred = self.prefers_sibling_batches();
         let ahead = {
             let mut state = self.state()?;
             let state = &mut *state;
@@ -255,12 +261,30 @@ impl CanonicalClient {
             }
             if state.cache.within(root, usize::MAX) {
                 state.streams.note_small_file_read(file);
+                if pg_preferred {
+                    let unused = state.cache.speculative_unused_evictions();
+                    state.streams.pg_prefetch.note_medium_hit(file, unused);
+                }
                 return Ok(None);
             }
             let limit = state.cache.probation_limit() as u64;
             let cached = |id| state.cache.hold(id);
             if let Some(ids) = state.streams.plan_sibling_batch(file, limit, cached) {
                 return Ok(state.demanded(root, ids).map(|ids| (ids, false)));
+            }
+            if pg_preferred {
+                let unused = state.cache.speculative_unused_evictions();
+                let ids =
+                    state
+                        .streams
+                        .pg_prefetch
+                        .plan_medium_batch(file, root, limit, unused, |id| state.cache.hold(id));
+                if ids.len() >= 2 && ids[0] == root {
+                    if state.cache.length(root).is_none_or(is_small) {
+                        state.streams.runs.read(file);
+                    }
+                    return Ok(state.demanded(root, ids).map(|ids| (ids, false)));
+                }
             }
             if !state.cache.length(root).is_none_or(is_small) {
                 return Ok(None);
@@ -455,6 +479,14 @@ impl CanonicalClient {
         state.work.evictions = state.work.evictions.saturating_add(evictions);
         state.work.portable_metadata_reads = state.work.portable_metadata_reads.saturating_add(1);
         Ok(metadata)
+    }
+    /// Whether this client targets a remote batched Store (PostgreSQL, #384).
+    pub(crate) fn prefers_sibling_batches(&self) -> bool {
+        !self.resident
+            && self
+                .sibling_reads
+                .as_ref()
+                .is_some_and(|reads| reads.prefers_sibling_batches())
     }
     /// Whether this client is memory-only or already caches `id`.
     pub(crate) fn caches_object(&self, id: ObjectId) -> bool {

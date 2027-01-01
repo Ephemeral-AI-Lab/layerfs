@@ -106,6 +106,7 @@ impl CanonicalClient {
         if self.lengths.is_none() || self.resident {
             return Ok(());
         }
+        let pg_preferred = self.prefers_sibling_batches();
         let mut state = self.state()?;
         let cap = state.cache.capacity();
         if cap >= SIBLING_PREFETCH_MIN_CACHE {
@@ -116,12 +117,23 @@ impl CanonicalClient {
                     Some((Arc::from(entry.name), entry.serial, entry.root, length))
                 })
                 .collect();
-            let charged = state.streams.remember_directory_siblings(
-                dir,
-                window,
-                cap / SIBLING_BUDGET_DIVISOR,
-            );
-            let evictions = state.cache.set_sibling_bytes(charged);
+            let total_budget = cap / SIBLING_BUDGET_DIVISOR;
+            let pg_bytes = if pg_preferred {
+                let unused = state.cache.speculative_unused_evictions();
+                state
+                    .streams
+                    .pg_prefetch
+                    .remember_dir(dir, &window, total_budget / 2, unused)
+            } else {
+                state.streams.pg_prefetch.charged_bytes()
+            };
+            let small_budget = total_budget.saturating_sub(pg_bytes);
+            let small_bytes = state
+                .streams
+                .remember_directory_siblings(dir, window, small_budget);
+            let evictions = state
+                .cache
+                .set_sibling_bytes(pg_bytes.saturating_add(small_bytes));
             state.work.evictions = state.work.evictions.saturating_add(evictions);
         }
         Ok(())

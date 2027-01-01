@@ -8,6 +8,7 @@ pub(crate) mod fetchers;
 pub(crate) mod file_facts;
 pub(crate) mod inode_memo;
 pub(crate) mod lengths;
+pub(crate) mod pg_prefetch;
 pub(crate) mod read;
 pub(crate) mod runs;
 pub(crate) mod streams;

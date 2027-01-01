@@ -223,6 +223,167 @@ impl CanonicalClient {
         }
         Ok(())
     }
+    /// Waits for any in-flight sibling prefetch of `root` belonging to this
+    /// Workspace before opening `FileView`, preventing double-fetching `FileState`
+    /// and chunks (#384).
+    pub(crate) fn wait_if_fetching(&self, root: ObjectId) {
+        if !self.prefers_sibling_batches() {
+            return;
+        }
+        let waits = {
+            let Ok(state) = self.state() else {
+                return;
+            };
+            state
+                .streams
+                .running_over(&self.owner(), root, &(0..u64::MAX))
+        };
+        for fetching in waits {
+            fetching.wait();
+        }
+    }
+    /// Dispatches bounded background prefetch for upcoming large chunked
+    /// siblings (`512 KiB..=4 MiB`) on remote PostgreSQL Stores onto the
+    /// existing `#413` `Fetchers` pool after `K >= 3` consecutive reads (#384).
+    /// `numbered` runs under `guessing()` custody, matching `plan_small_files`,
+    /// and is invoked only when worker room exists (`room > 0`).
+    pub(crate) fn maybe_prefetch_large_siblings(
+        &self,
+        file: super::streams::Binding,
+        root: ObjectId,
+        length: u64,
+        numbered: impl FnOnce(Range<u64>) -> Vec<(u64, ObjectId)>,
+    ) {
+        let Some((fresh, closing)) = &self.fresh else {
+            return;
+        };
+        if !self.prefers_sibling_batches() || closing.load(Ordering::Acquire) {
+            return;
+        }
+        let scan = {
+            let Ok(mut state) = self.state() else {
+                return;
+            };
+            if state.cache.capacity() < READ_AHEAD_CACHE {
+                return;
+            }
+            let most = (state.cache.capacity() / READ_AHEAD_CACHE).clamp(1, 2);
+            let can_scan = state.streams.running() < most;
+            let large_unused = state.cache.large_unused_evictions();
+            state
+                .streams
+                .pg_prefetch
+                .advance_large_run(file, root, length, large_unused, can_scan)
+        };
+        let candidates = match scan {
+            Some(range) => {
+                let rows = numbered(range);
+                let Ok(mut state) = self.state() else {
+                    return;
+                };
+                rows.into_iter()
+                    .filter_map(|(serial, root)| {
+                        let len = state.cache.length(root)?;
+                        Some((serial, root, len))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let owner = self.owner();
+        let jobs: Vec<(ObjectId, Arc<Fetching>)> = {
+            let Ok(mut state) = self.state() else {
+                return;
+            };
+            let state = &mut *state;
+            // Bound background sibling workers to <= 2 (avoids 4x arena/conn bloat).
+            let most = (state.cache.capacity() / READ_AHEAD_CACHE).clamp(1, 2);
+            let room = most.saturating_sub(state.streams.running());
+            let cache = &state.cache;
+            let selected =
+                state
+                    .streams
+                    .pg_prefetch
+                    .select_large_siblings(file, candidates, room, |id| {
+                        cache.within(id, usize::MAX)
+                    });
+            selected
+                .into_iter()
+                .filter_map(|(root, len)| {
+                    let fetching = state
+                        .streams
+                        .start_sibling_fetch(&owner, root, 0..len, most)?;
+                    Some((root, fetching))
+                })
+                .collect()
+        };
+        let mut dispatched = 0usize;
+        for (root, fetching) in jobs {
+            let client = CanonicalClient::with_cache(fresh(), None, self.cache.clone());
+            let mut ended = Ended {
+                cache: self.cache.clone(),
+                fetching,
+                listing: None,
+            };
+            let cache = self.cache.clone();
+            let started = self.cache.fetchers.run(Box::new(move |listing| {
+                ended.listing = Some(listing);
+                if let Ok(mut state) = client.state() {
+                    state.work.background_read_aheads =
+                        state.work.background_read_aheads.saturating_add(1);
+                }
+                let mut failure = FailureOnDrop { cache, armed: true };
+                if !ended.fetching.cancelled() {
+                    if let Ok(view) =
+                        layerfs_telemetry::timer::Timing::disabled("sibling.prefetch", |scope| {
+                            layerfs_content::file::FileView::open(
+                                &client,
+                                root,
+                                scope.child("file"),
+                            )
+                        })
+                        .0
+                    {
+                        match view.file_state() {
+                            Ok(Some(file_state)) => {
+                                if client
+                                    .read_ahead_large_sibling(
+                                        file_state,
+                                        0..file_state.logical_len,
+                                        Some(&ended.fetching),
+                                    )
+                                    .is_ok()
+                                {
+                                    failure.armed = false;
+                                }
+                            }
+                            Ok(None) => failure.armed = false,
+                            Err(_) => {}
+                        }
+                    }
+                }
+                if ended.fetching.cancelled() {
+                    failure.armed = false;
+                }
+                drop(failure);
+                drop(client);
+                drop(ended);
+            }));
+            if started {
+                dispatched += 1;
+            } else if let Ok(mut state) = self.state() {
+                state.work.read_ahead_failures = state.work.read_ahead_failures.saturating_add(1);
+            }
+        }
+        if dispatched > 0 {
+            if let Ok(mut state) = self.state() {
+                state
+                    .streams
+                    .pg_prefetch
+                    .note_large_dispatched(file, dispatched);
+            }
+        }
+    }
     /// After a read of `root` that ended at `end` succeeded: when this client
     /// has a fresh source and the read continued a followed stream that has
     /// no fetch running and less than its step fetched past `end`, fetches
@@ -345,6 +506,23 @@ impl CanonicalClient {
         state: FileState,
         range: Range<u64>,
         cancel: Option<&Fetching>,
+    ) -> ContentResult<u64> {
+        self.read_ahead_inner(state, range, cancel, false)
+    }
+    pub(crate) fn read_ahead_large_sibling(
+        &self,
+        state: FileState,
+        range: Range<u64>,
+        cancel: Option<&Fetching>,
+    ) -> ContentResult<u64> {
+        self.read_ahead_inner(state, range, cancel, true)
+    }
+    fn read_ahead_inner(
+        &self,
+        state: FileState,
+        range: Range<u64>,
+        cancel: Option<&Fetching>,
+        large_probation: bool,
     ) -> ContentResult<u64> {
         let cancelled = || cancel.is_some_and(Fetching::cancelled);
         let mut level = vec![Page {
@@ -478,7 +656,7 @@ impl CanonicalClient {
         if cancelled() {
             return Ok(range.start);
         }
-        self.fetch_ahead(&chunks)?;
+        self.fetch_ahead_inner(&chunks, large_probation)?;
         Ok(end)
     }
     /// Whose streams this client's reads continue.
@@ -506,6 +684,9 @@ impl CanonicalClient {
     /// them, each checked against the identity demanded for it, as any
     /// demanded object is; a failed batch caches none.
     pub(super) fn fetch_ahead(&self, ids: &[ObjectId]) -> ContentResult<()> {
+        self.fetch_ahead_inner(ids, false)
+    }
+    fn fetch_ahead_inner(&self, ids: &[ObjectId], large_probation: bool) -> ContentResult<()> {
         let wanted: Vec<ObjectId> = {
             let mut state = self.state()?;
             let wanted: Vec<ObjectId> = ids
@@ -552,7 +733,11 @@ impl CanonicalClient {
         let mut observed = Acquired::default();
         for (id, value) in wanted.into_iter().zip(fetched) {
             let body = Arc::new(value.into_bytes());
-            let evictions = state.cache.insert(id, Arc::clone(&body));
+            let evictions = if large_probation {
+                state.cache.insert_large_probation(id, Arc::clone(&body))
+            } else {
+                state.cache.insert(id, Arc::clone(&body))
+            };
             state.work.evictions = state.work.evictions.saturating_add(evictions);
             observed.add(&body);
         }

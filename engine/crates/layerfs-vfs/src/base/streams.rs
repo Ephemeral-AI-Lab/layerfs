@@ -282,6 +282,7 @@ pub(crate) struct Streams {
     sibling_bytes: usize,
     sibling_epoch: u64,
     pub(crate) runs: Runs,
+    pub(crate) pg_prefetch: super::pg_prefetch::PgPrefetch,
 }
 impl Streams {
     /// Records a read by `owner` of `start..end` of `root`. When it continues
@@ -377,6 +378,26 @@ impl Streams {
     /// Fetches still running.
     pub(crate) fn running(&self) -> usize {
         self.running.len()
+    }
+    /// Registers a background large-sibling prefetch within `most` (#384).
+    pub(crate) fn start_sibling_fetch(
+        &mut self,
+        owner: &Owner,
+        root: ObjectId,
+        range: Range<u64>,
+        most: usize,
+    ) -> Option<Arc<Fetching>> {
+        if self.running.len() >= most.max(1)
+            || self
+                .running
+                .iter()
+                .any(|(of, f)| *of == root && f.owner == *owner)
+        {
+            return None;
+        }
+        let fetching = Fetching::new(owner.clone(), range);
+        self.running.push((root, fetching.clone()));
+        Some(fetching)
     }
     /// Starts the background fetch of `owner`'s stream of `root` that a read
     /// ending at `end` continued, when its last one has ended and less than

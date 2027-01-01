@@ -502,6 +502,9 @@ impl SiblingReads for StorePorts {
     fn guessing(&self) -> Option<Arc<CanonicalClient>> {
         Some(self.over_the_same(self.failure.clone(), true).client())
     }
+    fn prefers_sibling_batches(&self) -> bool {
+        self.store.batched_reads()
+    }
     fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
         Ok(self
             .read_siblings_verified(ids)?

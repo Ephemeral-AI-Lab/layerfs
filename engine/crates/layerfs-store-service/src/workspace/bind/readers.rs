@@ -64,6 +64,10 @@ struct State {
     lent_owner: BTreeMap<usize, Arc<AtomicBool>>,
     checking: BTreeMap<usize, Arc<ReadSession>>,
     opening: usize,
+    /// Whether `prefill()` is currently opening the initial idle reader (#384).
+    prefilling: bool,
+    /// Borrowers currently waiting for `prefill()` (at most 1 joins the single reader).
+    prefill_waiters: usize,
     closing: usize,
     quarantined: Vec<Arc<ReadSession>>,
     opening_failures: Vec<(usize, Arc<PortError>)>,
@@ -141,6 +145,7 @@ pub(crate) struct ReadSet {
 struct OpeningGuard<'a> {
     state: &'a Mutex<State>,
     ready: &'a Condvar,
+    prefill: bool,
     active: bool,
 }
 impl Drop for OpeningGuard<'_> {
@@ -148,6 +153,10 @@ impl Drop for OpeningGuard<'_> {
         if self.active {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.opening -= 1;
+            if self.prefill {
+                state.prefilling = false;
+                state.prefill_waiters = 0;
+            }
             self.ready.notify_all();
         }
     }
@@ -315,6 +324,8 @@ impl ReadSet {
                 lent_owner: BTreeMap::new(),
                 checking: BTreeMap::new(),
                 opening: 0,
+                prefilling: false,
+                prefill_waiters: 0,
                 closing: 0,
                 quarantined: Vec::new(),
                 opening_failures: Vec::new(),
@@ -370,11 +381,13 @@ impl ReadSet {
             };
             state.next = next;
             state.opening += 1;
+            state.prefilling = true;
             index
         };
         let mut opening_guard = OpeningGuard {
             state: &self.state,
             ready: &self.ready,
+            prefill: true,
             active: true,
         };
         let opened =
@@ -387,6 +400,8 @@ impl ReadSet {
             Err(poison) => {
                 let mut state = poison.into_inner();
                 state.opening -= 1;
+                state.prefilling = false;
+                state.prefill_waiters = 0;
                 opening_guard.active = false;
                 self.ready.notify_all();
                 drop(state);
@@ -395,6 +410,8 @@ impl ReadSet {
             }
         };
         state.opening -= 1;
+        state.prefilling = false;
+        state.prefill_waiters = 0;
         opening_guard.active = false;
         match opened {
             Ok(reader) => {
@@ -403,6 +420,7 @@ impl ReadSet {
                     || (state.mounted.is_empty() && state.idle.len() >= POOL_MIN)
                 {
                     state.closing += 1;
+                    self.ready.notify_all();
                     drop(state);
                     let mut closing_guard = ClosingGuard {
                         state: &self.state,
@@ -424,7 +442,7 @@ impl ReadSet {
                 self.counts
                     .readers_prefilled
                     .fetch_add(1, Ordering::Relaxed);
-                self.ready.notify_one();
+                self.ready.notify_all();
                 Some(Ok(()))
             }
             Err(error) => {
@@ -433,10 +451,8 @@ impl ReadSet {
                 let error = Arc::new(PortError::Storage(error));
                 if unknown {
                     state.opening_failures.push((index, error.clone()));
-                    self.ready.notify_all();
-                } else {
-                    self.ready.notify_one();
                 }
+                self.ready.notify_all();
                 Some(Err(error))
             }
         }
@@ -494,6 +510,7 @@ impl ReadSet {
         self: &Arc<Self>,
         closing: &Arc<AtomicBool>,
     ) -> Result<ReaderLease, Arc<PortError>> {
+        let mut waited_prefill = false;
         loop {
             let mut state = self
                 .state
@@ -508,6 +525,39 @@ impl ReadSet {
                 return Err(Arc::new(PortError::ReadAdmission(
                     ReadAdmissionError::NoReaders,
                 )));
+            }
+            if !waited_prefill
+                && state.idle.is_empty()
+                && state.prefilling
+                && state.prefill_waiters == 0
+            {
+                // One demand joins the in-flight post-ready prefill; concurrent
+                // extra demands open reader #2 without head-of-line delay (#384).
+                state.prefill_waiters += 1;
+                let wait_start = Instant::now();
+                let (mut next_state, timeout) = self
+                    .ready
+                    .wait_timeout(state, Duration::from_secs(1))
+                    .map_err(|_| {
+                        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                        s.prefill_waiters = s.prefill_waiters.saturating_sub(1);
+                        Arc::new(PortError::Poisoned)
+                    })?;
+                next_state.prefill_waiters = next_state.prefill_waiters.saturating_sub(1);
+                if timeout.timed_out() {
+                    waited_prefill = true;
+                }
+                drop(next_state);
+                let elapsed = wait_start.elapsed();
+                layerfs_telemetry::timer::waits::add(
+                    layerfs_telemetry::timer::waits::Wait::ReadSession,
+                    elapsed,
+                );
+                self.pool_wait_ns.fetch_add(
+                    elapsed.as_nanos().min(u64::MAX as u128) as u64,
+                    Ordering::Relaxed,
+                );
+                continue;
             }
             if let Some(candidate) = state.idle.pop() {
                 state.checking.insert(candidate.index, candidate.clone());
@@ -571,6 +621,7 @@ impl ReadSet {
                 let mut opening_guard = OpeningGuard {
                     state: &self.state,
                     ready: &self.ready,
+                    prefill: false,
                     active: true,
                 };
                 self.counts.readers_opened.fetch_add(1, Ordering::Relaxed);
@@ -733,6 +784,7 @@ impl ReadSet {
             .unwrap_or_else(|poison| poison.into_inner());
         if let Some(closing) = state.mounted.get(&workspace) {
             closing.store(true, Ordering::Release);
+            self.ready.notify_all();
         }
     }
 

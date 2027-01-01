@@ -862,3 +862,238 @@ fn prefill_racing_stop_closes_the_reader_without_keeping_it() {
     drop(store);
     f.cleanup();
 }
+
+/// #384: a demand arriving while `prefill()` is opening the initial idle
+/// reader waits and reuses it instead of opening a duplicate connection.
+#[test]
+fn borrow_joins_in_flight_prefill_without_opening_duplicate_reader() {
+    let f = support::Fixture::new(1, "prefill-join");
+    let writer =
+        SqliteHandles::open_writable(f.config.clone(), support::BINDING, support::CURSOR).unwrap();
+    let config = f.config.clone();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let opened = Arc::new(AtomicUsize::new(0));
+    let factory: ReaderFactory = {
+        let opened = opened.clone();
+        Arc::new(move |_index| {
+            opened.fetch_add(1, Ordering::SeqCst);
+            let read =
+                SqliteHandles::open_read_only(config.clone(), support::BINDING, support::CURSOR)?;
+            let reader = StoreReader::new(Storage::new(read.storage)?, Arc::new(read.history));
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| StorageError::Integrity("bounded prefill wait expired"))?;
+            Ok(reader)
+        })
+    };
+    let store = Arc::new(
+        Store::with_shared_readers(
+            writer.storage,
+            Arc::new(writer.history),
+            factory,
+            0,
+            ReservationBlocks::default(),
+            4,
+        )
+        .unwrap(),
+    );
+    let workspace = WorkspaceId::from_authority([91; 32]).unwrap();
+    store.mount_reader(workspace).unwrap();
+    let prefill_store = store.clone();
+    let prefill = std::thread::spawn(move || prefill_store.prefill_reader());
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let borrow_store = store.clone();
+    let borrower = std::thread::spawn(move || pooled_demand(&borrow_store, workspace, 1));
+    std::thread::sleep(Duration::from_millis(50));
+    release_tx.send(()).unwrap();
+    assert!(matches!(prefill.join().unwrap(), Some(Ok(()))));
+    borrower.join().unwrap().unwrap();
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    let reuse = store.reuse_work();
+    assert_eq!(reuse.readers_prefilled, 1);
+    assert_eq!(reuse.readers_opened, 0);
+    assert_eq!(reuse.readers_reused, 1);
+    store.close_reader(workspace).unwrap();
+    store.stop_reads();
+    drop(store);
+    f.cleanup();
+}
+
+/// #384 R2: while `prefill()` is blocked opening reader #1 and borrower #1
+/// joins it, a concurrent borrower #2 opens reader #2 immediately without
+/// waiting for `prefill()` to finish.
+#[test]
+fn second_concurrent_borrow_opens_second_reader_during_prefill() {
+    let f = support::Fixture::new(1, "prefill-second-borrow");
+    let writer =
+        SqliteHandles::open_writable(f.config.clone(), support::BINDING, support::CURSOR).unwrap();
+    let config = f.config.clone();
+    let (entered1_tx, entered1_rx) = mpsc::channel();
+    let (release1_tx, release1_rx) = mpsc::channel();
+    let release1_rx = Mutex::new(release1_rx);
+    let (entered2_tx, entered2_rx) = mpsc::channel();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let factory: ReaderFactory = {
+        let opened = opened.clone();
+        Arc::new(move |_index| {
+            let n = opened.fetch_add(1, Ordering::SeqCst);
+            let read =
+                SqliteHandles::open_read_only(config.clone(), support::BINDING, support::CURSOR)?;
+            let reader = StoreReader::new(Storage::new(read.storage)?, Arc::new(read.history));
+            if n == 0 {
+                entered1_tx.send(()).unwrap();
+                release1_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| StorageError::Integrity("bounded prefill wait expired"))?;
+            } else {
+                entered2_tx.send(()).unwrap();
+            }
+            Ok(reader)
+        })
+    };
+    let store = Arc::new(
+        Store::with_shared_readers(
+            writer.storage,
+            Arc::new(writer.history),
+            factory,
+            0,
+            ReservationBlocks::default(),
+            4,
+        )
+        .unwrap(),
+    );
+    let workspace = WorkspaceId::from_authority([92; 32]).unwrap();
+    store.mount_reader(workspace).unwrap();
+    let prefill_store = store.clone();
+    let prefill = std::thread::spawn(move || prefill_store.prefill_reader());
+    entered1_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let b1_store = store.clone();
+    let b1 = std::thread::spawn(move || pooled_demand(&b1_store, workspace, 1));
+    std::thread::sleep(Duration::from_millis(20));
+    let b2_store = store.clone();
+    let b2 = std::thread::spawn(move || pooled_demand(&b2_store, workspace, 2));
+    // Must open reader #2 BEFORE reader #1 is released!
+    entered2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    b2.join().unwrap().unwrap();
+    // Borrower #2 finished BEFORE prefill reader #1 was released!
+    release1_tx.send(()).unwrap();
+    assert!(matches!(prefill.join().unwrap(), Some(Ok(()))));
+    b1.join().unwrap().unwrap();
+    assert!(opened.load(Ordering::SeqCst) >= 2);
+    store.close_reader(workspace).unwrap();
+    store.stop_reads();
+    drop(store);
+    f.cleanup();
+}
+
+/// #384 R2: a failed `prefill()` wakes a joining borrower cleanly so it opens
+/// its own healthy reader, and `stop_reads()` wakes waiting borrowers promptly.
+#[test]
+fn borrow_wakes_when_prefill_fails_or_stops() {
+    let f = support::Fixture::new(1, "prefill-fail-wake");
+    let writer =
+        SqliteHandles::open_writable(f.config.clone(), support::BINDING, support::CURSOR).unwrap();
+    let config = f.config.clone();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let opened = Arc::new(AtomicUsize::new(0));
+    let factory: ReaderFactory = {
+        let opened = opened.clone();
+        Arc::new(move |_index| {
+            let n = opened.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                return Err(StorageError::Integrity("injected prefill failure"));
+            }
+            let read =
+                SqliteHandles::open_read_only(config.clone(), support::BINDING, support::CURSOR)?;
+            Ok(StoreReader::new(
+                Storage::new(read.storage)?,
+                Arc::new(read.history),
+            ))
+        })
+    };
+    let store = Arc::new(
+        Store::with_shared_readers(
+            writer.storage,
+            Arc::new(writer.history),
+            factory,
+            0,
+            ReservationBlocks::default(),
+            4,
+        )
+        .unwrap(),
+    );
+    let workspace = WorkspaceId::from_authority([93; 32]).unwrap();
+    store.mount_reader(workspace).unwrap();
+    let prefill_store = store.clone();
+    let prefill = std::thread::spawn(move || prefill_store.prefill_reader());
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let borrow_store = store.clone();
+    let borrower = std::thread::spawn(move || pooled_demand(&borrow_store, workspace, 1));
+    release_tx.send(()).unwrap();
+    assert!(matches!(prefill.join().unwrap(), Some(Err(_))));
+    borrower.join().unwrap().unwrap();
+    assert_eq!(opened.load(Ordering::SeqCst), 2);
+    store.close_reader(workspace).unwrap();
+    store.stop_reads();
+    drop(store);
+    f.cleanup();
+
+    // Verify stop_reads() wakes a waiting borrower without waiting out 1s timeout.
+    let f2 = support::Fixture::new(1, "prefill-stop-wake");
+    let writer2 =
+        SqliteHandles::open_writable(f2.config.clone(), support::BINDING, support::CURSOR).unwrap();
+    let (e_tx, e_rx) = mpsc::channel();
+    let (r_tx, r_rx) = mpsc::channel();
+    let r_rx = Mutex::new(r_rx);
+    let factory2: ReaderFactory = Arc::new(move |_index| {
+        e_tx.send(()).unwrap();
+        r_rx.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        Err(StorageError::Integrity("stopped during prefill"))
+    });
+    let store2 = Arc::new(
+        Store::with_shared_readers(
+            writer2.storage,
+            Arc::new(writer2.history),
+            factory2,
+            0,
+            ReservationBlocks::default(),
+            4,
+        )
+        .unwrap(),
+    );
+    let ws2 = WorkspaceId::from_authority([94; 32]).unwrap();
+    store2.mount_reader(ws2).unwrap();
+    let ps2 = store2.clone();
+    let p2 = std::thread::spawn(move || ps2.prefill_reader());
+    e_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let bs2 = store2.clone();
+    let t0 = Instant::now();
+    let b2 = std::thread::spawn(move || pooled_demand(&bs2, ws2, 1));
+    std::thread::sleep(Duration::from_millis(20));
+    store2.stop_reads();
+    let res = b2.join().unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(800), "slow stop wake");
+    assert!(res.is_err());
+    r_tx.send(()).unwrap();
+    let _ = p2.join().unwrap();
+    drop(store2);
+    f2.cleanup();
+}
