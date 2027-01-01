@@ -12,9 +12,7 @@
 //! on `native`, so no worker runs; it needs a filesystem that carries a
 //! Store (the privileged Linux container's ext4 `/tmp`; elsewhere it prints
 //! `NOT_RUN`).
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "../support/store_holders.rs"]
-mod store_holders;
+use crate::store_holders;
 use layerfs_home::disk::paths;
 use layerfs_inspect::doctor::verdict::{Status, Verdict};
 use layerfs_inspect::node::kind::Kind;

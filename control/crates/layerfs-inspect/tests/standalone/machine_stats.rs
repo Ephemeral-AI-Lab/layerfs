@@ -12,9 +12,7 @@
 //! (never opened by the read), daemons are this test's own process or a
 //! child that ended. The inspect permits are the process's, so every test
 //! that asks takes one lock.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "../../../layerfs-machine/tests/support/shortened.rs"]
-mod shortened;
+use crate::shortened;
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::MachineName;
 use layerfs_os::process::LocalProcess;
@@ -28,7 +26,7 @@ use shortened::shortened;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
 /// The soft budget and the deadline of the tests that shorten them.
@@ -36,18 +34,11 @@ const SOFT_NOW: Duration = Duration::from_millis(1_500);
 const HARD_NOW: Duration = Duration::from_millis(2_250);
 const SHORT: (&str, u64) = ("LAYERFS_TEST_INSPECT_SOFT_MS", 1_500);
 
-static PROCESS: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// The test's turn, once no earlier test's helper is still running.
 fn serial() -> MutexGuard<'static, ()> {
-    let guard = PROCESS.lock().unwrap_or_else(|poison| poison.into_inner());
-    let started = Instant::now();
-    while layerfs_inspect::running() != 0 {
-        assert!(started.elapsed() < Duration::from_secs(15), "helpers");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    guard
+    crate::inspect_serial()
 }
 
 fn t(s: &str) -> SdkValue {
@@ -663,7 +654,7 @@ fn machine_stats_of_native_is_read_in_this_process_with_no_worker() {
 
 #[test]
 fn a_request_past_its_soft_budget_answers_what_it_has_and_says_so() {
-    let name = "a_request_past_its_soft_budget_answers_what_it_has_and_says_so";
+    let name = "machine_stats::a_request_past_its_soft_budget_answers_what_it_has_and_says_so";
     if !shortened(name, &[SHORT]) {
         return;
     }

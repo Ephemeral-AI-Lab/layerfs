@@ -2,8 +2,6 @@
 //! P1-11): each write has its own temporary file, the home lock is taken
 //! again at once by the thread that holds it, and concurrent first calls
 //! on a fresh home all succeed.
-#[path = "../support/root.rs"]
-mod root;
 use layerfs_api::home::{self, lock, paths, read_record, write_record};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};

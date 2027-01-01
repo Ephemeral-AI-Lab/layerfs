@@ -1,7 +1,5 @@
 //! A machine's network view joins the worker's live links with every recorded
 //! Sandbox in the home before it classifies any link as leftover.
-#![cfg(feature = "machine")]
-
 use layerfs_home::disk::{self, paths, write_entity, write_record};
 use layerfs_machine::route::{read_frame_within, write_frame, MAX_HELLO, PROTOCOL};
 use layerfs_protocol::sdk::SdkValue;

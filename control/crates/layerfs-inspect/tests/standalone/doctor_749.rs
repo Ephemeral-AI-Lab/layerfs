@@ -7,9 +7,7 @@
 //! `native`, so no worker runs; it needs a filesystem that carries a sqlite
 //! Store (the privileged Linux container's ext4 `/tmp`; elsewhere it prints
 //! `NOT_RUN`).
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "../support/store_holders.rs"]
-mod store_holders;
+use crate::store_holders;
 use layerfs_home::disk::{paths, read_record, write_entity};
 use layerfs_inspect::doctor::probe::project::NO_MANIFEST_FIX;
 use layerfs_inspect::doctor::verdict::{Status, Verdict};

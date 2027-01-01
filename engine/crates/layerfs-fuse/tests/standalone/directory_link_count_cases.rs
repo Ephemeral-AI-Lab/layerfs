@@ -4,7 +4,6 @@
 //! is still referenced, and a regular file's or symlink's exact namespace
 //! reference count. A separate test binary: the projected value carries no
 //! child-directory count any more.
-#![cfg(target_os = "linux")]
 use fuser::{Errno, FileType};
 use layerfs_content::{
     filesystem::tree::attribute::PortableMetadata, object::inode_leaf::InodeKind,

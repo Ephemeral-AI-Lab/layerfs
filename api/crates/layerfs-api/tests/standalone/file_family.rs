@@ -5,8 +5,6 @@
 //! `edit --replace-all`, `rm --recursive`, `apply` with the
 //! single calls' field names, and cursor pages that carry their filters
 //! and the Commit their first page read. Store calls: Linux only.
-#[path = "../support/root.rs"]
-mod root;
 use layerfs_api::home;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::os::unix::fs::PermissionsExt;

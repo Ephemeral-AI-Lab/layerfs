@@ -4,10 +4,7 @@
 //! the Store, project, Sandbox and Workspace lists answer as usual; a Store
 //! on that machine is `blocked` by it; and a get of that machine is refused
 //! `Failed` with the same fix.
-#[path = "../support/mod.rs"]
-mod common;
-#[path = "../../../layerfs-api/tests/support/root.rs"]
-mod root;
+use crate::common;
 use common::{layerfs, run, tempdir, text};
 use layerfs_home::json::parse;
 use layerfs_protocol::sdk::SdkValue;

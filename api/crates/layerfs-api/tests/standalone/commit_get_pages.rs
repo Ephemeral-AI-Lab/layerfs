@@ -2,8 +2,6 @@
 //! `commit.get` reads any of them by id or prefix without naming the
 //! Branch; an absent Commit or Branch is refused `NotFound` (their `NoSuch*`
 //! codes fold into it since the call surface 2.0). #533 review, group calls.
-#[path = "../support/root.rs"]
-mod root;
 use layerfs_api::home;
 use layerfs_protocol::sdk::SdkValue;
 use std::os::unix::fs::PermissionsExt;

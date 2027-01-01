@@ -279,7 +279,7 @@ The roster's observation is one bit, whether the file is gone. A closed
 Workspace whose file is not deleted yet stays visible and keeps its slot of
 the owner's `namespaces` capacity, so a Mount past it is refused `Capacity`
 at once; a failed deletion keeps the slot and its observation answers the
-original cause ([`broken_workspace_isolation.rs`](../../../../engine/crates/layerfs-daemon/tests/broken_workspace_isolation.rs)).
+original cause ([`broken_workspace_isolation.rs`](../../../../engine/crates/layerfs-daemon/tests/standalone/broken_workspace_isolation.rs)).
 
 | Rule | Source |
 | --- | --- |

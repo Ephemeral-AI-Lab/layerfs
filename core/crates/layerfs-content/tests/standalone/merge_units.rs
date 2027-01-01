@@ -1,5 +1,6 @@
 //! Merge units (#352 F-057): admission, which unit covers a path, and what
 //! counts as a change in one.
+#[path = "../support/mod.rs"]
 mod support;
 
 use layerfs_content::merge::{decide_units, unit_changes, MergeUnit, Side, UnitChange, Units};

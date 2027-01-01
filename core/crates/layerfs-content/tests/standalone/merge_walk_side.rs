@@ -14,9 +14,9 @@
 //! the walk. Each case also runs mirrored, so the change that matters is on
 //! ours in one run and on theirs in the other.
 
-#[path = "merge_walk_side/generated.rs"]
+#[path = "../merge_walk_side/generated.rs"]
 mod generated;
-#[path = "merge_walk_side/places.rs"]
+#[path = "../merge_walk_side/places.rs"]
 mod places;
 
 use std::cell::{Cell, RefCell};

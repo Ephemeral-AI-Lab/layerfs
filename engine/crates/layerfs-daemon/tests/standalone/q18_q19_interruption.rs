@@ -10,7 +10,7 @@
 //! changed; pauses use the existing telemetry phase markers and the real
 //! history-provider gate only.
 #[allow(dead_code)]
-#[path = "../../layerfs-store-service/tests/support/verify/adversary.rs"]
+#[path = "../../../layerfs-store-service/tests/support/verify/adversary.rs"]
 mod adversary;
 
 use adversary::{history, TestStore, CURSOR};

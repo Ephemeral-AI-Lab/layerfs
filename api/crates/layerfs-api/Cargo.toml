@@ -91,30 +91,8 @@ path = "tests/standalone/sandbox_deploy.rs"
 name = "sandbox_direct"
 path = "tests/standalone/sandbox_direct.rs"
 
-[[test]]
-name = "machine_built_ins_once"
-path = "tests/standalone/machine_built_ins_once.rs"
-
-[[test]]
-name = "commit_get_pages"
-path = "tests/standalone/commit_get_pages.rs"
-
-[[test]]
-name = "file_family"
-path = "tests/standalone/file_family.rs"
-
-[[test]]
-name = "home_family"
-path = "tests/standalone/home_family.rs"
-
-[[test]]
-name = "home_records"
-path = "tests/standalone/home_records.rs"
-
-[[test]]
-name = "branch_list_pages"
-path = "tests/standalone/branch_list_pages.rs"
-
+# Process-global open::cache, close_idle, and reaper tests must not share a
+# test process with concurrent tests or each other (#415).
 [[test]]
 name = "idle_checkpoint"
 path = "tests/standalone/idle_checkpoint.rs"

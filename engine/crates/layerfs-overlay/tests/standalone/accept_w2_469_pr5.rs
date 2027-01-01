@@ -1,5 +1,5 @@
 //! Independent acceptance tests for W2-469-PR5 (#469 Step 10).
-#[path = "support/mod.rs"]
+#[path = "../support/mod.rs"]
 mod support;
 
 use layerfs_overlay::*;

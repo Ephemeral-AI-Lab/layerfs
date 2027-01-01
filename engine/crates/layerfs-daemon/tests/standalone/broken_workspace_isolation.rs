@@ -1,18 +1,13 @@
 //! Acceptance checks for broken Workspace isolation, resource release, and
 //! `doctor` `store_custody_uncertain` exemption on `layerfs-daemon::Service`.
-#[allow(dead_code)]
-#[path = "support/install/control_fixture.rs"]
-mod fixture;
-#[path = "support/gate/held_writer.rs"]
+#[path = "../support/gate/held_writer.rs"]
 mod held_writer;
 #[allow(dead_code)]
-#[path = "support/installed_store.rs"]
+#[path = "../support/installed_store.rs"]
 mod installed;
-#[path = "../../layerfs-store-service/tests/support/reclaim_pin.rs"]
+#[path = "../../../layerfs-store-service/tests/support/reclaim_pin.rs"]
 mod reclaim_pin;
-#[allow(dead_code)]
-#[path = "support/install/host.rs"]
-mod support;
+use crate::fixture;
 
 use layerfs_daemon::workspace::{Failure, Service};
 #[cfg(target_os = "linux")]

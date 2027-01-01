@@ -2,7 +2,6 @@
 //! home, not on every call (#535 R6): a call after the first reads no
 //! built-in record (here shown by one deleted meanwhile staying absent),
 //! and a home made again at the same path, with a new id, gets them again.
-#![cfg(feature = "machine")]
 use layerfs_api::home::paths;
 use layerfs_protocol::sdk::SdkValue;
 

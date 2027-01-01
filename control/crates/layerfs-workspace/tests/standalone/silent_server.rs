@@ -6,7 +6,6 @@
 //!
 //! A script stands for the daemon: it waits as long as the daemon's dial and
 //! says what the daemon says.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_home::disk::{self, private_dir};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::discovery::{guard, sandbox_dir};

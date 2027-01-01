@@ -44,17 +44,8 @@ nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
 postgres = "=0.19.14"
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 
-[[test]]
-name = "disabled_platforms"
-path = "tests/standalone/disabled_platforms.rs"
 
-[[test]]
-name = "machine_unreadable_record"
-path = "tests/standalone/machine_unreadable_record.rs"
 
-[[test]]
-name = "worker"
-path = "tests/standalone/worker.rs"
 
 # Its own binary: no other test of this crate shares its process, or its load
 # under `cargo test`.

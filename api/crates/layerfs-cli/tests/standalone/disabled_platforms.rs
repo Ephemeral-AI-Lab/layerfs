@@ -1,9 +1,6 @@
 //! CLI uses the same disabled-platform fixture as the SDKs, for the
 //! platforms removed in 2.0.
-#[path = "../support/mod.rs"]
-mod common;
-#[path = "../../../layerfs-api/tests/support/root.rs"]
-mod root;
+use crate::common;
 use layerfs_api::{json, Kind};
 use layerfs_protocol::sdk::SdkValue;
 use std::net::TcpListener;

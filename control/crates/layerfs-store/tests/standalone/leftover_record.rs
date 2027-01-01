@@ -6,9 +6,6 @@ use layerfs_store::admin::record::settle;
 use layerfs_store::admin::record::store::{StoreRecord, LEFTOVERS};
 use std::path::PathBuf;
 
-#[path = "support/not_run.rs"]
-mod not_run;
-
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn new_home(tag: &str) -> PathBuf {

@@ -3,8 +3,7 @@
 //! `mountStopped` field) is always projected as `state: "broken"`,
 //! `reason: "failed"`, and `fix: "layerfs workspace unmount <ws>"`
 //! regardless of its activity (`idle`, `uncertain`, `closing`), never `fix: null`.
-#[path = "support/root.rs"]
-mod root;
+use crate::root;
 
 use layerfs_api::home::{self, paths, write_record};
 use layerfs_protocol::sdk::SdkValue;

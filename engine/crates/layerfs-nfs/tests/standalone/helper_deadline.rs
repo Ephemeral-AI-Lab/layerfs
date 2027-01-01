@@ -1,7 +1,5 @@
 //! Real control Service with process helpers, no kernel NFS mount required.
-#[allow(dead_code)]
-#[path = "../support/rig.rs"]
-mod rig;
+use crate::rig;
 use layerfs_daemon::workspace::{
     ExportServing, ExportServingConfig, Failure, Helper, Mounter, HELPER_WAIT,
 };

@@ -1389,7 +1389,7 @@ fn killing_a_caller_releases_admission_without_replaying_detach() {
             }
         }));
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "unmount_child"])
+            .args(["--exact", "unmount_crash::unmount_child"])
             .env("LFS_UNMOUNT_CHILD_HOME", &home)
             .env(
                 "LFS_UNMOUNT_ENDPOINT",

@@ -1,7 +1,7 @@
 //! The sweep work kinds are a fixed list of four (#469). `maintain` refuses
 //! any other stored kind. A new kind declared in the source or given a
 //! dispatch arm fails this test until the list is changed on purpose.
-const SOURCE: &str = include_str!("../src/reclaim/ready.rs");
+const SOURCE: &str = include_str!("../../src/reclaim/ready.rs");
 
 #[test]
 fn maintenance_work_kinds_are_the_fixed_four() {

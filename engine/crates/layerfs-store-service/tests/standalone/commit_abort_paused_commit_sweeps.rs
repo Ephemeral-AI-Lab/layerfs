@@ -24,15 +24,7 @@
 //! on the separate path). Shares of each flight run as separate tests. At
 //! the end every Commit row is on a chain, the audit and amcheck pass.
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
-#[path = "../support/verify/adversary.rs"]
-#[allow(dead_code)]
-mod adversary;
-#[path = "../support/fault/proxy.rs"]
-#[allow(dead_code)]
-mod fault_proxy;
-#[path = "../support/verify/core.rs"]
-#[allow(dead_code)]
-mod verify768;
+use crate::{adversary, fault_proxy, verify768};
 use adversary::{
     assert_linear, commit, seed_tree, verdict, write, Node, Service, TestStore, Tree, Verdict,
 };

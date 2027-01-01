@@ -21,9 +21,7 @@
 //! * Q19 restart/socket-residue eviction: a dead owner's mount row is settled
 //!   by compaction admission only when its owner is provably gone; an
 //!   uncertain row is not evicted.
-#[path = "support/verify/adversary.rs"]
-#[allow(dead_code)]
-mod adversary;
+use crate::adversary;
 
 use adversary::{
     commit, commit_forced, history, verdict, write, Node, Service, TestStore, Verdict, CURSOR,
