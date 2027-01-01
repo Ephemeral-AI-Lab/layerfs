@@ -23,7 +23,7 @@ use crate::adversary;
 use crate::verify_sizes as sizes;
 
 use adversary::{seed_tree, text_bytes, Kind, Node, Op, Tree};
-use sizes::{model, noise, run, seed_files, seed_path, spread, tiny, Cell, Rng, Stores};
+use sizes::{model, noise, run, seed_files, seed_path, spread, tiny, Cell, Rng, Stores, Take};
 
 const SEEDED: usize = 4_000;
 
@@ -92,6 +92,7 @@ fn renames_deletions_appends_sqlite() {
         &seed_files(SEEDED),
         &moves_cells(),
         Stores::Shared,
+        Take::Whole,
     );
 }
 
@@ -103,6 +104,7 @@ fn renames_deletions_appends_postgresql() {
         &seed_files(SEEDED),
         &moves_cells(),
         Stores::Shared,
+        Take::Whole,
     );
 }
 
@@ -221,6 +223,7 @@ fn seeded_mixes_sqlite() {
         &seed_files(SEEDED),
         &mixed_cells(),
         Stores::Shared,
+        Take::Whole,
     );
 }
 
@@ -232,5 +235,6 @@ fn seeded_mixes_postgresql() {
         &seed_files(SEEDED),
         &mixed_cells(),
         Stores::Shared,
+        Take::Whole,
     );
 }

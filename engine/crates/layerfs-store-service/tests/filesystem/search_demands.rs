@@ -196,6 +196,106 @@ fn nested_resume_preserves_lookup_failures_under_an_exclusion() {
     fixture.cleanup();
 }
 
+/// A speculative failure can be suppressed until a folder is reached. Check
+/// the requests themselves, including a visible sibling in the same lookahead.
+#[test]
+fn a_wide_walk_skips_hidden_pages_across_the_marker_index_threshold() {
+    use layerfs_history::PathRemovalRecord;
+    use layerfs_store_service::filesystem::tree::visibility::Visibility;
+
+    struct Watch<'a> {
+        reader: &'a dyn AuthenticatedObjects,
+        hidden: ObjectId,
+        visible: ObjectId,
+        saw_ahead: Cell<bool>,
+    }
+    impl AuthenticatedObjects for Watch<'_> {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            assert!(!ids.contains(&self.hidden));
+            self.reader.read_canonical_batch(ids)
+        }
+
+        fn read_canonical_each(
+            &self,
+            ids: &[ObjectId],
+        ) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+            assert!(!ids.contains(&self.hidden));
+            if ids.contains(&self.visible) {
+                self.saw_ahead.set(true);
+            }
+            self.reader.read_canonical_each(ids)
+        }
+    }
+
+    let fixture = Fixture::new("walk-hidden-ahead", |source| {
+        folder(source, "a", 6, 1)
+            + folder(source, "b", 1, 1)
+            + folder(source, "c", 1, 1)
+            + folder(source, "d", 1, 1)
+    });
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "main").unwrap();
+    let page = |path| {
+        root::existing(&*reader, &snap, path)
+            .unwrap()
+            .value
+            .content_root
+    };
+    let watch = Watch {
+        reader: &*reader,
+        hidden: page("/c"),
+        visible: page("/d"),
+        saw_ahead: Cell::new(false),
+    };
+    // While entering /b, the walker considers /c on question 7, 8 or 9.
+    let visible = [
+        "/a", "/a/0", "/a/1", "/a/2", "/a/3", "/a/4", "/a/5", "/b", "/d", "/d/0",
+    ];
+    for (after, start, question) in [(Some("/a/1"), 3, 7), (Some("/a/0"), 2, 8), (None, 0, 9)] {
+        let markers = ["c", "b/0"].map(|path| PathRemovalRecord {
+            path: path.as_bytes().to_vec(),
+            frontier_serial: 1,
+            removed_ms: 0,
+        });
+        let visibility = Visibility::from_markers(1, markers.into());
+        let memo = Memo::new(&watch);
+        let entry = root::existing(&memo, &snap, "/").unwrap();
+        let questions = Cell::new(0);
+        let first_hidden = Cell::new(None);
+        let mut paths = Vec::new();
+        walk::walk_excluding_after(
+            memo,
+            &snap,
+            "/",
+            entry,
+            None,
+            true,
+            after,
+            false,
+            |path| {
+                if path != "/" {
+                    questions.set(questions.get() + 1);
+                }
+                if path == "/c" && first_hidden.get().is_none() {
+                    first_hidden.set(Some(questions.get()));
+                }
+                visibility.hidden(path).is_some()
+            },
+            |path, _| {
+                paths.push(path.to_owned());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(watch.saw_ahead.take());
+        assert_eq!(first_hidden.get(), Some(question));
+        assert_eq!(paths, visible[start..]);
+    }
+    drop(reader);
+    fixture.cleanup();
+}
+
 /// The levels of pages below the root page of the folder at `path`.
 fn levels(fixture: &Fixture, path: &str) -> u8 {
     let store = &fixture.service.store;

@@ -16,9 +16,12 @@ each traced SDK call links to its daemon records.
 
     docker logs CONTAINER 2>&1 | python3 tools/decode_observations.py --trace trace.jsonl
 
-Unavailable sections stay explicit as null. A group is complete only when
-section 99 closes it and the footer totals agree with the preceding rows.
-Incomplete groups keep their decoded sections. Counter values are cumulative.
+Unavailable sections stay explicit as null; they are never zero. A group is
+complete only when a single available section 99 closes it with totals
+matching the preceding rows. An unsupported width also leaves "complete"
+false. Incomplete groups keep their decoded sections, including raw "values"
+and "unsupported_width" for unknown layouts. Counter values are cumulative,
+not per-call deltas.
 """
 
 import argparse
@@ -28,7 +31,7 @@ import sys
 PREFIX = '{"layerfs_observation":'
 
 OPERATIONS = {
-    1: "Mount",
+    1: "Mount",  # retired, the bind alone; older traces only
     2: "Commit",
     3: "Status",
     4: "Unmount",
@@ -36,16 +39,18 @@ OPERATIONS = {
     6: "History",
     7: "Hello",
     8: "EndSession",
-    9: "Attach",
-    10: "Locate",
+    9: "Attach",  # retired, older traces only
+    10: "Locate",  # retired, older traces only
     11: "ForceUnmount",
     12: "Observed",
     13: "Cleanup",
     14: "Branches",
     15: "Sdk",
+    # 16 to 19 and 21 are retired: since #469 every Mount form records 1 and
+    # every Attach form 9. Older records keep their names. The record has no
+    # producer version; before code 21, both named requests emitted 18.
     16: "MountNamed",
     17: "MountPlaced",
-    # The record has no producer version. Before code 21, both requests emitted 18.
     18: "MountNamedPlaced (or legacy AttachNamed)",
     19: "AttachWith",
     20: "Drain",
@@ -53,8 +58,9 @@ OPERATIONS = {
     27: "ForceUnmount",
     29: "DetachRevoked",
     30: "RevokeForUnmount",
-    31: "ReleaseUnattached",
+    31: "ReleaseUnattached",  # retired, older traces only
     32: "ResumeRelease",
+    33: "Mount",
 }
 STATEMENT_KINDS = [
     "startup",
@@ -242,6 +248,36 @@ SAVE_STAGES = [
 ]
 
 # section -> (name, fields, how the index is named)
+# Section 32 has no producer version either, so its row width selects the
+# layout: since #469 it has 8 values; before, 11 with three always-zero fields.
+OPEN_STATE = {
+    8: [
+        "kernel_entries",
+        "directory_parents",
+        "file_handles",
+        "file_custody",
+        "orphan_files",
+        "mounts",
+        "directory_handles",
+        "cookie_pages",
+    ],
+    11: [
+        "kernel_entries",
+        "directory_parents",
+        "file_handles",
+        "file_reads",
+        "lookup_owners",
+        "file_custody",
+        "orphan_files",
+        "generation_waits",
+        "mounts",
+        "directory_handles",
+        "cookie_pages",
+    ],
+}
+# Sections whose layout is chosen by width: any other width is not named.
+WIDTH_LAYOUTS = {32: OPEN_STATE}
+
 SECTIONS = {
     0: ("operation", ["operation", "configured_readers", "cache_bytes"], "namespace"),
     1: (
@@ -489,23 +525,7 @@ SECTIONS = {
         + ["lock_wait_ns", "hold_ns"],
         None,
     ),
-    32: (
-        "open_state",
-        [
-            "kernel_entries",
-            "directory_parents",
-            "file_handles",
-            "file_reads",
-            "lookup_owners",
-            "file_custody",
-            "orphan_files",
-            "generation_waits",
-            "mounts",
-            "directory_handles",
-            "cookie_pages",
-        ],
-        None,
-    ),
+    32: ("open_state", OPEN_STATE[8], None),
     33: ("template_memory_management", ["enabled"], None),
     34: ("resource_jobs", ["jobs"], None),
     35: ("owner_lock_holds", ["observations", "reply_attempts", "reply_hold_ns"], None),
@@ -529,6 +549,11 @@ def named(section, index, available, values):
         name = f"{name}.{'closed_sum' if index == -2 else index}"
     if not available:
         return name, None
+    if section in WIDTH_LAYOUTS:
+        fields = WIDTH_LAYOUTS[section].get(len(values))
+        if fields is None:
+            # never guessed: the call is reported incomplete
+            return name, {"unsupported_width": len(values), "values": values}
     value = {field: values[i] for i, field in enumerate(fields) if i < len(values)}
     extra = values[len(fields) :]
     if extra:
@@ -573,9 +598,13 @@ def decode(lines, traces):
             totals[1] += len(row["values"])
             totals[2] += not row["available"]
         group["sections"][name] = value
+        if value and "unsupported_width" in value:
+            group["unsupported"] = True
         if row["section"] == 0 and value:
             group["operation"] = value["operation"]
     for group, _ in groups.values():
+        if group.pop("unsupported", False):
+            group["complete"] = False
         if group["scope"] in traces:
             group["trace"] = traces[group["scope"]]
         yield group

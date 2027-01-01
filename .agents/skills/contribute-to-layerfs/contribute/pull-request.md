@@ -43,6 +43,9 @@ was merged in, is the **final checks**: the evidence lists every
 `workspace exec` on a mount of `<task>` after the last change to
 `<task>`. A fix after the gate is a change: gate again.
 
+When the change adds a new feature (`feat`) to the `layerfs` repository,
+include a concise patch entry in `HISTORY.md` under `New feature log`.
+
 When `skills/`, `.agents/skills/` or `.claude/skills/` changes, run
 `python3 tools/sync_skill_formats.py --check` by hand in the task Workspace
 so both mirrors ship the same instructions. Also run the checks your tier asks for
@@ -54,11 +57,13 @@ over the warm build of `main`
 ([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-task)):
 run Clippy on the whole workspace, then run
 `python3 tools/run_tests.py default`, once, without and with `--mount` (with Docker,
-`python3 tools/test_container.py default` does both and sets up what they need): every
-test but the load tests
+`python3 tools/test_container.py default` does both, adds the fault switches when the
+change reaches them, and sets up what they need): every test but the load tests
 ([three tiers](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#1-three-tiers)).
-While you work, `run_tests.py quick` after each edit is enough. Say in the pull
-request which tests did not run; the command lists them.
+One plain run is enough for every change, also one to merge, Commit or storage.
+The run must end in PASS. INCOMPLETE is no pass: run what it names where it can run, or
+say in the pull request why it did not. While you work, `run_tests.py quick` after each
+edit is enough. Say in the pull request which tests did not run; the command lists them.
 
 Reuse the warm build of `main` across comparisons so only changed inputs
 rebuild. Keep the workspace flags intact. Narrowing with `-p` or starting a
@@ -105,12 +110,14 @@ Nothing is posted without their yes.
    ```
 
 2. **Write the body** from [templates/pr-body.md](../templates/pr-body.md):
-   - the `Tier:` line, `Closes #<n>` and the summary;
-   - the block for your type from
-     [templates/pr-block](../templates/pr-block/), filled in, with the
-     [diagrams](../guides/diagrams.md#which-ones) it asks for;
-   - for a [public change](../guides/public-changes.md), at any type, also
-     [its block](../templates/pr-block/public.md);
+   - the `Tier:` line and `Closes #<n>`;
+   - what goes wrong, then before and after with a
+     [diagram](../guides/diagrams.md#which-ones) and a table, taken from the issue. Write
+     them for someone who never saw the code;
+   - the lines of your type; for `perf` also
+     [its block](../templates/pr-block/perf.md), and for a
+     [public change](../guides/public-changes.md), at any type,
+     [that one](../templates/pr-block/public.md);
    - `evidence.md` pasted whole where the template says;
    - a Tests section that names the command of each final check, in the
      table's order, with a reason for each one that exited non-zero.
@@ -198,4 +205,5 @@ record.
 | `check`: the readable part or evidence.json was edited | paste `evidence.md` again, whole and unchanged |
 | `check`: no `## Agent review report` section | run the [agent review](../../maintain-layerfs/agent-review.md#start-one) and add its report under that heading |
 | `check`: the report is for another commit, or names no full head | a push moved the head: review the new head and replace the report |
+| `check`: no `What goes wrong` or `Before and after`, no diagram, no table | open the body as the [template](../templates/pr-body.md) does |
 | `check`: no `Findings` line, or the template's placeholders | fill in the report; write `none` when it found nothing |

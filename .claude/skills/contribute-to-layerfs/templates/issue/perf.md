@@ -1,4 +1,4 @@
-### What is slow or heavy
+### What goes wrong
 
 <One or two sentences: the action, and what it costs.>
 
@@ -30,12 +30,12 @@
 
 <Paste evidence.md here, whole and unchanged.>
 
-### Likely cause
+### Proposal: before and after
 
 <One sentence with a count: which step does how much of what, and why.>
 
-<The BEFORE half of your scenario's diagram, from guides/perf-scenarios.md, with
-the counts on main.>
+<Your scenario's diagram, from guides/perf-scenarios.md: BEFORE with the counts
+on main, AFTER with the ones you expect.>
 
 Growth today: O(<…>), where <what each letter means>.
 

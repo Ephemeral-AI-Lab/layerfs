@@ -7,6 +7,8 @@ use layerfs_overlay::{
     ProfileConfig, OPERATION_RECORD_BYTES,
 };
 use std::{error::Error, path::Path};
+#[path = "../tests/support/explain.rs"]
+mod explain;
 
 fn key(kind: u32, number: u64) -> IndexedOperationRecordKey {
     let mut key = [0; 32];
@@ -65,9 +67,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         db.indexed_operation_record_apply(scope, &changes)?,
         IndexedOperationRecordApply::Applied
     );
-    for plan in db.explain_indexed_operation_record(scope, key(1, 7), key(2, 0).key)? {
-        println!("PLAN {plan}");
-    }
     let before = db.diagnostics();
     let value = db
         .indexed_operation_record_get(scope, key(1, 7))?
@@ -107,6 +106,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let before = db.diagnostics();
     db.release_operation(owner)?;
     println!("RELEASE {:?}", db.diagnostics().since(&before));
+    // The plans come from a closed independent overlay of the same schema:
+    // the open one is held exclusively. They precede the cleanup loop so the
+    // default population shows them even before the loop's own assertions.
+    let plans_path = std::env::temp_dir().join(format!(
+        "layerfs-operation-record-profile-plans-{}-{population}.sqlite",
+        std::process::id()
+    ));
+    let plans_db = Overlay::create(&plans_path, ProfileConfig::default())?;
+    drop(plans_db);
+    let plans = explain::plans(&plans_path, scope, key(1, 7), key(2, 0).key);
+    std::fs::remove_file(&plans_path)?;
+    for plan in plans {
+        println!("PLAN {plan}");
+    }
     let mut cursor = MaintenanceCursor::default();
     let mut done = false;
     for turn in 0..population.div_ceil(64).saturating_add(32) {
@@ -124,6 +137,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     assert!(done, "declared cleanup turn count exhausted");
     println!("RESOURCES_AFTER_RELEASE {:?}", db.resources()?);
+    drop(db);
     println!("LIMITS indexed visited-row counter unavailable; returned rows/bytes and executed VM are observed; logical operation_record bytes exclude pager/journal/OS cache residency; no exclusive CPU or timing claim");
     Ok(())
 }

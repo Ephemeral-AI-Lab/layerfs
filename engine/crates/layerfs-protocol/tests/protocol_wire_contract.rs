@@ -18,7 +18,7 @@ fn token() -> WorkspaceToken {
 }
 
 #[test]
-fn control_magic_is_v3_request_and_v4_answer_and_rejects_old_versions() {
+fn control_magic_is_v4_request_and_v5_answer_and_rejects_old_versions() {
     let hello = Call {
         id: 11,
         request: Request::Hello(HelloRequest {
@@ -27,14 +27,14 @@ fn control_magic_is_v3_request_and_v4_answer_and_rejects_old_versions() {
         }),
     };
     let encoded_call = hello.encode().unwrap();
-    assert_eq!(&encoded_call[..5], b"LFSC\x03");
+    assert_eq!(&encoded_call[..5], b"LFSC\x04");
     assert_eq!(Call::decode(&encoded_call).unwrap(), hello);
 
     let mut old_call = encoded_call.clone();
-    old_call[..5].copy_from_slice(b"LFSC\x02");
+    old_call[..5].copy_from_slice(b"LFSC\x03");
     assert!(
         Call::decode(&old_call).is_err(),
-        "previous request magic LFSC\\x02 must be rejected"
+        "previous request magic LFSC\\x03 must be rejected"
     );
 
     let ended = Answer {
@@ -42,21 +42,21 @@ fn control_magic_is_v3_request_and_v4_answer_and_rejects_old_versions() {
         reply: Reply::SessionEnded,
     };
     let encoded_answer = ended.encode().unwrap();
-    assert_eq!(&encoded_answer[..5], b"LFSA\x04");
+    assert_eq!(&encoded_answer[..5], b"LFSA\x05");
     assert_eq!(Answer::decode(&encoded_answer).unwrap(), ended);
 
     let mut old_answer = encoded_answer.clone();
-    old_answer[..5].copy_from_slice(b"LFSA\x03");
+    old_answer[..5].copy_from_slice(b"LFSA\x04");
     assert!(
         Answer::decode(&old_answer).is_err(),
-        "previous answer magic LFSA\\x03 must be rejected"
+        "previous answer magic LFSA\\x04 must be rejected"
     );
 }
 
 #[test]
 fn removed_cleanup_wire_tags_13_and_16_are_rejected() {
     let tok = token();
-    for magic in [b"LFSC\x03", b"LFSC\x02"] {
+    for magic in [b"LFSC\x04", b"LFSC\x03"] {
         let mut call = prefix(magic, 1, 13);
         call.extend_from_slice(&tok.workspace.to_bytes());
         call.extend_from_slice(&tok.namespace.to_be_bytes());
@@ -66,7 +66,7 @@ fn removed_cleanup_wire_tags_13_and_16_are_rejected() {
         );
     }
 
-    for magic in [b"LFSA\x04", b"LFSA\x03"] {
+    for magic in [b"LFSA\x05", b"LFSA\x04"] {
         for state in 1u8..=4 {
             let mut answer = prefix(magic, 1, 16);
             answer.extend_from_slice(&tok.workspace.to_bytes());
@@ -106,11 +106,16 @@ fn revocation_and_pending_cleanup_have_distinct_receipts() {
     let mut obsolete = bytes.clone();
     obsolete[13] = 28;
     assert!(Call::decode(&obsolete).is_err());
-    let release = Call {
-        id: 3,
-        request: Request::ReleaseUnattached(token()),
-    };
-    assert_eq!(Call::decode(&release.encode().unwrap()).unwrap(), release);
+    // Retired request tags 1 (bind-only Mount), 9 (Attach), and 31 (ReleaseUnattached)
+    // are never reused and are rejected on decode.
+    for retired in [1u8, 9, 31] {
+        let mut old = bytes.clone();
+        old[13] = retired;
+        assert!(
+            Call::decode(&old).is_err(),
+            "retired tag {retired} must be rejected"
+        );
+    }
     assert_eq!(Call::decode(&bytes).unwrap(), call);
     bytes.pop();
     assert!(Call::decode(&bytes).is_err());
@@ -131,5 +136,39 @@ fn revocation_and_pending_cleanup_have_distinct_receipts() {
         assert_eq!(Answer::decode(&bytes).unwrap(), answer);
         bytes.pop();
         assert!(Answer::decode(&bytes).is_err());
+    }
+}
+
+#[test]
+fn commit_text_flags_and_field_order_are_stable() {
+    use layerfs_protocol::daemon::CommitControl;
+
+    let token = token();
+    let call = Call {
+        id: 42,
+        request: Request::Commit(
+            CommitControl {
+                token,
+                force: true,
+                message: Some(String::new()),
+                caller: Some("abc".into()),
+                expected: None,
+            },
+            None,
+        ),
+    };
+    let mut bytes = prefix(b"LFSC\x04", call.id, 2);
+    bytes.push(0); // no attempt
+    bytes.extend_from_slice(&token.workspace.to_bytes());
+    bytes.extend_from_slice(&token.namespace.to_be_bytes());
+    bytes.push(1); // force
+    let message = bytes.len();
+    bytes.extend_from_slice(b"\x01\x00\x00\x01\x00\x03abc\x00");
+    assert_eq!(call.encode().unwrap(), bytes);
+    assert_eq!(Call::decode(&bytes).unwrap(), call);
+    for flag in [message, message + 3] {
+        let mut invalid = bytes.clone();
+        invalid[flag] = 2;
+        assert!(Call::decode(&invalid).is_err());
     }
 }

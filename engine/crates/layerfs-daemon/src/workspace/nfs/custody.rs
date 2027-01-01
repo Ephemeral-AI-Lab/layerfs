@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 /// A serving export and the mount the host client holds of it.
 pub(crate) struct Exported {
+    pub(super) serving: Arc<super::export::ExportServing>,
     pub server: Server,
     pub mount: KernelMount,
     pub ready: ReadyMount,
@@ -34,6 +35,13 @@ impl Service {
     /// The current holdings of a serving export (diagnostics).
     pub fn export_held(&self, token: WorkspaceToken) -> Option<Released> {
         Some(self.export_for(token, false).ok()??.server.held())
+    }
+    /// RPC calls and accept loop completion for in-process diagnostics.
+    pub fn export_activity(&self, token: WorkspaceToken) -> Option<(u64, bool, bool)> {
+        let export = self.export_for(token, false).ok()??;
+        let server = &export.server;
+        let calls = server.counters().iter().map(|count| count.calls).sum();
+        Some((calls, server.exited(), server.joined()))
     }
     /// Observe the export under the registry lock. Flush, diagnostics and
     /// invalidation use this same generation outside that lock.

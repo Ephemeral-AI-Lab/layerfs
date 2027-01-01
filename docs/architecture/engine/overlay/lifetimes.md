@@ -29,13 +29,14 @@ When [Overlay](README.md) state can be released and how it is reclaimed: generat
 | `revision` | Local publication count; each published job adds one | same |
 | `base_root` | Committed root the Workspace shows | same |
 | `dirty_inodes`, `dirty_directory_entries` | Changes since the last capture | same |
+| `sealed_inodes`, `sealed_directory_entries` | The counts a capture took over, until its install or until a failed one has folded back. `uncommitted()` adds them to the dirty counts, for the status and the list of Workspaces | same |
 | `base_readers` | Held `BaseSource` windows; `install` requires zero | [`workspace.rs`](../../../../engine/crates/layerfs-overlay/src/backing/workspace.rs), [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
 | `consolidating` | A failed capture being folded back into active | same |
 | `closed` | Terminal close admitted | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs) |
 
 | Step | Call | Source |
 | --- | --- | --- |
-| Capture | `capture()`: active g becomes captured, active g+1; dirty counts 0; copies no rows | [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
+| Capture | `capture()`: active g becomes captured, active g+1; the dirty counts become the sealed ones; copies no rows | [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
 | Known success | `install(capture, root)`: `installed = g`, `base_root = root`, queue `RETIRE g` | same |
 | Known success, merged root | The same `install(capture, root)`. The caller refuses the install while any active row overlaps what the merge changed, and holds mutations from that check to the install ([Commit](../commit/README.md#what-it-does)) | same |
 | Definite failure | `resolve_failed_capture`: `consolidating = g`, queue `FOLD g` | [`failed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/failed.rs) |
@@ -106,6 +107,12 @@ last reference goes:
 | 3 | `OPERATION_RECORD` | `release_operation` | Deletes one envelope of an operation's records with one statement; the last one ends the item. What the first envelope leaves goes whole if it can (below) |
 | 4 | `SWEEP` | Unlink of an unheld file; the last release of an orphan; a shrink that discards more than a page | One bounded page of one file: full layer removal (cells, pieces, staircase rows, then a removable inode row) or the rows a shrink hid (cells, pieces, dominated steps), sharing the page across stages |
 
+A shrink walks the cell and piece indexes separately in descending offset
+order. Both use the same visibility check and drop consecutive hidden rows
+in runs. Each visited row uses one slot, including a row kept in place.
+Only removed payload adds stored bytes to the receipt. Full layer removal
+reserves a row for the final inode check when dropping pieces and steps.
+
 The disposable overlay schema (42) stores four kinds. Every item stays in
 primary key order. A maintenance turn checks the Workspace capture and the
 existing captured reader table before selecting a task. When either still
@@ -133,7 +140,7 @@ mutation, far ahead of the thread    up to 16 steps of its own, one per
   (owed > 8 MiB)                     hold, then return
 ```
 
-A step is due when the connection serves, no maintenance hold is live, no
+A step is due when the connection serves, no
 deferred job left the queue for later, no failed step is retained and work
 may be ready. A mutation on a nearly full device runs the queue first (Space below).
 
@@ -150,7 +157,7 @@ may be ready. A mutation on a nearly full device runs the queue first (Space bel
 | The bound under load | While work is due, a mutation adds the payload bytes it wrote (at least 4 KiB) to `owed`, and every step, whoever runs it, subtracts the bytes it dropped, at least 4 KiB for each row; a step that leaves no work clears `owed`. Past `OWED_LIMIT` = 8 MiB the mutation runs steps itself, at most `HELP_STEPS` = 16 (512 KiB of dense rows, twice the largest write). Captured rows prevent all sweep steps. Writes during that hold still add to the debt, which may exceed 8 MiB until the hold ends | [`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs) |
 | Thread cost | One thread per roster takes one step per turn. A FIFO keyed by namespace keeps each Workspace in line at most once. A duplicate wake keeps its place. With nothing queued it waits on the condition variable: no timer, no polling | [`drainer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/drainer.rs) |
 | Foreground first (#679) | The thread does not take a lock a foreground job or reply attempt waits for (std's Mutex is not fair): it leaves the Workspace runnable and the waiter hands it back when it leaves, by any path (`HandBack`). A caller waits for at most the one step in progress. The one thread blocks on a held lock, so while one Workspace runs a job the others' steps wait for that job | [`state.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/state.rs) `foreground`, `HandBack` |
-| Deferred jobs | A Commit's two releases (`release_captured_reader`, `release_operation_deferred`) leave what they ready queued, and the thread takes no step either, whether the release wrote or changed memory only. The next job that is neither deferred nor an observation, a reply attempt, `reclaim`, the end of a maintenance hold or a readiness wait hands it over | [`lifetime.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/lifetime.rs), [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
+| Deferred jobs | A Commit's two releases (`release_captured_reader`, `release_operation_deferred`) leave what they ready queued, and the thread takes no step either, whether the release wrote or changed memory only. The next job that is neither deferred nor an observation, a reply attempt, `reclaim` or a readiness wait hands it over | [`lifetime.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/lifetime.rs), [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
 | After a Commit's answer | The daemon calls `reclaim_after_commit`, which hands the queue to the thread and returns, so the connection reads its next call at once (#679) | [`workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | Observations (#679) | The daemon's control Status and the operator's Inspect read `state` through `observe_state`, which starts no step and stops none: they leave the queue to `reclaim_after_commit`. A Sandbox probes every Workspace's Status before most calls | [`lifetime.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/lifetime.rs), [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs), [`list.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/list.rs) |
 | Terminal unmount | The owner closes the overlay and deletes the file with its remaining queue once cleanup can proceed. | [Daemon teardown](../daemon/control-calls.md#unmount) |
@@ -164,11 +171,18 @@ is still queued with the file.
 
 ## Terminal disposal
 
+The roster records each namespace's incarnation once. Its slot starts as
+`Starting`, then `Live` owns the connection owner directly. Retirement moves
+that owner out and installs `Retiring` under the same roster lock. The lock
+is released before stopping the owner or deleting the file. The slot counts
+against capacity until deletion succeeds. A failed deletion retains its
+cause and the slot.
+
 ```text
 close()             closed = true; no new mutation or acquisition;
                     queued maintenance is not drained
-cleanup_state()     Live | Held (kernel, capture, base readers, tickets,
-                    owners) | Queued | Gone
+state()             closed, held by a live kernel mount, capture, base
+                    readers, tickets or owners; the roster alone knows gone
 retire(namespace)   Backing.terminal(); checked close_database()
                     -> Backing.closed(); last Arc<Backing> dropped
                     -> identity re-checked, remove_file, slot removed
@@ -178,7 +192,7 @@ retire(namespace)   Backing.terminal(); checked close_database()
 | --- | --- |
 | Rows are not swept before deletion: the file goes as a whole | [`backing.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/backing.rs) |
 | Unlink needs both marks and an unchanged device, inode and link count 1 | same |
-| A failed close keeps the connection (`CloseFailure`); a failed unlink keeps the file handle (`OwnerError::Deletion`) and the slot `Failed` | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs), [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
+| A failed close keeps the connection (`CloseFailure`); a failed unlink keeps the file handle (`OwnerError::Deletion`) in the `Retiring` slot | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs), [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
 | Daemon stop closes every connection with `terminal = false`, so files are not deleted | [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) `stop` |
 
 ## Related

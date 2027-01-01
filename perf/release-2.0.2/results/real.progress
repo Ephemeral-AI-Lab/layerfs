@@ -1,0 +1,17 @@
+## everyday-sqlite 19:06:00 load 1.27
+everyday-sqlite exit 0
+## everyday-pg 19:06:34 load 1.65
+everyday-pg exit 0
+## merge 19:08:31 load 1.79
+merge exit 0
+## reinstall 19:09:56 load 1.93
+reinstall exit 0
+## lane 19:13:31 load 4.95
+lane exit 0
+## calls-large 19:17:17 load 2.15
+calls-large exit 0
+## calls-export 19:17:31 load 2.27
+calls-export exit 0
+## calls-small 19:17:36 load 2.49
+calls-small exit 0
+ALL-DONE

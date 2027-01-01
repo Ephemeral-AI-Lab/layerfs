@@ -3,7 +3,7 @@ use crate::harness;
 use common::name;
 use harness::*;
 use layerfs_content::filesystem::SymlinkTarget;
-use layerfs_overlay::{InodeKind, KernelDecision, MaintenanceCursor};
+use layerfs_overlay::{InodeKind, KernelDecision, KernelMountState, MaintenanceCursor};
 use layerfs_vfs::Operation;
 fn drain(b: &Bench) {
     let mut cursor = MaintenanceCursor::default();
@@ -100,20 +100,32 @@ fn looked_up_symlink_and_directory_outlive_their_names_and_failed_captures() {
         kept(round);
     }
     assert_eq!(b.overlay.resources().unwrap().open.orphan_files, 2);
-    b.overlay.kernel_forget(mount, sym, 1).unwrap();
+    b.overlay.kernel_forget_owner(mount, sym, 1, None).unwrap();
     drain(&b);
     assert_eq!(b.overlay.resources().unwrap().open.orphan_files, 1);
     b.overlay.close().unwrap();
-    b.overlay.kernel_forget(mount, directory, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, directory, 1, None)
+        .unwrap();
+    assert!(b.overlay.state().unwrap().closed);
     assert_eq!(
-        b.overlay.cleanup_state().unwrap(),
-        layerfs_overlay::CleanupState::Held
+        b.overlay.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Live
     );
     b.overlay.revoke_kernel_mount(mount).unwrap();
     drain(&b);
+    let state = b.overlay.state().unwrap();
+    let resources = b.overlay.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
     assert_eq!(
-        b.overlay.cleanup_state().unwrap(),
-        layerfs_overlay::CleanupState::Queued
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert_eq!(
+        b.overlay.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Revoked
     );
 }
 

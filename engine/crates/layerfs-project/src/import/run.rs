@@ -115,10 +115,10 @@ pub fn init_observed(
         ImportControl::default(),
         timer,
         counters,
-        |stack| {
-            catalog
-                .initialize_layerstack(stack)
-                .map(|record| (record, ()))
+        |stack, holder| {
+            let held = holder.map(|op| catalog.held(op)).transpose()?;
+            let publisher = held.as_deref().unwrap_or(catalog);
+            Ok((publisher.initialize_layerstack(stack)?, ()))
         },
     )
     .map(|(initialized, ())| initialized)
@@ -141,7 +141,10 @@ pub(crate) fn import<T>(
     ImportControl { user, stop }: ImportControl,
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
-    publish: impl FnOnce(&StackInitialization) -> layerfs_history::HistoryResult<(LayerStackRecord, T)>,
+    publish: impl FnOnce(
+        &StackInitialization,
+        Option<[u8; 16]>,
+    ) -> layerfs_history::HistoryResult<(LayerStackRecord, T)>,
 ) -> ProjectResult<(Initialized, T)> {
     use std::os::unix::fs::MetadataExt;
     if stop
@@ -257,15 +260,16 @@ pub(crate) fn import<T>(
         })
     })?;
     let (stack, first) = timer.child("history.initialize_layerstack").run(|_| {
-        publish(&StackInitialization {
+        let created = StackInitialization {
             stack: request.stack,
             name: request.name,
             scope: scope.object(),
             profile: profile_id(),
             genesis_root: root,
             logical,
-        })
-        .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
+        };
+        publish(&created, admission.admitted.then_some(op))
+            .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
     })?;
     admission
         .release()

@@ -204,7 +204,7 @@ fn logged(dir: &Path, found: &ExecRecord, outcome: Outcome, kept: bool) {
 /// Sandbox removal alone can refuse live commands instead of cancelling them.
 pub fn settle(dir: &Path, sandbox: &str, force: bool) -> Result<()> {
     if force {
-        return cancel_all(dir, sandbox, None);
+        return cancel_all(dir, None);
     }
     let mut live = Vec::new();
     for (file, found) in exec::listed(dir, None)? {
@@ -253,49 +253,32 @@ pub(crate) fn reap_inactive(dir: &Path, file: &Path, record: &ExecRecord) -> Res
 }
 
 /// Cancel one Workspace's commands or all commands on forced Sandbox removal.
-pub fn cancel_all(dir: &Path, sandbox: &str, workspace: Option<&str>) -> Result<()> {
-    settle_until(
-        dir,
-        sandbox,
-        workspace,
-        Instant::now() + Duration::from_millis(GRACE_MS as u64),
-    )
+pub fn cancel_all(dir: &Path, workspace: Option<&str>) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(GRACE_MS as u64);
+    settle_until(dir, workspace, deadline)
 }
 
-/// Close registration before gathering stop handles. A still-pending
-/// spawn sees the mark when it reports its handle. The caller owns the
-/// generation's unmount lease until cleanup or the published refusal.
-pub fn settle_until(
-    dir: &Path,
-    sandbox: &str,
-    workspace: Option<&str>,
-    deadline: Instant,
-) -> Result<()> {
-    let mut stops = Vec::new();
-    let mut mark_error = None;
-    {
-        let _sandbox = crate::record::lock_within(
-            dir,
-            sandbox,
-            deadline.saturating_duration_since(Instant::now()),
-        )?;
-        for (path, mut record) in exec::listed(dir, workspace)? {
-            if record.owned() && record.cancel.is_none() {
-                record.cancel = Some(now_ms());
-                if let Err(error) = write_entity(&path, &record.encode()) {
-                    // A full disk must not prevent signalling known handles.
-                    // Retain custody for pending spawns and failed marks.
-                    mark_error.get_or_insert(error);
-                }
-            }
-            if let Some(handle) = record.stop {
-                stops.push(handle);
-            }
-        }
+/// Marks the Workspace, or every recorded one, closed, then ends every
+/// recorded command. It takes no Sandbox lock, so a caller that holds it and
+/// stands still keeps no command alive: a starting command records its handle
+/// and only then looks for the mark ([`exec::Running::spawned`]), so this reads
+/// the handle or that sees the mark. Every path that closes a Workspace stops
+/// its commands here.
+pub fn settle_until(dir: &Path, workspace: Option<&str>, deadline: Instant) -> Result<()> {
+    let closing = match workspace {
+        Some(workspace) => vec![workspace.to_owned()],
+        None => (crate::record::discovery::workspaces(dir)?.iter())
+            .map(|(json, _)| crate::record::discovery::commands_id(json).to_owned())
+            .collect(),
+    };
+    // A full disk must not prevent signalling known handles.
+    let mut marked = Ok(());
+    for workspace in &closing {
+        marked = marked.and(exec::mark_closed(dir, workspace));
     }
+    let stops: Vec<Stop> = (exec::listed(dir, workspace)?.into_iter())
+        .filter_map(|(_, record)| record.stop)
+        .collect();
     crate::runtime::stop::end_all(&stops, deadline).map_err(failed)?;
-    match mark_error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    marked
 }

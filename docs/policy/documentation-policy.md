@@ -5,6 +5,8 @@
 ## Documentation classes
 
 - `docs/README.md` is the documentation entry point.
+- `HISTORY.md` archives the pre-condensation root `AGENTS.md` and collects a
+  short patch entry for every new feature (`feat`) change.
 - `docs/versioned/<release>/` is the immutable user and operator manual for a
   release.
 - `docs/roadmap/` was removed from `main` by #398 (2026-10-22); its plans,

@@ -3,7 +3,7 @@ use super::{
     super::{registry::Entry, Service},
     list::activity,
 };
-use layerfs_protocol::daemon::{Activity, MountPhase, Reply, StoreSession};
+use layerfs_protocol::daemon::{Activity, Reply, StoreSession};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -55,27 +55,30 @@ impl Service {
         if offset > entries.len() {
             return refused("InvalidInput", "diagnostic offset beyond registry");
         }
+        // one Workspace's entry, for a mount whose answer was lost
+        let wanted = call.args.get_text("workspace");
         let rows = entries
             .iter()
+            .map(|(id, entry)| (layerfs_store_service::lookup::hex(&id.to_bytes()), entry))
+            .filter(|(id, _)| wanted.is_none_or(|wanted| wanted == id))
             .skip(offset)
             .take(PAGE)
             .map(|(id, entry)| {
-                let (state, mounted, broken) = match entry {
-                    Entry::Binding => ("binding", false, None),
+                let (state, mounted, broken, namespace) = match entry {
+                    Entry::Binding => ("binding", false, None, SdkValue::Null),
                     Entry::Bound(binding) => (
                         activity(binding.activity()),
-                        binding.mount_status().phase == MountPhase::Ready,
+                        binding.mount_status().mounted,
                         binding.broken(),
+                        SdkValue::Int(binding.workspace.route().namespace()),
                     ),
                 };
                 SdkValue::map([
-                    (
-                        "workspace",
-                        SdkValue::text(layerfs_store_service::lookup::hex(&id.to_bytes())),
-                    ),
+                    ("workspace", SdkValue::text(id)),
                     ("activity", SdkValue::text(state)),
                     ("mounted", SdkValue::Bool(mounted)),
                     ("broken", SdkValue::opt_text(broken)),
+                    ("namespace", namespace),
                 ])
             })
             .collect::<Vec<_>>();

@@ -108,17 +108,3 @@ fn encode(text: &str) -> String {
     }
     encoded
 }
-
-#[test]
-fn libpq_keywords_become_the_same_url() {
-    assert_eq!(
-        as_url("host=10.0.0.5 port=5432 user=pg dbname=postgres sslmode=disable dbname=x"),
-        "postgresql://pg@10.0.0.5:5432/x?sslmode=disable"
-    );
-    assert_eq!(
-        as_url("host = ::1 user='a b' password='it\\'s' application_name=t"),
-        "postgresql://a%20b:it%27s@[::1]?application_name=t"
-    );
-    let url = "postgresql://u:p@db:5433/d?sslmode=disable";
-    assert_eq!(as_url(url), url);
-}

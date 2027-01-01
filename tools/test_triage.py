@@ -260,6 +260,179 @@ class ReviewReportTests(unittest.TestCase):
                 self.assertEqual(evidence.judge(args)[2], [])
 
 
+DIAGRAM = """```text
+BEFORE
+ writer A   [read v1]             [write v2]
+ writer B             [read v1]              [write v3]
+                                                 ^ A's change is lost
+AFTER
+ writer A   [read v1]             [write v2]
+ writer B             [read v1]              [refused]
+```"""
+SESSION = '```text\n$ layerfs sandbox get tests --json\n{"state": "ready"}\n$ a | b\n```'
+OPTIONS = "```text\nadds --with\nadds --json\nadds --limit\n```"
+TABLE = "| | Before | After |\n| --- | --- | --- |\n| B writes | A's change is lost | refused |"
+
+
+def explained(shown=f"{DIAGRAM}\n\n{TABLE}", wrong="Two writers save one file, and one change is lost."):
+    return f"## What goes wrong\n\n{wrong}\n\n## Before and after\n\n{shown}\n\n## The change\n\nx\n"
+
+
+class ExplanationTests(unittest.TestCase):
+    def problems(self, body):
+        return evidence.explanation_problems(body)
+
+    def one(self, body, start):
+        problems = self.problems(body)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith(start), problems)
+
+    def test_an_explained_change_passes(self):
+        self.assertEqual(self.problems(explained()), [])
+        self.assertEqual(self.problems(explained().replace("## ", "### ").replace("\n", "\r\n")), [])
+
+    def test_every_kind_of_diagram_counts(self):
+        for drawing in (
+            "```mermaid\nflowchart LR\n subgraph BEFORE\n a --> b\n end\n subgraph AFTER\n a --> c\n end\n```",
+            "**Before**\n\n```text\na --> b\nb --> c\n```\n\n**After**\n\n```text\na --> c\nb is gone\n```",
+            "```text\nBEFORE restore --> replaces the Store\nAFTER  restore --> Conflict\n```",
+            "```diff\n-  old.rs   40\n+  new.rs   30\n```",
+            "~~~\nBEFORE a --> b\nAFTER  a --> c\n       b is gone\n~~~",
+            "![before and after](docs/x.png)",
+        ):
+            with self.subTest(drawing):
+                self.assertEqual(self.problems(explained(f"{drawing}\n\n{TABLE}")), [])
+
+    def test_a_missing_or_empty_part_is_named(self):
+        problems = self.problems("## Summary\n\nFixes it.\n")
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(problems[0].startswith("no `## What goes wrong` section"))
+        self.assertTrue(problems[1].startswith("no `## Before and after` section"))
+        self.one(explained(wrong=""), "the `## What goes wrong` section is empty")
+        self.one(explained(wrong="<!-- later -->"), "the `## What goes wrong` section is empty")
+        self.one(explained(DIAGRAM), "no Before | After table")
+        self.one(
+            explained(f"{DIAGRAM}\n\n| | Before | After |\n| --- | --- | --- |\n| B writes | | |"), "no Before | After"
+        )
+
+    def test_output_or_a_command_is_no_diagram(self):
+        for block in (
+            "",
+            "```bash\na | b --> c\nx\ny\n```",
+            "```text\nok\nok\nok\n```",
+            "```text\na --> b\n```",
+            "```diff\n-x\n```",
+            "```text\nbefore: cargo test -- --nocapture\nafter: cargo test -- --exact\n```",
+            "Write `![a](b.png)` to add one.",
+            SESSION,
+            OPTIONS,
+        ):
+            with self.subTest(block):
+                self.one(explained(f"{block}\n\n{TABLE}"), "no diagram under")
+
+    def test_a_quoted_comment_mark_hides_nothing(self):
+        # the arrow of a later diagram once closed a `<!--` quoted before it
+        self.assertEqual(self.problems(explained(wrong="The `<!--` marker is lost.")), [])
+        marked = "```text\nBEFORE <!-- x\nAFTER  a --> c\n```"
+        self.assertEqual(self.problems(explained(f"{marked}\n\n{TABLE}")), [])
+        self.assertEqual(self.problems("<!-- a\n## What goes wrong\n-->\n" + explained(wrong="x <!-- y --> z")), [])
+        self.assertEqual(len(self.problems("<!-- never closed\n" + explained())), 2)
+        for shown in ("Lines with <!-- are lost.", "The ``<!--`` marker is lost.", "Lost:\n\n    <!-- x\n"):
+            with self.subTest(shown):
+                self.assertEqual(self.problems(explained(wrong=shown)), [])
+
+    def test_other_ways_to_write_it_pass(self):
+        steps = (
+            "**Before**\n\n```text\nunmount --> busy\n```\n\n**After** (this change)\n\n```text\nunmount --> done\n```"
+        )
+        for shown in (
+            f"{steps}\n\n{TABLE}",
+            f"- the order:\n\n    ```text\n    BEFORE a --> b\n    AFTER  a --> c\n    ```\n\n{TABLE}",
+            f"{DIAGRAM}\n\n| | Before (`#1848`, main) | After (this) |\n|---|---|---|\n| x | a | b |",
+            f"{DIAGRAM}\n\n| `Before` | **After** |\n|---|---|\n| a | b |",
+            f"{DIAGRAM}\n\nBefore | After\n---|---\na | b",
+            f"```text\nBEFORE daemon <-- reply\nAFTER  daemon <-- two replies\n```\n\n{TABLE}",
+            f"```text\nBEFORE a --> b\n     ```\n## no heading\nAFTER  a --> c\n```\n\n{TABLE}",
+            (
+                "**Before** (main at 2d742f7d, with a writeback Workspace)\n\n```\na --> b\n```\n\n"
+                f"After the fix:\n\n```\na --> c\n```\n\n{TABLE}"
+            ),
+        ):
+            with self.subTest(shown):
+                self.assertEqual(self.problems(explained(shown)), [])
+        self.assertEqual(self.problems(explained().replace("Before and after\n", "Before and after:\n")), [])
+
+    def test_two_drawings_are_the_two_sides_whatever_labels_them(self):
+        block = "```text\nx --> y\ny --> z\n```"
+        for before, after in (
+            ("**Before the fix**", "**After the fix**"),
+            ("Before this change", "After this change"),
+            ("#### Before the fix", "#### After the fix"),
+            ("**Before** — main", "**After** — this change"),
+            ("Before the fix.", "After the fix."),
+            ("1. Before", "2. After"),
+            ("_Before_", "_After_"),
+            ("<summary>Before</summary>", "<summary>After</summary>"),
+            ("**Before**\n\nAfter a full disk, every Commit is refused:", "**After**"),
+            ("**Before**", "**After**\n\nBefore it publishes, the daemon now checks:"),
+        ):
+            with self.subTest(before):
+                self.assertEqual(self.problems(explained(f"{before}\n\n{block}\n\n{after}\n\n{block}\n\n{TABLE}")), [])
+                self.one(explained(f"{before}\n{after}\n\n{block}\n\n{TABLE}"), "the diagram under")
+        captions = f"{block}\n\nBefore\n\n{block}\n\nAfter\n\n{TABLE}"
+        self.assertEqual(self.problems(explained(captions)), [])
+
+    def test_a_reason_does_not_replace_the_diagram(self):
+        self.one(explained(f"No diagram: one message changed.\n\n{TABLE}"), "no diagram under")
+
+    def test_a_drawing_of_one_side_is_not_enough(self):
+        for side in ("BEFORE a --> b\n       b --> c", "a --> b\nb --> c", "AFTER  a --> c\n       b is gone"):
+            with self.subTest(side):
+                self.one(explained(f"```text\n{side}\n```\n\n{TABLE}"), "the diagram under")
+        for prose in ("It fails before the retry and after it.", "Before the fix it hangs.\nAfter it, it does not."):
+            with self.subTest(prose):
+                self.one(explained(f"{prose}\n\n```text\na --> b\nb --> c\n```\n\n{TABLE}"), "the diagram under")
+
+    def test_every_example_of_the_guides_passes(self):
+        guides = triage.EVIDENCE.parent.parent / "guides"
+        for name in ("diagrams.md", "perf-scenarios.md"):
+            blocks, _ = evidence.fenced((guides / name).read_text().split("\n"))
+            self.assertGreaterEqual(len(blocks), 6, name)
+            for language, lines in blocks:
+                drawing = "\n".join([f"```{language}", *lines, "```"])
+                with self.subTest(name, title=lines[0]):
+                    self.assertEqual(self.problems(explained(f"{drawing}\n\n{TABLE}")), [])
+
+    def test_headings_in_a_fence_neither_start_nor_end_a_section(self):
+        quoted = "```markdown\n## What goes wrong\n\n## Before and after\n```\n"
+        self.assertEqual(len(self.problems(quoted)), 2)
+        script = "```bash\n# build\n## test\n```\n\n"
+        self.assertEqual(self.problems(explained(f"{script}{DIAGRAM}\n\n{TABLE}")), [])
+
+    def test_the_template_as_shipped_fails_and_names_every_placeholder(self):
+        template = (triage.EVIDENCE.parent.parent / "templates" / "pr-body.md").read_text()
+        problems = self.problems(template)
+        self.assertIn("placeholders", problems[-1])
+        for placeholder in evidence.EXPLANATION_PLACEHOLDERS:
+            with self.subTest(placeholder):
+                self.assertIn(placeholder, problems[-1])
+
+    def test_only_code_opened_from_the_day_on_is_asked(self):
+        args = argparse.Namespace(repo=REPO, pr=5, issue=None)
+        labels = mock.patch.object(evidence, "repo_labels", return_value=EXISTING)
+        for opened, path, asked in (
+            ("2026-12-31T23:59:59Z", "a.rs", False),
+            ("2027-01-01T00:00:00Z", "a.rs", True),
+            ("2027-01-01T00:00:00Z", "README.md", False),
+        ):
+            pull = json.dumps({"body": "Closes #4\n\nProposed labels: P2, fix\n", "created_at": opened})
+            gh = mock.patch.object(evidence, "gh", return_value=pull)
+            changes = mock.patch.object(evidence, "pr_changes", return_value=(HEAD, "msg", {path: "1"}))
+            with self.subTest(opened, path=path), gh, labels, changes:
+                found = [p for p in evidence.judge(args)[2] if "What goes wrong" in p]
+                self.assertEqual(bool(found), asked)
+
+
 class FinalCheckTests(unittest.TestCase):
     """Which `workspace exec` calls count as the final checks (#1289)."""
 

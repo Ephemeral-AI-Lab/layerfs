@@ -34,12 +34,12 @@
 //! upstream connect that fails ends only that connection (its client sees
 //! it end, as with a server that cannot be reached), and one that hangs
 //! holds no other dial; the proxy keeps accepting.
-/// Which cases a run takes: a fault proxy's sweeps take turns over their steps.
+/// Which steps a run of a fault sweep takes.
 #[allow(dead_code)]
-#[path = "../../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
-pub mod turn;
+#[path = "../../../../../../core/crates/layerfs-storage/tests/support/take.rs"]
+pub mod take;
 #[allow(unused_imports)]
-pub use turn::this_turn;
+pub use take::Take;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -507,10 +507,10 @@ pub fn flight(log: &[(usize, char)]) -> String {
 ///
 /// This holds only where a faulted run sends what the clean one sent up to
 /// the fault: a sweep that selects steps checks it ([`assert_reached`]).
-/// `standalone/writer_reopen_sweep.rs` cannot, so it faults every message.
+/// `standalone/writer_reopen_sweep.rs` cannot, so its steps are all the messages.
 ///
 /// `LAYERFS_SWEEP_ALL=1` keeps every message: run it once when a flight's
-/// messages change, with `LAYERFS_TEST_TURN=all` or on each turn ([`turn`]).
+/// messages change, with every step taken ([`take`]).
 #[allow(dead_code)]
 pub fn steps(log: &[(usize, char)], fault: Fault) -> Vec<u64> {
     if std::env::var_os("LAYERFS_SWEEP_ALL").is_some_and(|all| all == "1") {

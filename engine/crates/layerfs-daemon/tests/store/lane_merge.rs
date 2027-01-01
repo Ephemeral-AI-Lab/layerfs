@@ -258,13 +258,15 @@ fn mounted_writes(
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-            branch: BranchId::named(
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
                 LayerStackId::from_authority([23; 16]),
                 &HistoryName::new(LANE).unwrap(),
-            ),
+            )),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
-    let Reply::Bound { token, .. } = bound.reply else {
+    let Reply::Mounted { token, .. } = bound.reply else {
         panic!("binding: {:?}", bound.reply);
     };
     let operation = fixture.service.operation(token).unwrap();
@@ -373,13 +375,16 @@ fn commit_held(
         let worker = scope.spawn(|| {
             fixture
                 .service
-                .execute_control(&Request::Commit(CommitControl {
-                    caller: None,
-                    token,
-                    force: false,
-                    message: None,
-                    expected: None,
-                }))
+                .execute_control(&Request::Commit(
+                    CommitControl {
+                        caller: None,
+                        token,
+                        force: false,
+                        message: None,
+                        expected: None,
+                    },
+                    None,
+                ))
                 .map(|done| done.reply)
                 .map_err(|failure| format!("{failure:?}"))
         });
@@ -396,10 +401,7 @@ fn commit_held(
             ms: start.elapsed().as_secs_f64() * 1000.0,
         }
     });
-    fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    fixture.service.unmount(token).unwrap();
     held
 }
 
@@ -408,28 +410,39 @@ fn commit_plain(fixture: &Fixture, token: layerfs_protocol::daemon::WorkspaceTok
     let start = Instant::now();
     let reply = fixture
         .service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .map(|done| done.reply)
         .map_err(|failure| format!("{failure:?}"));
     let held = Held {
         reply,
         ms: start.elapsed().as_secs_f64() * 1000.0,
     };
-    fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    fixture.service.unmount(token).unwrap();
     held
 }
 
 fn published(reply: &Result<Reply, String>) -> bool {
-    matches!(reply, Ok(Reply::Committed(_) | Reply::MergeCommitted(_)))
+    matches!(
+        reply,
+        Ok(Reply::Committed {
+            merged: None,
+            folded: false,
+            ..
+        } | Reply::Committed {
+            merged: Some(_),
+            folded: false,
+            ..
+        })
+    )
 }
 
 #[test]
@@ -707,13 +720,16 @@ fn commit(
 ) -> Result<Reply, String> {
     fixture
         .service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .map(|done| done.reply)
         .map_err(|failure| format!("{failure:?}"))
 }
@@ -771,9 +787,6 @@ fn a_text_past_the_lane_bound_is_refused_and_the_next_commit_merges_it() {
     assert!(published(&second), "{second:?}");
     assert_eq!(line(1), "LINE 000001 ");
     assert_eq!(line(17_000), "LINE 017000 ");
-    fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    fixture.service.unmount(token).unwrap();
     fixture.sdk.cleanup();
 }

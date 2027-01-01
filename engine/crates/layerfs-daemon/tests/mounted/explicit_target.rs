@@ -7,7 +7,7 @@
 use crate::mounted;
 use crate::mutating;
 use layerfs_daemon::workspace::Failure;
-use layerfs_protocol::daemon::{ControlCode, MountPhase, Reply};
+use layerfs_protocol::daemon::{ControlCode, Reply};
 use mounted::COMMAND;
 use mutating::{harness, shell};
 use std::{fs, os::unix::fs::PermissionsExt};
@@ -24,8 +24,7 @@ fn an_explicit_target_is_adopted_served_and_kept() {
     let target = places.join("work");
     fs::create_dir(&target).unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
-    let token = h.bind(71);
-    match h.try_attach_at(token, &full) {
+    match h.try_mount_at(71, &full) {
         Err(Failure::Kernel(kernel)) => {
             assert_eq!(
                 (kernel.code, kernel.phase),
@@ -34,10 +33,13 @@ fn an_explicit_target_is_adopted_served_and_kept() {
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(h.phase(token), MountPhase::Unattached);
     assert!(mounted::mount_entry(full.to_str().unwrap()).is_none());
-    let ready = match h.try_attach_at(token, &target).unwrap().reply {
-        Reply::Ready(ready) => *ready,
+    let (token, ready) = match h.try_mount_at(71, &target).unwrap().reply {
+        Reply::Mounted {
+            token,
+            ready: Some(ready),
+            ..
+        } => (token, *ready),
         other => panic!("{other:?}"),
     };
     let point = fs::canonicalize(&target).unwrap();
@@ -92,36 +94,42 @@ fn an_explicit_target_is_held_by_one_workspace() {
         fs::create_dir_all(places.join(name)).unwrap();
     }
     let point = fs::canonicalize(places.join("one")).unwrap();
-    let (first, second) = (h.bind(72), h.bind(73));
-    assert!(matches!(
-        h.try_attach_at(first, &point).unwrap().reply,
-        Reply::Ready(_)
-    ));
-    refused(h.try_attach_at(second, &point), "held by another");
+    let Reply::Mounted {
+        token: first,
+        ready: Some(_),
+        ..
+    } = h.try_mount_at(72, &point).unwrap().reply
+    else {
+        panic!("expected Mounted with ready");
+    };
+    refused(h.try_mount_at(73, &point), "held by another");
     refused(
-        h.try_attach_at(second, &places.join("race/../one")),
+        h.try_mount_at(73, &places.join("race/../one")),
         "held by another",
     );
-    assert_eq!(h.phase(second), MountPhase::Unattached);
     assert_eq!(stacked(&point), 1);
     h.try_unmount(first).unwrap();
     assert_eq!(stacked(&point), 0);
-    assert!(matches!(
-        h.try_attach_at(second, &point).unwrap().reply,
-        Reply::Ready(_)
-    ));
+    let Reply::Mounted {
+        token: second,
+        ready: Some(_),
+        ..
+    } = h.try_mount_at(73, &point).unwrap().reply
+    else {
+        panic!("expected Mounted with ready");
+    };
     h.try_unmount(second).unwrap();
-    // Two attaches race for one target: exactly one mounts it.
+    // Two mounts race for one target: exactly one mounts it.
     let race = fs::canonicalize(places.join("race")).unwrap();
-    let tokens = [h.bind(74), h.bind(75)];
+    let tags = [74u8, 75u8];
     let barrier = std::sync::Barrier::new(2);
     let outcomes: Vec<_> = std::thread::scope(|scope| {
-        let racers: Vec<_> = (tokens.iter())
-            .map(|&token| {
+        let racers: Vec<_> = (tags.iter())
+            .map(|&tag| {
                 let (barrier, h, race) = (&barrier, &h, &race);
                 scope.spawn(move || {
                     barrier.wait();
-                    h.try_attach_at(token, race)
+                    h.try_mount_at(tag, race)
                 })
             })
             .collect();
@@ -131,12 +139,16 @@ fn an_explicit_target_is_held_by_one_workspace() {
             .collect()
     });
     let mut won = Vec::new();
-    for (token, outcome) in tokens.into_iter().zip(outcomes) {
+    for outcome in outcomes {
         match outcome {
-            Ok(success) => {
-                assert!(matches!(success.reply, Reply::Ready(_)));
-                won.push(token);
-            }
+            Ok(success) => match success.reply {
+                Reply::Mounted {
+                    token,
+                    ready: Some(_),
+                    ..
+                } => won.push(token),
+                other => panic!("{other:?}"),
+            },
             other => refused(other, "held by another"),
         }
     }
@@ -165,14 +177,9 @@ fn a_mount_point_or_a_symbolic_link_target_is_refused() {
         .unwrap();
     assert!(tmpfs.success(), "{tmpfs:?}");
     let busy = fs::canonicalize(&busy).unwrap();
-    let token = h.bind(76);
-    refused(h.try_attach_at(token, &busy), "already a mount point");
+    refused(h.try_mount_at(76, &busy), "already a mount point");
     assert_eq!(stacked(&busy), 1);
-    refused(
-        h.try_attach_at(token, &places.join("link")),
-        "not a directory",
-    );
-    assert_eq!(h.phase(token), MountPhase::Unattached);
+    refused(h.try_mount_at(76, &places.join("link")), "not a directory");
     let umount = std::process::Command::new("umount")
         .arg(&busy)
         .status()
@@ -213,22 +220,35 @@ fn a_target_under_a_hung_mount_stalls_only_its_own_attach() {
         .status()
         .unwrap();
     assert!(mounted.success(), "{mounted:?}");
-    let (first, stalled, other) = (h.bind(77), h.bind(78), h.bind(79));
-    assert!(matches!(
-        h.try_attach_at(first, &places.join("one")).unwrap().reply,
-        Reply::Ready(_)
-    ));
+    let Reply::Mounted {
+        token: first,
+        ready: Some(_),
+        ..
+    } = h.try_mount_at(77, &places.join("one")).unwrap().reply
+    else {
+        panic!("expected Mounted with ready");
+    };
     let mut device = Some(device);
     let (waited, outcome) = std::thread::scope(|scope| {
-        let blocked = scope.spawn(|| h.try_attach_at(stalled, &hung.join("inner")));
+        let blocked = scope.spawn(|| h.try_mount_at(78, &hung.join("inner")));
         std::thread::sleep(Duration::from_millis(500));
         let stuck = !blocked.is_finished();
         let (send, receive) = mpsc::channel();
         let (h, places) = (&h, &places);
         scope.spawn(move || {
-            let attached = h.try_attach_at(other, &places.join("two"));
+            let other = h
+                .try_mount_at(79, &places.join("two"))
+                .ok()
+                .and_then(|s| match s.reply {
+                    Reply::Mounted {
+                        token,
+                        ready: Some(_),
+                        ..
+                    } => Some(token),
+                    _ => None,
+                });
             let unmounted = h.try_unmount(first);
-            let _ = send.send((attached.is_ok(), unmounted.is_ok()));
+            let _ = send.send((other, unmounted.is_ok()));
         });
         let waited = receive.recv_timeout(Duration::from_secs(20));
         // Abort the unserved connection either way, so nothing stays stuck.
@@ -242,14 +262,12 @@ fn a_target_under_a_hung_mount_stalls_only_its_own_attach() {
         .unwrap();
     assert!(lazy.success(), "{lazy:?}");
     let (stuck, waited) = waited;
-    assert!(stuck, "the attach under the hung mount did not stall");
-    assert_eq!(
-        waited,
-        Ok((true, true)),
-        "another attach and an unmount waited on the stalled one"
-    );
+    assert!(stuck, "the mount under the hung mount did not stall");
+    let (other, unmounted) =
+        waited.expect("another mount and an unmount waited on the stalled one");
+    let other = other.expect("other mount must succeed");
+    assert!(unmounted, "unmount must succeed");
     assert!(outcome.is_err(), "{outcome:?}");
-    assert_eq!(h.phase(stalled), MountPhase::Unattached);
     h.try_unmount(other).unwrap();
     drop(h);
     f.cleanup();
@@ -265,7 +283,6 @@ fn an_empty_same_device_bind_is_already_a_mount_point() {
     let source = f.directory.join("source");
     fs::create_dir(&target).unwrap();
     fs::create_dir(&source).unwrap();
-    let token = h.bind(79);
     mount(
         Some(&source),
         &target,
@@ -274,7 +291,7 @@ fn an_empty_same_device_bind_is_already_a_mount_point() {
         None::<&str>,
     )
     .unwrap();
-    let outcome = h.try_attach_at(token, &target);
+    let outcome = h.try_mount_at(79, &target);
     let layers = stacked(&target);
     let visible = fs::metadata(&target).unwrap().ino();
     let original = fs::metadata(&source).unwrap().ino();
@@ -283,11 +300,6 @@ fn an_empty_same_device_bind_is_already_a_mount_point() {
     }
     assert_eq!((layers, visible), (1, original));
     refused(outcome, "already a mount point");
-    assert_eq!(h.phase(token), MountPhase::Unattached);
-    assert!(matches!(
-        h.release(token).unwrap().reply,
-        Reply::Unmounted(_)
-    ));
     h.stop();
     f.cleanup();
 }

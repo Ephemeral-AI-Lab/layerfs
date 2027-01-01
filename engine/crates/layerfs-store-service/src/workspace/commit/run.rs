@@ -50,6 +50,17 @@ pub(super) fn expected_moved(expected: NodeId, current: &BranchSnapshot) -> Comm
     })))
 }
 
+fn same_head(a: &BranchSnapshot, b: &BranchSnapshot) -> bool {
+    a.branch.head_commit == b.branch.head_commit && a.branch.base_layer == b.branch.base_layer
+}
+
+fn require_head(expected: Option<NodeId>, current: &BranchSnapshot) -> Result<(), CommitError> {
+    match expected {
+        Some(node) if node != answered(current) => Err(expected_moved(node, current)),
+        _ => Ok(()),
+    }
+}
+
 /// Admission belongs to exactly one invocation through its captured releases.
 /// Unwinding or an unknown result permanently fences further Commits.
 pub(super) struct CommitAdmission<'a> {
@@ -198,6 +209,13 @@ impl BoundWorkspace {
             retained.binding = Some(snapshot.clone());
             let local = self.local_root(&snapshot)?;
             let original_base = self.workspace.base().map_err(CommitError::Workspace)?;
+            let read_head = || {
+                self.store
+                    .history
+                    .branch_snapshot(snapshot.branch.id)
+                    .map_err(CommitError::History)?
+                    .ok_or(CommitError::Context("bound Branch is absent"))
+            };
             // Nothing above the installed floor and the head where the
             // Workspace bound it: UpToDate with no capture, Save, lane or
             // install (#352 c04 records why the answer stays exact).
@@ -213,26 +231,12 @@ impl BoundWorkspace {
                 && state.base_root == local.to_bytes()
                 && !self.has_pending_merge().map_err(CommitError::Workspace)?
             {
-                let current = phase(timing, "uptodate.head", || {
-                    self.store
-                        .history
-                        .branch_snapshot(snapshot.branch.id)
-                        .map_err(CommitError::History)?
-                        .ok_or(CommitError::Context("bound Branch is absent"))
-                })?;
+                let current = phase(timing, "uptodate.head", read_head)?;
                 if force {
                     required.get_or_insert_with(|| answered(&current));
                 }
-                if current.branch.head_commit == snapshot.branch.head_commit
-                    && current.branch.base_layer == snapshot.branch.base_layer
-                {
-                    // `expected` holds here too: a clean Workspace answers
-                    // UpToDate only over the head the caller named (#776 R2).
-                    if let Some(expected) = options.expected {
-                        if answered(&current) != expected {
-                            return Err(expected_moved(expected, &current));
-                        }
-                    }
+                if same_head(&current, &snapshot) {
+                    require_head(options.expected, &current)?;
                     retained.published = Some(CommitOutcome::UpToDate {
                         head: current.branch.head_commit,
                         root: current.effective_root,
@@ -262,6 +266,11 @@ impl BoundWorkspace {
                     .take(&self.store)
                     .map_err(CommitError::Storage)
             })?;
+            let validate = |target: &BranchSnapshot, root, held, name| {
+                phase(timing, name, || {
+                    self.validate_candidate(target, root, capture, &original_base, staged(), held)
+                })
+            };
             let built = (|| {
                 // The merge, the logical count and the binding hints walk
                 // inode pages this Commit's Saves already read.
@@ -321,30 +330,19 @@ impl BoundWorkspace {
                 // candidate whose built set covers it is fused.
                 let fused = self.fused_eligible(&snapshot, options)
                     && staged().is_some_and(|built| built.covers(candidate.0));
-                let current = phase(timing, "head", || {
+                let mut current = phase(timing, "head", || {
                     self.refuse_markers(&save, candidate)?;
                     if fused {
-                        return Ok(snapshot.clone());
+                        Ok(snapshot.clone())
+                    } else {
+                        read_head()
                     }
-                    self.store
-                        .history
-                        .branch_snapshot(snapshot.branch.id)
-                        .map_err(CommitError::History)?
-                        .ok_or(CommitError::Context("bound Branch is absent"))
                 })?;
-                let moved = current.branch.head_commit != snapshot.branch.head_commit
-                    || current.branch.base_layer != snapshot.branch.base_layer;
-                // `expected`: the Commit is made over that head only; the
-                // publication checks it again in its own transaction.
-                if let Some(expected) = required {
-                    if answered(&current) != expected {
-                        return Err(expected_moved(expected, &current));
-                    }
-                }
+                require_head(required, &current)?;
                 // What a merge changed against our candidate, for the check of
                 // rows written since the capture (`live.rs`).
                 let mut changed = Vec::new();
-                let root = if moved && !force {
+                let mut root = if !force && !same_head(&current, &snapshot) {
                     let (root, report, rules) = phase(timing, "merge", || {
                         self.merge_candidate(&save, &snapshot, &current, candidate, via)
                     })?;
@@ -356,13 +354,9 @@ impl BoundWorkspace {
                 };
                 // Everything that grows with the Commit runs before the lane:
                 // the Save's finish, the logical count and the binding hints.
-                let node = current
-                    .branch
-                    .head_commit
-                    .map(layerfs_history::NodeId::Commit)
-                    .unwrap_or(layerfs_history::NodeId::Layer(current.branch.base_layer));
                 let known = phase(timing, "logical.known", || {
-                    self.known_logical(node).map_err(CommitError::History)
+                    self.known_logical(answered(&current))
+                        .map_err(CommitError::History)
                 })?;
                 retained.phase = CommitPhase::Finish;
                 // A fused Commit holds the Save's last publication for its
@@ -387,21 +381,16 @@ impl BoundWorkspace {
                 // comparison has exactly those roots. A merge or whiteout
                 // rewrite can require the ordinary inode-table difference.
                 let counted = merge.as_ref().map_or(root, |report| report.untimed);
-                let (logical, directories, prepared_bindings) =
+                let (mut logical, directories, prepared_bindings) =
                     phase(timing, "logical.count", || {
-                        if let Some(changes) = captured_logical.filter(|changes| {
-                            changes.matches(FilesystemRootId(current.effective_root), counted)
-                        }) {
-                            let (logical, directories, bindings) =
-                                changes.count(&self.owner, &reader, known)?;
-                            return Ok::<_, CommitError>((logical, directories, bindings));
+                        let before = FilesystemRootId(current.effective_root);
+                        if let Some(changes) =
+                            captured_logical.filter(|changes| changes.matches(before, counted))
+                        {
+                            return changes.count(&self.owner, &reader, known);
                         }
-                        let (logical, directories) = crate::store::changes::between(
-                            &reader,
-                            FilesystemRootId(current.effective_root),
-                            counted,
-                            known,
-                        )?;
+                        let (logical, directories) =
+                            crate::store::changes::between(&reader, before, counted, known)?;
                         Ok((logical, directories, None))
                     })?;
                 let collected = phase(timing, "bindings", || match (fused, prepared_bindings) {
@@ -428,21 +417,6 @@ impl BoundWorkspace {
                     })?;
                 }
                 reader.leave();
-                // Rows written since the capture are checked first here,
-                // before the lane and unheld: an overlap already present
-                // refuses without taking the lane. The held check before the
-                // install repeats it for rows written since (#776 R3).
-                if !changed.is_empty() {
-                    let kernel = options
-                        .writeback
-                        .then_some((snapshot.scope, candidate, root));
-                    let overlap = phase(timing, "live.early", || {
-                        self.early_overlap(&changed, kernel)
-                    })?;
-                    if !overlap.is_empty() {
-                        return Err(self.live_conflict(snapshot.scope, candidate, root, &overlap));
-                    }
-                }
                 // New bindings past one transaction's rows: the Save is
                 // published and then every binding recorded, as on the
                 // separate path, so no hint row is written before the
@@ -475,19 +449,33 @@ impl BoundWorkspace {
                 // the lane: they read only immutable published objects. Only
                 // an in-lane merge step, which changes the candidate, is
                 // validated again inside the lane (layerfs-project #67).
-                retained.phase = CommitPhase::Validate;
-                let early_target = if merge.is_some() { &current } else { &snapshot };
-                let early = phase(timing, "validate", || {
-                    self.validate_candidate(
-                        early_target,
-                        root,
-                        capture,
-                        &original_base,
-                        staged(),
-                        false,
-                    )
-                })?;
-                let early = (Self::target_key(early_target, root), early);
+                let prepare = |target: &BranchSnapshot,
+                               root,
+                               changes: &[u64],
+                               retained: &mut CommitFailure| {
+                    // Refuse existing overlaps without taking the lane. The held
+                    // check before installation also covers later writes (#776).
+                    if !changes.is_empty() {
+                        let kernel = options
+                            .writeback
+                            .then_some((snapshot.scope, candidate, root));
+                        let overlap =
+                            phase(timing, "live.early", || self.early_overlap(changes, kernel))?;
+                        if !overlap.is_empty() {
+                            return Err(self.live_conflict(
+                                snapshot.scope,
+                                candidate,
+                                root,
+                                &overlap,
+                            ));
+                        }
+                    }
+                    retained.phase = CommitPhase::Validate;
+                    let prepared = validate(target, root, false, "validate")?;
+                    Ok((Self::target_key(target, root), prepared))
+                };
+                let target = if merge.is_some() { &current } else { &snapshot };
+                let mut early = prepare(target, root, &changed, &mut retained)?;
                 let mut fused_outcome = None;
                 if fused {
                     retained.phase = CommitPhase::Publish;
@@ -504,114 +492,74 @@ impl BoundWorkspace {
                         timing,
                     )?;
                 }
-                let fused_published = fused_outcome.is_some();
-                // A fused attempt that published no Commit (a race, or no
-                // change against the bound root) continues on today's path
-                // from its head read, before the lane: a moved head is
-                // merged with there, in a Save of its own.
-                let (current, root, logical, early) = if fused && !fused_published {
-                    let again = self.reread_after_fused(
-                        &storage,
-                        &snapshot,
-                        root,
-                        logical,
-                        options,
-                        via,
-                        &mut retained,
-                        timing,
-                    )?;
-                    let early = match again.merge {
-                        Some(report) => {
-                            merge = Some(report);
-                            merge_rules = again.rules;
-                            changed = again.changed;
-                            // The fallback's merge gets the same unheld check
-                            // before the lane as a first merge (#776 R3).
-                            if !changed.is_empty() {
-                                let kernel =
-                                    options
-                                        .writeback
-                                        .then_some((snapshot.scope, root, again.root));
-                                let overlap = phase(timing, "live.early", || {
-                                    self.early_overlap(&changed, kernel)
-                                })?;
-                                if !overlap.is_empty() {
-                                    return Err(self.live_conflict(
-                                        snapshot.scope,
-                                        root,
-                                        again.root,
-                                        &overlap,
-                                    ));
-                                }
+                // Each remaining head check runs at most once. A fused success
+                // needs neither. A definite non-publication first catches up
+                // outside the lane. Only the final check holds the writer.
+                enum Check {
+                    AfterFused,
+                    InLane,
+                }
+                let mut lane = None;
+                let checks: &[Check] = if fused_outcome.is_some() {
+                    &[]
+                } else if fused {
+                    &[Check::AfterFused, Check::InLane]
+                } else {
+                    &[Check::InLane]
+                };
+                for check in checks {
+                    if merge.as_ref().is_some_and(|m| !m.conflicts.is_empty()) {
+                        break;
+                    }
+                    let now = match check {
+                        Check::AfterFused => {
+                            retained.phase = CommitPhase::Construct;
+                            let now = phase(timing, "head", read_head)?;
+                            require_head(options.expected, &now)?;
+                            if same_head(&now, &current) {
+                                current = now;
+                                continue;
                             }
-                            retained.phase = CommitPhase::Validate;
-                            let checked = phase(timing, "validate", || {
-                                self.validate_candidate(
-                                    &again.current,
-                                    again.root,
-                                    capture,
-                                    &original_base,
-                                    staged(),
-                                    false,
-                                )
-                            })?;
-                            (Self::target_key(&again.current, again.root), checked)
+                            now
                         }
-                        None => early,
+                        Check::InLane => {
+                            retained.phase = CommitPhase::Finish;
+                            let (held, unmoved) = phase(timing, "lane", || match force {
+                                true => Ok((self.store.history.publish_lane()?, false)),
+                                false => self.store.history.publish_lane_unmoved(
+                                    snapshot.branch.id,
+                                    current.branch.head_commit,
+                                    current.branch.base_layer,
+                                ),
+                            })
+                            .map_err(CommitError::History)?;
+                            lane = Some(held);
+                            // A forced Commit pins the observed head for the
+                            // transaction. Never merge a later head over it.
+                            if force || unmoved {
+                                break;
+                            }
+                            let now = phase(timing, "head.lane", read_head)?;
+                            if same_head(&now, &current) || options.expected.is_some() {
+                                break;
+                            }
+                            now
+                        }
                     };
-                    (again.current, again.root, again.logical, early)
-                } else {
-                    (current, root, logical, early)
-                };
-                retained.phase = CommitPhase::Finish;
-                // A conflicted merge publishes nothing, so it never takes the
-                // lane.
-                let conflicted = merge
-                    .as_ref()
-                    .is_some_and(|report: &MergeReport| !report.conflicts.is_empty());
-                // Taking the lane also checks, in the same round trip where
-                // the provider can, that the head is still `current` (#768).
-                let (mut lane, unmoved) = if conflicted || fused_published {
-                    (None, false)
-                } else {
-                    let (lane, unmoved) = phase(timing, "lane", || match force {
-                        true => Ok((self.store.history.publish_lane()?, false)),
-                        false => self.store.history.publish_lane_unmoved(
-                            snapshot.branch.id,
-                            current.branch.head_commit,
-                            current.branch.base_layer,
-                        ),
-                    })
-                    .map_err(CommitError::History)?;
-                    (Some(lane), unmoved)
-                };
-                // Force keeps the observed head for the transaction to check.
-                // A later head must not be merged or displaced.
-                let (current, root, logical) = if force || conflicted || unmoved || fused_published
-                {
-                    (current, root, logical)
-                } else {
-                    let now = phase(timing, "head.lane", || {
-                        self.store
-                            .history
-                            .branch_snapshot(snapshot.branch.id)
-                            .map_err(CommitError::History)?
-                            .ok_or(CommitError::Context("bound Branch is absent"))
-                    })?;
-                    // With `expected`, a head that moved again is not merged
-                    // with: the publication refuses it `HeadMoved`.
-                    if (now.branch.head_commit == current.branch.head_commit
-                        && now.branch.base_layer == current.branch.base_layer)
-                        || options.expected.is_some()
-                    {
-                        (current, root, logical)
-                    } else {
-                        // The in-lane step has its own Save; its count and
-                        // hints cover only what it changed in the result.
-                        let step_save = storage.begin_save().map_err(CommitError::Storage)?;
-                        let (stepped, mut step) = phase(timing, "merge.lane", || {
+                    // A moved head changes only the preceding result. Finish
+                    // the extra Save before counting its delta and bindings.
+                    let save = storage.begin_save().map_err(CommitError::Storage)?;
+                    let (stepped, mut step) = match check {
+                        Check::AfterFused => {
+                            let (merged, report, rules) = phase(timing, "merge", || {
+                                self.merge_candidate(&save, &current, &now, root, via)
+                            })?;
+                            merge_rules = rules;
+                            (merged, report)
+                        }
+                        Check::InLane => phase(timing, "merge.lane", || {
                             self.merge_in_lane(
-                                &step_save,
+                                &save,
                                 &current,
                                 &now,
                                 root,
@@ -619,22 +567,40 @@ impl BoundWorkspace {
                                 merge_rules.as_ref(),
                                 via,
                             )
-                        })?;
-                        self.finish_merge_save(step_save, &mut retained, timing, "finish.lane")?;
-                        let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
-                        let (logical, directories) = phase(timing, "logical.lane", || {
-                            crate::store::changes::between(&reader, root, step.untimed, logical)
-                        })?;
-                        phase(timing, "bindings.lane", || {
-                            super::hints::record_directory_bindings(
-                                &reader,
-                                &*self.store.history,
-                                &directories,
-                            )
-                        })?;
-                        let step_changed = phase(timing, "merge.lane.changed", || {
-                            super::live::changed_serials(&reader, root, stepped)
-                        })?;
+                        })?,
+                    };
+                    let (finish, count, bindings, delta) = match check {
+                        Check::AfterFused => {
+                            ("finish", "logical.count", "bindings", "merge.changed")
+                        }
+                        Check::InLane => (
+                            "finish.lane",
+                            "logical.lane",
+                            "bindings.lane",
+                            "merge.lane.changed",
+                        ),
+                    };
+                    retained.phase = CommitPhase::Finish;
+                    self.finish_merge_save(save, &mut retained, timing, finish)?;
+                    let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
+                    let (size, directories) = phase(timing, count, || {
+                        crate::store::changes::between(&reader, root, step.untimed, logical)
+                    })?;
+                    phase(timing, bindings, || {
+                        super::hints::record_directory_bindings(
+                            &reader,
+                            &*self.store.history,
+                            &directories,
+                        )
+                    })?;
+                    let step_changed = phase(timing, delta, || {
+                        super::live::changed_serials(&reader, root, stepped)
+                    })?;
+                    if matches!(check, Check::AfterFused) {
+                        reader.leave();
+                        changed = step_changed;
+                        early = prepare(&now, stepped, &changed, &mut retained)?;
+                    } else {
                         if !step.conflicts.is_empty() {
                             // The stepped root is saved and will not be published.
                             // Its reply can name paths after releasing the writer.
@@ -653,17 +619,20 @@ impl BoundWorkspace {
                             step.marked = written.marked;
                         }
                         changed = super::live::union(&changed, &step_changed);
-                        merge = Some(match merge.take() {
-                            Some(first) => MergeReport {
-                                from: first.from,
-                                lww: first.lww.into_iter().chain(step.lww).collect(),
-                                ..step
-                            },
-                            None => step,
-                        });
-                        (now, stepped, logical)
                     }
-                };
+                    merge = Some(match merge.take() {
+                        Some(first) => MergeReport {
+                            from: first.from,
+                            lww: first.lww.into_iter().chain(step.lww).collect(),
+                            ..step
+                        },
+                        None => step,
+                    });
+                    current = now;
+                    root = stepped;
+                    logical = size;
+                }
+                retained.phase = CommitPhase::Finish;
                 Ok((
                     root,
                     candidate,
@@ -724,16 +693,7 @@ impl BoundWorkspace {
             retained.prepared = Some(if early.0 == Self::target_key(target, candidate) {
                 early.1
             } else {
-                phase(timing, "validate.lane", || {
-                    self.validate_candidate(
-                        target,
-                        candidate,
-                        capture,
-                        &original_base,
-                        staged(),
-                        lane.is_some(),
-                    )
-                })?
+                validate(target, candidate, lane.is_some(), "validate.lane")?
             });
             // A merge installs a root other than our own. Rows written since
             // the capture were computed against the old base: mutations are
@@ -788,10 +748,12 @@ impl BoundWorkspace {
                     Some(outcome) => Ok(outcome),
                     None => phase(timing, "publish", || {
                         self.authorize_publication()?;
-                        self.store
-                            .history
-                            .commit_branch(intent)
-                            .map_err(CommitError::History)
+                        let history = &self.store.history;
+                        let held = self.gc_op.map(|op| history.held(op)).transpose();
+                        held.and_then(|held| {
+                            held.as_deref().unwrap_or(&**history).commit_branch(intent)
+                        })
+                        .map_err(CommitError::History)
                     }),
                 };
                 drop(lane);

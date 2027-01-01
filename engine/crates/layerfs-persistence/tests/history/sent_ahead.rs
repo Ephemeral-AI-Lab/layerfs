@@ -21,8 +21,8 @@ use layerfs_history::{
 };
 use layerfs_persistence::PostgresHandles;
 use std::fmt::Debug;
-use std::time::Duration;
-use support::pg::fault_proxy::{Fault, FaultProxy};
+use std::time::{Duration, Instant};
+use support::pg::fault_proxy::{assert_reached, flight, steps, Fault, FaultProxy, Take};
 use support::pg::{self, Schema};
 use support::{name, Temp};
 
@@ -812,50 +812,88 @@ fn postgresql_a_refusal_in_the_middle_of_a_message_is_the_calls_own() {
 }
 
 #[test]
-fn postgresql_a_connection_cut_at_any_message_is_an_unknown_outcome() {
+fn postgresql_a_connection_cut_at_any_reply_is_an_unknown_outcome() {
+    cut("sent_cut", true, Take::Whole);
+}
+
+/// As above on a session that has none of the call's statements: nearly every
+/// reply is then one statement prepared.
+#[test]
+fn postgresql_a_new_connection_cut_at_a_reply_is_an_unknown_outcome() {
+    cut("sent_cut_new", false, Take::Listed);
+}
+
+/// Cuts each call of `CALLS` at the replies `take` takes, each time on a new
+/// session, which has made the same call before when `warm`.
+fn cut(tag: &str, warm: bool, take: Take) {
     let Some(url) = pg::url() else { return };
-    let schema = Schema::new(url.clone(), "sent_cut");
+    let schema = Schema::new(url.clone(), tag);
     let handles = schema.create(BINDING, CURSOR);
     let calls = repeated(&handles);
+    let mut admin = schema.admin();
     let (proxy, proxied) = FaultProxy::start(&url);
     let mut selection = schema.selection();
     selection.url = proxied;
     let mut n = 0;
-    let mut turns = 0;
     for (kind, name) in CALLS.into_iter().enumerate() {
-        // The messages of the call on a session that has its statements.
-        let mut seen = 0;
-        for at in 0.. {
-            if at > seen {
-                break;
-            }
+        // One call, cut or not, and whether it happened, once nothing of its
+        // session runs any more.
+        let mut turn = |cut: Option<(u64, Fault)>| {
             let through = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
+            if warm {
+                n += 1;
+                calls.call(kind, n).0(&through.history).unwrap();
+            }
             n += 1;
             let (call, done) = calls.call(kind, n);
-            let fault = match at % 2 {
-                0 => Fault::Drop,
-                _ => Fault::HoldKill,
-            };
-            proxy.arm((at > 0).then_some((at, fault)));
+            let before = pg::counts(&mut admin);
+            proxy.arm(cut);
             let answer = call(&through.history);
             let window = proxy.disarm();
-            let what = format!("{name} cut at {at} of {seen}: {answer:?}");
-            match &answer {
-                Ok(()) => assert!(done(&handles.history), "{what}"),
-                Err(HistoryError::UnknownOutcome) => {}
-                Err(_) => panic!("{what}"),
+            if let Some(fired) = &window.fired {
+                assert_ne!(fired.killed, Some(false), "the session was not ended");
+                let pid = proxy.pids()[fired.connection].expect("the backend of the cut session");
+                wait_gone(&mut admin, pid);
             }
-            if at == 0 {
-                answer.unwrap();
-                seen = window.seen;
-            } else {
-                turns += 1;
+            let done = done(&handles.history);
+            let rows = pg::counts(&mut admin);
+            if !done {
+                assert_eq!(rows, before, "{name} cut at {cut:?} happened in part");
             }
-            // Whatever happened, the next call finds a whole Store.
-            std::thread::sleep(Duration::from_millis(1));
+            (answer, done, window)
+        };
+        // The first call of a kind may find a younger project than the others.
+        turn(None).0.unwrap();
+        let (answer, done, clean) = turn(None);
+        answer.unwrap();
+        assert!(done, "{name}");
+        println!("SENT_AHEAD {tag}, {name}: {}", flight(&clean.log));
+        for fault in [Fault::Drop, Fault::HoldKill] {
+            let label = format!("{tag}, {name}, {fault:?}");
+            for at in take.of(&label, steps(&clean.log, fault)) {
+                let (answer, done, window) = turn(Some((at, fault)));
+                let what = format!("{label} at {at} of {}: {answer:?}", clean.seen);
+                assert!(window.fired.is_some(), "{what}");
+                assert_reached(&clean.log, &window.log, at, &what);
+                match answer {
+                    Ok(()) => assert!(done, "{what}"),
+                    Err(HistoryError::UnknownOutcome) => {}
+                    Err(_) => panic!("{what}"),
+                }
+            }
         }
     }
-    println!("SENT_AHEAD cut {turns} times");
+}
+
+/// Waits until the server has ended session `pid`: what it was sent before
+/// the cut has then happened or never will.
+fn wait_gone(admin: &mut postgres::Client, pid: i32) {
+    let sql = "SELECT count(*) FROM pg_stat_activity WHERE pid = $1";
+    let until = Instant::now() + Duration::from_secs(30);
+    while admin.query_one(sql, &[&pid]).unwrap().get::<_, i64>(0) > 0 {
+        assert!(Instant::now() < until, "session {pid} still runs");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]

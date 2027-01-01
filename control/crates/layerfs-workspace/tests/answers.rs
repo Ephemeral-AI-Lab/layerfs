@@ -202,33 +202,6 @@ fn a_broken_workspace_is_broken_failed_whatever_the_activity() {
     assert_eq!(older.get("fix"), Some(&SdkValue::Null));
 }
 
-/// `workspace commit --expected` compares with the head `branch get`
-/// answers (RC-A F2): the listed Branch's `commit`, which is the Layer it
-/// was forked at while it has no Commit of its own, and only for the
-/// Branch the Workspace is bound to.
-#[test]
-fn expected_reads_the_head_branch_get_answers() {
-    use layerfs_history::BranchId;
-    use layerfs_workspace::machine::serve::listed_head;
-    let mut bytes = [7; layerfs_history::identity::BRANCH_BYTES];
-    bytes[0] = layerfs_history::identity::BRANCH_TAG;
-    let id = BranchId::from_slice(&bytes).unwrap();
-    let hex = layerfs_protocol::sdk::hex(id.as_slice());
-    let listed = |id: &str| {
-        let item = SdkValue::map([
-            ("branch", SdkValue::text("w3")),
-            ("commit", SdkValue::text(LAYER)),
-            ("id", SdkValue::text(id)),
-            ("head", SdkValue::Null),
-        ]);
-        SdkValue::map([("items", SdkValue::List(vec![item]))])
-    };
-    assert_eq!(listed_head(&listed(&hex), id).as_deref(), Some(LAYER));
-    assert_eq!(listed_head(&listed("other"), id), None);
-    let none = SdkValue::map([("items", SdkValue::List(Vec::new()))]);
-    assert_eq!(listed_head(&none, id), None);
-}
-
 #[test]
 fn status_shows_only_the_first_twenty_but_counts_the_whole_read() {
     let changes = SdkValue::List((0..90).map(SdkValue::Int).collect());
@@ -263,31 +236,7 @@ fn a_status_during_a_commit_never_counts_zero() {
 fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
     use layerfs_protocol::sdk::SdkRefusal;
     use layerfs_workspace::machine::serve::still_bound;
-    let bound = layerfs_sandbox::BoundWorkspace {
-        token: layerfs_protocol::daemon::WorkspaceToken {
-            workspace: layerfs_history::WorkspaceId::from_authority([0xab; 32]).unwrap(),
-            namespace: 4,
-        },
-        binding: {
-            use layerfs_history::*;
-            let root = layerfs_content::ObjectId::for_bytes(b"root");
-            BranchSnapshot {
-                branch: BranchRecord {
-                    forked_from: None,
-                    id: BranchId::from_authority([1; 16]),
-                    stack: LayerStackId::from_authority([2; 16]),
-                    name: HistoryName::new("agent").unwrap(),
-                    base_layer: LayerId::from_bytes([0x32; 33]).unwrap(),
-                    head_commit: None,
-                },
-                head_root: Some(root),
-                base_root: root,
-                effective_root: root,
-                scope: layerfs_content::ObjectId::for_bytes(b"scope"),
-                profile: layerfs_content::filesystem::profile_id(),
-            }
-        },
-    };
+    let id = "ab".repeat(32);
     let refused = |released: bool| SdkRefusal {
         code: "Unsupported".to_owned(),
         message: "the NFS route serves no writeback cache".to_owned(),
@@ -296,12 +245,11 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
             ("released", SdkValue::Bool(released)),
         ]),
     };
-    let released = still_bound(refused(true), "box", &bound);
+    let released = still_bound(refused(true), "box", &id);
     assert_eq!(released, refused(true));
-    let kept = still_bound(refused(false), "box", &bound);
+    let kept = still_bound(refused(false), "box", &id);
     assert_eq!(kept.code, "Unsupported");
     assert!(kept.message.contains("release failed"));
-    let id = "ab".repeat(32);
     assert!(
         kept.message
             .contains(&format!("Workspace {id} stays bound in Sandbox box")),
@@ -309,15 +257,10 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
     );
     let next = kept.detail.get("next").expect("next");
     assert_eq!(next.get_text("workspace"), Some(id.as_str()));
-    assert_eq!(
-        kept.detail.get_text("fix"),
-        Some("layerfs sandbox remove box --force")
-    );
-    // the host environment is never removed: its refusal names no such fix
-    // and says its daemon releases the Workspace only when it exits
-    let host = still_bound(refused(false), "host", &bound);
-    assert!(host.message.contains("release failed"));
-    assert_eq!(host.detail.get_text("fix"), None, "{host:?}");
+    let fix = |sandbox| format!("layerfs workspace unmount {sandbox}:{id}");
+    assert_eq!(kept.detail.get_text("fix"), Some(&*fix("box")));
+    let host = still_bound(refused(false), "host", &id);
+    assert_eq!(host.detail.get_text("fix"), Some(&*fix("host")), "{host:?}");
     assert!(
         host.message.contains("stays bound in the host environment")
             && host
@@ -427,21 +370,19 @@ fn a_refused_commit_says_what_the_workspace_holds_and_agrees_with_its_detail() {
 #[test]
 fn unmount_preserves_an_unknown_commit_with_or_without_kernel_facts() {
     use layerfs_protocol::daemon::{
-        AbortDisposition, CommitKnowledge, DetachDisposition, ForcedCleanup, ForcedFacts,
-        ForcedOutcome, MountWork,
+        AbortDisposition, CommitKnowledge, ForceUnmounted, ForcedCleanup, WorkspaceToken,
     };
     use layerfs_sandbox::Unmounted;
     use layerfs_workspace::machine::values::unmounted;
     for result in [
         Unmounted::ClosedWithCommit(CommitKnowledge::Unknown),
-        Unmounted::Forced(Box::new(ForcedOutcome {
-            facts: ForcedFacts {
-                abort: AbortDisposition::Written,
-                detach: DetachDisposition::Detached,
-                commit: CommitKnowledge::Unknown,
-                fenced: 0,
+        Unmounted::Forced(Box::new(ForceUnmounted {
+            token: WorkspaceToken {
+                workspace: layerfs_history::WorkspaceId::from_authority([7; 32]).unwrap(),
+                namespace: 1,
             },
-            work: MountWork::default(),
+            abort: AbortDisposition::Written,
+            commit: CommitKnowledge::Unknown,
             cleanup: ForcedCleanup::Gone,
         })),
     ] {
@@ -460,11 +401,11 @@ fn folded_merge_preserves_the_head_and_warns_without_a_refusal() {
     use layerfs_protocol::daemon::MergedCommit;
     use layerfs_sandbox::route::daemon::workspace::CommitReply;
     let head = CommitId::from_bytes([0x12; 33]).unwrap();
+    let outcome = Box::new(CommitOutcome::UpToDate {
+        head: Some(head),
+        root: layerfs_content::ObjectId::for_bytes(b"fold"),
+    });
     let merged = Box::new(MergedCommit {
-        outcome: CommitOutcome::UpToDate {
-            head: Some(head),
-            root: layerfs_content::ObjectId::for_bytes(b"fold"),
-        },
         from: None,
         head: Some(head),
         lww: Vec::new(),
@@ -473,8 +414,16 @@ fn folded_merge_preserves_the_head_and_warns_without_a_refusal() {
         let raw = layerfs_workspace::machine::values::commit(&reply).unwrap();
         layerfs_workspace::answers::committed(&raw)
     };
-    let normal = answer(CommitReply::Merged(merged.clone()));
-    let folded = answer(CommitReply::MergeFolded(merged));
+    let normal = answer(CommitReply::Committed {
+        outcome: outcome.clone(),
+        merged: Some(merged.clone()),
+        folded: false,
+    });
+    let folded = answer(CommitReply::Committed {
+        outcome,
+        merged: Some(merged),
+        folded: true,
+    });
     assert!(normal.get_text("warning").is_none());
     assert!(folded
         .get_text("warning")

@@ -22,20 +22,42 @@ One command builds and runs a tier, and says at the end what it did not run:
 ```bash
 python3 tools/run_tests.py quick            # --show: only say what it would take
 python3 tools/run_tests.py default
-sudo python3 tools/run_tests.py default --mount   # the tests that mount FUSE: Linux, a container of its own
+sudo python3 tools/run_tests.py default --mount   # the tests that mount or need root: Linux, a container of its own,
+                                                  # for they make Sandboxes in its network
 python3 tools/run_tests.py load             # and with --mount, as default
 ```
 
 **With Docker, on Linux or a Mac, let one command set all of it up.** It starts the container and the
-PostgreSQL that the tests need, runs both halves, and removes them. Do not build a
+PostgreSQL that the tests need, runs every part, and removes them. Do not build a
 container by hand: a wrong one fails dozens of tests that have nothing wrong
 (68 on 2026-12-28).
 
 ```bash
-python3 tools/test_container.py default     # both halves; or quick, or load
+python3 tools/test_container.py default     # every part; or quick, or load
 ```
 
 The first run compiles everything; the next one only what changed.
+
+**How a run ends.** The last lines say one of three things:
+
+| Verdict | Exit code | It means |
+| --- | --- | --- |
+| **PASS** | 0 | every required test ran and passed |
+| **FAIL** | 1 | a test failed, crashed or passed 120 s, or the build failed |
+| **INCOMPLETE** | 2 | none failed, but a required test did not run: the run names each one and why |
+
+A test that skips itself was required, unless no test container has what it needs, such
+as a bucket or a Mac. `ELSEWHERE` in `tools/run_tests.py` lists those needs, so a new kind of
+skip makes a run INCOMPLETE until somebody decides. So does a test program that the build left
+out, and a test in the source that its program does not have, unless a `cfg` says why: those
+for a Mac or behind a cargo feature are counted. A test with `#[ignore]` is off by default and
+only counted. INCOMPLETE is no pass: run what is missing where it can run, or say in the pull
+request why it did not. (A wrong option ends with 2 as well, and nothing ran.)
+
+**The fault switches.** About 270 tests need a switch in the product that no shipped build has
+(the cargo features `*-fault`): a panic, a lost answer or a held step at one exact
+place. `default --fault` builds them apart, in the folder `fault` of the target, and runs only
+them and the modules they are in. `tools/test_container.py default` does it when the change reaches a part that has a switch or such a test, or what runs the tests.
 
 **How quick knows what you changed.** It asks git which files differ from where
 the tree left `origin/main`; inside LayerFS that is the last sync from upstream.
@@ -60,29 +82,54 @@ listing or a caller that is served in the end is a right answer, not speed. It c
 that would notice lost, changed or wrong data is never a load test,** however heavy
 it is. Neither is a flaky test: it gets [one fix, then it goes](#what-holds-a-merge).
 
-**Long tests take turns** (owner, 2026-12-26). In a default run a fault sweep breaks
-a fifth of its steps, a size or chain test takes a fifth of its cases, and a family
-of tests that repeat one check runs a fifth of them; five turns take every case.
-`LAYERFS_TEST_TURN` names the turn, `1` to `5`; without it the day does, so name the
-next one yourself for a second run on one day. A test prints its turn, so a failure
-is repeated with that value. A bug that shows at one step alone can take five runs
-to show: **before a merge that changes Commit, publication, storage, upgrade or
-removal, run all five turns.** `all` takes every case in one run, for one test at a
-time: a long sweep then passes the 120 s ceiling.
+**How many run at once** comes from the machine: the CPUs the run may use, a container's limit
+included, and at most 12. `--jobs N` overrides it. A new test also waits while less than 1 GiB of
+memory is free; a slow one that has just started counts as 0.7 GiB, because it can still grow. What
+other programs use of the CPUs is not counted: beside one, give `--jobs`.
 
-The Commit model checks one SQLite seed in the quick tier, when the change reaches
-it. Its original eight seeds share a Store, so each turn of a default run replays
-the first 2, 3, 4, 6 or 8 seeds in order. Starting in the middle can change a root. Use
-`LAYERFS_TEST_TURN=all` to check all 120 saved roots on both backends. The move
-and merge cases use fresh Stores and can rotate independently.
+**A few run alone,** after the others: those in `ALONE` of `tools/run_tests.py`, which change
+something for the whole container, as the kernel's cache or the firewall. A test that is slow
+or has a time limit is not one of them. A test that newly asks the kernel to drop its cache
+fails the tool tests until it is named there.
+
+**Long tests take a fixed list of their steps** (owner, 2026-12-30). A fault sweep
+breaks a Commit at each of its messages; other tests repeat one check for many sizes
+or seeds. The source of each says which steps a run takes
+([`take.rs`](../../core/crates/layerfs-storage/tests/support/take.rs)):
+
+| In the source | A default run takes | For |
+| --- | --- | --- |
+| `Take::Whole` | every step | a test that takes up to about 15 s so, or whose cases were picked by hand, such as the sizes at a limit |
+| `Take::Listed` | the first step, every fifth after it, and the last | a longer one |
+
+The same code always takes the same steps: no number, date or measured time chooses. A
+listed test prints how many it left out, and the end of the run adds them up.
+**`--all-steps` takes every one, in one run:**
+
+```bash
+python3 tools/test_container.py default --all-steps   # or run_tests.py, and the same with --mount
+LAYERFS_TEST_ALL_STEPS=1 <test program> <test>        # one test by hand
+```
+
+**Every change needs the plain default run and no more,** also one to merge, Commit,
+publish, storage, upgrade or removal (owner, 2026-12-30). The price: a fault that shows
+only at a step outside the list passes every default run, and can show only before the next release.
+
+**Before a stable release,** run `default --all-steps` once on the commit to release, and look at each
+failure before it goes out. Nothing runs it in between: there is no daily or nightly test run
+(owner, 2026-12-30).
+
+A sweep that comes near 120 s with every step is two tests, each with one `part` of the
+steps. The Commit model has no list: its eight seeds share a Store, and leaving one out
+changes the roots of those after it, so every default run takes them all.
 
 A quick run that passes does not clear a change to those parts: of five faults
 planted in Commit (2026-12-26), the quick tests of the whole workspace found three,
-every turn of the slow ones a fourth, and only some turns the fifth. Of two more
+the slow ones a fourth, and the fifth showed only at some steps of a sweep. Of two more
 (2026-12-28), quick caught a Commit whose lost answer was read as success, and
 missed names listed in the wrong order during a Commit: only the tests that mount
 found that one. **So a default run is both commands, without and with `--mount`,** or
-`tools/test_container.py default`, which runs both.
+`tools/test_container.py default`, which runs both, and the fault switches.
 There is no CI: whoever merges runs the default tier first.
 
 - **After each fix,** run quick. §2 and §3 say what else a fix can affect.
@@ -136,6 +183,30 @@ operation under test unverified.
 | tests only | those test programs |
 | product code | quick, and default again only when it touches Commit, publication, storage, upgrade or removal |
 
+### Real places
+
+The test container is one Linux machine. It cannot show that a mount works on a Mac, or that a
+real docker machine, Lima, Apple Container or WSL2 does. One command tries one of them, on the
+computer it is run on:
+
+```bash
+python3 tools/live_test.py mac-nfs --build target/debug    # or docker, lima, apple-container, wsl2
+python3 tools/live_test.py --for $(git diff --name-only origin/main)    # which places a change needs
+```
+
+It makes a project in a home of its own, mounts it, writes, commits, unmounts, mounts it again
+and reads the same bytes back. The last line says PASS, FAIL or NOT RUN and why (exit 0, 1, 2);
+put it in the pull request. NOT RUN is no pass. `--build` is a release folder or `target/debug`
+with its `target/bundle`; without it, the `layerfs` on `PATH` is tried.
+
+- **Before a merge,** run the places that `--for` names, from the table `NEEDS` in the script.
+- **Before a release,** run `wsl2` inside WSL2 on a Windows computer, as an ordinary user. It also
+  checks that a home on `C:` is refused, as [the WSL2 guide](../install/windows-wsl2.md) says. No
+  run of `wsl2` is recorded yet: only its detection is tested, with fakes.
+- It removes only what it made, by exact name, and never touches your own home. After `kill -9`
+  the next run names what was left and the command that removes it. What a machine loads for every
+  home stays, as the image `layerfs-cache/sandbox:<hash>` in Docker.
+
 ## 2. Select tests from the diff
 
 `run_tests.py quick` does this for the changed parts themselves. By hand, for the
@@ -166,7 +237,7 @@ By change kind:
 | Variant | Run it in a loop only when the diff touches |
 | --- | --- |
 | Linux | `#![cfg(target_os = "linux")]` code, daemon or FUSE, the Sandbox runtime, Store locking or process paths, or the Linux bundle |
-| `--features machine` | code under `cfg(feature = "machine")`, or a target that is empty without it (`tools/ci_tests.py featured`); build it in a throwaway target, since a feature set is a second variant of the crates it reaches |
+| `--features machine` | code under `cfg(feature = "machine")`, or the targets `doctors`, `project`, `sandbox` and `store` of `layerfs-api`, some tests of which are ignored without it; build it in a throwaway target, since a feature set is a second variant of the crates it reaches |
 | PostgreSQL targets | PostgreSQL Store code or the PostgreSQL calls |
 | Live tests (`LAYERFS_BUILD`, a build folder with its daemon) | daemon, Sandbox, mount, remove or intent paths |
 | Privileged FUSE mount targets | daemon or control mount code |
@@ -193,12 +264,8 @@ By change kind:
 - **Skip targets that compile to nothing on the platform.** `ci_tests.py`
   detects the Linux-only marker; leave those targets out on macOS instead of
   launching them.
-- **`tools/run_tests.py` needs no other tool.** With cargo-nextest 0.9.146 (owner,
-  2026-12-08) the same tiers are `cargo nextest run --workspace -E "($(python3
-  tools/ci_tests.py filter default)) & not package(layerfs-node)" --build-jobs 8`
-  (the filter, not `--exclude`, leaves `layerfs-node` out, so nextest reuses the
-  one build); a run of every test with a JUnit report also renews
-  `tools/test_seconds.tsv` (`ci_tests.py record <junit.xml>`).
+- **`tools/run_tests.py` needs no other tool.** `--record FILE` writes the seconds of each
+  test that ran, in the form of `tools/test_seconds.tsv`, which keeps those of 0.5 s or more.
   Every test is its own
   process and tests of different binaries run at once, so a run takes about
   as long as its longest test, not the sum of its binaries: a test is stopped at
@@ -211,14 +278,9 @@ By change kind:
   so Linux targets keep GNU ld.
   - **Give each binary its own PostgreSQL database.** Binaries that share one
     collide on advisory locks and fixed ids
-    ([lesson](../lesson/testing/one-database-one-test-binary.md)). A target
-    runner can append ` dbname=lfs_<binary id>` to
-    `LAYERFS_TEST_POSTGRES_URL` (`NEXTEST_ATTEMPT_ID` names the binary), with
-    the databases made beforehand.
-  - **Tests of one binary that share fixed ids in its database** run one at a
-    time in the `one-at-a-time` test group (`write_round_trips`); add a binary
-    there, not to a global lock, when its tests collide only across processes.
-  - **Cap build jobs** (`--build-jobs 8` on a 12 GiB Docker VM): nextest builds
+    ([lesson](../lesson/testing/one-database-one-test-binary.md)). `run_tests.py` gives
+    each worker its own.
+  - **Cap build jobs** (`CARGO_BUILD_JOBS=8` on a 12 GiB Docker VM): cargo builds
     with every CPU by default, and as many parallel links of 130 MB test
     binaries ran the linker out of memory.
 

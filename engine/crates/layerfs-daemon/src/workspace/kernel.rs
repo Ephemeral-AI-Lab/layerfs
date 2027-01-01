@@ -1,5 +1,6 @@
 //! Kernel half of one registry entry and its bounded status block.
-use layerfs_protocol::daemon::{MountPhase, MountStatus, WorkspaceToken};
+use super::{registry::bound_mut, Failure, Service};
+use layerfs_protocol::daemon::{ControlCode, MountStatus, WorkspaceToken, MOUNT_DIRECTORY_LIMIT};
 use std::{
     collections::BTreeSet,
     os::unix::fs::MetadataExt,
@@ -57,18 +58,15 @@ fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(), super::F
     if name.is_none() || std::fs::symlink_metadata(directory).is_err() {
         return Ok(());
     }
-    Err(super::Failure::Kernel(Box::new(
-        super::receipts::KernelFailure {
-            code: layerfs_protocol::daemon::ControlCode::Busy,
-            phase: "attach:directory",
-            detail: format!(
-                "Workspace mount point {} is still there: an earlier mount of this name \
-                 has not been released; unmount it, or mount under another name",
-                directory.display()
-            ),
-            evidence: None,
-        },
-    )))
+    Err(Failure::kernel(
+        ControlCode::Busy,
+        "attach:directory",
+        format!(
+            "Workspace mount point {} is still there: an earlier mount of this name \
+             has not been released; unmount it, or mount under another name",
+            directory.display()
+        ),
+    ))
 }
 
 /// Where one Attach mounts. A point under the mount home is created by the
@@ -77,33 +75,44 @@ fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(), super::F
 /// and held in this daemon's [`Targets`] until its Workspace detaches.
 #[derive(Debug)]
 pub(crate) struct MountPoint {
-    pub path: PathBuf,
+    pub directory: String,
     pub adopted: bool,
-    /// The hold on an adopted point; the attach hands it to its binding.
-    pub reserved: Option<Reserved>,
 }
-impl MountPoint {
-    /// The mount home's folder of `name` (#846) or of the namespace, after
-    /// [`named_point_free`]; or the explicit `target`, after [`Targets::reserve`].
-    pub(crate) fn select(
+impl Service {
+    pub(super) fn mount_point(
+        &self,
         mounts: &Path,
-        targets: &Targets,
         (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
-    ) -> Result<Self, super::Failure> {
-        if let Some(target) = target {
-            let reserved = targets.reserve(Path::new(target))?;
-            return Ok(Self {
-                path: reserved.path.clone(),
-                adopted: true,
-                reserved: Some(reserved),
-            });
+    ) -> Result<MountPoint, Failure> {
+        let (path, reserved) = if let Some(target) = target {
+            let reserved = self.targets.reserve(Path::new(target))?;
+            (reserved.path.clone(), Some(reserved))
+        } else {
+            let path = mount_directory(mounts, token, name);
+            named_point_free(&path, name)?;
+            (path, None)
+        };
+        // Hand off the reservation before any kernel effect. Poisoned or stale
+        // bindings refuse the attempt and drop the hold here.
+        {
+            let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            bound_mut(&mut entries, token)?.target = reserved;
         }
-        let path = mount_directory(mounts, token, name);
-        named_point_free(&path, name)?;
-        Ok(Self {
-            path,
-            adopted: false,
-            reserved: None,
+        let directory = path
+            .into_os_string()
+            .into_string()
+            .ok()
+            .filter(|text| text.len() <= MOUNT_DIRECTORY_LIMIT)
+            .ok_or_else(|| {
+                Failure::kernel(
+                    ControlCode::Invalid,
+                    "attach:directory",
+                    "mount directory exceeds the control record bound",
+                )
+            })?;
+        Ok(MountPoint {
+            directory,
+            adopted: target.is_some(),
         })
     }
 }
@@ -149,14 +158,8 @@ impl Targets {
     /// under the registry lock) never waits on I/O. Two attaches that both
     /// pass the checks meet at the insert, where the second is refused.
     pub(crate) fn reserve(&self, target: &Path) -> Result<Reserved, super::Failure> {
-        let refused = |detail: String| {
-            super::Failure::Kernel(Box::new(super::receipts::KernelFailure {
-                code: layerfs_protocol::daemon::ControlCode::Invalid,
-                phase: "attach:target",
-                detail,
-                evidence: None,
-            }))
-        };
+        let refused =
+            |detail: String| Failure::kernel(ControlCode::Invalid, "attach:target", detail);
         let shown = target.display();
         let taken = |path: &PathBuf| -> Result<(), super::Failure> {
             let held = self.0.lock().map_err(|_| super::Failure::Poisoned)?;
@@ -274,32 +277,23 @@ impl super::registry::Binding {
     }
     /// Maintained observations only: no syscall, SQL job or kernel request.
     pub(super) fn mount_status(&self) -> MountStatus {
-        let plain = |phase| MountStatus {
-            phase,
+        let plain = MountStatus {
+            mounted: false,
             ready: None,
             detached: false,
-            work: None,
         };
         if self.attaching() {
-            return plain(MountPhase::Attaching);
+            return plain;
         }
         match &self.kernel {
-            Kernel::Unattached => plain(MountPhase::Unattached),
+            Kernel::Unattached => plain,
             Kernel::Exported(exported) => super::nfs::export::block(exported),
             #[cfg(target_os = "linux")]
-            Kernel::Ready(attached) => {
-                let facts = attached.observer.facts();
-                MountStatus {
-                    phase: if attached.ready.is_some() && attached.session.is_some() {
-                        MountPhase::Ready
-                    } else {
-                        MountPhase::Unmounting
-                    },
-                    ready: attached.ready.clone(),
-                    detached: facts.detached,
-                    work: Some(super::fuse::dispatcher::work(&facts)),
-                }
-            }
+            Kernel::Ready(attached) => MountStatus {
+                mounted: attached.ready.is_some() && attached.session.is_some(),
+                ready: attached.ready.clone(),
+                detached: attached.observer.is_detached(),
+            },
         }
     }
 }

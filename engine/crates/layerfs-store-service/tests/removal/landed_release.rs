@@ -68,6 +68,7 @@ impl HistoryCatalog for Locked {
         fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
         merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
         is_ancestor(ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
+        held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
         commit_branch(request: &CommitRequest) -> HistoryResult<CommitOutcome>;
         add_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
         add_layer_with_root(request: &AddLayerRequest, root: layerfs_content::ObjectId) -> HistoryResult<AddLayerOutcome>;
@@ -314,7 +315,6 @@ fn a_landed_change_is_answered_when_its_release_is_refused() {
             "Merged",
         ),
         ("branch.publish", vec![("branch", text("merged"))], "Added"),
-        ("branch.remove", vec![("branch", text("right"))], "Removed"),
     ];
     for (n, (method, fields, kind)) in calls.into_iter().enumerate() {
         refuse.store(2, Ordering::SeqCst);
@@ -327,6 +327,12 @@ fn a_landed_change_is_answered_when_its_release_is_refused() {
             .try_call("project.hide_path", vec![("path", text(&format!("/a{n}")))])
             .unwrap_or_else(|refusal| panic!("after {method}: {refusal:?}"));
     }
+    // A removal has no registration to release, even after it lands.
+    refuse.store(2, Ordering::SeqCst);
+    let removed = fixture.call("branch.remove", vec![("branch", text("right"))]);
+    assert_eq!(removed.get_text("kind"), Some("Removed"));
+    assert_eq!(refuse.load(Ordering::SeqCst), 2);
+    fixture.call("project.hide_path", vec![("path", text("/a3"))]);
     assert!(reads("left", "/new"));
     assert!(reads("merged", "/new") && reads("merged", "/right"));
     assert!(reads("main", "/new"));

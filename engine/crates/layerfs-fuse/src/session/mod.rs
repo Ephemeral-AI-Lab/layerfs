@@ -6,11 +6,10 @@ mod invalidate;
 mod state;
 mod writeout;
 
-pub use drain::Detach;
 pub(crate) use invalidate::Deferred;
 pub use invalidate::Invalidator;
 pub use state::{
     AttachFailure, AttachPhase, Drained, Forced, KernelSession, PendingCleanup, SessionConfig,
-    SessionFacts, SessionObserver, StillMounted, RECEIVE_LOOPS,
+    SessionFacts, SessionObserver, StillMounted,
 };
 pub(crate) use writeout::Writeouts;

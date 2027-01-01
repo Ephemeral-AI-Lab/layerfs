@@ -48,9 +48,7 @@ pub struct KernelFilesystem {
     /// The line for the failure that stopped this mount had its attempt.
     logged: AtomicBool,
     pub(super) shared: Arc<Shared>,
-    pub(super) identity: Identity,
     pub(super) negotiation: Arc<OnceLock<Negotiation>>,
-    pub(super) accounting: Arc<Accounting>,
     /// Page invalidations a WRITE reply owes, sent after it.
     pub(super) deferred: Deferred,
     /// The mount negotiates the kernel writeback cache: every WRITE is a
@@ -70,22 +68,19 @@ impl KernelFilesystem {
         if identity.root != queue.identity().root_serial() {
             return Err(DispatchError::Stale);
         }
-        let accounting = Arc::new(Accounting::default());
         Ok(Self {
             shared: Arc::new(Shared {
                 mount: queue.identity(),
                 identity,
                 services,
                 fence: queue.fence(),
-                accounting: accounting.clone(),
+                accounting: Arc::new(Accounting::default()),
                 room: DirectoryRoom::default(),
             }),
             queue,
             directory,
             logged: AtomicBool::new(false),
-            identity,
             negotiation: Arc::new(OnceLock::new()),
-            accounting,
             deferred: Deferred::default(),
             writeback,
             writeouts: Writeouts::default(),
@@ -101,7 +96,7 @@ impl KernelFilesystem {
         self.writeouts.clone()
     }
     pub fn accounting(&self) -> Arc<Accounting> {
-        self.accounting.clone()
+        self.shared.accounting.clone()
     }
     /// Writes the failure that stopped this mount to stderr (`daemon.log`), in
     /// one attempt, for the first request refused after it. Called once that
@@ -138,22 +133,21 @@ impl KernelFilesystem {
         reply: R,
         error: fn(R, Errno),
     ) -> Option<(RequestOwner, R)> {
-        self.accounting.opcode(opcode);
+        self.shared.accounting.opcode(opcode);
         let received = match self.queue.receive() {
             Ok(received) => received,
             Err(_) => {
                 error(reply, Errno::EIO);
-                self.accounting.disposed(Disposal::Terminal);
+                self.shared.accounting.disposed(Disposal::Terminal);
                 self.log_stopped();
                 return None;
             }
         };
         match received.request(bytes) {
             Ok(permit) => Some((permit, reply)),
-            Err(failure) => {
+            Err(_) => {
                 error(reply, Errno::ENOTCONN);
-                self.accounting.disposed(Disposal::Terminal);
-                drop(failure);
+                self.shared.accounting.disposed(Disposal::Terminal);
                 None
             }
         }
@@ -162,12 +156,12 @@ impl KernelFilesystem {
     /// future and reply.
     pub(super) fn serve(&self, permit: RequestOwner, future: RequestFuture) {
         // Counted before the first step, which may reply on this thread.
-        self.accounting.disposed(Disposal::Served);
+        self.shared.accounting.disposed(Disposal::Served);
         // The owner polls the future to completion here; a pending request
         // parks this worker, and that wait is part of the served time.
         let started = Instant::now();
         let _ = permit.serve(future);
-        self.accounting.served_ns(started.elapsed());
+        self.shared.accounting.served_ns(started.elapsed());
     }
     /// A received unit decided on the loop before any request runs.
     pub(super) fn serial<R>(
@@ -176,7 +170,7 @@ impl KernelFilesystem {
         reply: R,
         error: fn(R, Errno),
     ) -> Option<(u64, R)> {
-        match self.identity.serial(inode) {
+        match self.shared.identity.serial(inode) {
             Ok(serial) => Some((serial, reply)),
             Err(errno) => {
                 self.refused(reply, error, errno);
@@ -186,7 +180,7 @@ impl KernelFilesystem {
     }
     pub(super) fn refused<R>(&self, reply: R, error: fn(R, Errno), errno: Errno) {
         error(reply, errno);
-        self.accounting.disposed(Disposal::Refused);
+        self.shared.accounting.disposed(Disposal::Refused);
     }
     /// Complete inline reply with no engine job; holds one receive unit only.
     pub(super) fn inline<R>(
@@ -196,23 +190,23 @@ impl KernelFilesystem {
         error: fn(R, Errno),
         respond: impl FnOnce(R),
     ) {
-        self.accounting.opcode(opcode);
+        self.shared.accounting.opcode(opcode);
         match self.queue.receive() {
             Ok(received) => {
                 respond(reply);
-                self.accounting.disposed(Disposal::Inline);
+                self.shared.accounting.disposed(Disposal::Inline);
                 drop(received);
             }
             Err(_) => {
                 error(reply, Errno::EIO);
-                self.accounting.disposed(Disposal::Terminal);
+                self.shared.accounting.disposed(Disposal::Terminal);
                 self.log_stopped();
             }
         }
     }
     /// Declared refusal: one explicit errno, never the library's default path.
     pub(super) fn refuse<R>(&self, opcode: Opcode, reply: R, error: fn(R, Errno), errno: Errno) {
-        self.accounting.opcode(opcode);
+        self.shared.accounting.opcode(opcode);
         match self.queue.receive() {
             Ok(received) => {
                 self.refused(reply, error, errno);
@@ -220,7 +214,7 @@ impl KernelFilesystem {
             }
             Err(_) => {
                 error(reply, Errno::EIO);
-                self.accounting.disposed(Disposal::Terminal);
+                self.shared.accounting.disposed(Disposal::Terminal);
                 self.log_stopped();
             }
         }

@@ -20,15 +20,15 @@ use crate::reclaim::kept;
 #[allow(dead_code)]
 #[path = "../support/gate/store.rs"]
 mod store_gate;
+use crate::mounted::MountWork;
 use layerfs_daemon::{
     store::{Store, StoreReader},
     OwnerClient,
 };
-use layerfs_overlay::{CleanupState, KernelMount, KernelMountState, StoredCounts};
+use layerfs_overlay::{KernelMount, KernelMountState, StoredCounts};
 use layerfs_persistence::SqliteHandles;
 use layerfs_protocol::daemon::{
-    AbortDisposition, Activity, DetachDisposition, MountPhase, MountWork, ReadyMount, Reply,
-    Request, WorkspaceToken,
+    AbortDisposition, Activity, ReadyMount, Reply, Request, WorkspaceToken,
 };
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
@@ -261,7 +261,12 @@ fn engine_mount(client: &OwnerClient, route: Route) -> Option<KernelMount> {
         client,
         route,
         |job_client: &layerfs_store_service::OwnerClient, job_route| {
-            job_client.kernel_retained_mount(job_route)
+            job_client.call(
+                job_route,
+                layerfs_store_service::ServiceClass::General,
+                None,
+                |db| db.retained_kernel_mount(),
+            )
         },
     )
 }
@@ -270,11 +275,17 @@ fn mount_state(client: &OwnerClient, route: Route, mount: KernelMount) -> Kernel
         client,
         route,
         |job_client: &layerfs_store_service::OwnerClient, job_route| {
-            job_client.kernel_state(job_route, mount)
+            job_client.call(
+                job_route,
+                layerfs_store_service::ServiceClass::General,
+                None,
+                move |db| db.kernel_mount_state(mount),
+            )
         },
     )
 }
-fn cleanup(client: &OwnerClient, token: WorkspaceToken) -> CleanupState {
+/// True once the namespace's file is gone.
+fn cleanup(client: &OwnerClient, token: WorkspaceToken) -> bool {
     // The Workspace's own file can already be gone: the daemon roster
     // answers for the original namespace and incarnation.
 
@@ -288,7 +299,7 @@ fn cleanup(client: &OwnerClient, token: WorkspaceToken) -> CleanupState {
 fn quiet(harness: &Harness, token: WorkspaceToken) {
     let mut last = None;
     within("connection quiescent", || {
-        let now = harness.status(token).kernel.unwrap().work.unwrap();
+        let now = harness.mount_work(token);
         let settled = now.active == 0 && last == Some(now.completed);
         last = Some(now.completed);
         thread::sleep(Duration::from_millis(10));
@@ -374,7 +385,7 @@ impl Staged {
             drain_wait,
         );
         let client = harness.owner.client();
-        let helper = harness.bind(1);
+        let helper = harness.mount(1).token;
         let empty = harness.engine(helper);
         let ready = harness.mount(2);
         let guard = Mounted(ready.directory.clone());
@@ -408,8 +419,7 @@ impl Staged {
         }
     }
     fn work(&self) -> MountWork {
-        let status = self.harness.status(self.ready.token);
-        status.kernel.unwrap().work.unwrap()
+        self.harness.mount_work(self.ready.token)
     }
     fn quiet(&self) {
         quiet(&self.harness, self.ready.token);
@@ -426,8 +436,7 @@ impl Staged {
         });
         let held = self.work();
         let rows = self.harness.engine(self.ready.token);
-        let local = self.harness.status(self.ready.token).local;
-        let readers = local.as_ref().map(|local| local.base_readers);
+        let readers = (self.harness.try_local(self.ready.token)).map(|local| local.base_readers);
         println!(
             "{name} held: active={} gate={:?} reader_demands={}->{} engine_rows(idle={:?} held={rows:?}) base_readers={readers:?}",
             held.active,
@@ -448,7 +457,7 @@ impl Staged {
     fn live(&self) -> bool {
         engine_mount(&self.client, self.route) == Some(self.mount)
             && mount_state(&self.client, self.route, self.mount) == KernelMountState::Live
-            && cleanup(&self.client, self.ready.token) == CleanupState::Live
+            && !self.client.state(self.route).unwrap().closed
     }
     fn intent_live(&self) -> bool {
         self.store
@@ -475,7 +484,7 @@ impl Staged {
         checks.that(self.intent_live(), || {
             format!("{name}: mount intent released under a Store reader")
         });
-        checks.that(cleanup(&self.client, token) == CleanupState::Live, || {
+        checks.that(!self.client.state(self.route).unwrap().closed, || {
             format!("{name}: overlay closed under a Store reader")
         });
         let service = &self.harness.service;
@@ -515,7 +524,7 @@ impl Staged {
             || format!("{name}: Store read calls after the teardown: {calls:?}"),
         );
         before("cleanup state Gone", LONG, || {
-            cleanup(&self.client, self.ready.token) == CleanupState::Gone
+            cleanup(&self.client, self.ready.token)
         });
         before(
             "retiring generation and Store protection released",
@@ -552,7 +561,10 @@ impl Staged {
         } = self;
         drop((open, caller, guard));
         let closed = harness.release(helper).unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(helper));
+        assert!(matches!(
+            closed.reply,
+            Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+        ));
         drop(closed);
         harness.stop();
         drop(store);
@@ -575,7 +587,7 @@ fn a_held_store_read_answers_before_teardown() {
         let now = staged.work();
         checks.that(
             status.activity == Activity::Idle
-                && staged.harness.phase(token) == MountPhase::Ready
+                && staged.harness.mounted(token)
                 && (now.active, now.terminal) == (1, held.terminal)
                 && staged.gate.observe().holding == 1
                 && mount_entry(&staged.ready.directory).is_some()
@@ -631,12 +643,11 @@ fn force_beside_a_read_inside_its_store_read_detaches_and_hands_off_cleanup() {
         .try_unmount(token)
         .unwrap_or_else(|other| panic!("{name}: {}", brief(&other)));
     let outcome = match &done.reply {
-        Reply::ForceUnmounted(closed) if closed.token == token => closed.outcome.clone(),
+        Reply::ForceUnmounted(closed) if closed.token == token => closed.as_ref().clone(),
         other => panic!("{name}: unexpected force reply: {other:?}"),
     };
     checks.that(
-        outcome.facts.abort == AbortDisposition::Written
-            && outcome.facts.detach == DetachDisposition::Detached
+        outcome.abort == AbortDisposition::Written
             && outcome.cleanup == layerfs_protocol::daemon::ForcedCleanup::Held,
         || format!("{name}: unexpected forced outcome: {outcome:?}"),
     );
@@ -664,7 +675,9 @@ fn force_beside_a_read_inside_its_store_read_detaches_and_hands_off_cleanup() {
     // the worker and close the Workspace's reader pool token cleanly.
     staged.gate.release();
     within("Store read returned after release", || {
-        staged.gate.observe().holding == 0
+        // no longer held is not yet returned
+        let calls = staged.gate.observe();
+        calls.holding == 0 && calls.returned == calls.entered
     });
     drop(done);
     staged.retired(name, &mut checks);

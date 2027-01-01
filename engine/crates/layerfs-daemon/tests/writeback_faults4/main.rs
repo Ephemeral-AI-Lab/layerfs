@@ -66,8 +66,16 @@ pub const PAGE: usize = 4096;
 /// up to date); `None` for a content conflict (nothing published).
 pub fn tree_of(rig: &rig::Rig, done: &Success, what: &str) -> Option<Flat> {
     let outcome = match &done.reply {
-        Reply::Committed(outcome) => outcome,
-        Reply::MergeCommitted(merged) | Reply::MergeFolded(merged) => &merged.outcome,
+        Reply::Committed {
+            outcome,
+            merged: None,
+            folded: false,
+        } => outcome,
+        Reply::Committed {
+            outcome,
+            merged: Some(_),
+            ..
+        } => outcome,
         Reply::Conflict(_) => return None,
         other => panic!("{what}: unexpected reply {other:?}"),
     };
@@ -106,14 +114,16 @@ pub fn timed_commit(
     let (send, receive) = mpsc::channel();
     let started = Instant::now();
     std::thread::spawn(move || {
-        let done =
-            service.execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
+        let done = service.execute_control(&Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
                 caller: None,
                 token,
                 force: false,
                 message: None,
                 expected: None,
-            }));
+            },
+            None,
+        ));
         let _ = send.send(done);
     });
     let done = receive
@@ -142,10 +152,26 @@ pub fn bounded_unmount(
 pub fn outcome(done: &Result<Success, Failure>) -> String {
     match done {
         Ok(done) => match &done.reply {
-            Reply::Committed(CommitOutcome::Committed { .. }) => "Committed".into(),
-            Reply::Committed(CommitOutcome::UpToDate { .. }) => "UpToDate".into(),
-            Reply::MergeCommitted(_) => "MergeCommitted".into(),
-            Reply::MergeFolded(_) => "MergeFolded".into(),
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { .. },
+                merged: None,
+                folded: false,
+            } => "Committed".into(),
+            Reply::Committed {
+                outcome: CommitOutcome::UpToDate { .. },
+                merged: None,
+                folded: false,
+            } => "UpToDate".into(),
+            Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            } => "MergeCommitted".into(),
+            Reply::Committed {
+                merged: Some(_),
+                folded: true,
+                ..
+            } => "MergeFolded".into(),
             Reply::Conflict(_) => "Conflict".into(),
             Reply::ForceUnmounted(_) => "ForceUnmounted".into(),
             other => format!("{other:?}").chars().take(400).collect(),
@@ -514,13 +540,16 @@ pub fn defer_on(
                 );
             }
         })));
-        let done = service.execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }));
+        let done = service.execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ));
         mark_phases(None);
         let _ = finished.send(done);
     });
@@ -532,7 +561,7 @@ pub fn defer_on(
         .unwrap_or_else(|_| panic!("A's Commit reached no install phase: {}", outcome(&first)))
         .expect("open the merge-changed file before install");
     assert!(
-        matches!(&first, Ok(done) if matches!(done.reply, layerfs_protocol::daemon::Reply::MergeFolded(_))),
+        matches!(&first, Ok(done) if matches!(done.reply, layerfs_protocol::daemon::Reply::Committed { merged: Some(_), folded: true, .. })),
         "A must confirm publication and warn about the local fold: {}",
         outcome(&first)
     );
@@ -692,6 +721,7 @@ pub fn force_commit(rig: &rig::Rig, token: WorkspaceToken, what: &str) -> Result
                 message: None,
                 expected: None,
             },
+            None,
         )));
     });
     let done = receive

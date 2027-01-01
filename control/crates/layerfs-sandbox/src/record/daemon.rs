@@ -15,6 +15,10 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
+/// The mount protocol of the daemons this build starts: one Mount request that
+/// binds and attaches. A record without it is a daemon that serves two.
+pub const MOUNT_PROTOCOL: i64 = 2;
+
 /// The fields a daemon record knows.
 #[derive(Clone, Debug, PartialEq)]
 enum Field {
@@ -35,6 +39,7 @@ enum Field {
     Store(String),
     Workspaces(i64),
     Inner(String),
+    MountProtocol(i64),
 }
 
 /// Labels stored as `[{ key, value }]`, each exactly those two texts.
@@ -79,6 +84,7 @@ impl fields::Field for Field {
             "store" => Self::Store(text()?),
             "workspaces" => Self::Workspaces(int()?),
             "inner" => Self::Inner(text()?),
+            "mount_protocol" => Self::MountProtocol(int()?),
             _ => return None,
         })
     }
@@ -102,14 +108,18 @@ impl fields::Field for Field {
             Self::Store(_) => "store",
             Self::Workspaces(_) => "workspaces",
             Self::Inner(_) => "inner",
+            Self::MountProtocol(_) => "mount_protocol",
         }
     }
 
     fn encode(&self) -> SdkValue {
         match self {
-            Self::Uid(n) | Self::Gid(n) | Self::Pid(n) | Self::Port(n) | Self::Workspaces(n) => {
-                SdkValue::Int(*n)
-            }
+            Self::Uid(n)
+            | Self::Gid(n)
+            | Self::Pid(n)
+            | Self::Port(n)
+            | Self::Workspaces(n)
+            | Self::MountProtocol(n) => SdkValue::Int(*n),
             Self::Labels(labels) => SdkValue::List(
                 (labels.iter())
                     .map(|(key, value)| {
@@ -220,7 +230,16 @@ impl DaemonRecord {
     pub fn of_store(mut self, store: &str, workspaces: u32) -> Self {
         self.fields.set(Field::Store(store.to_owned()));
         self.fields.set(Field::Workspaces(i64::from(workspaces)));
+        self.fields.set(Field::MountProtocol(MOUNT_PROTOCOL));
         self
+    }
+
+    /// Whether the daemon serves this build's Mount request ([`MOUNT_PROTOCOL`]).
+    pub fn mounts_here(&self) -> bool {
+        self.int(|f| match f {
+            Field::MountProtocol(n) => Some(*n),
+            _ => None,
+        }) == Some(MOUNT_PROTOCOL)
     }
 
     /// The record naming a namespaces environment's inner init stage,

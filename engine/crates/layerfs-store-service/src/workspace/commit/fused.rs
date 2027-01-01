@@ -29,13 +29,11 @@
 //! ids stay reserved to this handle (a pack body does not hold its id).
 use crate::telemetry::phase;
 use layerfs_content::filesystem::FilesystemRootId;
-use layerfs_content::merge::LoadedRules;
 use layerfs_history::{
-    BindingHint, BranchSnapshot, CommitAttempt, CommitMeta, CommitOutcome, CommitRequest,
-    CommitVia, NodeId,
+    BindingHint, BranchSnapshot, CommitAttempt, CommitMeta, CommitOutcome, CommitRequest, CommitVia,
 };
 use layerfs_persistence::Fused;
-use layerfs_storage::{PreparedTail, Storage, WriteOutcome};
+use layerfs_storage::{PreparedTail, WriteOutcome};
 use layerfs_telemetry::timer::{Active, TimingScope};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,19 +43,6 @@ use {
     super::outcome::{CommitFailure, CommitPhase},
     crate::store::{BoundWorkspace, CommitError, CommitOptions, MergeReport},
 };
-
-/// Where a fused attempt that published no Commit continues: the head it
-/// read and, after a merge with it, the merged root, its logical size, the
-/// merge and the serials it changed against the attempt's root.
-pub(super) struct Reread {
-    pub(super) current: BranchSnapshot,
-    pub(super) root: FilesystemRootId,
-    pub(super) logical: u64,
-    pub(super) merge: Option<MergeReport>,
-    /// The `.lww` rules `merge` loaded, for the in-lane step's reuse check.
-    pub(super) rules: Option<LoadedRules>,
-    pub(super) changed: Vec<u64>,
-}
 
 /// Per-Branch contention window: after `HOT_BRANCH_THRESHOLD` fused races on
 /// the same Branch within `HOT_BRANCH_WINDOW`, concurrent Commits on that
@@ -168,13 +153,7 @@ pub(super) fn commit_request(
                 new_stored: saved.stored_bytes,
                 new_metadata: saved.metadata_bytes,
             },
-            merged_from: merge.map(|_| {
-                snapshot
-                    .branch
-                    .head_commit
-                    .map(NodeId::Commit)
-                    .unwrap_or(NodeId::Layer(snapshot.branch.base_layer))
-            }),
+            merged_from: merge.map(|_| super::run::answered(snapshot)),
             lww: merge.map_or_else(Vec::new, |report| report.lww.clone()),
             caller: options.caller.clone(),
             attempt: Some(attempt),
@@ -196,10 +175,7 @@ impl BoundWorkspace {
         snapshot: &BranchSnapshot,
         options: &CommitOptions,
     ) -> bool {
-        let bound = snapshot
-            .branch
-            .head_commit
-            .map_or(NodeId::Layer(snapshot.branch.base_layer), NodeId::Commit);
+        let bound = super::run::answered(snapshot);
         // A fold-back's pending merge base always merges, so a fused
         // attempt (which asserts the bound head) could only race.
         let merging = self.pending.lock().map_or(true, |pending| {
@@ -210,76 +186,6 @@ impl BoundWorkspace {
             && options.expected.is_none_or(|node| node == bound)
             && !merging
             && !self.store.fused.is_hot(snapshot.branch.id)
-    }
-
-    /// After a fused attempt that published no Commit: the head read and,
-    /// when it moved, the merge of today's path, before the lane. The merge
-    /// has a Save of its own (the attempt's Save is finished: its objects
-    /// are published), and its logical count and hints cover what it
-    /// changed against `root`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn reread_after_fused(
-        &self,
-        storage: &Storage,
-        snapshot: &BranchSnapshot,
-        root: FilesystemRootId,
-        logical: u64,
-        options: &CommitOptions,
-        via: CommitVia,
-        retained: &mut CommitFailure,
-        timing: &TimingScope<'_, Active>,
-    ) -> Result<Reread, CommitError> {
-        retained.phase = CommitPhase::Construct;
-        let current = phase(timing, "head", || {
-            self.store
-                .history
-                .branch_snapshot(snapshot.branch.id)
-                .map_err(CommitError::History)?
-                .ok_or(CommitError::Context("bound Branch is absent"))
-        })?;
-        if let Some(expected) = options.expected {
-            if super::run::answered(&current) != expected {
-                return Err(super::run::expected_moved(expected, &current));
-            }
-        }
-        let moved = current.branch.head_commit != snapshot.branch.head_commit
-            || current.branch.base_layer != snapshot.branch.base_layer;
-        if !moved || options.force {
-            return Ok(Reread {
-                current,
-                root,
-                logical,
-                merge: None,
-                rules: None,
-                changed: Vec::new(),
-            });
-        }
-        let save = storage.begin_save().map_err(CommitError::Storage)?;
-        let (merged, report, rules) = phase(timing, "merge", || {
-            self.merge_candidate(&save, snapshot, &current, root, via)
-        })?;
-        retained.phase = CommitPhase::Finish;
-        self.finish_merge_save(save, retained, timing, "finish")?;
-        let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
-        let (logical, directories) = phase(timing, "logical.count", || {
-            crate::store::changes::between(&reader, root, report.untimed, logical)
-        })?;
-        phase(timing, "bindings", || {
-            super::hints::record_directory_bindings(&reader, &*self.store.history, &directories)
-        })?;
-        // Read as stored, as on the separate path (`run.rs`).
-        let changed = phase(timing, "merge.changed", || {
-            super::live::changed_serials(&reader, root, merged)
-        })?;
-        reader.leave();
-        Ok(Reread {
-            current,
-            root: merged,
-            logical,
-            merge: Some(report),
-            rules,
-            changed,
-        })
     }
 
     /// Publishes `tail`, `hints` (`None`: already recorded) and the Commit
@@ -308,7 +214,8 @@ impl BoundWorkspace {
         let committer = self
             .store
             .committer()
-            .ok_or(CommitError::Context("fused Commit without a committer"))?;
+            .ok_or(CommitError::Context("fused Commit without a committer"))?
+            .held_by(self.gc_op);
         // Nothing changed against the bound root: not a fused Commit (the
         // separate path answers UpToDate).
         if candidate.0 == snapshot.effective_root {

@@ -16,8 +16,7 @@ use layerfs_daemon::workspace::{
     Failure,
 };
 use layerfs_protocol::daemon::{
-    Activity, CommitControl, CommitKnowledge, ControlCode, DetachDisposition, MountPhase, Reply,
-    Request,
+    Activity, CommitControl, CommitKnowledge, ControlCode, Reply, Request,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -43,26 +42,27 @@ fn mounted_fuse_commit_publish_panic_allows_force_unmount_and_removes_overlay() 
     )
     .unwrap();
     let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
-    let token = harness.bind(10);
+    // the abort control binds at Mount only with fusectl mounted
+    fusectl::mount();
+    let ready = harness.mount(10);
+    let token = ready.token;
     let overlay = fixture
         .directory
         .join(format!("{}.sqlite", token.namespace));
-    // the abort control binds at Attach only with fusectl mounted
-    fusectl::mount();
-    let _ready = harness.attach(token);
 
     let outcome = {
         let _guard = arm(FaultPoint::CommitPublish);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            harness
-                .service
-                .execute_control(&Request::Commit(CommitControl {
+            harness.service.execute_control(&Request::Commit(
+                CommitControl {
                     caller: None,
                     token,
                     force: false,
                     message: None,
                     expected: None,
-                }))
+                },
+                None,
+            ))
         }))
     };
     assert!(
@@ -87,10 +87,7 @@ fn mounted_fuse_commit_publish_panic_allows_force_unmount_and_removes_overlay() 
     let Reply::ForceUnmounted(done) = forced.reply else {
         panic!("unexpected force reply: {:?}", forced.reply);
     };
-    assert!(matches!(
-        done.outcome.facts.commit,
-        CommitKnowledge::Unknown
-    ));
+    assert!(matches!(done.commit, CommitKnowledge::Unknown));
     drop(done);
     assert!(
         !overlay.exists(),
@@ -118,27 +115,28 @@ fn mounted_fuse_post_publish_commit_panic_preserves_published_for_force_unmount(
     )
     .unwrap();
     let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
-    let token = harness.bind(11);
+    // the abort control binds at Mount only with fusectl mounted
+    fusectl::mount();
+    let ready = harness.mount(11);
+    let token = ready.token;
     let overlay = fixture
         .directory
         .join(format!("{}.sqlite", token.namespace));
-    // the abort control binds at Attach only with fusectl mounted
-    fusectl::mount();
-    let ready = harness.attach(token);
     std::fs::write(Path::new(&ready.directory).join("written.txt"), b"hello").unwrap();
 
     let outcome = {
         let _guard = arm(FaultPoint::CommitAfterRun);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            harness
-                .service
-                .execute_control(&Request::Commit(CommitControl {
+            harness.service.execute_control(&Request::Commit(
+                CommitControl {
                     caller: None,
                     token,
                     force: false,
                     message: None,
                     expected: None,
-                }))
+                },
+                None,
+            ))
         }))
     };
     assert!(
@@ -162,10 +160,7 @@ fn mounted_fuse_post_publish_commit_panic_preserves_published_for_force_unmount(
     let Reply::ForceUnmounted(done) = forced.reply else {
         panic!("unexpected force reply: {:?}", forced.reply);
     };
-    assert_eq!(
-        done.outcome.facts.commit,
-        CommitKnowledge::Published(Box::new(published))
-    );
+    assert_eq!(done.commit, CommitKnowledge::Published(Box::new(published)));
     drop(done);
     assert!(
         !overlay.exists(),
@@ -193,13 +188,13 @@ fn mounted_fuse_close_panic_retains_the_detached_receipt() {
     )
     .unwrap();
     let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
-    let token = harness.bind(12);
+    // the abort control binds at Mount only with fusectl mounted
+    fusectl::mount();
+    let ready = harness.mount(12);
+    let token = ready.token;
     let overlay = fixture
         .directory
         .join(format!("{}.sqlite", token.namespace));
-    // the abort control binds at Attach only with fusectl mounted
-    fusectl::mount();
-    let _ready = harness.attach(token);
 
     let outcome = {
         let _guard = arm(FaultPoint::TeardownClose);
@@ -216,7 +211,7 @@ fn mounted_fuse_close_panic_retains_the_detached_receipt() {
     };
     assert_eq!(state.activity, Activity::Uncertain);
     let kernel = state.kernel.expect("detached FUSE session status");
-    assert_eq!(kernel.phase, MountPhase::Unattached);
+    assert!(!kernel.mounted);
     assert!(overlay.exists());
     assert!(matches!(
         harness.try_unmount(token),
@@ -240,14 +235,17 @@ fn failed_attach_keeps_only_the_original_session_for_force() {
     )
     .unwrap();
     let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
-    let token = harness.bind(15);
     fusectl::mount();
     let _guard = arm(FaultPoint::AttachStillMounted);
-    let Err(failure) = harness.try_attach(token) else {
-        panic!("injected attach succeeded");
+    let Err(failure) = harness.try_mount_options(15, Default::default()) else {
+        panic!("injected mount succeeded");
     };
     assert_eq!(failure.wire().phase, "unmount:still_mounted");
-    assert!(harness.try_attach(token).is_err());
+    assert!(harness.try_mount_options(15, Default::default()).is_err());
+    let token = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: layerfs_history::WorkspaceId::from_authority([15; 32]).unwrap(),
+        namespace: 1,
+    };
     let status = harness
         .service
         .execute_control(&Request::Status(token))
@@ -256,14 +254,13 @@ fn failed_attach_keeps_only_the_original_session_for_force() {
         panic!("expected status");
     };
     let kernel = state.kernel.unwrap();
-    assert_eq!(kernel.phase, MountPhase::Unmounting);
+    assert!(!kernel.mounted);
     assert!(kernel.ready.is_none());
     assert!(!kernel.detached);
     let forced = harness.service.unmount(token).unwrap();
     let Reply::ForceUnmounted(done) = forced.reply else {
         panic!("expected forced detach");
     };
-    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-    assert!(matches!(done.outcome.facts.commit, CommitKnowledge::Absent));
+    assert!(matches!(done.commit, CommitKnowledge::Absent));
     harness.stop();
 }

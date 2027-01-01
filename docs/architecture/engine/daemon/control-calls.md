@@ -16,13 +16,12 @@ once on its connection's worker thread; a refusal is
 
 | `Request` | Daemon action | Source |
 | --- | --- | --- |
-| `Mount`, `MountNamed` | Bind: overlay file, pool mount closing token (readers borrowed per demand from the daemon pool, none opened at mount), registry entry. `MountNamed` finds the Branch by project and Branch name on the Store's writer (PostgreSQL) or a pooled reader borrowed for the lookup (SQLite); a miss withdraws the admission | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs) |
-| `Attach`, `AttachNamed`, `AttachWith` | Kernel mount over FUSE or NFS; `AttachNamed`, and `AttachWith` when it carries a name, use the Workspace's name as the mount home folder. `AttachWith { target: Some(path) }` (host mode `--path`; record kind 23, while a target-less `AttachWith` keeps kind 22; with `allow_other: true` they are kinds 25 and 24, so a default attach's bytes are unchanged) mounts on an explicit directory instead: `checked_mount_target` (absolute, no `.`/`..`, not `/`, at most `MOUNT_DIRECTORY_LIMIT` bytes) before send; the daemon refuses `Invalid` at `attach:target`, before any effect, a target that is missing, a symbolic link, not a directory, already a mount point (its device differs from its parent's), on 9p (Linux; WSL2 serves the Windows drives under `/mnt` with it, and fusermount3 mounts on none), not empty, or held by another Workspace of this daemon, adopts it under its canonical path (Ready's `directory`) and holds it (`Targets::reserve`: every filesystem check runs outside the daemon's target lock, which is held only to read or insert into the held set, so a target under a hung mount stalls only its own attach and a release never waits on I/O; two attaches that pass the checks meet at the insert, the second refused), until that Workspace's kernel is known detached or its binding goes (a retained or uncertain attach keeps it held); a binding that cannot take the hold refuses the attach before any kernel effect, and a poisoned registry answers `Poisoned`. Known gap, a documented follow-up: the mount-point check compares `st_dev` with the parent only, so a bind mount of the same filesystem is not detected; never creates it and never removes it at unmount or on a failed attach; a name it also carries plays no part in the path. `AttachWith { writeback: true }` negotiates the FUSE writeback cache; the NFS route, a daemon without FUSE serving and a kernel that does not offer it refuse `SdkRefused` `Unsupported` (detail `phase: attach:writeback`, `released`), after an unmount released the bind, since the caller sends none: with discard when no kernel connection or export ever served the binding (its overlay holds only its bind's marker-frontier whiteouts), so `released: false` then means only a failed close; without discard for one served before, kept with `released: false` when it has changes. `AttachWith { allow_other: true }` (a host mount's `--allow-other`, #1207) adds `allow_other` to the `fuse-user` route's `fusermount3` options; it is refused the same way at `attach:allow-other`, before any kernel effect, when the daemon's mounts are not `Mounting::User` or `/etc/fuse.conf` does not hold `user_allow_other` (read by `layerfs_os::share`; the message names the line and `share::ADD_USER_ALLOW_OTHER`, the commands that add it safely, #1227). Only a binding a plain Attach could still admit is released; any other (attached, busy or in custody) is refused as a second Attach is, with no effect | [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs), [`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs) |
+| `Mount` | Combined bind + kernel attach in one request (tag 33, #546): refuses options this daemon cannot serve (`Service::unserved`: `SdkRefused` `Unsupported`, nothing bound), binds the Workspace (overlay file, pool mount closing token with per-demand readers, registry entry; `BindTarget::Named` resolves project and Branch name inside the daemon), then attaches the FUSE or NFS mount when the daemon has a kernel route (`name` picks the mount home folder; `target` reserves an explicit host `--path` directory via `Targets::reserve`; `writeback` negotiates FUSE writeback; `allow_other` adds `allow_other` on `fuse-user` after verifying `/etc/fuse.conf`). On a definite attach failure, the daemon rolls back and releases the fresh binding before replying; if that release fails it keeps the binding and answers `Unknown` at `mount:rollback`. A kernel that does not offer the writeback cache is known only then: `Unsupported`, with `released` saying whether the bind was undone. Answers `Reply::Mounted { token, binding, ready }` (with `ready: None` when the daemon serves no kernel route). Separate `Attach` and `ReleaseUnattached` requests are retired. | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs) |
 | `Drain` | A writeback Workspace: write out the kernel's dirty pages of every file open for writing, each opened by a name the kernel gave it ([FUSE](../kernel-routes/fuse.md#writeback-mounts)), answered `Drained(token)`; a refusal is at `drain`: `Busy` for a file it cannot reach, `Failed` for a failed `fsync` ([FUSE](../kernel-routes/fuse.md#writeback-mounts)). A Workspace served over NFS: the host's client writes back what it holds, the same flush a Commit starts with, on macOS in a helper that is ended after `HELPER_WAIT` (`flush_client`), refused `Failed` at `drain`; nothing while the Workspace is not `Idle`. Nothing for any other bound Workspace. The control route sends it before `Status`; the reserved recovery slot serves it as it serves `Status`. On a writeback mount it lasts as long as the kernel's write-out of the dirty bytes | [`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs), [`flush.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/flush.rs) |
 | `Commit` | A writeback Workspace drains first ([Commit](../commit/README.md)); capture, construct, merge or publish, install; after the answer, what the released reader left is handed to the [reclaim thread](../overlay/lifetimes.md#maintenance) | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
-| `Status`, `Locate` | Observe; settle nothing | [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs) |
+| `Status` | Observe; settle nothing | [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs) |
 | `RevokeForUnmount`, `DetachRevoked` | Revoke the exact generation, then detach with its ticket. | [Unmount](#unmount) |
-| `ReleaseUnattached`, `ResumeRelease` | Release an idle binding or resume a refused cleanup after detach. | [Unmount](#unmount) |
+| `ResumeRelease` | Resume a refused cleanup after detach. | [Unmount](#unmount) |
 
 ## Registry
 
@@ -45,10 +44,17 @@ Service.entries: Mutex<BTreeMap<WorkspaceId, Entry>>
 | Mount checks, inside the lock, that no entry exists and capacity remains, then inserts `Entry::Binding` | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | The registry is the sole authority for which kernel connection an entry owns | [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs) |
 | A Commit whose captured reader or operation owner could not be released leaves `LocalFailure`; nothing later is admitted past it | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
-| An admitted operation (`Commit`, `Attach`, NFS export, `DetachRevoked`) holds a `CustodyGuard`; `Commit` records any known publication immediately after `run` so unwinding during invalidation or post-run steps transitions `Committing` to `LocalFailure` + `published` instead of `Uncertain`. NFS teardown works on a clone of the entry's `Exported`, so one that unwinds leaves the live export in the entry, revoked, and the entry `Uncertain`; a `Leaving` panic settles out of active (`Busy`) state | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
+| An admitted operation (`Commit`, `Attach`, NFS export, `DetachRevoked`) holds the one `UnwindGuard` (retirement for `Commit`, custody otherwise); `Commit` records any known publication immediately after `run` so unwinding during invalidation or post-run steps transitions `Committing` to `LocalFailure` + `published` instead of `Uncertain`. NFS teardown works on a clone of the entry's `Exported`, so one that unwinds leaves the live export in the entry, revoked, and the entry `Uncertain`; a `Leaving` panic settles out of active (`Busy`) state | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
 | A poisoned registry authorizes no further product operation | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
 
 ## Mount and Attach
+
+[Attach](../../../../engine/crates/layerfs-daemon/src/workspace/route/attach.rs)
+admits both routes, reserves the target, reads the root and prepares serials
+in one Workspace operation. NFS creates its directory before requesting the
+engine mount. FUSE creates it during session attach. Neither route creates
+or removes an adopted directory. A clean refusal releases the reservation.
+An unknown outcome keeps it with the binding.
 
 ```text
 Mount                                  Attach (FUSE, Linux)
@@ -56,8 +62,8 @@ Mount                                  Attach (FUSE, Linux)
    insert Entry::Binding                root serial of the bound base
  Store::bind(owner, workspace, branch)  prepare_serials (before any
    copy template -> <n>.sqlite,           kernel request can create)
-   pool mount token (no open)           job: kernel_mount(root)
- Entry::Bound { Idle, Unattached,       serving.register(mount)
+   pool mount token (no open)           kernel_mount_named(root, writeback)
+ Entry::Bound { Idle, Unattached,       MountRequests::new(mount)
    epoch 1 }                            KernelSession::attach: mount,
  reply Bound { token, binding }           handshake, every loop entered
                                         Kernel::Ready, reply Ready
@@ -83,30 +89,31 @@ or a refused one folds back, the rows that Commit captured. Of two rows for one
 name or inode the upper one counts. So a change stays in the report until the
 Commit that captured it is saved.
 
-Each row is named by its path in the Workspace's tree as it is now. Folders are
-found from the changed names, the kernel's own links and the names the Store
-has on record for saved trees, each checked against the committed tree
-([`places.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/places.rs)).
-A name that is not on record, as after a compaction of the Store, is found by
-reading the folders of the committed tree until none is missing. That is exact,
-it costs about 0.2 s in a tree of 16,000 folders, and the next report pays it
-again. A path filter keeps the entries at or below its path; an inode with
-several names is listed by one of them there. A name of a removed folder is an
-entry only when nothing has its path now
-([`gone.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/gone.rs)).
+The counts of `Status` and of the list of Workspaces cover the same rows, from
+counters and without a scan. A name or inode changed again after the capture is
+in both generations and can count twice until that Commit is saved or its rows
+are back. A conflicted merge is in no row and in no count
+([`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs),
+`uncommitted`).
+
+Each row is named by its path in the Workspace's tree as it is now, from names
+that were kept when a file or folder was first changed
+([`listed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/listed.rs)).
+The Store is asked nothing. A path filter keeps the entries at or below its path;
+an inode with several names is listed by one of them there. A name of a removed
+folder is an entry only when nothing has its path now.
 
 A Commit whose merge conflicted leaves the merge as the local base, in no row,
 until a later Commit publishes it: the report is `partial` until then. It is
 `partial` too when a Commit was saved while it was read, and lists nothing
-then, and when a path was not found. A report for one path is also `partial`
+then, and when a change has no known path. A report for one path is also `partial`
 when anything in the Workspace changed while it was read, because a name that
 moved meanwhile may be missing from it. Each page checks its own reads
 ([`changed.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/changed.rs)).
 
 | Call | Reads | Settles |
 | --- | --- | --- |
-| `Status(token)` | Registry copy (binding, activity, epoch, last publication, `MountStatus` from maintained counters: no syscall, SQL job or kernel request) and one engine `observe_state()` job, which drains no queued maintenance (#679) | Nothing; a failed engine read goes in `local_failure` |
-| `Locate(workspace)` | Finds the token, then `Status` | Nothing |
+| `Status(token)` | Registry copy (binding, activity, last publication, `MountStatus` from the receipt and attachment state, without sampling request or loop counters) and one engine `observe_state()` job, which drains no queued maintenance (#679); `local` carries its base root and dirty counts | Nothing; a failed engine read leaves `local` absent and its cause in the daemon's observation records |
 
 Source: [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs),
 [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs).
@@ -135,8 +142,10 @@ Workspace's `Uncertain` activity does not make Hello's `store_session`
 
 The NFS route (always on macOS; `route = nfs` on Linux) shares the
 registry, Workspace calls and Store steps with FUSE; only the kernel half
-differs. The entry keeps its `Exported` from Attach until the export is
-stopped and its engine mount revoked: a client detach that is not established
+differs. The entry keeps its `Exported` and a shared reference to the same
+helper configuration from Attach through flush, detach and shutdown. The
+entry releases the export once the server has stopped and the engine mount
+is revoked. A client detach that is not established
 leaves it there, revoked, and answers `unmount:still_mounted`. An NFS call
 that panics fences its export (every later call answers `NFS3ERR_IO`),
 revokes its Workspace's publication and breaks that Workspace alone
@@ -144,7 +153,7 @@ revokes its Workspace's publication and breaks that Workspace alone
 
 | Step | NFS route | Source |
 | --- | --- | --- |
-| Attach | Serve the engine mount as one loopback NFSv3 export on a fresh port, under a fresh random path that admits its client ([who can reach it](../kernel-routes/nfs.md#who-can-reach-an-export)); the client mounts it with the mount helper; Ready only after the helper reports the mount, and the host's mount table is read once to record whether the mount is listed. The receipt has `abi_major == 0` and `mount_id` = the port | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+| Attach | Serve the engine mount as one loopback NFSv3 export on a fresh port, under a fresh random path that admits its client ([who can reach it](../kernel-routes/nfs.md#who-can-reach-an-export)); the client mounts it with the mount helper; Ready only after the helper reports the mount, and the host's mount table is read once to record whether the mount is listed. The receipt names the `Nfs` route and `mount_id` = the port | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
 | Commit | Flush first (flush helper, or the export volume's own flush: `sync_volume_np(<dir>, SYNC_VOLUME_WAIT)` on macOS, `sync(2)` elsewhere; a failed flush refuses the Commit as `Failed` at `commit:flush`), close the export's descriptors, run the unchanged Commit; after an install of another root, close them again | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`flush.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/flush.rs), [`invalidate.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/invalidate.rs) |
 | Unmount | Force the client unmount once, then stop the export and close when safe. A failed helper can leave the export serving under retained custody. | [NFS](../kernel-routes/nfs.md) |
 | Helper run | One attempt, at most `HELPER_WAIT` 60 s, then killed and reported; a child still unreaped past `REAP_WAIT` 5 s enters the retained queue and is polled by its one background reaper | [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs), [`process/retained.rs`](../../../../engine/crates/layerfs-os/src/process/retained.rs) |
@@ -156,10 +165,10 @@ Public unmount permanently destroys the Workspace and discards uncommitted edits
 1. `RevokeForUnmount(token)` closes admission and revokes publication
    authorization for this generation. A refusal leaves commands alone.
 2. `DetachRevoked(token, ticket)` consumes the single-use ticket under the
-   registry lock. For logical and FUSE bindings the same lock acquisition
-   selects Close or the single-path forced detach (including a retry after
-   `unmount:still_mounted`). The export owner rechecks the ticket before
-   taking an NFS mount. A fresh revocation invalidates an earlier ticket, so
+   registry lock. The same lock acquisition selects logical Close, takes
+   the FUSE session or clones the NFS export. The daemon drops the lock
+   before running any of those operations.
+   A fresh revocation invalidates an earlier ticket, so
    a delayed packet cannot consume a newer retry. A transaction authorized
    earlier can still publish. At ticket consumption, include any publication
    the original Commit has reported for this generation, even if it arrived
@@ -179,8 +188,10 @@ Public unmount permanently destroys the Workspace and discards uncommitted edits
    remote publication.
 
 Only a staged ticket or confirmed retryable custody permits recovery after a
-lost detach reply. Both routes report Unmounting during teardown. Check the
-detached bit independently before treating a target as free. Unknown Commit knowledge alone never authorizes another detach.
+lost detach reply. FUSE takes its session during detach and restores it on
+confirmed refusal. NFS reports mounted until shutdown begins. Only
+`detached` confirms detach. Check activity and failure separately.
+Unknown Commit knowledge alone never authorizes another detach.
 Control compares the persisted witness before adding elapsed time to an
 abandoned call's diagnostics, including for old records without attempt IDs.
 It checks the witness, Workspace token and daemon instance again under
@@ -190,9 +201,10 @@ covers resuming a saved release and completing its local cleanup. For an
 already retired generation, an explicit repeat by ID holds the lease while
 probing and rechecks the saved receipt and daemon before resuming release.
 
-A definite Attach refusal leaves no discovery record. ReleaseUnattached
-checks for an idle logical binding and waits for Close. It cannot detach
-a kernel mount or acknowledge deferred cleanup.
+A definite refusal of a Mount leaves no binding and no discovery record: the
+daemon closes the binding before it answers. One whose close failed was never
+served by a kernel; `RevokeForUnmount` admits it again each time, as long as
+no other close of it runs.
 
 After a definite refusal during cleanup of a detached generation,
 `ResumeRelease` resumes that release. It does not repeat the kernel detach.
@@ -236,24 +248,33 @@ up to `ExportServingConfig::drain_wait` (five seconds by default). Pending
 cleanup returns `Held`. The running Commit or the retirement worker waits
 for the same completion before releasing the generation and its Store intent.
 
-| `ForcedFacts` field | Values | Meaning |
+| `ForceUnmounted` field | Values | Meaning |
 | --- | --- | --- |
 | `abort` | `Written`, `Short`, `Failed` | The one abort write |
-| `detach` | `Detached` | Kernel detach evidence independent of local cleanup |
 | `commit` | `Absent`, `Published(outcome)`, `Unknown` | Knowledge of this generation’s publication |
-| `fenced` | count | Terminal replies the drain made |
+| `cleanup` | `Held`, `Gone`, `Unobserved` | The one cleanup observation, below |
 
 FUSE and NFS return `Held` while a Commit or worker owns the pending Close.
 After kernel teardown, both routes close the binding and observe cleanup once.
-The final receipt uses the FUSE drain counters or the NFS counters sampled
-after export shutdown.
+Neither Status nor the unmount reply carries counters. Live FUSE work and NFS
+activity are observed in process. The FUSE drain counters stay in the
+in-process `Drained` receipt, and a traced call's FUSE observation carries
+them in its own sections: 24 the receive loops, 25 the requests (active,
+retained, completed), 26 the opcodes and 27 the abort. An NFS (`Exported`)
+Workspace has no kernel observer, so those sections are `unavailable` for
+it; nothing stands in for its final join.
 
 | `ForcedCleanup` | Meaning | Source |
 | --- | --- | --- |
-| `Held` | A worker, reader, capture or other owner still holds the generation. Close can still be pending. | [Registry](#registry) |
-| `Queued` | Closed and ready for checked connection close | same |
+| `Held` | The file is not deleted yet: a worker, reader, capture or other owner still holds the generation, or its deletion is pending. Close can still be pending. | [Registry](#registry) |
 | `Gone` | Connection closed and file deleted by the roster | [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
-| `Unobserved` | The one observation failed, or reported `Live` after a Close | [`close.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/close.rs) |
+| `Unobserved` | The one observation failed, a failed deletion among its causes | [`close.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/close.rs) |
+
+The roster's observation is one bit, whether the file is gone. A closed
+Workspace whose file is not deleted yet stays visible and keeps its slot of
+the owner's `namespaces` capacity, so a Mount past it is refused `Capacity`
+at once; a failed deletion keeps the slot and its observation answers the
+original cause ([`broken_workspace_isolation.rs`](../../../../engine/crates/layerfs-daemon/tests/broken_workspace_isolation.rs)).
 
 | Rule | Source |
 | --- | --- |
@@ -283,12 +304,13 @@ and never parses the detail text.
 - [Daemon](README.md): connections, phases and the operator methods.
 - [Bridge](../bridge/README.md): every request and reply record.
 - [Commit](../commit/README.md): what `Commit` runs.
-- [Overlay](../overlay/README.md) and [Overlay lifetimes](../overlay/lifetimes.md): what `Held`, `Queued` and `Gone` observe.
+- [Overlay](../overlay/README.md) and [Overlay lifetimes](../overlay/lifetimes.md): what `Held` and `Gone` observe.
 - [Kernel routes](../kernel-routes/README.md), [FUSE](../kernel-routes/fuse.md), [NFS](../kernel-routes/nfs.md): attach, detach, drain and abort.
 - [Control: Sandboxes](../../control/sandboxes/README.md): the caller of these requests.
 
 A confirmed writeback publication whose local install was refused can finish
-by folding the capture back in the original call. The daemon returns Folded
-(tag 26) or MergeFolded (tag 27), retaining merge decisions. Workspace Commit
+by folding the capture back in the original call. The daemon returns
+`Committed { folded: true }`, with `merged` retaining merge decisions when it
+merged. Workspace Commit
 returns its ordinary publication result and a `warning` that the local base
 did not advance. Unknown publication never takes this path.

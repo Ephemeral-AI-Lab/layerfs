@@ -35,7 +35,7 @@
 //! Each handle sent takes one kernel lookup reference when its offset is
 //! first published in that same job.
 use crate::{
-    kernel::{read::failure, wait::wait, DirectoryClaim, Kernel, Resume},
+    kernel::{read::failure, DirectoryClaim, Kernel, Resume},
     protocol::{
         attributes::{post_op_maybe, Identity, Status},
         handle::HANDLE_BYTES,
@@ -44,6 +44,7 @@ use crate::{
 };
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_overlay::{KernelDirectoryRead, PAGE_ROWS};
+use layerfs_vfs::ports::wait::wait;
 use layerfs_vfs::requests::{DirectoryFailure, DirectoryStep, DirectoryStream};
 use layerfs_vfs::{KernelDirectoryEntry, ViewStat};
 /// One enumeration request.

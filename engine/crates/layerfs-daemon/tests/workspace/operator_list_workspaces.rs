@@ -140,22 +140,25 @@ fn mount(service: &Service, branch: BranchId, tag: u8) -> WorkspaceToken {
     match service
         .execute_control(&Request::Mount {
             workspace: id(tag),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("{other:?}"),
     }
 }
 
 /// Ends the Workspace `token` names, dropping its changes.
 fn unmount(service: &Service, token: WorkspaceToken) {
-    let closed = service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    let closed = service.unmount(token).unwrap();
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
 }
 
 /// Unmounts `tokens`, then closes the Service and the Store.
@@ -276,13 +279,16 @@ fn sorted(tags: &[u8]) -> Vec<String> {
 /// One product Commit of the Workspace `token` names: its reply.
 fn commit(service: &Service, token: WorkspaceToken) -> Reply {
     service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap()
         .reply
 }
@@ -290,7 +296,11 @@ fn commit(service: &Service, token: WorkspaceToken) -> Reply {
 /// [`commit`] of a change the Branch takes: the Commit it published.
 fn committed(service: &Service, token: WorkspaceToken) -> CommitId {
     match commit(service, token) {
-        Reply::Committed(outcome) => match outcome {
+        Reply::Committed {
+            outcome,
+            merged: None,
+            folded: false,
+        } => match outcome {
             layerfs_history::CommitOutcome::Committed { record, .. } => record.id,
             other => panic!("{other:?}"),
         },

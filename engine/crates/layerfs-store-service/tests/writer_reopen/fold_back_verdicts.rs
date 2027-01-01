@@ -160,7 +160,7 @@ fn fold_back(store: TestStore, renamed: bool, delete: bool) {
     assert_eq!((checks, reads), (1, 1));
     operation
         .overlay()
-        .kernel_forget(route, mount, serial.get().unwrap(), 1)
+        .kernel_forget_owner(route, mount, serial.get().unwrap(), 1, None)
         .unwrap();
     operation.overlay().kernel_revoke(route, mount).unwrap();
     drop(operation);

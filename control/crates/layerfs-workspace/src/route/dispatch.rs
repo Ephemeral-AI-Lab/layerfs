@@ -74,8 +74,8 @@ fn call_inner(host: Host, call: Call) -> Outcome {
         None => (None, None),
     };
     layerfs_home::log::trace::step("by_name");
-    // a call on a Workspace runs on its own Store (records layout 4)
-    let host = workspace::on_workspace(&host, record.as_ref())?;
+    // a call its own daemon answers opens no Store and reads no Store's record
+    let own = || workspace::on_daemon(&host, path.as_deref(), record.as_ref());
     match call {
         Call::Mount {
             branch,
@@ -108,10 +108,11 @@ fn call_inner(host: Host, call: Call) -> Outcome {
         } => {
             let force = force.unwrap_or(false);
             let commit = (force, expected.as_deref(), caller.as_deref(), detail);
-            workspace::commit(&host, path.as_deref(), commit, attempt)
+            let (host, record) = own()?;
+            workspace::commit(&host, record, commit, attempt)
         }
         Call::Unmount { .. } => workspace::unmount(
-            &host,
+            &workspace::on_workspace(&host, record.as_ref())?,
             path.as_deref(),
             record.as_ref().and_then(|record| record.id()),
         ),
@@ -126,7 +127,8 @@ fn call_inner(host: Host, call: Call) -> Outcome {
                 after: after.as_deref(),
                 limit,
             };
-            workspace::status(&host, path.as_deref(), listing)
+            let (host, record) = own()?;
+            workspace::status(&host, record, listing)
         }
         Call::Exec {
             command,
@@ -137,11 +139,10 @@ fn call_inner(host: Host, call: Call) -> Outcome {
             tag,
             caller,
             ..
-        } => crate::exec::run::exec(
-            &host,
-            &crate::exec::run::Exec {
-                path: path.as_deref(),
-                name: record.as_ref().and_then(|record| record.name()),
+        } => {
+            let (host, record) = own()?;
+            let exec = crate::exec::run::Exec {
+                record,
                 command: command.as_deref(),
                 cwd: cwd.as_deref(),
                 env: &env,
@@ -149,11 +150,15 @@ fn call_inner(host: Host, call: Call) -> Outcome {
                 exec_id: exec_id.as_deref(),
                 tag: tag.as_deref(),
                 caller: caller.as_deref(),
-            },
-        ),
+            };
+            crate::exec::run::exec(&host, &exec)
+        }
         Call::ExecCancel {
             exec_id, grace_ms, ..
-        } => crate::exec::cancel::call(&host, path.as_deref(), (exec_id.as_deref(), grace_ms)),
+        } => {
+            let (host, record) = own()?;
+            crate::exec::cancel::call(&host, record, (exec_id.as_deref(), grace_ms))
+        }
         _ => layerfs_sandbox::route::machine::dispatch::call(
             host,
             call,

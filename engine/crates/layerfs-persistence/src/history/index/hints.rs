@@ -3,12 +3,10 @@
 use super::super::params;
 use super::super::statement::rows::{cell, many, sql};
 use super::super::statement::transaction::Transaction;
-use crate::backend::seam::Record;
 use crate::backend::Column;
 use crate::storage::blocks::hints::{encode, group_of, visit, Block, GROUP_BITS};
 use layerfs_history::error::{HistoryError, HistoryResult};
 use layerfs_history::records::BindingHint;
-use layerfs_history::{RecentBindings, RecordedBindings};
 use std::collections::BTreeMap;
 
 const INSERT_BLOCK: &str = "hint_insert_block";
@@ -19,19 +17,8 @@ pub(crate) const ARRAY_ROWS: usize = 1024;
 /// named one of its serials, in any project of the Store.
 const BLOCKS: usize = 8_192;
 
-/// What the first part of a read of recent bindings takes of one group at
-/// most: a few hundred names, in as many blocks as single files saved one by
-/// one make of them. Each part after it may take eight times as much.
-const RECENT_BYTES: i64 = 8 << 10;
-const RECENT_BLOCKS: i64 = 64;
-/// Bytes one such part takes of all groups together. They are shared out by
-/// the inodes asked for, because a block holds a name of each: a few thousand
-/// names are given at most, and few of them where many inodes are asked for.
-const RECENT_PART: i64 = 2 << 20;
-
 const BLOCKS_OF: &str = "hint_blocks_of";
 const BLOCKS_OF_GROUPS: &str = "hint_blocks_of_groups";
-const BLOCKS_RECENT: &str = "hint_blocks_recent";
 
 /// Binding hint rows one write transaction carries: the batch callers
 /// record at a time, and the most one overflow flight takes.
@@ -165,83 +152,4 @@ pub(crate) fn of_many(tx: &Transaction<'_>, read: &mut Many) -> HistoryResult<()
         None => read.groups.clear(),
     }
     Ok(())
-}
-
-/// The next part of a read of the bindings recorded for some inode serials
-/// that takes the newest blocks first. A Store records the names of all its
-/// projects by serial, and the serials of each project start at one, so a
-/// group has blocks of every project; the one a caller asks about is mostly
-/// one that was changed lately.
-pub(crate) struct Recent {
-    found: RecordedBindings,
-    groups: Vec<i64>,
-    /// The block of each group that this part starts below.
-    below: Vec<i64>,
-    /// The bytes and the blocks this part takes of one group.
-    share: [i64; 2],
-}
-
-impl Recent {
-    pub(crate) fn of(children: &[u64], read: &RecentBindings) -> Self {
-        let found: RecordedBindings = children.iter().map(|&c| (c, Vec::new())).collect();
-        let mut groups: Vec<i64> = found.keys().map(|&child| group_of(child)).collect();
-        groups.dedup();
-        if read.parts > 0 {
-            groups.retain(|group| read.older.contains_key(group));
-        }
-        let below = |group| read.older.get(group).copied().unwrap_or(i64::MAX);
-        let times = 3 * read.parts.min(4);
-        let bytes = (RECENT_BYTES << times).min(RECENT_PART / found.len().max(1) as i64);
-        Self {
-            below: groups.iter().map(below).collect(),
-            share: [bytes.max(1), RECENT_BLOCKS << times],
-            found,
-            groups,
-        }
-    }
-
-    /// The bindings of each serial in `rows`, and where the next part starts.
-    ///
-    /// A block that cannot be decoded counts as one that is not on record: its
-    /// names are missed as those a compaction dropped, and `store verify`
-    /// tells of it.
-    pub(crate) fn take(
-        mut self,
-        rows: &[Record],
-        read: &mut RecentBindings,
-    ) -> HistoryResult<RecordedBindings> {
-        let mut taken: BTreeMap<i64, (i64, [i64; 2])> = BTreeMap::new();
-        for row in rows {
-            let (group, seq): (i64, i64) = (cell(row, 0)?, cell(row, 1)?);
-            let body: Vec<u8> = cell(row, 2)?;
-            let _ = pick(group, &body, &mut self.found);
-            let (last, size) = taken.entry(group).or_insert((seq, [0; 2]));
-            *last = seq.min(*last);
-            *size = [size[0] + body.len() as i64, size[1] + 1];
-        }
-        read.parts += 1;
-        read.older = (taken.into_iter())
-            .filter(|(_, (_, size))| size[0] >= self.share[0] || size[1] >= self.share[1])
-            .map(|(group, (last, _))| (group, last))
-            .collect();
-        for hints in self.found.values_mut() {
-            hints.sort_unstable();
-            hints.dedup();
-        }
-        Ok(self.found)
-    }
-}
-
-/// The rows of `part`, as group, sequence and body, in one statement.
-pub(crate) fn recent(tx: &Transaction<'_>, part: &Recent) -> HistoryResult<Vec<Record>> {
-    if part.groups.is_empty() {
-        return Ok(Vec::new());
-    }
-    let columns = vec![
-        Column::I64(part.groups.clone()),
-        Column::I64(part.below.clone()),
-        Column::I64(part.share.to_vec()),
-    ];
-    (tx.arrays(BLOCKS_RECENT, columns))
-        .unwrap_or(Err(HistoryError::Unsupported("recent binding hints")))
 }

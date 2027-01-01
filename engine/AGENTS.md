@@ -106,9 +106,13 @@ claim that S8 or S10 is qualified.
 - **FUSE owns lifetimes:** exact request, open, lookup, capture and Commit
   lifetimes and complete filesystem and daemon-work drain. Zero registered
   commands or shell exit never proves released descriptors, mappings, kernel
-  references or daemon jobs. Forced teardown kills no caller-owned process.
-  Normal unmount uses a reversible kernel busy probe while service stays
-  usable; force refuses active namespace control producers before any effect.
+  references or daemon jobs.
+- **Unmount has one path, and it is destructive:** the daemon revokes the
+  generation, ends the kernel mount without draining dirty pages, and closes
+  once the last worker exits. A failed detach stays revoked. The daemon kills
+  no caller-owned process; once a detach was tried, Control ends the
+  Workspace's `workspace.exec` commands
+  ([Unmount](../docs/architecture/engine/daemon/control-calls.md#unmount)).
 - **Commit** consumes the published frontier through the shared Content,
   Storage and Persistence pipeline whatever the launch route. stdout/stderr are
   not filesystem state unless written to a file in the Workspace. The old
@@ -238,7 +242,7 @@ is the working procedure. A docs-only change needs no campaign.
   explicitly, never as a silent no-op or fallback.
 - **Every SQLite Store opens Normal/WAL/NORMAL**, on macOS and Linux, tests
   and diagnostics included
-  ([profile](../AGENTS.md#active-persistence-profile--owner-direction-2026-11-17));
+  ([profile](../AGENTS.md#active-persistence-profile));
   the Disposable/WAL/OFF profile was removed (owner, 2026-11-23). Select the
   profile explicitly, never by default argument. Claim process-crash survival
   only until Normal's safety gate is run. Open verifies WAL and never converts an existing
@@ -294,7 +298,8 @@ cargo +1.85.1 test --locked --workspace --tests --no-run
 # as root in a Linux container of its own:
 python3 tools/run_tests.py default
 python3 tools/run_tests.py default --mount
-# with Docker, this runs both and sets up the container and the PostgreSQL:
+# with Docker, this runs both, and the fault switches when the change reaches them, and
+# sets up the container and the PostgreSQL. It must end in PASS, not in INCOMPLETE:
 python3 tools/test_container.py default
 cargo +1.85.1 clippy --locked --workspace --all-targets -- -D warnings
 cargo +1.85.1 fmt --all -- --check
@@ -307,7 +312,7 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
   whole workspace (`--all-targets`: examples and benches too). `quick` builds only
   the test programs it runs (`--workspace` with `--test <target>`). Say which
   tests did not run: nobody runs them before the merge. The tests that need a
-  kernel mount run with `--mount`, those that need PostgreSQL with a server
+  kernel mount or root run with `--mount`, those that need PostgreSQL with a server
   ([how](../tools/run_tests.py)). Both use the
   repository profile (`Cargo.toml`) and never `-p` or `--exclude`: those
   resolve features differently and leave a second variant of crates in the

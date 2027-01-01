@@ -97,7 +97,19 @@ impl EntityLock {
 
 /// One attempt on a permanent lock file shared by users of a resource.
 pub fn try_current(path: &Path, exclusive: bool) -> Result<Option<EntityLock>, SdkRefusal> {
-    let file = open_lock(path)?;
+    try_opened(open_lock(path)?, path, exclusive)
+}
+
+/// Lock the current inode without creating a missing or retired record.
+pub fn try_existing(path: &Path, exclusive: bool) -> Result<Option<EntityLock>, SdkRefusal> {
+    match open_file(path, false) {
+        Ok(file) => try_opened(file, path, exclusive),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failed(error)),
+    }
+}
+
+fn try_opened(file: File, path: &Path, exclusive: bool) -> Result<Option<EntityLock>, SdkRefusal> {
     if !crate::lock::flock::try_lock(&file, exclusive).map_err(failed)? {
         return Ok(None);
     }
@@ -106,14 +118,14 @@ pub fn try_current(path: &Path, exclusive: bool) -> Result<Option<EntityLock>, S
 }
 
 fn open_lock(path: &Path) -> Result<File, SdkRefusal> {
-    open_file(path).map_err(failed)
+    open_file(path, true).map_err(failed)
 }
 
-fn open_file(path: &Path) -> std::io::Result<File> {
+fn open_file(path: &Path, create: bool) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
@@ -200,7 +212,7 @@ pub fn take_current_making(
     let deadline = Instant::now() + wait;
     loop {
         crate::record::file::private_dir(dir)?;
-        let file = match open_file(path) {
+        let file = match open_file(path, true) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if Instant::now() >= deadline {

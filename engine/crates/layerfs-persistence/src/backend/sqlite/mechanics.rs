@@ -1,5 +1,5 @@
 //! The SQLite engine behind the shared Metadata, Objects and history seams.
-use super::session::{rows, transaction::Transaction};
+use super::session::transaction::Transaction;
 use crate::backend::error::BackendError;
 use crate::backend::seam::{Column, Param, Record};
 use crate::backend::{HistoryStatements, Mechanics};
@@ -35,10 +35,6 @@ impl HistoryStatements for Transaction<'_> {
             ("hint_blocks_of_groups", [Column::I64(groups), Column::I64(part)]) => {
                 Some(hint_blocks(self, groups, part))
             }
-            (
-                "hint_blocks_recent",
-                [Column::I64(groups), Column::I64(below), Column::I64(share)],
-            ) => Some(recent_hint_blocks(self, groups, below, share)),
             _ => None,
         }
     }
@@ -98,37 +94,6 @@ fn hint_blocks(
         }
     }
     Ok(rows)
-}
-
-/// The newest blocks of each of `groups` below the block that `below` gives
-/// beside it: until they hold as many bytes as `share` says first, and at most
-/// as many as it says then.
-fn recent_hint_blocks(
-    tx: &Transaction<'_>,
-    groups: &[i64],
-    below: &[i64],
-    share: &[i64],
-) -> Result<Vec<Record>, BackendError> {
-    let &[bytes, most] = share else {
-        return Err(BackendError::Integrity);
-    };
-    let sql = format!(
-        "SELECT grp, seq, body FROM binding_hint_block WHERE grp = ?1 AND seq < ?2 \
-         ORDER BY seq DESC LIMIT {most}"
-    );
-    let mut newest = tx.prepare(&sql)?;
-    let mut blocks = Vec::new();
-    for (group, below) in groups.iter().zip(below) {
-        let mut held = 0;
-        blocks.extend(newest.mapped_filter(&[group, below], 16, 0, |row| {
-            if held >= bytes {
-                return Ok(None);
-            }
-            held += rows::blob(row, 2)?.len() as i64;
-            rows::record(row, 3).map(Some)
-        })?);
-    }
-    Ok(blocks)
 }
 
 impl Mechanics for Transaction<'_> {

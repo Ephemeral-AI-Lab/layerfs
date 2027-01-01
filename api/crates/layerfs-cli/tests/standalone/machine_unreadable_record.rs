@@ -17,7 +17,8 @@ fn call(home: &Path, words: &[&str]) -> (Option<i32>, SdkValue) {
     let out = run(&mut layerfs(home, words));
     let shown = match out.status.code() {
         Some(0) => text(&out.stdout),
-        _ => text(&out.stderr),
+        // the last line: a call planned for removal says so before it
+        _ => (text(&out.stderr).lines().last().unwrap_or_default()).to_owned(),
     };
     let value = parse(shown.trim()).unwrap_or_else(|_| panic!("{words:?}: {shown}"));
     (out.status.code(), value)

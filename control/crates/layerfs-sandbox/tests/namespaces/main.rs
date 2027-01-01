@@ -1,7 +1,9 @@
 mod commands;
 mod daemons;
+mod destroy_fault;
 mod environment;
 mod exec_threads;
+mod held;
 #[allow(dead_code)]
 #[path = "../support/image.rs"]
 mod image;

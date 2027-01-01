@@ -21,6 +21,7 @@
 //! a record's way must already be a real directory.
 use super::super::frame::{CopyCounts, StageFrame, StageStep};
 use super::tree::{Reader, Record};
+use crate::Result;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use nix::sys::stat::{utimensat, UtimensatFlags};
@@ -31,8 +32,6 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// Where copy `id` is staged under the worker's `root`.
 pub fn folder(root: &Path, id: &str) -> PathBuf {
@@ -46,12 +45,12 @@ pub fn folder(root: &Path, id: &str) -> PathBuf {
 pub fn counts(dir: &Path) -> Result<CopyCounts> {
     fn walk(dir: &Path, counts: &mut CopyCounts) -> Result<()> {
         let entries =
-            fs::read_dir(dir).map_err(|e| refused("Failed", format!("{}: {e}", dir.display())))?;
+            fs::read_dir(dir).map_err(|e| failed(format_args!("{}: {e}", dir.display())))?;
         for entry in entries {
-            let entry = entry.map_err(|e| refused("Failed", format!("{}: {e}", dir.display())))?;
+            let entry = entry.map_err(|e| failed(format_args!("{}: {e}", dir.display())))?;
             let at = entry.path();
             let meta = fs::symlink_metadata(&at)
-                .map_err(|e| refused("Failed", format!("{}: {e}", at.display())))?;
+                .map_err(|e| failed(format_args!("{}: {e}", at.display())))?;
             counts.entries = counts.entries.saturating_add(1);
             let kind = meta.file_type();
             if kind.is_symlink() {
@@ -63,13 +62,10 @@ pub fn counts(dir: &Path) -> Result<CopyCounts> {
                 counts.files = counts.files.saturating_add(1);
                 counts.bytes = counts.bytes.saturating_add(meta.len());
             } else {
-                return Err(refused(
-                    "Failed",
-                    format!(
-                        "{}: a socket, FIFO or device file is not part of a copy",
-                        at.display()
-                    ),
-                ));
+                return Err(failed(format_args!(
+                    "{}: a socket, FIFO or device file is not part of a copy",
+                    at.display()
+                )));
             }
         }
         Ok(())
@@ -133,8 +129,7 @@ fn apply(dir: &Path, part: &[u8]) -> Result<u64> {
     let mut reader = Reader::new(part);
     let mut count = 0;
     while let Some(record) = reader.next_record()? {
-        one(dir, record, false)
-            .map_err(|r| refused("Failed", format!("folder copy: {}", r.message)))?;
+        one(dir, record, false).map_err(|r| failed(format_args!("folder copy: {}", r.message)))?;
         count += 1;
     }
     Ok(count)
@@ -193,8 +188,7 @@ fn one(dir: &Path, record: Record<'_>, strict: bool) -> Result<()> {
             evidence,
         } => {
             let at = place(dir, path, true, strict).map_err(plain)?;
-            let shown =
-                |e: &dyn std::fmt::Display| refused("Failed", format!("{}: {e}", at.display()));
+            let shown = |e: &dyn std::fmt::Display| failed(format_args!("{}: {e}", at.display()));
             let meta = fs::symlink_metadata(&at).map_err(|e| io_refusal(&at, e))?;
             if !meta.file_type().is_symlink() {
                 fs::set_permissions(&at, fs::Permissions::from_mode(mode & 0o7777))
@@ -231,13 +225,10 @@ fn write_in_order(at: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
     }
     let mut file = options.open(at).map_err(|e| io_refusal(at, e))?;
     if file.metadata().map_err(|e| io_refusal(at, e))?.len() != offset {
-        return Err(refused(
-            "Failed",
-            format!(
-                "{}: a piece at {offset} does not follow the file's length",
-                at.display()
-            ),
-        ));
+        return Err(failed(format_args!(
+            "{}: a piece at {offset} does not follow the file's length",
+            at.display()
+        )));
     }
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| io_refusal(at, e))?;
@@ -328,18 +319,16 @@ pub fn remove(dir: &Path) -> Result<()> {
         let meta = match fs::symlink_metadata(&at) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(refused("Failed", format!("{}: {e}", at.display()))),
+            Err(e) => return Err(failed(format_args!("{}: {e}", at.display()))),
         };
         if !meta.is_dir() || meta.file_type().is_symlink() {
             continue;
         }
         if meta.permissions().mode() & 0o700 != 0o700 {
             fs::set_permissions(&at, fs::Permissions::from_mode(0o700))
-                .map_err(|e| refused("Failed", format!("{}: {e}", at.display())))?;
+                .map_err(|e| failed(format_args!("{}: {e}", at.display())))?;
         }
-        for entry in
-            fs::read_dir(&at).map_err(|e| refused("Failed", format!("{}: {e}", at.display())))?
-        {
+        for entry in fs::read_dir(&at).map_err(|e| failed(format_args!("{}: {e}", at.display())))? {
             let entry = entry.map_err(failed)?;
             if entry.file_type().map_err(failed)?.is_dir() {
                 pending.push(entry.path());
@@ -348,7 +337,7 @@ pub fn remove(dir: &Path) -> Result<()> {
     }
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(refused("Failed", format!("{}: {e}", dir.display())))
+            Err(failed(format_args!("{}: {e}", dir.display())))
         }
         _ => Ok(()),
     }

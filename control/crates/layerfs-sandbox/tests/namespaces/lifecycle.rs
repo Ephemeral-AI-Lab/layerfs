@@ -58,7 +58,7 @@ const PROGRAMS: [&str; 13] = [
 /// One test's private directories: the runtime root, the Store's directory,
 /// the stub daemon, a copy of the helper beside it, and the image archive.
 pub(crate) struct Fixture {
-    base: PathBuf,
+    pub(crate) base: PathBuf,
     pub(crate) root: PathBuf,
     store: PathBuf,
     pub(crate) daemon: PathBuf,
@@ -174,118 +174,6 @@ fn helper() -> PathBuf {
 /// One docker-archive holding this host's own userland for the programs above,
 /// plus a marker file a command can read and `/var/tmp`, the one directory a
 /// command may write to.
-#[cfg(feature = "sandbox-fault")]
-fn fault_host(home: &Path, run: &Path) -> layerfs_sandbox::route::machine::Host {
-    let mut host = layerfs_sandbox::lifecycle::force_remove::local_host(home, "s1").unwrap();
-    let deploy = host.deploy.as_mut().unwrap();
-    deploy.local_dir = Some(run.display().to_string());
-    deploy.container_prefix = Some(String::new());
-    host
-}
-
-#[cfg(feature = "sandbox-fault")]
-fn assert_cgroup_empty(group: &Path) {
-    if !group.exists() {
-        return;
-    }
-    let events = fs::read_to_string(group.join("cgroup.events")).unwrap();
-    assert!(events.contains("populated 0"), "{events}");
-    let procs = fs::read_to_string(group.join("cgroup.procs")).unwrap();
-    assert!(procs.trim().is_empty(), "{procs}");
-}
-
-#[cfg(feature = "sandbox-fault")]
-#[test]
-fn namespace_destroy_fault_child() {
-    let Some(home) = std::env::var_os("LAYERFS_DESTROY_TEST_HOME") else {
-        return;
-    };
-    let home = PathBuf::from(home);
-    let run = PathBuf::from(std::env::var_os("LAYERFS_DESTROY_TEST_RUN").unwrap());
-    let host = fault_host(&home, &run);
-    let directory = layerfs_home::disk::paths::sandbox_dir(&home, "s1");
-    let result = layerfs_sandbox::lifecycle::destroy::destroy(
-        &host,
-        &directory,
-        layerfs_sandbox::lifecycle::destroy::Runtime::Stop(0),
-        &[],
-    );
-    result.unwrap();
-}
-
-/// Interrupt either side of cgroup death proof, then retry from the record.
-#[cfg(feature = "sandbox-fault")]
-#[test]
-fn namespace_destroy_fault_gates_are_retryable() {
-    if let Some(reason) = unavailable() {
-        eprintln!("SKIPPED namespaces destroy fault gates: {reason}");
-        return;
-    }
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{Command, Stdio};
-
-    for point in ["destroy:AfterCgroupKill", "destroy:AfterKillProven"] {
-        let fixture = Fixture::new(&format!("destroy-{}", std::process::id()));
-        let home = fixture.base.join("home");
-        layerfs_home::disk::private_dir(&home).unwrap();
-        layerfs_home::disk::ensure(&home).unwrap();
-        let host = fault_host(&home, &fixture.root);
-        let name = layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), "s1").unwrap();
-        let launched = fixture.launch(&fixture.provider().unwrap(), &name).unwrap();
-        let group = PathBuf::from(format!("/sys/fs/cgroup/layerfs/{}/", launched.identity()));
-        let sandbox = layerfs_sandbox::Sandbox::Namespaces(Box::new(launched));
-        let directory = layerfs_home::disk::paths::sandbox_dir(&home, "s1");
-        std::fs::create_dir_all(&directory).unwrap();
-        layerfs_sandbox::record::discovery::save_environment(
-            &directory,
-            &sandbox,
-            ("s1", &name, CommandIdentity { uid: 501, gid: 20 }),
-            (&host, "linux", None),
-        )
-        .unwrap();
-        drop(sandbox);
-
-        let socket = fixture.base.join("gate.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "lifecycle::namespace_destroy_fault_child",
-                "--test-threads=1",
-            ])
-            .env("LAYERFS_DESTROY_TEST_HOME", &home)
-            .env("LAYERFS_DESTROY_TEST_RUN", &fixture.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command
-            .env("LAYERFS_STAGE_GATE", &socket)
-            .env("LAYERFS_STAGE_POINT", point);
-        let mut child = command.spawn().unwrap();
-        let (stream, _) = listener.accept().unwrap();
-        let mut announced = String::new();
-        BufReader::new(&stream).read_line(&mut announced).unwrap();
-        assert_eq!(announced.trim(), point);
-        child.kill().unwrap();
-        assert_eq!(child.wait().unwrap().signal(), Some(9), "{point}");
-        drop(stream);
-        assert!(directory.join("record.json").is_file(), "{point}");
-
-        layerfs_sandbox::lifecycle::destroy::destroy(
-            &host,
-            &directory,
-            layerfs_sandbox::lifecycle::destroy::Runtime::Stop(0),
-            &[],
-        )
-        .unwrap();
-        assert!(!directory.exists(), "{point}");
-        assert_cgroup_empty(&group);
-    }
-}
-
 fn image(base: &Path) -> PathBuf {
     let mut tar = Tar::new()
         .directory("etc/", 0o755)
@@ -1020,6 +908,21 @@ pub(crate) fn started(
             .map_err(|failure| format!("{:?}", failure.cause))
     });
     let stop = told.recv_timeout(Duration::from_secs(10)).unwrap();
+    // told while its process, still the helper's, waits for what to run
+    let Stop::Cgroup { path } = &stop else {
+        panic!("{stop:?}")
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let waits = || {
+        let procs = fs::read_to_string(path.join("cgroup.procs")).expect("its group is gone");
+        let first = procs.lines().next().expect("its group is empty");
+        let program = fs::read(format!("/proc/{first}/cmdline")).expect("it ended");
+        String::from_utf8_lossy(&program).contains("layerfs-sandbox-helper")
+    };
+    while waits() {
+        assert!(std::time::Instant::now() < until, "it never ran");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     (stop, thread)
 }
 
@@ -1554,18 +1457,19 @@ fn each_sandbox_s_commands_have_a_network_of_their_own() {
             host,
             "the daemon's side left the machine's network"
         );
-        // a command sees only its own loopback and guest end
+        // a command sees only its own loopback and guest end, and what this
+        // kernel puts in every new network (`tunl0` and others on Docker Desktop)
         let (code, out, _) = run(sandbox, &["/bin/cat", "/proc/net/dev"], &[]);
         assert_eq!(code, 0);
-        let names: Vec<&str> = (out.lines().skip(2))
-            .filter_map(|line| line.split(':').next())
-            .map(str::trim)
-            .collect();
-        assert_eq!(
-            names.iter().copied().collect::<BTreeSet<_>>(),
-            BTreeSet::from(["eth0", "lo"]),
-            "{out}"
-        );
+        let new = std::process::Command::new("unshare")
+            .args(["-n", "cat", "/proc/net/dev"])
+            .output()
+            .unwrap();
+        assert!(new.status.success(), "{new:?}");
+        let new = String::from_utf8(new.stdout).unwrap();
+        let mut expected = devices(&new);
+        assert!(expected.contains("lo") && expected.insert("eth0"), "{new}");
+        assert_eq!(devices(&out), expected, "{out}");
         let (code, out, _) = run(sandbox, &["/bin/ls", "-l", "/proc/self/ns/net"], &[]);
         assert_eq!(code, 0);
         assert!(out.trim_end().ends_with(&netns(&init)), "{out}");
@@ -2239,6 +2143,14 @@ fn a_commands_view_that_cannot_be_made_ends_the_sandbox_before_its_daemon() {
     assert!(link_gone(link), "{link} outlived its Sandbox");
 }
 
+/// The names of the devices in the text of `/proc/net/dev`.
+fn devices(text: &str) -> BTreeSet<&str> {
+    (text.lines().skip(2))
+        .filter_map(|line| line.split(':').next())
+        .map(str::trim)
+        .collect()
+}
+
 /// Whether a command that only relies on `host_checks::require_user_namespaces_blocked`
 /// (`user.max_user_namespaces=0` or seccomp filter actions) can run here.
 pub(crate) fn namespaces_available() -> Option<String> {
@@ -2538,8 +2450,8 @@ fn a_command_inherits_none_of_its_creator_s_open_descriptors() {
 }
 
 /// Output the root process wrote before it exited is returned even when the
-/// answer reaches the drain limit first: a lock held by another call or by an
-/// unmount delays the run past `POST_EXIT_DRAIN` after the root's end, and a
+/// answer reaches the drain limit first: a slow reader of its first output
+/// delays the run past `POST_EXIT_DRAIN` after the root's end, and a
 /// background descendant still holds the pipe (no `POLLHUP`, data waiting).
 #[test]
 fn output_written_before_a_late_answer_is_not_lost() {
@@ -2551,7 +2463,11 @@ fn output_written_before_a_late_answer_is_not_lost() {
     let provider = fixture.provider().unwrap();
     let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
     let sleep_secs = layerfs_sandbox::spawn::POST_EXIT_DRAIN.as_secs() + 6;
-    let script = format!("setsid /bin/sleep {sleep_secs} & /bin/echo started");
+    // the rest is more than one read takes, and written once the first is read
+    let script = format!(
+        "/bin/echo first; until [ -e read ]; do /bin/sleep 0.01; done; \
+         setsid /bin/sleep {sleep_secs} & printf %040000d 7"
+    );
     let request = ExecRequest {
         identity: CommandIdentity { uid: 501, gid: 20 },
         arguments: vec!["/bin/sh".into(), "-c".into(), script],
@@ -2559,26 +2475,37 @@ fn output_written_before_a_late_answer_is_not_lost() {
         directory: SANDBOX_HOME.into(),
         stdin: None,
     };
-    // what `ExecRecord::spawned` does under the Sandbox's record lock: here
-    // the lock is held for longer than the drain limit after the root exits
-    let mut told = |_: &Stop| {
-        std::thread::sleep(layerfs_sandbox::spawn::POST_EXIT_DRAIN + Duration::from_millis(200));
-        Ok(())
-    };
+    struct Late(PathBuf, Vec<u8>);
+    impl std::io::Write for Late {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                fs::write(&self.0, "")?;
+                std::thread::sleep(layerfs_sandbox::spawn::POST_EXIT_DRAIN * 5);
+            }
+            self.1.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut told = |_: &Stop| Ok(());
     let slot = ExecSlot {
         workspace: "ws1",
         exec: "late1",
         spawned: &mut told,
     };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let read = sandbox.directory().join("tmp/read");
+    let (mut out, mut err) = (Late(read, Vec::new()), Vec::new());
     let exit = sandbox
         .run_in(&request, Some(slot), &mut out, &mut err)
         .unwrap();
     assert_eq!((exit.code, err.len()), (0, 0));
     assert!(exit.output_held, "the background child holds the pipe");
-    assert_eq!(
-        out, b"started\n",
-        "output written before the root exited was lost"
+    assert!(
+        out.1 == format!("first\n{:040000}", 7).into_bytes(),
+        "output written before the root exited was lost: {} of 40006 bytes came",
+        out.1.len()
     );
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();

@@ -31,7 +31,8 @@ pub(crate) const INODE_ROW: &str = "SELECT kind,mode,mtime_seconds,mtime_nanosec
     FROM fs_inode WHERE inode=?1 AND generation=?2";
 pub(crate) const INODE_CAPTURE: &str =
     concat!(
-    "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries
+    "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,
+    lower_mode
     FROM fs_inode INDEXED BY fs_inode_capture WHERE generation=?1 AND inode>?2 ORDER BY inode LIMIT ",
     page_limit!()
 );
@@ -205,13 +206,26 @@ pub(crate) const CHANGED_NAMES: &str = concat!(
     AND (e.parent,e.name)>(?2,?3) ORDER BY e.parent,e.name LIMIT ",
     page_limit!()
 );
-/// Every changed name in the order of the table itself, whatever generation
-/// holds it: a row takes one step, and no index and no second table.
-pub(crate) const NAMES_UP: &str = "SELECT parent,name,generation,inode FROM fs_entry
-    WHERE (parent,name,generation)>(?1,?2,?3) ORDER BY parent,name,generation";
-/// The same from the other end.
-pub(crate) const NAMES_DOWN: &str = "SELECT parent,name,generation,inode FROM fs_entry
-    WHERE (parent,name,generation)<(?1,?2,?3) ORDER BY parent DESC,name DESC,generation DESC";
+/// What the rows of one name bind now, the newest first, and what the view
+/// below each of them binds.
+pub(crate) const NAME_CHANGE: &str = "SELECT inode,inherited FROM fs_entry
+    WHERE parent=?1 AND name=?2 AND generation<=?3 AND generation>?4 ORDER BY generation DESC";
+/// The kept names of one inode (`namespace/places.rs`), and every place that a
+/// folder has or had.
+pub(crate) const PLACES: &str = "SELECT parent,name FROM fs_place WHERE inode=?1 AND folder<2";
+pub(crate) const PLACES_EVER: &str = "SELECT parent,name FROM fs_place WHERE inode=?1";
+pub(crate) const PLACE_FOLDER: &str = "SELECT folder<>0 FROM fs_place WHERE inode=?1 LIMIT 1";
+/// One more name of a file, or the place of a folder that has none.
+pub(crate) const PLACE_PUT: &str = "INSERT INTO fs_place SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(
+    SELECT 1 FROM fs_place WHERE inode=?1 AND (folder=1 OR (parent=?2 AND name=?3)))";
+pub(crate) const PLACE_DROP: &str =
+    "DELETE FROM fs_place WHERE inode=?1 AND parent=?2 AND name=?3 AND folder=0";
+/// A folder goes to another place, which it may have had before.
+pub(crate) const PLACE_LEFT: &str = "UPDATE fs_place SET folder=2 WHERE inode=?1";
+pub(crate) const PLACE_TAKEN: &str = "INSERT INTO fs_place VALUES(?1,?2,?3,1)
+    ON CONFLICT(inode,parent,name) DO UPDATE SET folder=1";
+pub(crate) const PLACES_FORGET: &str = "DELETE FROM fs_place";
+pub(crate) const PLACE_HAD: &str = "INSERT OR IGNORE INTO fs_place VALUES(?1,?2,?3,2)";
 /// Whether one serial has an inode row in a generation: one index seek.
 pub(crate) const INODE_IN_GENERATION: &str =
     "SELECT 1 FROM fs_inode INDEXED BY fs_inode_capture WHERE generation=?1 AND inode=?2";
@@ -271,7 +285,7 @@ pub(crate) const CAPTURED_DIRECTORY_ENTRY: &str =
 /// The first row of a serial in a generation. A row that already exists is a
 /// constraint failure, never an update. A new layer holds no reference piece.
 pub(crate) const INODE_INSERT: &str = "INSERT INTO fs_inode
-    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14)";
+    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14,?15)";
 /// Every value of a row that exists, with the parameters of the insert. The
 /// reference flag is not a value of the job: only a published piece sets it.
 pub(crate) const INODE_UPDATE: &str = "UPDATE fs_inode SET kind=?3,mode=?4,
@@ -299,19 +313,20 @@ pub(crate) const PREDECESSOR_DROP_ROWLESS: &str = "DELETE FROM fs_predecessor WH
     AND NOT EXISTS(SELECT 1 FROM fs_inode WHERE inode=?1)";
 pub(crate) const DIRECTORY_ENTRY_ACTIVE: &str =
     "SELECT inode,inherited FROM fs_entry WHERE parent=?1 AND name=?2 AND generation=?3";
+/// A row that exists keeps what the view below it binds to the name.
 pub(crate) const DIRECTORY_ENTRY_PUT: &str = "INSERT INTO fs_entry VALUES(?1,?2,?3,?4,?5)
-    ON CONFLICT(parent,name,generation) DO UPDATE SET inode=excluded.inode,inherited=excluded.inherited";
+    ON CONFLICT(parent,name,generation) DO UPDATE SET inode=excluded.inode";
 pub(crate) const DIRECTORY_ENTRY_DROP: &str =
     "DELETE FROM fs_entry WHERE parent=?1 AND name=?2 AND generation=?3";
 
-pub(crate) const INDEXED_OPERATION_RECORD_GET: &str = "SELECT value FROM commit_record
+pub const INDEXED_OPERATION_RECORD_GET: &str = "SELECT value FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
 /// Every record of one kind from one key to another, in key order.
-pub(crate) const INDEXED_OPERATION_RECORD_RANGE: &str = "SELECT value,key FROM commit_record
+pub const INDEXED_OPERATION_RECORD_RANGE: &str = "SELECT value,key FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key>=?4 AND key<=?5 ORDER BY key";
 /// Writes a record whatever was there. The table has no other index, trigger
 /// or foreign key, so this searches once, an `ON CONFLICT` clause twice.
-pub(crate) const INDEXED_OPERATION_RECORD_PUT: &str =
+pub const INDEXED_OPERATION_RECORD_PUT: &str =
     "INSERT OR REPLACE INTO commit_record VALUES(?1,?2,?3,?4,?5)";
 /// The same for [`INDEXED_OPERATION_RECORD_PUTS`] records of one file scope.
 pub(crate) const INDEXED_OPERATION_RECORD_PUT_MANY: &str =
@@ -320,41 +335,41 @@ pub(crate) const INDEXED_OPERATION_RECORD_PUT_MANY: &str =
     (?1,?2,?15,?16,?17),(?1,?2,?18,?19,?20),(?1,?2,?21,?22,?23)";
 /// A third of the 21 serials whose records a construction writes at a time.
 pub(crate) const INDEXED_OPERATION_RECORD_PUTS: usize = 7;
-pub(crate) const INDEXED_OPERATION_RECORD_DELETE: &str = "DELETE FROM commit_record
+pub const INDEXED_OPERATION_RECORD_DELETE: &str = "DELETE FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
-pub(crate) const INDEXED_OPERATION_RECORD_ALL_KEYS: &str = concat!(
+pub const INDEXED_OPERATION_RECORD_ALL_KEYS: &str = concat!(
     "SELECT key FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3
     ORDER BY key LIMIT ",
     record_limit!()
 );
-pub(crate) const INDEXED_OPERATION_RECORD_KEYS_AFTER: &str = concat!(
+pub const INDEXED_OPERATION_RECORD_KEYS_AFTER: &str = concat!(
     "SELECT key FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key>?4
     ORDER BY key LIMIT ",
     record_limit!()
 );
 /// Keys with their values in key order: one window of a sealed sequence.
-pub(crate) const INDEXED_OPERATION_RECORD_ENTRIES: &str = concat!(
+pub const INDEXED_OPERATION_RECORD_ENTRIES: &str = concat!(
     "SELECT key,value FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3
     ORDER BY key LIMIT ",
     record_limit!()
 );
-pub(crate) const INDEXED_OPERATION_RECORD_ENTRIES_AFTER: &str = concat!(
+pub const INDEXED_OPERATION_RECORD_ENTRIES_AFTER: &str = concat!(
     "SELECT key,value FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key>?4
     ORDER BY key LIMIT ",
     record_limit!()
 );
 /// Every record of one operation before one key, in one statement.
-pub(crate) const INDEXED_OPERATION_RECORD_DELETE_OPERATION: &str = "DELETE FROM commit_record
+pub const INDEXED_OPERATION_RECORD_DELETE_OPERATION: &str = "DELETE FROM commit_record
     WHERE operation=?1 AND (file_scope,kind,key)<(?2,?3,?4)";
 /// All that is left of one operation, once a page holds it.
-pub(crate) const INDEXED_OPERATION_RECORD_DELETE_REST: &str =
+pub const INDEXED_OPERATION_RECORD_DELETE_REST: &str =
     "DELETE FROM commit_record WHERE operation=?1";
 /// One page of the records of one operation, and the one after it.
-pub(crate) const INDEXED_OPERATION_RECORD_RECLAIM_OPERATION: &str =
+pub const INDEXED_OPERATION_RECORD_RECLAIM_OPERATION: &str =
     "SELECT file_scope,kind,key,length(value)
     FROM commit_record WHERE operation=?1 ORDER BY file_scope,kind,key LIMIT 65";
 

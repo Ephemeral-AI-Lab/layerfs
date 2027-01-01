@@ -72,7 +72,9 @@ fn cli_refuses_every_new_work_route_before_contacting_the_machine() {
                 "{name}: {}",
                 common::text(&out.stderr)
             );
-            let refusal = json::parse(common::text(&out.stderr).trim()).unwrap();
+            // the last line: a call planned for removal says so before it
+            let said = common::text(&out.stderr);
+            let refusal = json::parse(said.lines().last().unwrap()).unwrap();
             assert_eq!(refusal.get_text("error"), Some("Unsupported"), "{name}");
             assert_eq!(refusal.get_text("message"), Some(reason.as_str()), "{name}");
             assert!(

@@ -535,11 +535,15 @@ fn the_cli_reads_a_machine_s_files_and_logs_no_line() {
     for part in ["log", "store"] {
         std::fs::create_dir_all(home.join(part)).unwrap();
     }
+    // each call that runs says first that a later release removes it
+    let files = layerfs_api::find("machine.files").unwrap();
+    let removal = layerfs_cli::planned_removals::of_call(files).unwrap();
+    let removal = format!("{}\n", removal.line());
     let read = |words: &[&str]| {
         let mut line = vec!["machine", "files", layerfs_api::names::HOST_MACHINE];
         line.extend(words);
         let (code, out, err) = run_cli(&home, &line);
-        assert_eq!((code, err.as_str()), (Some(0), ""), "{words:?}");
+        assert_eq!((code, err.as_str()), (Some(0), &removal[..]), "{words:?}");
         json::parse(out.trim()).unwrap()
     };
     let each = |answer: &SdkValue, field: &str| -> Vec<String> {
@@ -591,7 +595,7 @@ fn the_cli_reads_a_machine_s_files_and_logs_no_line() {
         line.extend(words);
         let (code, out, err) = run_readable(&home, &line);
         assert_eq!(code, Some(0), "{words:?}: {err}");
-        (out, err)
+        (out, err.strip_prefix(&removal).unwrap().to_owned())
     };
     let a = name("tmp/a.txt");
     let (out, err) = readable(&[&a, "--byte-offset=1", "--byte-length", "3"]);

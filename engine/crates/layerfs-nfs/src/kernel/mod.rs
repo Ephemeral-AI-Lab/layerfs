@@ -49,7 +49,6 @@ mod references;
 pub mod refresh;
 mod released;
 mod state;
-pub(crate) mod wait;
 
 pub use released::Released;
 pub(crate) use state::Table;

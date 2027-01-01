@@ -7,6 +7,11 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_os::process::{self, LocalProcess};
 use nix::sys::signal::Signal;
+#[cfg(target_os = "linux")]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[test]
 fn this_process_is_named_by_id_start_and_boot() {
@@ -86,6 +91,41 @@ fn a_process_is_gone_only_on_proof() {
         ..me
     }
     .gone());
+}
+
+/// Whether `process` was `alive` or `gone` each time until `removed`, and is
+/// gone then.
+#[cfg(target_os = "linux")]
+fn told_until(process: LocalProcess, removed: &AtomicBool) -> bool {
+    loop {
+        let last = removed.load(Ordering::SeqCst);
+        if !process.alive() && !process.gone() {
+            return false;
+        }
+        if last {
+            return process.gone();
+        }
+    }
+}
+
+/// Linux takes a process away in steps, and what `/proc` says of it changes
+/// with each: whoever asks meanwhile hears `alive` or `gone`, never neither.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_that_ended_is_gone_while_the_kernel_removes_it() {
+    for round in 0..300 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let process = LocalProcess::observe(child.id()).unwrap();
+        let removed = Arc::new(AtomicBool::new(false));
+        let over = removed.clone();
+        let asks = std::thread::spawn(move || told_until(process, &over));
+        child.wait().unwrap();
+        removed.store(true, Ordering::SeqCst);
+        assert!(
+            asks.join().unwrap(),
+            "process {round}: neither alive nor gone"
+        );
+    }
 }
 
 /// macOS names one boot by `kern.bootsessionuuid`, fixed for the boot, or,
@@ -179,4 +219,115 @@ fn the_boot_id_is_the_sysctl_tools_boot_session_uuid() {
         process::boot().unwrap(),
         u128::from_str_radix(&hex, 16).unwrap()
     );
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Mixed fallback and session boot ids with a matching live pid and start
+/// time, a reused pid (different start time), and the distinct session-id
+/// reboot control (layerfs-project#472, comment 8154447276). Guards the #1701
+/// comparability rule already on main: passes on unmodified main, and fails
+/// when `gone` or `signal` compares boot ids without `boots_comparable`.
+#[test]
+fn mixed_boot_ids_need_process_evidence_and_never_signal_a_live_match() {
+    const SESSION_A: u128 = (1 << 127) | 0xaaaa_bbbb;
+    const FALLBACK_1: u128 = 1_798_000_000_000_000;
+    /// The same boot's `kern.boottime` after the clock moved one hour.
+    const FALLBACK_2: u128 = FALLBACK_1 + 3_600_000_000;
+
+    // `compare_boot` relates `recorded` and `current` only through equality
+    // and this symmetric predicate, so both mixed directions select the same
+    // `Unknown` relation. Only two session UUIDs compare on macOS.
+    assert_eq!(
+        process::boots_comparable(FALLBACK_1, SESSION_A),
+        process::boots_comparable(SESSION_A, FALLBACK_1)
+    );
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!process::boots_comparable(FALLBACK_1, SESSION_A));
+        assert!(!process::boots_comparable(SESSION_A, FALLBACK_1));
+        assert!(!process::boots_comparable(FALLBACK_1, FALLBACK_2));
+    }
+
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let mut child = ChildGuard(child);
+    let seen = LocalProcess::observe(child.0.id()).unwrap();
+    assert_ne!(seen.start, 0);
+    let current = process::boot().unwrap();
+
+    // Fallback `recorded` against this process's `current`: on a session-id
+    // kernel this covers the fallback-recorded / session-current direction
+    // (including clock-moved fallbacks); on a fallback-current kernel it
+    // covers `SESSION_A`'s session-recorded / fallback-current direction.
+    // This test's non-comparable cases need a session-id kernel (or Linux for
+    // the comparable control); on a fallback-only kernel the mixed pairs are
+    // the comparable ones and the control below is skipped. In `Unknown` the
+    // code paths of `alive`, `gone` and `signal` are identical afterwards.
+    for recorded_id in [FALLBACK_1, FALLBACK_2, SESSION_A] {
+        if process::boots_comparable(recorded_id, current) {
+            continue;
+        }
+        let p = LocalProcess {
+            boot: Some(recorded_id),
+            ..seen
+        };
+        assert!(
+            p.alive(),
+            "{recorded_id:x}: matching live process not alive"
+        );
+        assert!(!p.gone(), "{recorded_id:x}: incomparable ids proved gone");
+        let refused = p.signal(Signal::SIGTERM).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "{recorded_id:x}: live process signalled on incomparable ids"
+        );
+
+        // Independent process evidence (another process now holds the pid,
+        // or the recorded process exited) permits cleanup and makes a signal
+        // a reported no-op: a SIGKILL here must never reach the live child.
+        let reused = LocalProcess {
+            start: seen.start + 1,
+            ..p
+        };
+        assert!(reused.gone(), "mismatched start time proves replacement");
+        reused.signal(Signal::SIGKILL).unwrap();
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "{recorded_id:x}: SIGKILL reached the process holding the reused pid"
+        );
+    }
+
+    // Control (session-id kernel): two distinct session ids prove another
+    // boot whatever runs under the pid now, and a signal is a no-op rather
+    // than a kill of the process holding that pid in this boot. A session id
+    // and a fallback boottime are not comparable on macOS, so this control
+    // is gated on comparability with `current`.
+    let other_session_id = current ^ (1u128 << 127);
+    if process::boots_comparable(other_session_id, current) {
+        let other = LocalProcess {
+            boot: Some(other_session_id),
+            ..seen
+        };
+        assert!(!other.alive());
+        assert!(other.gone());
+        other.signal(Signal::SIGKILL).unwrap();
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "a proven-ended boot's record killed a process in this boot"
+        );
+    }
+
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
 }

@@ -140,11 +140,6 @@ const READS: &[Read] = &[
         pg_only: false,
     },
     Read {
-        called: "recent",
-        keys: &["hint_blocks_recent"],
-        pg_only: false,
-    },
-    Read {
         called: "commit_roots",
         keys: &["commit_roots_by_ids"],
         pg_only: false,

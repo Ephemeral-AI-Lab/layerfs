@@ -1,5 +1,5 @@
 //! Third outside-in fault round against Workspaces mounted with the kernel
-//! writeback cache (`AttachWith { writeback: true }`), aimed at the round-2
+//! writeback cache (`Attach { writeback: true }`), aimed at the round-2
 //! changes: the published-not-installed fold-back, stale and missing kernel
 //! names, the release of many cached-only files, concurrent control calls,
 //! a writeback Workspace beside a default one, a refused writeback Attach,
@@ -64,8 +64,16 @@ pub const PAGE: usize = 4096;
 /// up to date); `None` for a content conflict (nothing published).
 pub fn tree_of(rig: &rig::Rig, done: &Success, what: &str) -> Option<Flat> {
     let outcome = match &done.reply {
-        Reply::Committed(outcome) => outcome,
-        Reply::MergeCommitted(merged) | Reply::MergeFolded(merged) => &merged.outcome,
+        Reply::Committed {
+            outcome,
+            merged: None,
+            folded: false,
+        } => outcome,
+        Reply::Committed {
+            outcome,
+            merged: Some(_),
+            ..
+        } => outcome,
         Reply::Conflict(_) => return None,
         other => panic!("{what}: unexpected reply {other:?}"),
     };
@@ -104,14 +112,16 @@ pub fn timed_commit(
     let (send, receive) = mpsc::channel();
     let started = Instant::now();
     std::thread::spawn(move || {
-        let done =
-            service.execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
+        let done = service.execute_control(&Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
                 caller: None,
                 token,
                 force: false,
                 message: None,
                 expected: None,
-            }));
+            },
+            None,
+        ));
         let _ = send.send(done);
     });
     let done = receive
@@ -140,10 +150,26 @@ pub fn bounded_unmount(
 pub fn outcome(done: &Result<Success, Failure>) -> String {
     match done {
         Ok(done) => match &done.reply {
-            Reply::Committed(CommitOutcome::Committed { .. }) => "Committed".into(),
-            Reply::Committed(CommitOutcome::UpToDate { .. }) => "UpToDate".into(),
-            Reply::MergeCommitted(_) => "MergeCommitted".into(),
-            Reply::MergeFolded(_) => "MergeFolded".into(),
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { .. },
+                merged: None,
+                folded: false,
+            } => "Committed".into(),
+            Reply::Committed {
+                outcome: CommitOutcome::UpToDate { .. },
+                merged: None,
+                folded: false,
+            } => "UpToDate".into(),
+            Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            } => "MergeCommitted".into(),
+            Reply::Committed {
+                merged: Some(_),
+                folded: true,
+                ..
+            } => "MergeFolded".into(),
             Reply::Conflict(_) => "Conflict".into(),
             Reply::ForceUnmounted(_) => "ForceUnmounted".into(),
             other => format!("{other:?}").chars().take(400).collect(),

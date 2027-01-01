@@ -168,7 +168,11 @@ impl Rig {
             .unwrap_or_else(|failure| panic!("{what}: {failure:?}"));
         receipt(&done, what);
         match &done.reply {
-            Reply::Committed(CommitOutcome::Committed { record, .. }) => (**record).clone(),
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { record, .. },
+                merged: None,
+                folded: false,
+            } => (**record).clone(),
             other => panic!("{what}: {other:?}"),
         }
     }
@@ -187,7 +191,11 @@ impl Rig {
             assert_eq!(commit.saved, Default::default(), "{what}");
         }
         match &done.reply {
-            Reply::Committed(CommitOutcome::UpToDate { head, root }) => (*head, *root),
+            Reply::Committed {
+                outcome: CommitOutcome::UpToDate { head, root },
+                merged: None,
+                folded: false,
+            } => (*head, *root),
             other => panic!("{what}: {other:?}"),
         }
     }
@@ -202,11 +210,13 @@ impl Rig {
             .service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-                branch: self.harness.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(self.harness.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
         let token = match &bound.reply {
-            Reply::Bound { token, binding } => {
+            Reply::Mounted { token, binding, .. } => {
                 assert_eq!(
                     binding.effective_root, root,
                     "a fresh bind selects the published root"
@@ -221,7 +231,10 @@ impl Rig {
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
         let closed = self.harness.release(token).unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(token));
+        assert!(matches!(
+            closed.reply,
+            Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+        ));
         flat
     }
     /// The newest `HISTORY` records of the Branch's Commit ancestry, head
@@ -273,13 +286,7 @@ impl Rig {
     /// drain; returns the drain receipt text.
     pub fn unmount(&self, ready: &ReadyMount) -> String {
         until("connection quiescent", || {
-            let work = self
-                .harness
-                .status(ready.token)
-                .kernel
-                .unwrap()
-                .work
-                .unwrap();
+            let work = self.harness.mount_work(ready.token);
             work.active == 0
         });
         format!("{:?}", self.harness.unmount(ready).kernel)

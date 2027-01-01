@@ -15,8 +15,8 @@ use layerfs_protocol::daemon::{Reply, Request, WorkspaceToken};
 
 fn bound_token(reply: &Reply) -> WorkspaceToken {
     match reply {
-        Reply::Bound { token, .. } => *token,
-        other => panic!("expected Reply::Bound, got {other:?}"),
+        Reply::Mounted { token, .. } => *token,
+        other => panic!("expected Reply::Mounted, got {other:?}"),
     }
 }
 
@@ -29,7 +29,9 @@ fn status_reports_broken_cause_only_for_the_broken_workspace() {
         &f.service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([0x51; 32]).unwrap(),
-                branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply,
@@ -38,7 +40,9 @@ fn status_reports_broken_cause_only_for_the_broken_workspace() {
         &f.service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([0x52; 32]).unwrap(),
-                branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply,
@@ -84,11 +88,7 @@ fn status_reports_broken_cause_only_for_the_broken_workspace() {
     };
     assert_eq!(peer_status.broken, None);
 
-    f.service
-        .execute_control(&Request::ReleaseUnattached(broken_ws))
-        .unwrap();
-    f.service
-        .execute_control(&Request::ReleaseUnattached(peer_ws))
-        .unwrap();
+    f.service.unmount(broken_ws).unwrap();
+    f.service.unmount(peer_ws).unwrap();
     f.cleanup();
 }

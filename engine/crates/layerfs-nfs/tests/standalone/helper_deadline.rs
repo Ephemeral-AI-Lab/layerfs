@@ -6,9 +6,7 @@ use layerfs_daemon::workspace::{
     ExportServing, ExportServingConfig, Failure, Helper, Mounter, HELPER_WAIT,
 };
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{
-    ControlCode, DetachDisposition, ForcedCleanup, MountPhase, Reply, Request,
-};
+use layerfs_protocol::daemon::{ControlCode, ForcedCleanup, Reply, Request};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -23,7 +21,7 @@ fn base(label: &str) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     root.join(format!("helper-{}-{label}", std::process::id()))
 }
-fn run_case(label: &str, helper: Helper, before: impl FnOnce()) -> (String, MountPhase) {
+fn run_case(label: &str, helper: Helper, before: impl FnOnce()) -> (String, bool) {
     run_case_within(label, helper, HELPER_WAIT, before)
 }
 /// [`run_case`] with a helper deadline of `wait` in place of [`HELPER_WAIT`].
@@ -32,35 +30,48 @@ fn run_case_within(
     helper: Helper,
     wait: Duration,
     before: impl FnOnce(),
-) -> (String, MountPhase) {
+) -> (String, bool) {
     let mounter = Mounter {
         mount: Helper::words("true").unwrap(),
         force: helper,
         flush: None,
     };
-    with_binding(label, mounter, wait, |service, token| {
-        service.execute_control(&Request::Attach(token)).unwrap();
+    with_service(label, mounter, wait, |service, branch| {
+        let token = match service
+            .execute_control(&Request::Mount {
+                workspace: WorkspaceId::from_authority([33; 32]).unwrap(),
+                target: layerfs_protocol::daemon::BindTarget::Id(branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
+            })
+            .unwrap()
+            .reply
+        {
+            Reply::Mounted {
+                token,
+                ready: Some(_),
+                ..
+            } => token,
+            other => panic!("{other:?}"),
+        };
         before();
         let reply = format!("{:?}", force(service, token));
         let phase = match service.execute_control(&Request::Status(token)) {
             Ok(done) => match done.reply {
-                Reply::Status(status) => status.kernel.unwrap().phase,
+                Reply::Status(status) => status.kernel.unwrap().mounted,
                 other => panic!("{other:?}"),
             },
-            Err(_) => MountPhase::Unattached,
+            Err(_) => false,
         };
         (reply, phase)
     })
 }
 
-fn with_binding<T>(
+fn with_service<T>(
     label: &str,
     mounter: Mounter,
     wait: Duration,
-    check: impl FnOnce(
-        &layerfs_daemon::workspace::Service,
-        layerfs_protocol::daemon::WorkspaceToken,
-    ) -> T,
+    check: impl FnOnce(&layerfs_daemon::workspace::Service, layerfs_history::BranchId) -> T,
 ) -> T {
     let base = base(label);
     fs::create_dir_all(base.join("src")).unwrap();
@@ -75,18 +86,7 @@ fn with_binding<T>(
     assert_eq!(config.helper_wait, HELPER_WAIT, "the default deadline");
     config.helper_wait = wait;
     let service = rig.service(Arc::new(ExportServing::start(config)));
-    let token = match service
-        .execute_control(&Request::Mount {
-            workspace: WorkspaceId::from_authority([33; 32]).unwrap(),
-            branch: rig.branch,
-        })
-        .unwrap()
-        .reply
-    {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    let result = check(&service, token);
+    let result = check(&service, rig.branch);
     // No actual kernel mount exists in this fixture. The entry keeps its
     // export until drop.
     drop(service);
@@ -104,17 +104,47 @@ fn timed_out_attach_never_claims_ready_or_runs_detach() {
         force: Helper(vec!["touch".into(), marker.to_str().unwrap().into()]),
         flush: None,
     };
-    with_binding(
+    with_service(
         label,
         mounter,
         Duration::from_millis(300),
-        |service, token| {
+        |service, branch| {
+            let workspace = WorkspaceId::from_authority([33; 32]).unwrap();
             let error = service
-                .execute_control(&Request::Attach(token))
+                .execute_control(&Request::Mount {
+                    workspace,
+                    target: layerfs_protocol::daemon::BindTarget::Id(branch),
+                    place: layerfs_protocol::daemon::MountPlace::default(),
+                    options: layerfs_protocol::daemon::MountOptions::default(),
+                })
                 .unwrap_err()
                 .wire();
             assert_eq!(error.code, ControlCode::Unknown);
             assert_eq!(error.phase, "attach:mount");
+            let ws_hex = layerfs_protocol::sdk::hex(&workspace.to_bytes());
+            let Reply::Sdk(page) = service
+                .execute_control(&Request::Sdk(layerfs_protocol::sdk::SdkCall {
+                    method: "sandbox.doctor_workspaces".into(),
+                    args: layerfs_protocol::sdk::SdkValue::map([(
+                        "workspace",
+                        layerfs_protocol::sdk::SdkValue::text(&ws_hex),
+                    )]),
+                }))
+                .unwrap()
+                .reply
+            else {
+                panic!("expected doctor_workspaces reply");
+            };
+            let namespace = match page.get("workspaces") {
+                Some(layerfs_protocol::sdk::SdkValue::List(items)) => {
+                    items[0].get_int("namespace").unwrap()
+                }
+                other => panic!("expected workspaces list, got {other:?}"),
+            };
+            let token = layerfs_protocol::daemon::WorkspaceToken {
+                workspace,
+                namespace,
+            };
             let Reply::Status(status) = service
                 .execute_control(&Request::Status(token))
                 .unwrap()
@@ -124,7 +154,7 @@ fn timed_out_attach_never_claims_ready_or_runs_detach() {
             };
             assert!(status.broken.is_some());
             let kernel = status.kernel.unwrap();
-            assert_eq!(kernel.phase, MountPhase::Attaching);
+            assert!(!kernel.mounted);
             assert!(kernel.ready.is_none() && !kernel.detached);
             never_asked_again(&force(service, token).unwrap_err());
             assert!(!marker.exists());
@@ -203,7 +233,7 @@ fn timed_out_helper_returns_still_mounted_unknown() {
             && reply.contains("300ms"),
         "{reply}"
     );
-    assert_eq!(phase, MountPhase::Ready);
+    assert!(phase);
     assert_eq!(HELPER_WAIT, Duration::from_secs(60));
 }
 
@@ -215,7 +245,7 @@ fn verbose_helper_preserves_busy_refusal_without_pipe_deadlock() {
         || {},
     );
     assert!(reply.to_ascii_lowercase().contains("busy"), "{reply}");
-    assert_eq!(phase, MountPhase::Ready);
+    assert!(phase);
 }
 
 /// A busy answer keeps what the operating system said and drops the advice
@@ -241,7 +271,7 @@ fn busy_refusal_keeps_the_os_words_without_the_helpers_advice() {
         "{reply}"
     );
     assert!(!reply.contains("diskutil"), "{reply}");
-    assert_eq!(phase, MountPhase::Ready);
+    assert!(phase);
 }
 
 /// A forced client unmount the kernel refused (macOS `umount`'s
@@ -262,7 +292,7 @@ fn a_kernel_refused_unmount_says_where_its_cause_is_logged() {
         )
     };
     let (reply, phase) = refused("eperm", "Operation not permitted");
-    assert_eq!(phase, MountPhase::Ready);
+    assert!(phase);
     assert!(
         reply.contains(
             "): Operation not permitted; a macOS policy that refused it is named in the kernel log"
@@ -271,7 +301,7 @@ fn a_kernel_refused_unmount_says_where_its_cause_is_logged() {
         "{reply}"
     );
     let (reply, phase) = refused("eacces", "Permission denied");
-    assert_eq!(phase, MountPhase::Ready);
+    assert!(phase);
     assert!(
         reply.contains("): Permission denied") && !reply.contains("System Policy"),
         "{reply}"
@@ -347,23 +377,21 @@ fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_without_repla
         config.mount_table = Some(table.clone());
         let export = Arc::new(ExportServing::start(config));
         let service = rig.service(export.clone());
-        let token = match service
+        let (token, ready) = match service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([34; 32]).unwrap(),
-                branch: rig.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply
         {
-            Reply::Bound { token, .. } => token,
-            other => panic!("{other:?}"),
-        };
-        let ready = match service
-            .execute_control(&Request::Attach(token))
-            .unwrap()
-            .reply
-        {
-            Reply::Ready(ready) => *ready,
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => (token, *ready),
             other => panic!("{other:?}"),
         };
 
@@ -378,12 +406,10 @@ fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_without_repla
         {
             Reply::Status(status) => {
                 let kernel = status.kernel.expect("kernel block");
-                assert_eq!(kernel.phase, MountPhase::Ready);
+                assert!(kernel.mounted);
                 assert!(!kernel.detached);
-                let work = kernel.work.expect("mount work");
-                assert_eq!(work.loops_entered, 1);
-                assert_eq!(work.loops_exited, 0);
-                assert_eq!(work.loops_joined, 0);
+                let (_, exited, joined) = service.export_activity(token).unwrap();
+                assert!(!exited && !joined);
             }
             other => panic!("{other:?}"),
         }
@@ -462,23 +488,21 @@ fn timed_out_helper_when_mount_already_gone_completes_teardown() {
         config.mount_table = Some(table);
         let export = Arc::new(ExportServing::start(config));
         let service = rig.service(export.clone());
-        let token = match service
+        let (token, ready) = match service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([35; 32]).unwrap(),
-                branch: rig.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply
         {
-            Reply::Bound { token, .. } => token,
-            other => panic!("{other:?}"),
-        };
-        let ready = match service
-            .execute_control(&Request::Attach(token))
-            .unwrap()
-            .reply
-        {
-            Reply::Ready(ready) => *ready,
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => (token, *ready),
             other => panic!("{other:?}"),
         };
 
@@ -487,13 +511,9 @@ fn timed_out_helper_when_mount_already_gone_completes_teardown() {
         match force(&service, token).unwrap() {
             Reply::ForceUnmounted(done) => {
                 assert_eq!(done.token, token);
-                assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-                assert_eq!(done.outcome.work.loops_entered, 1);
-                assert_eq!(done.outcome.work.loops_exited, 1);
-                assert_eq!(done.outcome.work.loops_joined, 1);
                 assert!(matches!(
-                    done.outcome.cleanup,
-                    ForcedCleanup::Queued | ForcedCleanup::Gone
+                    done.cleanup,
+                    ForcedCleanup::Held | ForcedCleanup::Gone
                 ));
             }
             other => panic!("expected ForceUnmounted, got {other:?}"),
@@ -568,15 +588,20 @@ fn a_helper_still_running_never_proves_a_vanished_mount_gone() {
         let token = match service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([39; 32]).unwrap(),
-                branch: rig.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply
         {
-            Reply::Bound { token, .. } => token,
+            Reply::Mounted {
+                token,
+                ready: Some(_),
+                ..
+            } => token,
             other => panic!("{other:?}"),
         };
-        service.execute_control(&Request::Attach(token)).unwrap();
         assert!(!still_mounted(&force(&service, token).unwrap_err()));
         // A vanished mount does not authorize another detach.
         never_asked_again(&force(&service, token).unwrap_err());
@@ -633,23 +658,21 @@ fn a_lazily_detached_force_helper_never_completes_teardown() {
         config.mount_table = Some(table.clone());
         let export = Arc::new(ExportServing::start(config));
         let service = rig.service(export);
-        let token = match service
+        let (token, ready) = match service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([38; 32]).unwrap(),
-                branch: rig.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply
         {
-            Reply::Bound { token, .. } => token,
-            other => panic!("{other:?}"),
-        };
-        let ready = match service
-            .execute_control(&Request::Attach(token))
-            .unwrap()
-            .reply
-        {
-            Reply::Ready(ready) => *ready,
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => (token, *ready),
             other => panic!("{other:?}"),
         };
 
@@ -661,10 +684,9 @@ fn a_lazily_detached_force_helper_never_completes_teardown() {
         assert!(Path::new(&ready.directory).exists());
         match service.execute_control(&Request::Status(token)) {
             Ok(done) => match done.reply {
-                Reply::Status(status) => assert_eq!(
-                    status.kernel.map(|kernel| kernel.phase),
-                    Some(MountPhase::Ready)
-                ),
+                Reply::Status(status) => {
+                    assert_eq!(status.kernel.map(|kernel| kernel.mounted), Some(true))
+                }
                 other => panic!("{other:?}"),
             },
             Err(error) => panic!("{error:?}"),
@@ -722,23 +744,21 @@ fn canonical_mount_paths_and_unreadable_table_preserve_detach_safety() {
         config.mount_table = Some(table.clone());
         let export = Arc::new(ExportServing::start(config));
         let service = rig.service(export);
-        let token = match service
+        let (token, ready) = match service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([36; 32]).unwrap(),
-                branch: rig.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply
         {
-            Reply::Bound { token, .. } => token,
-            other => panic!("{other:?}"),
-        };
-        let ready = match service
-            .execute_control(&Request::Attach(token))
-            .unwrap()
-            .reply
-        {
-            Reply::Ready(ready) => *ready,
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => (token, *ready),
             other => panic!("{other:?}"),
         };
 
@@ -755,10 +775,7 @@ fn canonical_mount_paths_and_unreadable_table_preserve_detach_safety() {
         // ("not currently mounted"), canonicalized tracked path recognizes the mount is gone.
         fs::remove_dir(&table).unwrap();
         match force(&service, token).unwrap() {
-            Reply::ForceUnmounted(done) => {
-                assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-                assert_eq!(done.outcome.work.loops_joined, 1);
-            }
+            Reply::ForceUnmounted(done) => assert_eq!(done.token, token),
             other => panic!("expected ForceUnmounted, got {other:?}"),
         }
         assert!(!Path::new(&ready.directory).exists());
@@ -814,23 +831,21 @@ fn a_listed_canonical_mount_stays_retained_when_the_mount_point_does_not_resolve
         config.mount_table = Some(table.clone());
         let export = Arc::new(ExportServing::start(config));
         let service = rig.service(export);
-        let token = match service
+        let (token, ready) = match service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([37; 32]).unwrap(),
-                branch: rig.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply
         {
-            Reply::Bound { token, .. } => token,
-            other => panic!("{other:?}"),
-        };
-        let ready = match service
-            .execute_control(&Request::Attach(token))
-            .unwrap()
-            .reply
-        {
-            Reply::Ready(ready) => *ready,
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => (token, *ready),
             other => panic!("{other:?}"),
         };
         let name = ready.directory.rsplit('/').next().unwrap().to_owned();
@@ -873,23 +888,21 @@ fn attached(
     branch: layerfs_history::BranchId,
     seed: u8,
 ) -> (layerfs_protocol::daemon::WorkspaceToken, String) {
-    let token = match service
+    match service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([seed; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    match service
-        .execute_control(&Request::Attach(token))
-        .unwrap()
-        .reply
-    {
-        Reply::Ready(ready) => (token, ready.directory),
+        Reply::Mounted {
+            token,
+            ready: Some(ready),
+            ..
+        } => (token, ready.directory),
         other => panic!("{other:?}"),
     }
 }
@@ -1028,9 +1041,7 @@ fn a_forced_detach_that_failed_is_asked_again_by_the_next_force() {
         // Its cause gone, the next force asks for the detach once more.
         fs::remove_file(&blocked).unwrap();
         match force(&service, token).unwrap() {
-            Reply::ForceUnmounted(done) => {
-                assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-            }
+            Reply::ForceUnmounted(_done) => {}
             other => panic!("expected ForceUnmounted, got {other:?}"),
         }
         assert_eq!(runs(&count), 2);
@@ -1170,15 +1181,15 @@ fn killed_force_helper(label: &'static str, seed: u8, kill: Kill) {
 }
 
 /// Attaching an NFS export on a broken Workspace must refuse with
-/// `workspace:broken` before launching any mount helper, matching FUSE.
+/// `workspace:broken` before launching any flush helper, matching FUSE.
 #[test]
-fn attach_export_refuses_broken_workspace_without_running_mount_helper() {
+fn drain_export_refuses_broken_workspace_without_running_flush_helper() {
     let base = base("attach-broken");
     drop(fs::remove_dir_all(&base));
     fs::create_dir_all(base.join("src")).unwrap();
     fs::create_dir_all(base.join("mounts")).unwrap();
     fs::write(base.join("src/file"), b"fixture").unwrap();
-    let count = base.join("mount.count");
+    let count = base.join("flush.count");
     let rig = rig::Rig::new(
         &base.join("src"),
         &base.join("work"),
@@ -1189,25 +1200,27 @@ fn attach_export_refuses_broken_workspace_without_running_mount_helper() {
         501,
         20,
         Mounter {
-            mount: Helper(vec![
+            mount: Helper::words("true").unwrap(),
+            force: Helper::words("true").unwrap(),
+            flush: Some(Helper(vec![
                 "sh".into(),
                 "-c".into(),
                 format!("echo x >> {}", count.display()),
-            ]),
-            force: Helper::words("true").unwrap(),
-            flush: None,
+            ])),
         },
     );
     let service = rig.service(Arc::new(ExportServing::start(config)));
     let token = match service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([46; 32]).unwrap(),
-            branch: rig.branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("{other:?}"),
     };
     let op = service.operation(token).unwrap();
@@ -1224,7 +1237,16 @@ fn attach_export_refuses_broken_workspace_without_running_mount_helper() {
     drop(op);
 
     let err = service
-        .execute_control(&Request::Attach(token))
+        .execute_control(&Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap_err();
     match err {
         Failure::Kernel(refusal) => {
@@ -1239,7 +1261,7 @@ fn attach_export_refuses_broken_workspace_without_running_mount_helper() {
     assert_eq!(
         runs(&count),
         0,
-        "mount helper must not run for a broken Workspace"
+        "flush helper must not run for a broken Workspace"
     );
 
     drop(service);

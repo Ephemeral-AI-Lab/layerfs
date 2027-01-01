@@ -100,13 +100,15 @@ mod linux {
         let bound = service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-                branch: BranchId::named(
+                target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
                     LayerStackId::from_authority([23; 16]),
                     &HistoryName::new(LANE).unwrap(),
-                ),
+                )),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
-        let Reply::Bound { token, .. } = bound.reply else {
+        let Reply::Mounted { token, .. } = bound.reply else {
             panic!("binding: {:?}", bound.reply);
         };
         let operation = service.operation(token).unwrap();
@@ -165,13 +167,16 @@ mod linux {
                     scope.spawn(move || {
                         barrier.wait();
                         service
-                            .execute_control(&Request::Commit(CommitControl {
-                                caller: None,
-                                token,
-                                force: false,
-                                message: None,
-                                expected: None,
-                            }))
+                            .execute_control(&Request::Commit(
+                                CommitControl {
+                                    caller: None,
+                                    token,
+                                    force: false,
+                                    message: None,
+                                    expected: None,
+                                },
+                                None,
+                            ))
                             .map(|done| done.reply)
                     })
                 })
@@ -181,14 +186,23 @@ mod linux {
         let took = started.elapsed();
         for reply in &replies {
             assert!(
-                matches!(reply, Ok(Reply::Committed(_) | Reply::MergeCommitted(_))),
+                matches!(
+                    reply,
+                    Ok(Reply::Committed {
+                        merged: None,
+                        folded: false,
+                        ..
+                    } | Reply::Committed {
+                        merged: Some(_),
+                        folded: false,
+                        ..
+                    })
+                ),
                 "{reply:?}"
             );
         }
         for token in tokens {
-            service
-                .execute_control(&Request::ReleaseUnattached(*token))
-                .unwrap();
+            service.unmount(*token).unwrap();
         }
         took
     }

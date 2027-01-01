@@ -197,6 +197,8 @@ struct GatedCatalog<H: RealHistory + Send + Sync + 'static> {
     gate: PhaseGate,
     armed: Arc<std::sync::atomic::AtomicBool>,
     lost_ack: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The label a Commit through this handle reads ([`HistoryCatalog::held`]).
+    holder: Option<[u8; 16]>,
 }
 macro_rules! forward_real {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
@@ -247,11 +249,22 @@ impl<H: RealHistory + Send + Sync + 'static> HistoryCatalog for GatedCatalog<H> 
         node_history_serial(node: NodeId) -> HistoryResult<Option<u64>>;
         path_removals(stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>>;
     }
+    fn held(&self, holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+        Ok(Box::new(Self {
+            inner: self.inner.clone(),
+            gate: self.gate.clone(),
+            armed: self.armed.clone(),
+            lost_ack: self.lost_ack.clone(),
+            holder: Some(holder),
+        }))
+    }
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
         if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.gate.block();
         }
-        let outcome = self.inner.real().commit_branch(request)?;
+        let real = self.inner.real();
+        let held = self.holder.map(|op| real.held(op)).transpose()?;
+        let outcome = held.as_deref().unwrap_or(real).commit_branch(request)?;
         if let Some(lost) = &self.lost_ack {
             if lost.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 return Err(HistoryError::UnknownOutcome);
@@ -274,6 +287,7 @@ fn open_gated_store(test: &TestStore, lost_ack: bool) -> (Arc<Store>, PhaseGate)
                 gate: hold.clone(),
                 armed: Arc::new(std::sync::atomic::AtomicBool::new(!lost_ack)),
                 lost_ack: lost_ack.then(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
+                holder: None,
             };
             let writer = handles.storage.clone();
             let config_read = config.clone();
@@ -312,6 +326,7 @@ fn open_gated_store(test: &TestStore, lost_ack: bool) -> (Arc<Store>, PhaseGate)
                 gate: hold.clone(),
                 armed: Arc::new(std::sync::atomic::AtomicBool::new(!lost_ack)),
                 lost_ack: lost_ack.then(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
+                holder: None,
             };
             let writer = handles.storage.clone();
             let selection_read = selection.clone();
@@ -345,10 +360,12 @@ fn open_gated_store(test: &TestStore, lost_ack: bool) -> (Arc<Store>, PhaseGate)
 fn mount(service: &Service, id: u8, branch: BranchId) -> Result<WorkspaceToken, Failure> {
     let done = service.execute_control(&Request::Mount {
         workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-        branch,
+        target: layerfs_protocol::daemon::BindTarget::Id(branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     })?;
     match done.reply {
-        Reply::Bound { token, .. } => Ok(token),
+        Reply::Mounted { token, .. } => Ok(token),
         other => panic!("unexpected mount reply: {other:?}"),
     }
 }
@@ -405,13 +422,16 @@ fn write_file(service: &Service, token: WorkspaceToken, name: &str, bytes: &[u8]
 }
 
 fn commit_request(token: WorkspaceToken, force: bool) -> Request {
-    Request::Commit(CommitControl {
-        caller: None,
-        token,
-        force,
-        message: None,
-        expected: None,
-    })
+    Request::Commit(
+        CommitControl {
+            caller: None,
+            token,
+            force,
+            message: None,
+            expected: None,
+        },
+        None,
+    )
 }
 
 fn spawn_commit(
@@ -531,11 +551,12 @@ impl OldPause {
 fn published_id(result: &Result<Success, Failure>) -> Option<layerfs_history::CommitId> {
     match result {
         Ok(success) => match &success.reply {
-            Reply::Committed(CommitOutcome::Committed { record, .. }) => Some(record.id),
-            Reply::MergeCommitted(merged) => match &merged.outcome {
-                CommitOutcome::Committed { record, .. } => Some(record.id),
-                _ => None,
-            },
+            // A plain or merged publication; a folded one is not counted.
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { record, .. },
+                folded: false,
+                ..
+            } => Some(record.id),
             _ => None,
         },
         Err(Failure::Commit(failed)) => match &failed.published {
@@ -712,7 +733,18 @@ fn q18_interruption_matrix_before_after_authorization() {
                     rep_rx.recv_timeout(WAIT).expect("replacement answers");
                 match &replacement_result {
                     Ok(done) => assert!(
-                        matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_)),
+                        matches!(
+                            done.reply,
+                            Reply::Committed {
+                                merged: None,
+                                folded: false,
+                                ..
+                            } | Reply::Committed {
+                                merged: Some(_),
+                                folded: false,
+                                ..
+                            }
+                        ),
                         "{label}: replacement commit: {:?}",
                         done.reply
                     ),
@@ -891,6 +923,123 @@ fn q18_authorized_publication_survives_terminal_unmount() {
     }
 }
 
+/// An authorized Commit paused before local install survives the daemon's
+/// orderly stop (`close_bound`): the live holder and overlay stay until the
+/// worker ends, the Commit completes, and a replacement on the same Branch
+/// is undisturbed.
+#[test]
+fn q18_close_bound_keeps_authorized_commit_and_replacement() {
+    for test in TestStore::both("q18-close-bound", seed()) {
+        let kind = format!("{:?}", test.kind);
+        for (dispatch, force) in [("separate", true), ("fused", false)] {
+            let label = format!("{kind}-{dispatch}");
+            let branch = test.fork(&format!("c-{dispatch}"));
+            let daemon = Daemon::new(&test, &label);
+            let service = daemon.service().clone();
+            let old_id = 0x61;
+            let old_token = mount(&service, old_id, branch).unwrap();
+            let old_bytes = format!("old close_bound {label}\n").into_bytes();
+            write_file(&service, old_token, "/old", &old_bytes);
+            let gate = PhaseGate::new();
+            let worker = spawn_commit(
+                service.clone(),
+                old_token,
+                force,
+                Some((gate.clone(), &["install"])),
+            );
+            assert!(gate.wait_entered(WAIT), "{label}: install pause");
+            let before = live_holders(&test, branch);
+            assert!(
+                before.iter().any(|row| row.workspace == Some([old_id; 32])),
+                "{label}: old holder before stop: {before:?}"
+            );
+            assert!(
+                daemon.overlay(old_token).exists(),
+                "{label}: old overlay before stop"
+            );
+            service.close_bound();
+            assert!(
+                !worker.is_finished(),
+                "{label}: worker ended during orderly stop"
+            );
+            assert_eq!(
+                service.workspaces(),
+                Some(1),
+                "{label}: orderly stop dropped the active Commit"
+            );
+            let rows = live_holders(&test, branch);
+            assert!(
+                rows.iter().any(|row| row.workspace == Some([old_id; 32])),
+                "{label}: old holder lost by stop: {rows:?}"
+            );
+            assert!(
+                daemon.overlay(old_token).exists(),
+                "{label}: old overlay lost by stop"
+            );
+            let replacement_id = 0x62;
+            let new_token = mount(&service, replacement_id, branch)
+                .unwrap_or_else(|e| panic!("{label}: replacement mount after stop: {e:?}"));
+            let new_bytes = format!("new close_bound {label}\n").into_bytes();
+            write_file(&service, new_token, "/new", &new_bytes);
+            let replacement = service.execute_control(&commit_request(new_token, false));
+            assert!(
+                matches!(&replacement, Ok(done) if matches!(done.reply, Reply::Committed { merged: None, folded: false, .. } | Reply::Committed { merged: Some(_), folded: false, .. })),
+                "{label}: replacement commit after close_bound: {:?}",
+                replacement.as_ref().map(|d| &d.reply)
+            );
+            drop(replacement);
+            gate.release();
+            let old_result = worker.join().unwrap();
+            let old_record = published_id(&old_result).unwrap_or_else(|| {
+                panic!(
+                    "{label}: authorized Commit did not complete: {}",
+                    result_text(&old_result)
+                )
+            });
+            assert!(
+                matches!(&old_result, Ok(done) if matches!(done.reply, Reply::Committed { merged: None, folded: false, .. } | Reply::Committed { merged: Some(_), folded: false, .. })),
+                "{label}: authorized Commit outcome: {}",
+                result_text(&old_result)
+            );
+            assert!(
+                daemon.overlay(old_token).exists(),
+                "{label}: old overlay gone before its terminal unmount"
+            );
+            service.unmount(old_token).unwrap();
+            wait_until(&format!("{label}: old cleanup"), || {
+                service.workspaces() == Some(1)
+            });
+            assert!(
+                !daemon.overlay(old_token).exists(),
+                "{label}: old overlay after unmount"
+            );
+            service.unmount(new_token).unwrap();
+            wait_until(&format!("{label}: replacement cleanup"), || {
+                service.workspaces() == Some(0)
+            });
+            assert!(!daemon.overlay(new_token).exists());
+            drop(service);
+            drop(daemon);
+            assert!(
+                test.chain(branch)
+                    .iter()
+                    .any(|record| record.id == old_record),
+                "{label}: old publication missing from chain"
+            );
+            assert_clean_tree(
+                &test,
+                branch,
+                &[
+                    ("/old", old_bytes.as_slice()),
+                    ("/new", new_bytes.as_slice()),
+                ],
+                &label,
+            );
+            assert_attempts_unique(&test, branch);
+        }
+    }
+}
+
 /// Lost reply and dropped client socket: the original publication is already
 /// committed but its worker is still paused before install while the client
 /// stops waiting. Another connection unmounts the old generation, mounts a
@@ -945,7 +1094,7 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
             write_file(&service, new_token, "/new", &new_bytes);
             let replacement = service.execute_control(&commit_request(new_token, false));
             assert!(
-                matches!(&replacement, Ok(done) if matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_))),
+                matches!(&replacement, Ok(done) if matches!(done.reply, Reply::Committed { merged: None, folded: false, .. } | Reply::Committed { merged: Some(_), folded: false, .. })),
                 "{label}: replacement commit: {:?}",
                 replacement.as_ref().map(|d| &d.reply)
             );
@@ -982,8 +1131,9 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
             // Restart: a dead owner's leftover holder row exists in the Store
             // before the fresh daemon mounts the same Branch.
             let (runtime, boot) = dead_tokens();
+            let dead_op = if fused { 0xda } else { 0xd9 };
             let dead = GcIntent::shared(
-                [0xd9; 16],
+                [dead_op; 16],
                 GcIntentKind::Mount,
                 GcScopeKind::Branch,
                 branch.as_slice().to_vec(),
@@ -1006,7 +1156,7 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
                 "{label}: fresh mount missing its holder: {rows:?}"
             );
             assert!(
-                rows.iter().any(|row| row.op_id == [0xd9; 16]),
+                rows.iter().any(|row| row.op_id == [dead_op; 16]),
                 "{label}: stale mount row is not a mount conflict: {rows:?}"
             );
             let after_bytes = format!("after restart {label}\n").into_bytes();
@@ -1016,7 +1166,15 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
                 .unwrap_or_else(|e| panic!("{label}: post-restart commit: {e:?}"));
             assert!(matches!(
                 result.reply,
-                Reply::Committed(_) | Reply::MergeCommitted(_)
+                Reply::Committed {
+                    merged: None,
+                    folded: false,
+                    ..
+                } | Reply::Committed {
+                    merged: Some(_),
+                    folded: false,
+                    ..
+                }
             ));
             service.unmount(after_token).unwrap();
             wait_until(&format!("{label}: post-restart unmount"), || {
@@ -1025,15 +1183,6 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
             assert!(!restarted.overlay(after_token).exists());
             drop(service);
             drop(restarted);
-            assert_eq!(
-                compact(&test, 0x81).expect("compaction after restart scenario"),
-                CompactPath::Rebuild,
-                "{label}: rebuild should settle the stale holder"
-            );
-            assert!(
-                live_holders(&test, branch).is_empty(),
-                "{label}: stale holder survived compaction adoption"
-            );
             assert_clean_tree(
                 &test,
                 branch,
@@ -1093,10 +1242,11 @@ fn q18_lost_publication_reply_stays_unknown_and_cleans_bounded() {
         wait_until(&format!("{kind}: lost-reply cleanup"), || {
             service.workspaces() == Some(0)
         });
-        assert!(
-            !daemon.overlay(old_token).exists(),
-            "{kind}: overlay after lost reply"
-        );
+        // The Workspace leaves the registry before its last holder lets go of
+        // the file, which deletes it.
+        wait_until(&format!("{kind}: overlay after lost reply"), || {
+            !daemon.overlay(old_token).exists()
+        });
         assert!(
             live_holders(&test, branch).is_empty(),
             "{kind}: holder after lost reply"

@@ -144,12 +144,18 @@ fn two_writeback_workspaces_merge_each_other() {
             if let Some(entry) = tree.get(theirs.as_bytes()) {
                 // A fold publishes without replacing the local view.
                 // Check the previous bytes (or absence) for that receipt.
-                let expected =
-                    if matches!(done.reply, layerfs_protocol::daemon::Reply::MergeFolded(_)) {
-                        before.as_deref()
-                    } else {
-                        Some(entry.payload.as_slice())
-                    };
+                let expected = if matches!(
+                    done.reply,
+                    layerfs_protocol::daemon::Reply::Committed {
+                        merged: Some(_),
+                        folded: true,
+                        ..
+                    }
+                ) {
+                    before.as_deref()
+                } else {
+                    Some(entry.payload.as_slice())
+                };
                 let size = peer
                     .try_exists()
                     .unwrap()
@@ -219,7 +225,7 @@ fn two_writeback_workspaces_merge_each_other() {
 fn read_only_access_writes_no_row() {
     let rig = rig::Rig::new("wb2-read-row");
     let a = rig.mount_writeback(1);
-    let revision = |rig: &rig::Rig| rig.harness.status(a.token).local.expect("local").revision;
+    let revision = |rig: &rig::Rig| rig.harness.local(a.token).revision;
     let before = revision(&rig);
     for _ in 0..5 {
         let _ = fs::read(root(&a).join("README.md")).unwrap();

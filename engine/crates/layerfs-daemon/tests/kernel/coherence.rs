@@ -5,7 +5,7 @@
 use crate::mounted;
 use crate::mutating;
 use layerfs_fuse::request::Opcode;
-use layerfs_protocol::daemon::{Activity, MountPhase};
+use layerfs_protocol::daemon::Activity;
 use mounted::{until, COMMAND};
 use mutating::{
     bytes_of, direct, errno, forced, frames, harness, opcodes, path_only, quiet, shell, unmounted,
@@ -138,7 +138,7 @@ fn shared_mapping_stores_are_published_and_never_change_size() {
     agree(&path, &content, "map, close, store, exit");
 
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
+    let work = h.mount_work(ready.token);
     assert_eq!((work.retained, work.terminal), (0, 0));
     let receipt = unmounted(&h, &ready);
     let counts = opcodes(&receipt);
@@ -161,7 +161,8 @@ fn shared_mapping_stores_are_published_and_never_change_size() {
 #[test]
 fn removed_references_keep_exact_state_without_open_custody() {
     let (f, h) = harness("-removed");
-    let helper = h.bind(1);
+    let through = h.mount(1);
+    let helper = through.token;
     let ready = h.mount(2);
     let root = Path::new(&ready.directory);
     let missing = |path: &Path| {
@@ -355,9 +356,10 @@ fn removed_references_keep_exact_state_without_open_custody() {
 
     drop((reference, directory, replaced, alias, writer, fresh, old));
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
+    let work = h.mount_work(ready.token);
     assert_eq!((work.retained, work.terminal), (0, 0));
     unmounted(&h, &ready);
+    unmounted(&h, &through);
     h.stop();
     f.cleanup();
 }
@@ -436,7 +438,7 @@ fn a_lookup_racing_create_unlink_and_rename_never_binds_a_stale_inode() {
         empty.load(Ordering::Relaxed),
     );
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
+    let work = h.mount_work(ready.token);
     println!("KERNEL_LOOKUP_RACE rounds={ROUNDS} found_missed_empty={observed:?} work={work:?}");
     assert!(observed.0 > 0, "the readers observed nothing");
     assert_eq!((work.retained, work.terminal), (0, 0));
@@ -569,7 +571,7 @@ fn size_never_shrinks_under_concurrent_append_and_refusals_stay_refused() {
     assert_eq!(fs::metadata(&path).unwrap().len(), (all.len() + 400) as u64);
 
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
+    let work = h.mount_work(ready.token);
     assert_eq!((work.retained, work.terminal), (0, 0));
     let receipt = unmounted(&h, &ready);
     let counts = opcodes(&receipt);
@@ -662,7 +664,7 @@ fn mutations_racing_the_status_probe_keep_normal_results_and_persist() {
             let before = appended.load(Ordering::SeqCst);
             assert_eq!(h.status(token).activity, Activity::Idle, "probe {probe}");
             let kernel = h.status(token).kernel.unwrap();
-            assert_eq!(kernel.phase, MountPhase::Ready);
+            assert!(kernel.mounted);
             assert!(!kernel.detached);
             // Requests keep being served after the status probe.
             until("mutation continued after the probe", || {
@@ -687,7 +689,7 @@ fn mutations_racing_the_status_probe_keep_normal_results_and_persist() {
         Activity::Idle,
         "control admission reopened"
     );
-    let work = status.kernel.unwrap().work.unwrap();
+    let work = h.mount_work(token);
     assert_eq!((work.retained, work.terminal), (0, 0));
     println!("KERNEL_PROBE_RACE probes={PROBES} records={records} work={work:?}");
     assert!(resident.try_wait().unwrap().is_none());

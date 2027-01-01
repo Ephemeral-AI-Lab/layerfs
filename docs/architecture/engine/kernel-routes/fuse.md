@@ -17,7 +17,7 @@ fuse -> workspace, never back.
 ## Session startup (`session/attach.rs`, `mount.rs`)
 
 ```text
- KernelSession::attach_with_abort(config, queue, services, identity)
+ KernelSession::attach(config, queue, services, identity)
    Filesystem  KernelFilesystem::new (root serial must match the mount)
    Directory   mkdir <mounts>/<new>, 0755; an existing path fails
                (skipped for an adopted explicit target)
@@ -41,7 +41,7 @@ fuse -> workspace, never back.
 | `AttachPhase` | On failure | Source |
 | --- | --- | --- |
 | `Filesystem`, `Directory`, `Device`, `Mount` | Remove the directory it made, stop the request owner | [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
-| `Handshake`, `Spawn`, `Serving`, `Receipt`, `Abort` | Stop service and keep an unverified session without a path-based detach. With identity evidence, use `force_unmount()`. Attach passes the same `Drained` or `StillMounted` receipt to the daemon. Plain and forced detach share one bounded finish. | [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
+| `Handshake`, `Spawn`, `Serving`, `Receipt`, `Abort` | Stop service and keep an unverified session without a path-based detach. With identity evidence, use `force_unmount()`. Attach passes the same `Drained` or `StillMounted` receipt to the daemon. | [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
 
 | Negotiated value | Value | Source |
 | --- | --- | --- |
@@ -49,7 +49,7 @@ fuse -> workspace, never back.
 | `max_write`, `max_readahead` | `READ_WINDOW` (128 KiB) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_background`, `congestion_threshold` | 1, 1; a writeback mount uses `WRITEBACK_BACKGROUND` (4) for both, chosen by an exploratory measurement | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Time granularity; `page_size` | 1 ns; `sysconf(PAGE_SIZE)` for the symlink-target limit | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
-| Receive loops | `RECEIVE_LOOPS` = `RECEIVE_SLOTS` = 2 | [`state.rs`](../../../../engine/crates/layerfs-fuse/src/session/state.rs), [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs) |
+| Receive loops | `RECEIVE_SLOTS` = 2, one loop per slot | [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs) |
 
 Serving is returned only after the mount exists, INIT completed and every
 receive loop entered; a spawn or a probe of the mount is not that evidence.
@@ -62,8 +62,8 @@ request service and immediately attempts `MNT_DETACH` or `fusermount3 -uz`,
 then verifies `/proc/self/mountinfo` against the mount identity captured at
 attach (rejecting stacked mounts and unreadable tables). A failed detach
 (`StillMounted`) keeps the revoked generation available for an explicit
-ticketed retry. Standalone callers of `KernelSession::attach` can still use
-plain `detach` (where `EBUSY` preserves service).
+ticketed retry. `force_unmount()` is the only teardown of a `KernelSession`:
+there is no plain, reversible detach.
 
 The session removes a private directory only while its identity still
 matches. It leaves adopted directories untouched. Worker cleanup never
@@ -91,7 +91,7 @@ request is answered, which a receive loop must never wait for.
    Received::request(bytes)   > MAX_INPUT_BYTES -> ENOTCONN
    RequestOwner::serve(future)  poll here; Pending -> park until woken
      Complete -> completed += 1
-     Retained(error) or panic -> failure kept, mount terminal
+     Retained(error) or panic -> keep first cause, count later, terminal
 ```
 
 The first request refused after a retained failure writes one stderr line
@@ -101,7 +101,7 @@ caller; a mount nobody uses after the failure gets no line. The doctor
 reports the same cause as [`workspace.activity`](../../control/doctor/checks.md), and the stopped
 mount makes the Workspace broken (`Binding::broken`, from `Kernel::stopped_by`): `workspace status`
 (from `WorkspaceStatus.broken`) and `sandbox get` (from the list's `broken`) read it as `broken`,
-`reason: failed`, `fix: layerfs workspace unmount <ws> --discard --force` (#1426, #469,
+`reason: failed`, `fix: layerfs workspace unmount <ws>` (#1426, #469,
 [Control calls](../daemon/control-calls.md#broken-workspaces), [`workspace.status`](../../api/sdk/workspace.md#workspacestatus), [`sandbox.get`](../../api/sdk/sandbox.md#sandboxget)). Both take only
 the innermost cause: the outer errors print the request, which can hold file
 bytes.
@@ -111,10 +111,10 @@ A request that ends itself (fenced, failed base demand, stale serial) is
 
 | Item | Meaning | Source |
 | --- | --- | --- |
-| `MountRequests` | Per-mount request owner: counts, retained failures, parked threads, and its `Fence`. Each serving thread reuses one thread-local `Waker`. A completed future drops before the lock records completion and clears active state. A retained reply records its original error and stops admission before its future drops outside the lock. Its permit stays active through destruction, including unwinding. A poll panic transfers the future to retained custody. The transition to zero active requests notifies any quiescence waiters. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
+| `MountRequests` | Per-mount request owner: counts, retained failures, parked threads, and its `Fence`. Each serving thread reuses one thread-local `Waker`. A completed future drops before the lock records completion and clears active state. A retained reply or a poll panic stops admission and counts one failure under the lock; only the first failure's original cause (the error, or the panic payload) is kept, and a later one's is dropped. The future, panicked or not, and any later cause drop only after the lock is released, so a destructor that panics again cannot poison it. Its permit stays active through destruction, including unwinding. The transition to zero active requests notifies any quiescence waiters. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `MountWork` | `active`, `retained`, `requests`, `completed`, `terminal` | [`work.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/work.rs) |
 | `stop_receive`, `stop_service` | Mark terminal. `stop_service` also stops the fence and unparks every running request. The last active request wakes any `wait_quiescent` callers, including while receiving remains open. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
-| `finish` | Requires a terminal owner with no active requests. After detach and join it releases failed requests outside the lock. The drain receipt derives active and retained counts from the registered threads and failures before release. No failed request is retried or credited as completed. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
+| `finish` | Requires a terminal owner with no active requests. After detach and join it releases the first failure's cause outside the lock and clears the count. The drain receipt derives active and retained counts from the registered threads and the failure count before release. `inspect_failure` and `stopped_by` read the first cause in place. No failed request is retried or credited as completed. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 
 A receive loop runs its request itself, so a request waiting on a Store
 reader holds its loop; two loops let one request proceed while another waits.
@@ -199,10 +199,9 @@ READ/WRITE frames ([`accounting.rs`](../../../../engine/crates/layerfs-fuse/src/
 | `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes the only descriptor |
 | `attach` | `mount` type `fuse`, source `layerfs` | The daemon is mount owner; commands enter through `allow_other` |
 | `attach_user` | `fusermount3` (setuid helper on `PATH`) | `Mounting::User` (the `fuse-user` route): no `allow_other` by default, so only the owner's identity, which the commands share, enters; with `SessionConfig::allow_other` (a host mount's `--allow-other`, below) it is added and any identity enters under `default_permissions`; type `fuse`, source `layerfs` as for `attach` |
-| `detach` | `umount2(dir, 0)`; `fusermount3 -u -- dir` for `Mounting::User` | Standalone plain detach: one attempt; `EBUSY` keeps the mount serving; a helper past `HELPER_WAIT` is killed and answers `ETIMEDOUT` |
 | `detach_lazy` | `umount2(dir, MNT_DETACH)`; `fusermount3 -uz -- dir` for `Mounting::User` | Forced teardown: detaches the mount from the namespace immediately even while external processes hold descriptors or working directories there; bounded by `HELPER_WAIT` on `Mounting::User` |
 | `is_mount_point`, `mount_entry`, `entries`, `mounted_at` | read `/proc/self/mountinfo` | Rejects same-device bind targets and stacked rows at the target or control path; collects target and control in one table scan; sends nothing to the mount. Used after `detach_lazy` to verify the mount left the table before completing forced teardown |
-| `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`). The daemon requires a writable control on both routes: if missing or denied, Attach unwinds the mount and reports `attach:abort` after disposal (or `unmount:still_mounted` if disposal cannot confirm detach). Standalone callers of `KernelSession::attach` can still use plain detach without an abort control |
+| `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`). The daemon requires a writable control on both routes: if missing or denied, Attach unwinds the mount and reports `attach:abort` after disposal (or `unmount:still_mounted` if disposal cannot confirm detach). Every `KernelSession::attach` requires it |
 | `abort` | `write(control, "1")` | One write: `Written`, `Short(n)` or `Failed(errno)` |
 
 All in [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs).
@@ -237,8 +236,8 @@ privilege (`KernelRoute::FuseUser`, `Mounting::User`). The setuid
 mount owner, root included in the refusal. WSL2's `\\wsl.localhost` server
 (plan9) runs as root and only sets its filesystem uid to the default user
 per request, so a Windows program is refused every access. An
-`AttachWith { allow_other: true }` (record kind 24, 25 with a target; a
-host mount's `--allow-other`) adds `allow_other` before
+`Attach { allow_other: true }` (flag bit 3; a host mount's
+`--allow-other`) adds `allow_other` before
 `default_permissions`: any identity enters and the kernel checks each access
 against the inode's owner, group and mode with the caller's filesystem
 uid, so the plan9 server acts with the default user's rights. `fusermount3`
@@ -323,7 +322,7 @@ re-run or broaden those proofs.
 
 ## Writeback mounts
 
-A Workspace attached with `AttachWith { writeback: true }` (`--writeback`)
+A Workspace attached with `Attach { writeback: true }` (`--writeback`)
 negotiates `FUSE_WRITEBACK_CACHE`. The kernel then owns the file size and
 `O_APPEND`, keeps written pages dirty and writes them out later as WRITEs
 carrying `FUSE_WRITE_CACHE`. The adapter sends every WRITE of such a mount

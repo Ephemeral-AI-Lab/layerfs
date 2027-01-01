@@ -43,8 +43,8 @@ before you report it.
       v
  S1, S2 or S3, by this change ----> holds the change
  S1 or S2, only suspected ---------> holds it until someone has tried it
- S1, S2 or S3, already on main ----> does not hold it, but the merge
-                                    waits until it has its own issue
+ S1, S2 or S3, already on main ----> does not hold it: open its own issue
+                                    and go on
 a security finding ----------------> never in public: see below
  S4 -------------------------------> the author decides
 ```
@@ -61,7 +61,7 @@ for a finding too:
 
 | | What happens | Examples from real LayerFS bugs |
 | --- | --- | --- |
-| **S1** | data or history is lost, changed or unreadable; an answer says something was done and it was not; a secret or a scope is open | a merge drops a file and reports no conflict; an unmount closes a Workspace with uncommitted work |
+| **S1** | data or history is lost, changed or unreadable; an answer says something was done and it was not; a secret or a scope is open | a merge drops a file and reports no conflict; a restore of an older backup replaces a newer Store and reports success |
 | **S2** | a crash, a hang, a mount or Store that stays broken; growth without a limit; a broken rule of the owner; a slowdown over the limit on a hot path | Commits wait for each other for good; after one full disk, every later Commit is refused |
 | **S3** | a wrong or incomplete answer, or a wrong refusal, that has a way around it; a message with wrong advice | a write is refused `Busy` though nobody else writes; a status lists no changes while a Commit holds them |
 | **S4** | wording, names, format, a smaller improvement | a misspelled help line |
@@ -94,9 +94,9 @@ for a finding too:
 
 | | This change | Already on `main` |
 | --- | --- | --- |
-| **S1** | fixed, with a test. No exception | its own issue at once, and tell the owner. A secret or a scope: [privately](#a-security-finding) |
-| **S2** | fixed, with a test; only the owner may accept it open | its own issue before the merge |
-| **S3** | fixed; or a maintainer accepts an issue for it | its own issue before the merge |
+| **S1** | fixed, with a test. No exception | its own issue at once, and tell the owner; the merge goes on. A secret or a scope: [privately](#a-security-finding) |
+| **S2** | fixed, with a test; only the owner may accept it open | its own issue; the merge goes on |
+| **S3** | fixed; or a maintainer accepts an issue for it | its own issue; the merge goes on |
 | **S4** | the author decides, in one line | nothing |
 
 ### A security finding
@@ -131,7 +131,9 @@ one open:
   test;
 - a check or a test that was removed, loosened or skipped, with nothing in
   its place;
-- a test that fails now and then: one failure in 20 runs is a failure;
+- a test this change adds or changes that fails now and then: one failure in
+  20 runs is a failure. It gets one fix, then it is deleted. An older test that
+  also fails on `main` [holds nothing](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge);
 - a [test you must run](tests.md) that nobody ran;
 - a cost the author did not name, or a buffer, cache or queue without a
   limit;

@@ -17,7 +17,7 @@ mod mounted;
 #[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
-use layerfs_protocol::daemon::{AbortDisposition, DetachDisposition, Reply};
+use layerfs_protocol::daemon::{AbortDisposition, Reply};
 use mounted::{fusectl, mount_entry, until};
 use rig::{root, Rig};
 use std::{
@@ -117,8 +117,7 @@ fn force_retires_a_copied_mount_after_aborting_the_connection() {
         panic!("expected forced teardown");
     };
     assert_eq!(receipt.token, token);
-    assert_eq!(receipt.outcome.facts.abort, AbortDisposition::Written);
-    assert_eq!(receipt.outcome.facts.detach, DetachDisposition::Detached);
+    assert_eq!(receipt.abort, AbortDisposition::Written);
     let drained = done.kernel.as_ref().expect("drain receipt");
     assert!(drained.removed.is_ok(), "{drained:?}");
     assert_eq!(drained.work.active, 0);
@@ -211,9 +210,17 @@ fn a_failed_directory_removal_survives_a_successful_forced_detach() {
         drained.removed.as_ref().unwrap_err().raw_os_error(),
         Some(nix::libc::EACCES)
     );
-    assert!(!drained.clean());
+    assert!(
+        !(drained.pending.is_none()
+            && drained.removed.is_ok()
+            && drained
+                .outcome
+                .as_ref()
+                .is_none_or(|outcome| outcome.is_clean())),
+        "{drained:?}"
+    );
     assert_eq!(
-        drained.forced.unwrap().abort,
+        drained.forced.abort,
         Some(layerfs_fuse::mount::AbortWrite::Written)
     );
     assert_eq!(drained.work.active, 0);

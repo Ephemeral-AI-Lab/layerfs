@@ -20,7 +20,7 @@ use layerfs_persistence::upgrade::{
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use support::pg::fault_proxy::{
-    assert_reached, flight, proxied_url, steps, this_turn, Fault, FaultProxy,
+    assert_reached, flight, proxied_url, steps, Fault, FaultProxy, Take,
 };
 use support::pg::fixture::{FixtureDb, SCHEMA};
 use support::pg::wire_tap::Tap;
@@ -161,7 +161,7 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
     eprintln!("clean {}", flight(&clean));
     // The points of a killed backend: a server that loses its client within
     // the conversion ends it, so the first message of a reply counts too.
-    let cuts = this_turn("wire", steps(&clean, Fault::HoldKill));
+    let cuts = Take::Whole.of("wire", steps(&clean, Fault::HoldKill));
     let (mut old, mut new) = (0, 0);
     for &at in &cuts {
         let db = FixtureDb::restore(&admin, &format!("cut{at}"));

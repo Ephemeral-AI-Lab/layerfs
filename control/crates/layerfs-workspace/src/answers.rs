@@ -196,7 +196,10 @@ pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
         ("partial".to_owned(), SdkValue::Bool(partial)),
         (
             "branch_moved".to_owned(),
-            SdkValue::Bool(answer.get_bool("headMovedSinceMount")),
+            match answer.get("headMovedSinceMount") {
+                Some(SdkValue::Bool(moved)) => SdkValue::Bool(*moved),
+                _ => SdkValue::Null,
+            },
         ),
     ];
     let since = answer.get_int("activitySinceMs");
@@ -219,7 +222,10 @@ pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
             or_else(take(answer, "base"), || take(answer, "baseLayer")),
         ),
         ("base_layer".to_owned(), take(answer, "baseLayer")),
-        ("warning".to_owned(), take(answer, "brokenCause")),
+        (
+            "warning".to_owned(),
+            or_else(take(answer, "brokenCause"), || take(answer, "headUnread")),
+        ),
         ("published".to_owned(), take(answer, "published")),
         // the Branch's head as `branch get` names it, when it was read
         // (`headMovedSinceMount` is null when it was not): its head Commit,

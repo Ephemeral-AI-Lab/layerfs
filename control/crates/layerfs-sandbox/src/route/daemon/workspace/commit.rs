@@ -12,13 +12,14 @@ use layerfs_protocol::sdk::SdkValue;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommitReply {
     /// Published against the head the Workspace was bound to, or forced.
-    Committed(Box<CommitOutcome>),
-    /// Publication confirmed but the local base was not advanced.
-    Folded(Box<CommitOutcome>),
-    /// A folded publication with merge diagnostics.
-    MergeFolded(Box<MergedCommit>),
-    /// Merged with a moved head, then published.
-    Merged(Box<MergedCommit>),
+    Committed {
+        /// The publication.
+        outcome: Box<CommitOutcome>,
+        /// The merge with a moved head made before publishing, if any.
+        merged: Option<Box<MergedCommit>>,
+        /// Publication confirmed but the local base was not advanced.
+        folded: bool,
+    },
     /// Refused for conflicts; nothing was published.
     Conflict(Box<ConflictReport>),
 }
@@ -32,16 +33,18 @@ impl WorkspaceApi<'_> {
         &mut self,
         token: WorkspaceToken,
     ) -> Result<CommitOutcome, Box<OperationFailure>> {
-        let request = Request::Commit(CommitControl {
-            token,
-            force: false,
-            message: None,
-            caller: None,
-            expected: None,
-        });
+        let request = Request::Commit(
+            CommitControl {
+                token,
+                force: false,
+                message: None,
+                caller: None,
+                expected: None,
+            },
+            None,
+        );
         match self.exchange(request.clone())? {
-            Reply::Committed(outcome) | Reply::Folded(outcome) => Ok(outcome),
-            Reply::MergeCommitted(merged) | Reply::MergeFolded(merged) => Ok(merged.outcome),
+            Reply::Committed { outcome, .. } => Ok(outcome),
             reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }
@@ -75,10 +78,7 @@ impl WorkspaceApi<'_> {
         attempt: Option<layerfs_history::CommitAttempt>,
         scope: Option<[u8; 32]>,
     ) -> Result<(CommitReply, Option<SdkValue>), Box<OperationFailure>> {
-        let request = match attempt {
-            Some(id) => Request::CommitAttempt(control, id),
-            None => Request::Commit(control),
-        };
+        let request = Request::Commit(control, attempt);
         let (reply, telemetry) = match scope {
             Some(scope) => exchange_traced(self.control, request.clone(), scope)?,
             None => (self.exchange(request.clone())?, None),
@@ -89,10 +89,15 @@ impl WorkspaceApi<'_> {
 
 fn answered(request: Request, reply: Reply) -> Result<CommitReply, Box<OperationFailure>> {
     match reply {
-        Reply::Folded(outcome) => Ok(CommitReply::Folded(Box::new(outcome))),
-        Reply::MergeFolded(merged) => Ok(CommitReply::MergeFolded(merged)),
-        Reply::Committed(outcome) => Ok(CommitReply::Committed(Box::new(outcome))),
-        Reply::MergeCommitted(merged) => Ok(CommitReply::Merged(merged)),
+        Reply::Committed {
+            outcome,
+            merged,
+            folded,
+        } => Ok(CommitReply::Committed {
+            outcome: Box::new(outcome),
+            merged,
+            folded,
+        }),
         Reply::Conflict(report) => Ok(CommitReply::Conflict(report)),
         reply => Err(OperationFailure::unexpected(request, reply)),
     }

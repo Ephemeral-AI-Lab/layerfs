@@ -6,7 +6,7 @@
 //! codes. A daemon control refusal is the Sandbox's
 //! (`layerfs_sandbox::route::daemon::refusal`).
 use layerfs_history::{CommitId, CommitOutcome};
-use layerfs_protocol::daemon::{CommitKnowledge, ConflictReport, ForcedOutcome, WorkspaceStatus};
+use layerfs_protocol::daemon::{CommitKnowledge, ConflictReport, ForceUnmounted, WorkspaceStatus};
 use layerfs_protocol::sdk::{
     commit_value, conflicts, conflicts_truncated, hex, lww, lww_truncated,
 };
@@ -46,7 +46,7 @@ pub fn mounted(workspace: &MountedWorkspace, branch: &str) -> SdkValue {
 /// receipt names has the writeback cache, and whether a failed kernel
 /// request stopped a FUSE mount. Status itself reads no Store;
 /// `current_head` is the head the caller read separately (`None` when that
-/// read failed).
+/// read failed, which the answer's warning says).
 pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) -> SdkValue {
     let binding = &status.binding;
     let kernel = status.kernel.as_ref();
@@ -127,17 +127,25 @@ fn outcome(
 /// moved; a conflict is the `Conflict` refusal.
 pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
     let value = match reply {
-        CommitReply::Committed(done) | CommitReply::Folded(done) => Ok(outcome(
+        CommitReply::Committed {
+            outcome: done,
+            merged: None,
+            ..
+        } => Ok(outcome(
             done,
             SdkValue::Null,
             SdkValue::List(Vec::new()),
             false,
         )),
-        CommitReply::Merged(done) | CommitReply::MergeFolded(done) => Ok(outcome(
-            &done.outcome,
-            SdkValue::map([("from", head(done.from)), ("head", head(done.head))]),
-            lww(&done.lww),
-            lww_truncated(&done.lww),
+        CommitReply::Committed {
+            outcome: done,
+            merged: Some(merge),
+            ..
+        } => Ok(outcome(
+            done,
+            SdkValue::map([("from", head(merge.from)), ("head", head(merge.head))]),
+            lww(&merge.lww),
+            lww_truncated(&merge.lww),
         )),
         CommitReply::Conflict(report) => Err(SdkRefusal {
             code: "Conflict".to_owned(),
@@ -192,7 +200,7 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
         }),
     }?;
     Ok(match reply {
-        CommitReply::Folded(_) | CommitReply::MergeFolded(_) => layerfs_home::disk::with_field(
+        CommitReply::Committed { folded: true, .. } => layerfs_home::disk::with_field(
             value,
             "warning",
             SdkValue::text("The Workspace kept its previous base and local edits. Check the Branch for the current view."),
@@ -257,14 +265,14 @@ fn commit_notice(commit: &CommitKnowledge) -> SdkValue {
 }
 
 /// What the forced teardown established.
-pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
+pub fn force_unmounted(outcome: &ForceUnmounted) -> SdkValue {
     let text = |value: &dyn std::fmt::Debug| SdkValue::text(format!("{value:?}"));
     SdkValue::map([
         ("kind", SdkValue::text("ForceUnmounted")),
-        ("abort", text(&outcome.facts.abort)),
-        ("detach", text(&outcome.facts.detach)),
+        ("abort", text(&outcome.abort)),
+        ("detach", SdkValue::text("Detached")),
         ("cleanup", text(&outcome.cleanup)),
-        ("commit", commit_notice(&outcome.facts.commit)),
+        ("commit", commit_notice(&outcome.commit)),
     ])
 }
 
