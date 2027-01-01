@@ -10,6 +10,11 @@ from check_product_boundary import (
     AI_CO_AUTHOR,
     BARE_SPAWN,
     FUSER_GIT,
+    PANIC_BOUNDARIES,
+    PANIC_ESCAPES,
+    PANIC_MISSING,
+    PANIC_UNGUARDED,
+    PANIC_UNWIRED,
     RETIRED_NAME,
     RETIRED_NAMES,
     RETIRED_PACKAGES,
@@ -20,6 +25,7 @@ from check_product_boundary import (
     fault_feature_violations,
     fuser_source_violations,
     layer_violations,
+    panic_boundary_violations,
     production_files,
     retired_name_findings,
     retired_name_violations,
@@ -1258,6 +1264,136 @@ class BareThreadStart(unittest.TestCase):
             self.assertEqual(violations(crate / "sql/schema.sql", "std::thread::spawn(|| {});\n"), [])
 
 
+class PanicBoundaryTests(unittest.TestCase):
+    """layerfs-project#217: the work behind each panic boundary runs inside `catch_unwind`, judged
+    in its entry function's body alone."""
+
+    REPOSITORY = Path(__file__).resolve().parents[1]
+    NFS = "engine/crates/layerfs-nfs/src/server.rs"
+    FUSE = "engine/crates/layerfs-fuse/src/dispatch/requests.rs"
+    CONNECTION = "api/crates/layerfs-api/src/worker/connection.rs"
+    CALL = "api/crates/layerfs-api/src/dispatch/run/call.rs"
+    CALL_JSON = "api/crates/layerfs-api/src/dispatch/run/call_json.rs"
+    NODE_CALL = "api/crates/layerfs-node/src/call.rs"
+    NODE_CONTROL = "api/crates/layerfs-node/src/control.rs"
+
+    @staticmethod
+    def line(source, needle):
+        return source.count("\n", 0, source.index(needle)) + 1
+
+    RUN_ONE = "fn run_one(&self) {\n    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));\n}\n"
+    SETTLE = (
+        "fn settle(s: &Shared, mut tickets: Tickets) {\n"
+        "    let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel)));\n"
+        "}\n"
+    )
+
+    def findings(self, sources, include_sdk=True):
+        sources = dict(sources)
+        control = sources.get(self.NODE_CONTROL)
+        if control is not None and "fn run_one" not in control:
+            sources[self.NODE_CONTROL] = control + self.RUN_ONE
+        nfs = sources.get(self.NFS)
+        if nfs is not None and "fn settle" not in nfs:
+            sources[self.NFS] = nfs + self.SETTLE
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative, *_ in PANIC_BOUNDARIES:
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(sources.get(relative, (self.REPOSITORY / relative).read_text()))
+            return panic_boundary_violations(root, include_sdk=include_sdk)
+
+    @staticmethod
+    def outside(path, line, call, function):
+        return (path, line, PANIC_ESCAPES.format(call=call, function=function))
+
+    def test_the_repository_passes_with_and_without_the_node_binding(self):
+        self.assertEqual(panic_boundary_violations(self.REPOSITORY), [])
+        self.assertEqual(panic_boundary_violations(self.REPOSITORY, include_sdk=False), [])
+
+    def test_every_entry_boundary_catches_removal_of_its_guard(self):
+        live_files = {relative: (self.REPOSITORY / relative).read_text() for relative, *_ in PANIC_BOUNDARIES}
+        for relative, function, guarded, wired, node_only in PANIC_BOUNDARIES:
+            if not guarded:
+                continue
+            with self.subTest(relative=relative, function=function):
+                text = live_files[relative]
+                fn_at = text.index(f"fn {function}")
+                cu_at = text.index("catch_unwind(", fn_at)
+                hollowed = text[:cu_at] + "unwound(" + text[cu_at + len("catch_unwind(") :]
+                found = self.findings({relative: hollowed}, include_sdk=True)
+                self.assertTrue(any(p == relative and function in r for p, _, r in found), found)
+                if node_only:
+                    self.assertEqual(self.findings({relative: hollowed}, include_sdk=False), [])
+
+    def test_a_missing_file_or_function_fails_closed(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(
+                panic_boundary_violations(root, include_sdk=False),
+                [(rel, 1, PANIC_MISSING.format(function=fn)) for rel, fn, _, _, node in PANIC_BOUNDARIES if not node],
+            )
+            self.assertEqual(
+                panic_boundary_violations(root),
+                [(rel, 1, PANIC_MISSING.format(function=fn)) for rel, fn, _, _, _ in PANIC_BOUNDARIES],
+            )
+        for source in (
+            "fn answer(shared: &Shared, record: &[u8]) -> Option<Vec<u8>>;",
+            "trait Foo { fn answer(shared: &Shared) -> Option<Vec<u8>>; }\n"
+            "fn unrelated() { catch_unwind(AssertUnwindSafe(|| dispatch())); }\n",
+            "struct answer;\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    self.findings({self.NFS: source}),
+                    [(self.NFS, 1, PANIC_MISSING.format(function="answer"))],
+                )
+
+    def test_comments_strings_and_dummy_guards_are_refused(self):
+        nfs = (
+            "// catch_unwind(AssertUnwindSafe(|| dispatch(shared)))\n"
+            "fn answer(shared: &Shared) {\n"
+            "    let _ = catch_unwind(|| {});\n"
+            "    dispatch(shared);\n"
+            "}\n"
+            "fn settle(shared: &Shared, mut tickets: Tickets) {\n"
+            "    let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&shared.kernel)));\n"
+            "}\n"
+        )
+        self.assertEqual(
+            self.findings({self.NFS: nfs}),
+            [self.outside(self.NFS, 4, "dispatch(", "answer")],
+        )
+
+    def test_the_helpers_must_hand_the_work_on(self):
+        call_json = (
+            "fn run(families: &'static [Family]) -> Ran { (scoped(families), false) }\n"
+            "pub(crate) fn call_json_with_stop(families: &'static [Family]) -> String {\n"
+            "    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n"
+            "        let answer = run(families); json::print(&answer)\n"
+            "    }))\n"
+            "}\n"
+        )
+        start = (
+            "pub fn start(&self) -> Option<String> {\n"
+            "    let run = move || std::panic::catch_unwind(std::panic::AssertUnwindSafe("
+            "|| crate::call_json_cancellable(&name)));\n"
+            "    let _ = false;\n"
+            "    Builder::new().spawn(|| {})\n"
+            "}\n"
+        )
+        found = self.findings({self.CALL_JSON: call_json, self.NODE_CALL: start})
+        self.assertEqual(
+            found,
+            [
+                (self.CALL_JSON, 1, PANIC_UNWIRED.format(call="call_scoped_with_stop(", function="run")),
+                (self.NODE_CALL, 1, PANIC_UNWIRED.format(call="self.control.submit(", function="start")),
+                (self.NODE_CALL, 1, PANIC_UNWIRED.format(call=".spawn(run)", function="start")),
+            ],
+        )
+
+
 class LayerBoundaryTests(unittest.TestCase):
     def test_unknown_crate_requires_a_layer(self):
         self.assertTrue(dependency_violations('[package]\nname="layerfs-new"'))
@@ -1398,6 +1534,13 @@ class FuserSourcePin(unittest.TestCase):
         lock = tomllib.loads((repository / "Cargo.lock").read_text())
         config = tomllib.loads((repository / ".cargo/config.toml").read_text())
         self.assertFalse(fuser_source_violations(manifests, lock, config))
+
+    def test_domain_prefilter_catches_mixed_separators(self):
+        from check_product_boundary import component_violations
+
+        path = Path("core/crates/layerfs-content/src/lib.rs")
+        for sample in ("layerfs_api-core", "layerfs-api_core", "layerfs_store-service", "layerfs-store_service"):
+            self.assertTrue(component_violations(path, f"// {sample}\n"), sample)
 
 
 if __name__ == "__main__":

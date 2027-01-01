@@ -1,7 +1,12 @@
+import io
+import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -191,6 +196,178 @@ class SelectionAgainstTheTree(unittest.TestCase):
 
     def test_binding_tests_are_in_no_tier(self):
         self.assertNotIn("layerfs-node", {package for package, _, _ in ci_tests.test_targets(self.meta)})
+
+
+class FaultSelectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.meta = ci_tests.metadata()
+        cls.tests = set()
+        cls.targets = set()
+        for package, name, root in ci_tests.test_targets(cls.meta):
+            cls.targets.add((package, name))
+            for file, (path, _) in ci_tests.sources(root).items():
+                cls.tests |= {(package, name, path + test) for _, test in ci_tests.tests_of(ci_tests.text_of(file))}
+        cls.features = {package["name"]: package["features"] for package in cls.meta["packages"]}
+
+    def test_every_fault_row_names_a_real_test_feature_and_gate(self):
+        for row in ci_tests.FAULT:
+            with self.subTest(row=f"{row.package} {row.binary}"):
+                self.assertIn((row.package, row.binary), self.targets)
+                self.assertTrue(set(row.features) <= set(self.features[row.package]))
+                self.assertFalse(set(row.features) & set(self.features[row.package].get("default", [])))
+                self.assertIn(row.requires, (None, *ci_tests.HOST_GATES))
+                for name in row.tests:
+                    self.assertIn((row.package, row.binary, name), self.tests, f"missing {row.package} {row.binary} {name}")
+        for path, requires in ci_tests.FAULT_JS:
+            self.assertTrue((ci_tests.ROOT / path).is_file(), path)
+            self.assertIn(requires, (None, *ci_tests.HOST_GATES))
+
+    def test_workspace_build_groups_collapse_to_at_most_three_invocations(self):
+        groups = ci_tests.workspace_build_groups(ci_tests.FAULT)
+        self.assertLessEqual(len(groups), 3)
+        self.assertEqual([g[0] for g in groups], ["plain", "fault", "extra"])
+        mixed = ci_tests.fault("layerfs-api", "x", "t", features=("machine", "worker-fault"))
+        mg = ci_tests.workspace_build_groups([mixed])
+        self.assertEqual([g[0] for g in mg], ["fault"])
+
+    def test_skip_detection_counts_not_run_and_ignores_metric_fields(self):
+        name = "x::y"
+        ok = f"running 1 test\ntest {name} ... ok\n"
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, ""), ("passed", ""))
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "NOT_RUN: missing binary\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "SKIPPED not root\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "NOT RUN: absent\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "skipped: env unset\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "foo: SKIPPED x\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "result: skipped: x\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "not_run: missing tool\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "NOT_RUN: 123\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "NOT RUN: 1 missing\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "NOT_RUN: \"foo\"\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "NOT_RUN: 'foo'\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok, "SKIPPED: \"no docker\"\n")[0], "not_run")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok + "skipped: 0\nSKIPPED: 0\nnot_run: 0\n", ""), ("passed", ""))
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok + "metric=NOT_RUN\n", ""), ("passed", ""))
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok + "{\"status\":\"NOT_RUN\"}\n", ""), ("passed", ""))
+        self.assertEqual(ci_tests.rust_verdict(name, 0, ok + "NOT_RUN=1\nSKIPPED=1\n", ""), ("passed", ""))
+        self.assertEqual(ci_tests.rust_verdict(name, None, ok, "")[0], "failed")
+        self.assertEqual(ci_tests.rust_verdict(name, 0, "test x::y ... ignored\n", "")[0], "failed")
+
+    def test_tap_counts_skip_todo_case_insensitive_and_nested_subtests(self):
+        tap = (
+            "TAP version 13\n"
+            "# Subtest: parent\n"
+            "    ok 1 - child # skip nested reason\n"
+            "ok 2 - parent\n"
+            "ok 3 - pids # SKIP NOT_RUN: needs pids limit\n"
+            "ok 4 - name with # hash inside # SKIP real\n"
+            "ok 5 - pending # TODO later\n"
+            "ok 6 - tag # SKIP_FOO\n"
+            "not ok 7 - boom\n"
+        )
+        self.assertEqual(
+            ci_tests.tap_results(tap),
+            [
+                ("child", "not_run", "skip nested reason"),
+                ("parent", "passed", ""),
+                ("pids", "not_run", "SKIP NOT_RUN: needs pids limit"),
+                ("name with # hash inside", "not_run", "SKIP real"),
+                ("pending", "not_run", "TODO later"),
+                ("tag # SKIP_FOO", "passed", ""),
+                ("boom", "failed", ""),
+            ],
+        )
+
+    def test_fault_runner_batched_builds_skips_and_exit_codes(self):
+        host = ci_tests.Host("linux", False, False, None, False, False)
+        tap = "TAP version 13\nok 1 - ok\nok 2 - lim # SKIP NOT_RUN: pids\n1..2\n"
+        seen = []
+
+        def fake_run(cmd, **opts):
+            seen.append((cmd, opts))
+            if cmd[0] == "cargo" and "--no-run" in cmd:
+                want = {w.split("=", 1)[1] for w in cmd if w.startswith("--test=")}
+                lines = []
+                for row in ci_tests.FAULT:
+                    if row.binary in want:
+                        lines.append(json.dumps({
+                            "manifest_path": f"/r/{row.package}/Cargo.toml",
+                            "executable": f"/t/{row.package}-{row.binary}",
+                            "target": {"name": row.binary, "kind": ["test"]},
+                        }))
+                return subprocess.CompletedProcess(cmd, 0, "\n".join(lines), "")
+            if cmd[-3:] == ["--list", "--format", "terse"]:
+                pkg, _, binary = cmd[0].rsplit("/", 1)[1].split("-", 1)[0], "", cmd[0].rsplit("/", 1)[1]
+                names = [
+                    n for r in ci_tests.FAULT if f"{r.package}-{r.binary}" == binary for n in r.tests
+                ]
+                return subprocess.CompletedProcess(cmd, 0, "".join(f"{n}: test\n" for n in names), "")
+            if "--exact" in cmd:
+                name = cmd[cmd.index("--exact") + 1]
+                extra = "NOT_RUN: self-skip\n" if "table_lock" in name else ""
+                return subprocess.CompletedProcess(cmd, 0, f"test {name} ... ok\n", extra)
+            if cmd[:2] == ["node", "--test"]:
+                return subprocess.CompletedProcess(cmd, 0, tap, "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with redirect_stdout(io.StringIO()) as buf:
+            rc = ci_tests.main(["fault", "--jobs", "2"], run=fake_run, host=host)
+        self.assertEqual(rc, 2)  # INCOMPLETE: host-gated + self-skipped rows exist
+        self.assertIn("NOT_RUN layerfs-home call table_lock::", buf.getvalue())
+        self.assertIn("NOT_RUN node api/node/test/calls/concurrency.test.mjs lim", buf.getvalue())
+        cargo_builds = [c for c, _ in seen if c[0] == "cargo" and "--no-run" in c]
+        self.assertLessEqual(len(cargo_builds), 3)
+        self.assertTrue(all("--workspace" in c for c in cargo_builds))
+
+        with redirect_stdout(io.StringIO()):
+            show_rc = ci_tests.main(["fault", "--show"], run=fake_run, host=host)
+        self.assertEqual(show_rc, 0)
+
+        full_host = ci_tests.Host("linux", True, False, "/usr/bin/fusermount3", True, True)
+        def full_run(cmd, **opts):
+            if cmd[:4] == ["cargo", "+1.85.1", "build", "--locked"]:
+                if "--bin" in cmd:
+                    name = cmd[cmd.index("--bin") + 1]
+                    pkg = cmd[cmd.index("-p") + 1]
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        json.dumps({
+                            "manifest_path": f"/r/{pkg}/Cargo.toml",
+                            "executable": f"/t/{name}",
+                            "target": {"name": name, "kind": ["bin"]},
+                        }),
+                        "",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "--exact" in cmd and "wide" in cmd[cmd.index("--exact") + 1]:
+                return subprocess.CompletedProcess(cmd, 1, "", "boom\n")
+            return fake_run(cmd, **opts)
+        with redirect_stdout(io.StringIO()) as full_buf:
+            full_rc = ci_tests.main(["fault", "--include-wide", "--jobs", "2"], run=full_run, host=full_host)
+        self.assertEqual(full_rc, 1)
+        self.assertIn("FAILED  layerfs-store-service commit_fault_wide", full_buf.getvalue())
+
+        def pass_run(cmd, **opts):
+            if cmd[:2] == ["node", "--test"]:
+                return subprocess.CompletedProcess(cmd, 0, "TAP version 13\nok 1 - ok\n1..1\n", "")
+            if "--exact" in cmd:
+                name = cmd[cmd.index("--exact") + 1]
+                return subprocess.CompletedProcess(cmd, 0, f"test {name} ... ok\n", "")
+            return full_run(cmd, **opts)
+
+        with redirect_stdout(io.StringIO()):
+            pass_rc = ci_tests.main(["fault", "--include-wide", "--jobs=2"], run=pass_run, host=full_host)
+        self.assertEqual(pass_rc, 0)
+        with self.assertRaises(SystemExit):
+            ci_tests.main(["fault", "--jobs=bad"], run=pass_run, host=full_host)
+        code, out, err = ci_tests.bounded(
+            subprocess.run,
+            [sys.executable, "-c", "import sys, time; sys.stdout.buffer.write(b\"\\xffok\\n\"); sys.stdout.flush(); time.sleep(5)"],
+            0.3,
+        )
+        self.assertIsNone(code)
+        self.assertIn("ok", out)
 
 
 if __name__ == "__main__":

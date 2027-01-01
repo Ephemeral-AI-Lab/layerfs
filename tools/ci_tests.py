@@ -13,13 +13,21 @@ A test is `(package, program, test)`. In a list, `(package, program)` is all of 
 and `(package, program, module)` all of a module.
 """
 
+import concurrent.futures
 import functools
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
+from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -372,3 +380,722 @@ def picked(tier, meta, change=None):
     names = {key[:2] for key in BASIC}
     names |= {(package, name) for package, name, _ in test_targets(meta) if change.takes((package, name, ""))}
     return sorted(names), lambda key: key in BASIC or change.takes(key) and key not in load and key not in slow
+
+
+class Fault(NamedTuple):
+    package: str
+    features: tuple
+    binary: str
+    requires: str | None
+    serial: bool
+    wide: bool
+    tests: tuple
+
+
+def fault(package, binary, *tests, features=(), requires=None, serial=False, wide=False):
+    """One FAULT row: tests of one test binary of `package`, built with `features`."""
+    return Fault(package, features, binary, requires, serial, wide, tests)
+
+
+# layerfs-project#217: panic, crash, hang, thread-limit, and wire-fault tests on main.
+# `fault` runs every admitted test individually (non-serial in parallel when --jobs > 1,
+# serial isolated), counts NOT_RUN/SKIPPED/skipped: and TAP # SKIP as not_run (never passed),
+# and builds with --workspace per feature profile so warm builds are reused instead of 30+ `-p` builds.
+FAULT = (
+    fault("layerfs-telemetry", "timer", "basic::panic_unwinds_without_a_fabricated_report", "basic::a_panic_caught_inside_the_operation_leaves_the_recording_usable"),
+    fault("layerfs-storage", "encoding", "codec_frames::every_truncation_of_a_valid_frame_is_refused_without_panicking"),
+    fault("layerfs-storage", "save", "trial_fault::a_trial_that_panics_fails_its_save_alone", features=("trial-fault",)),
+    fault("layerfs-home", "call", "table_lock::a_table_lock_is_taken_back_from_a_holder_that_panicked"),
+    fault("layerfs-cli", "command_line", "closed_streams::a_stdout_that_cannot_be_written_exits_125_without_panicking"),
+    fault("layerfs-cli", "host_worker", "crash::a_killed_cli_caller_does_not_strand_the_other_nine"),
+    fault("layerfs-cli", "host_worker_writes", "streamed::a_killed_worker_leaves_unsent_writes_refused_and_sent_ones_unknown"),
+    fault("layerfs-cli", "exec", "cancel_worker::an_unreachable_worker_answers_unknown_and_changes_nothing"),
+    fault(
+        "layerfs-daemon",
+        "store",
+        "reader_lifecycle::a_poisoned_reader_keeps_one_original_cause_at_shutdown",
+        "reader_lifecycle::a_quarantined_pool_reader_keeps_its_cause_while_mount_intent_is_released",
+    ),
+    fault(
+        "layerfs-daemon",
+        "application",
+        "accept_failures::out_of_descriptors_the_daemon_keeps_serving_and_its_workspace",
+        "slot_state::a_panic_in_one_holder_leaves_the_table_whole_for_the_next",
+    ),
+    fault(
+        "layerfs-daemon",
+        "application",
+        "daemon_slots::concurrent_failures_do_not_deadlock_or_leak",
+        "daemon_slots::no_vacant_slot_writes_the_capacity_notice",
+        "daemon_slots::reserved_slot_serves_recovery_and_refuses_everything_else",
+        "daemon_slots::thread_limit_a_worker_the_os_refused_closes_its_connection_before_the_hello",
+        "daemon_slots::undecodable_records_do_not_consume_control_slots",
+        serial=True,
+    ),
+    fault(
+        "layerfs-fuse",
+        "request",
+        "dispatch::panic_drops_its_future_unlocked_keeps_the_first_cause_and_leaves_the_peer_usable",
+        "dispatch::later_failures_are_counted_and_a_panicking_destructor_does_not_poison_the_lock",
+    ),
+    fault(
+        "layerfs-vfs",
+        "file",
+        "read_ahead::a_fetch_after_one_that_panicked_is_made_on_another_thread",
+        "read_ahead::a_panic_in_a_fetch_ends_it_for_the_reads_that_wait",
+    ),
+    fault(
+        "layerfs-nfs",
+        "export",
+        "fence::a_panicking_call_fences_its_export_and_spares_another_workspace",
+        "fence::a_shutdown_with_a_deadline_returns_at_it_and_a_later_one_finishes",
+        "fence::shutdown_deadline_includes_release_and_concurrent_waiters_share_the_result",
+        "fence::revoked_export_refuses_even_a_cached_commit",
+        "fence::zero_wait_starts_cleanup_without_a_second_shutdown_or_client",
+    ),
+    fault("layerfs-nfs", "write", "a_release_panic_keeps_the_current_and_later_tickets"),
+    fault(
+        "layerfs-daemon",
+        "daemon_fault",
+        "commit_panic_clears_committing_and_allows_force_unmount",
+        "post_publish_commit_panic_clears_committing_and_allows_force_unmount",
+        "teardown_panic_clears_closing_and_allows_force_unmount",
+        "reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues",
+        "a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit",
+        "make_room_panic_preserves_state_lock_and_allows_unmount",
+        "nfs_definite_refusal_allows_only_a_fresh_ticket_to_retry_detach",
+        "nfs_call_panic_breaks_only_its_workspace",
+        "interrupted_attach_never_becomes_a_clean_unattached_binding",
+        features=("daemon-fault",),
+        serial=True,
+    ),
+    fault(
+        "layerfs-persistence",
+        "store_fault",
+        "sqlite_upgrade_panic_stops_watcher_and_releases_writer_lane",
+        "sqlite_checkpointer_panic_clears_poison_and_keeps_serving",
+        features=("store-fault",),
+        serial=True,
+    ),
+    fault("layerfs-persistence", "sqlite_compact", "compact::a_panic_releases_the_record_without_rewriting_it"),
+    fault("layerfs-persistence", "upgrade", "sqlite::a_panicking_phase_callback_unwinds_and_releases_the_writer_lane"),
+    fault(
+        "layerfs-machine",
+        "platform",
+        "stop_force::apple_force_stops_running_failed_or_passing_container_without_grace",
+        "stop_force::apple_missing_or_stopped_container_does_not_start_or_delete",
+        "stop_force::docker_force_preserves_unowned_containers_and_reports_inspect_failure",
+        "stop_force::docker_force_stops_only_the_owned_worker_with_zero_grace",
+        "stop_force::docker_missing_or_stopped_worker_does_not_boot_or_remove_anything",
+        "stop_force::lima_force_stops_running_and_broken_instances_without_guest_calls",
+        "stop_force::lima_idle_force_and_normal_stop_do_not_change_disks",
+        "stop_force::native_force_stop_never_stops_the_host",
+        "stop_force::ordinary_apple_stop_retains_grace_and_leaves_a_passing_container",
+        "stop_force::ordinary_docker_stop_retains_grace_period",
+        "tool_threads::thread_limit_a_host_command_whose_stream_threads_did_not_start_runs_nothing",
+        features=("machine",),
+    ),
+    fault(
+        "layerfs-store",
+        "store_fault",
+        "backup_create_and_restore_transfer_panics_end_intents",
+        "reaper_survives_tick_panic_and_closes_later_idle_stores",
+        "worker_upgrade_panic_stops_watcher_and_leaves_unresolved",
+        "end_record::local_upgrade_panic_after_dispatch_keeps_format_evidence",
+        features=("store-fault",),
+        serial=True,
+    ),
+    fault("layerfs-store", "bucket", "doctor_deadline::expired_budget_sends_no_request"),
+    fault(
+        "layerfs-store",
+        "backup",
+        "progress::a_panic_in_the_transfer_returns_an_error_after_its_updates",
+        "progress::thread_limit_a_transfer_whose_thread_did_not_start_is_refused_unrun",
+    ),
+    fault(
+        "layerfs-inspect",
+        "inspect_admission",
+        "work_that_panics_is_failed_and_frees_its_permit",
+    ),
+    fault(
+        "layerfs-sandbox",
+        "lifecycle",
+        "dead_daemon::a_dead_daemon_s_mounts_are_cleared_before_its_store_s_next_daemon",
+        "dead_daemon::a_dead_daemon_s_mount_intents_end_and_its_branch_removes",
+        "dead_daemon::a_live_daemon_stopped_by_reclaim_ends_its_mount_intent_and_unmount_keeps_unused_url",
+    ),
+    fault(
+        "layerfs-sandbox",
+        "daemon",
+        "capacity_read::a_trickling_daemon_is_fenced_at_the_deadline",
+        "capacity_read::thread_limit_a_fence_the_os_refused_refuses_the_read_unsent",
+        "exec_start_race::a_cancel_before_registration_is_consumed_by_start",
+        "exec_start_race::a_cancel_before_the_command_runs_is_answered_cancelled_and_its_owner_ends_it",
+        "exec_start_race::a_claimed_detached_record_blocks_reuse_and_preserves_cas_across_concurrent_cancel",
+        "exec_start_race::a_detached_exec_record_is_cancelled_settled_and_reaped_when_descendant_ends",
+        "exec_start_race::expired_pending_cancel_does_not_affect_id_reuse_or_other_workspaces",
+        "exec_start_race::settle_recheck_does_not_treat_newly_detached_record_as_stale",
+    ),
+    fault(
+        "layerfs-sandbox",
+        "runtime",
+        "stop_handle::a_command_cancelled_before_its_handle_was_told_ends_as_it_starts",
+        "stop_handle::a_group_and_its_background_children_end_with_sigterm",
+        "stop_handle::a_group_that_ignores_sigterm_ends_with_sigkill_after_the_grace",
+        "stop_handle::a_leader_id_that_names_another_process_is_ended",
+        "stop_handle::an_ended_group_is_not_signalled",
+        "stop_handle::large_stdin_does_not_block_root_exit_when_descendant_holds_stdin_and_stop_ends_it",
+        "stop_handle::root_exit_answers_while_background_child_holds_output_and_cancel_ends_it",
+        "stop_handle::slow_sink_drains_all_closed_output_without_reporting_output_held",
+        "stop_handle::slow_sink_overlapping_root_exit_does_not_extend_post_exit_drain_for_held_pipe",
+        "stop_handle::stop_handle_names_are_one_plain_path_component",
+    ),
+    fault(
+        "layerfs-sandbox",
+        "local",
+        "exec_threads::drive_failure_from_output_sink_marks_command_attempted",
+        "exec_threads::sink_panic_still_joins_waiter_before_unwinding",
+        "exec_threads::thread_limit_a_command_whose_waiter_did_not_start_is_refused_with_nothing_launched",
+    ),
+    fault(
+        "layerfs-sandbox",
+        "image",
+        "lock::a_dead_owner_is_taken_over_and_a_reused_pid_holds_nothing",
+        "threads::thread_limit_refused_docker_measure_fails_listing_instead_of_returning_compressed_sizes",
+        "threads::thread_limit_refused_docker_reader_rejects_without_cache_fallback_or_invoking_docker",
+    ),
+    fault(
+        "layerfs-api",
+        "calls",
+        "panic::a_panic_in_the_events_callback_is_unknown_and_logged",
+        "panic::a_panic_outside_the_guard_is_the_same_unknown_text",
+        "panic::panicked_call_is_unknown_and_the_next_call_runs",
+        "panic::unknown_panic_json_is_a_wrapped_refusal_in_the_form_asked",
+    ),
+    fault("layerfs-api", "project_init", "threads::thread_limit_an_import_whose_constructor_did_not_start_is_refused"),
+    fault(
+        "layerfs-api",
+        "reaper",
+        "thread_limit_a_host_open_whose_reaper_did_not_start_claims_no_lease",
+        "thread_limit_an_open_whose_reaper_did_not_start_is_refused_with_nothing_held",
+    ),
+    fault(
+        "layerfs-api",
+        "worker_fault",
+        "connection::a_caller_that_never_closes_is_waited_for_once",
+        "connection::a_caller_that_stops_reading_is_cut_once_and_the_step_still_ends",
+        "connection::a_connection_that_gets_no_thread_is_closed_and_the_next_is_served",
+        "connection::a_hung_operation_holds_up_no_other_request",
+        "connection::a_panic_ends_its_connection_alone",
+        "connection::a_trickling_hello_is_closed_at_one_deadline",
+        "connection::accept_failures_that_pass_are_logged_once_a_kind_and_serving_goes_on",
+        "connection::an_accept_failure_of_the_listener_itself_ends_serve",
+        "inspect::a_panic_in_an_inspect_request_is_failed_and_the_next_is_served",
+        "inspect::a_worker_that_never_answers_is_unavailable_at_the_caller_s_budget",
+        "inspect::two_stuck_reads_hold_two_helpers_and_nothing_else",
+        "store::a_lost_init_names_its_copy_and_its_delete_removes_it",
+        "store::a_stalled_export_ends_and_gives_up_the_store",
+        "store::after_a_panic_in_a_store_call_the_next_calls_work",
+        "store::worker_cancel_ends_at_return_even_when_the_sink_panics",
+        features=("worker-fault",),
+    ),
+    fault(
+        "layerfs-api",
+        "sandbox",
+        "lost::a_sandbox_killed_behind_controls_back_is_lost_until_removed",
+        features=("machine",),
+        requires="host_mount",
+    ),
+    fault(
+        "layerfs-sandbox",
+        "namespaces",
+        "exec_threads::thread_limit_a_command_starts_no_task_of_its_caller_and_one_its_group_refuses_never_runs",
+        "lifecycle::a_command_running_when_its_sandbox_is_killed_ends_without_a_status",
+        requires="linux",
+    ),
+    fault(
+        "layerfs-daemon",
+        "daemon_fault_fuse",
+        "mounted_fuse_commit_publish_panic_allows_force_unmount_and_removes_overlay",
+        "mounted_fuse_post_publish_commit_panic_preserves_published_for_force_unmount",
+        "mounted_fuse_close_panic_retains_the_detached_receipt",
+        "failed_attach_keeps_only_the_original_session_for_force",
+        features=("daemon-fault",),
+        requires="linux_fuse",
+        serial=True,
+    ),
+    fault(
+        "layerfs-daemon",
+        "kernel",
+        "forget_underflow::fp31_a_kernel_forget_of_a_removed_row_is_retained_until_discard",
+        "forget_underflow::fp31_a_kernel_forget_of_two_against_a_row_of_one_underflows_and_the_row_keeps_exactly_one",
+        "reader_health::fp27_a_quarantined_pool_reader_is_excluded_and_later_reads_borrow_healthy_ones",
+        requires="linux_fuse",
+    ),
+    fault(
+        "layerfs-daemon",
+        "mounted",
+        "failure_scope::a_quarantined_pool_reader_keeps_its_failure_while_workspaces_still_read",
+        requires="linux_fuse",
+    ),
+    fault(
+        "layerfs-persistence",
+        "store_fault",
+        "postgresql_upgrade_panic_stops_cancel_watcher",
+        features=("store-fault",),
+        requires="postgres",
+        serial=True,
+    ),
+    fault(
+        "layerfs-persistence",
+        "postgresql",
+        "captured_save_fault::captured_save_drop_at_every_message",
+        "captured_save_fault::captured_save_kill_at_every_message",
+        "reserve_message::prepare_drop_at_every_message",
+        "reserve_message::prepare_kill_at_every_message",
+        "reserve_message::reservation_drop_at_every_message",
+        "reserve_message::reservation_kill_at_every_message",
+        "save_flight_fault::save_flight_drop_at_every_message",
+        "save_flight_fault::save_flight_kill_at_every_message",
+        requires="postgres",
+        serial=True,
+    ),
+    fault(
+        "layerfs-persistence",
+        "upgrade",
+        "postgresql_wire::a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new",
+        requires="postgres",
+        serial=True,
+    ),
+    fault(
+        "layerfs-store",
+        "postgresql",
+        "held_sessions::a_panicking_call_gives_its_session_slot_back",
+        requires="postgres",
+        serial=True,
+    ),
+    fault(
+        "layerfs-store-service",
+        "commit_fault",
+        "base_files_drop::a_connection_dropped_at_any_message_of_a_batched_base_file_commit",
+        "base_files_drop::a_connection_dropped_at_any_message_of_a_commit_whose_lengths_are_not_located",
+        "base_files_drop::a_connection_dropped_at_any_step_of_a_commit_that_replaces_files",
+        "base_files_kill::a_backend_killed_at_any_message_of_a_batched_base_file_commit",
+        "base_files_kill::a_backend_killed_at_any_message_of_a_commit_whose_lengths_are_not_located",
+        "base_files_kill::a_backend_killed_at_any_message_of_a_commit_that_replaces_files",
+        "directories::a_connection_dropped_at_any_message_of_a_spread_commit",
+        "directories::the_backend_killed_at_any_message_of_a_spread_commit",
+        "drop::a_connection_dropped_at_any_message_of_a_warm_commit",
+        "first_drop::a_connection_dropped_at_any_message_of_a_first_commit",
+        "first_kill::the_backend_killed_at_any_message_of_a_first_commit",
+        "kill::the_backend_killed_at_any_message_of_a_warm_commit",
+        "race_drop::a_connection_dropped_at_any_message_of_a_raced_commit",
+        "race_kill::the_backend_killed_at_any_message_of_a_raced_commit_part_1",
+        "race_kill::the_backend_killed_at_any_message_of_a_raced_commit_part_2",
+        "similar_drop::a_connection_dropped_at_any_message_of_a_similar_files_commit",
+        "similar_kill::a_backend_killed_at_any_message_of_a_similar_files_commit",
+        requires="postgres",
+        serial=True,
+    ),
+    fault(
+        "layerfs-store-service",
+        "commit_fault_wide",
+        "drop::a_connection_dropped_at_a_wide_commit_step",
+        "kill::the_backend_killed_at_a_wide_commit_step",
+        requires="postgres",
+        serial=True,
+        wide=True,
+    ),
+)
+
+FAULT_JS = (
+    ("api/node/test/calls/concurrency.test.mjs", None),
+    ("api/node/test/native/panic.test.mjs", None),
+    ("api/node/test/native/thread-budget.test.mjs", None),
+    ("api/mcp/test/protocol/concurrency.test.mjs", "mcp_deps"),
+)
+
+TEST_TIMEOUT = 120
+LIST_TIMEOUT = 30
+BUILD_TIMEOUT = 1800
+# Match self-skip lines (never `field=NOT_RUN`, `NOT_RUN=1`, `"status":"NOT_RUN"`, or `skipped: 0`).
+RUST_SKIP_RE = re.compile(
+    r"^(?:test \S+ \.\.\. )?(.*(?<![=\w\"'])(?:NOT[_ ]RUN|SKIPPED)(?![=\w\"'])(?!\s*=)(?!:\s*0\s*$).*)",
+    re.MULTILINE | re.IGNORECASE,
+)
+TAP_TEST_RE = re.compile(r"^\s*(not ok|ok) \d+ - (.+)$", re.MULTILINE)
+TAP_DIRECTIVE_RE = re.compile(r" # ((?:SKIP|TODO)\b.*)$", re.IGNORECASE)
+MCP_SDK_PLACES = ("api/mcp", "api", ".")
+ADDON_BUILDS = (
+    ("node", "api/scripts/native-addon.mjs", "--debug"),
+    ("cargo", "+1.85.1", "build", "--locked", "-p", "layerfs-node", "--example", "test_addon"),
+)
+
+
+class Host(NamedTuple):
+    platform: str
+    fuse: bool
+    root: bool
+    fusermount: str | None
+    postgres: bool
+    mcp_sdk: bool
+
+
+def this_host():
+    return Host(
+        platform=sys.platform,
+        fuse=os.access("/dev/fuse", os.R_OK | os.W_OK),
+        root=os.geteuid() == 0,
+        fusermount=shutil.which("fusermount3"),
+        postgres=bool(os.environ.get("LAYERFS_TEST_POSTGRES_URL")),
+        mcp_sdk=any((ROOT / place / "node_modules/@modelcontextprotocol/sdk").exists() for place in MCP_SDK_PLACES),
+    )
+
+
+def mountable(host):
+    return host.platform == "darwin" or (host.platform == "linux" and host.fuse and not host.root and host.fusermount)
+
+
+HOST_GATES = {
+    "linux": lambda host: None if host.platform == "linux" else "requires Linux",
+    "linux_fuse": lambda host: None if host.platform == "linux" and host.fuse else "requires writable Linux /dev/fuse",
+    "host_mount": lambda host: None if mountable(host) else "requires a host mount",
+    "postgres": lambda host: None if host.postgres else "LAYERFS_TEST_POSTGRES_URL unset",
+    "mcp_deps": lambda host: None if host.mcp_sdk else "missing @modelcontextprotocol/sdk; run npm --prefix api/mcp ci",
+}
+
+
+def host_refusal(requires, host):
+    if requires is None:
+        return None
+    return HOST_GATES[requires](host)
+
+
+def admitted_faults(host, include_wide):
+    rows, refused = [], []
+    for row in FAULT:
+        reason = (
+            "wide sweep: pass --include-wide" if row.wide and not include_wide else host_refusal(row.requires, host)
+        )
+        if reason:
+            refused += [(f"{row.package} {row.binary} {name}", reason) for name in row.tests]
+        else:
+            rows.append(row)
+    return rows, refused
+
+
+def admitted_suites(host):
+    suites, refused = [], []
+    for path, requires in FAULT_JS:
+        reason = host_refusal(requires, host)
+        if reason:
+            refused.append((f"node {path}", reason))
+        else:
+            suites.append((path, requires))
+    return suites, refused
+
+
+def workspace_build_groups(rows):
+    """Collapse all rows into at most 3 workspace Cargo invocations."""
+    buckets = {"plain": [set(), set()], "fault": [set(), set()], "extra": [set(), set()]}
+    for row in rows:
+        if not row.features:
+            key = "plain"
+        elif any(feat.endswith("-fault") for feat in row.features):
+            key = "fault"
+        else:
+            key = "extra"
+        buckets[key][0].update(f"{row.package}/{feat}" for feat in row.features)
+        buckets[key][1].add(row.binary)
+    return [
+        (kind, tuple(sorted(feats)), sorted(bins))
+        for kind, (feats, bins) in buckets.items()
+        if bins
+    ]
+
+
+def test_build_cmd(features, binaries):
+    command = ["cargo", "+1.85.1", "test", "--locked", "--workspace"]
+    if features:
+        command += ["--features", ",".join(features)]
+    for binary in binaries:
+        command += [f"--test={binary}"]
+    return [*command, "--no-run", "--message-format=json"]
+
+
+def artifacts(output):
+    """`{(package, target name, target kind): executable}` from cargo JSON output."""
+    found = {}
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        exe = message.get("executable")
+        if exe:
+            pkg = Path(message["manifest_path"]).parent.name
+            found[(pkg, message["target"]["name"], message["target"]["kind"][0])] = exe
+    return found
+
+
+def bounded(run, command, timeout, **options):
+    if run is subprocess.run:
+        with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+            with subprocess.Popen(
+                command,
+                stdout=out_file,
+                stderr=err_file,
+                start_new_session=True,
+                **options,
+            ) as proc:
+                try:
+                    code = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    proc.wait()
+                    code = None
+            out_file.seek(0)
+            err_file.seek(0)
+            return code, out_file.read().decode(errors="replace"), err_file.read().decode(errors="replace")
+    try:
+        done = run(command, capture_output=True, text=True, timeout=timeout, **options)
+    except subprocess.TimeoutExpired as expired:
+        return None, settled(expired.stdout), settled(expired.stderr)
+    return done.returncode, done.stdout, done.stderr
+
+
+def settled(part):
+    return part.decode(errors="replace") if isinstance(part, bytes) else part or ""
+
+
+def tail(output, lines=20):
+    return "\n".join(output.splitlines()[-lines:]).strip()
+
+
+def unfinished(code, timeout, output):
+    if code is None:
+        return f"reached {timeout} s and was stopped"
+    if code != 0:
+        return f"exit {code}: {tail(output)}"
+    return None
+
+
+def report(tally, lock, verdict, subject, detail=""):
+    first, _, evidence = detail.partition("\n")
+    with lock:
+        tally[verdict] += 1
+        print(f"{verdict.upper():<7} {subject}" + (f" ({first})" if first else ""), flush=True)
+        if evidence:
+            print("\n".join(f"    {line}" for line in evidence.splitlines()), flush=True)
+
+
+def rust_verdict(name, code, stdout, stderr):
+    if code is None:
+        return "failed", f"reached {TEST_TIMEOUT} s and was stopped"
+    if code != 0:
+        return "failed", f"exit {code}"
+    if f"test {name} ... ok" not in stdout:
+        return "failed", "exit 0 without its ok line"
+    output = stdout + "\n" + stderr
+    skip = RUST_SKIP_RE.search(output)
+    if skip is None:
+        return "passed", ""
+    return "not_run", skip.group(1).strip()
+
+
+def tap_results(output):
+    results = []
+    for status, text in TAP_TEST_RE.findall(output):
+        found = TAP_DIRECTIVE_RE.search(text)
+        if found:
+            name, directive = text[: found.start()], found.group(1)
+            skipped = status == "ok"
+        else:
+            name, directive, skipped = text, "", False
+        verdict = "not_run" if skipped else "passed" if status == "ok" else "failed"
+        results.append((name, verdict, directive))
+    return results
+
+
+def listed(run, exe):
+    code, out, err = bounded(run, [exe, "--list", "--format", "terse"], LIST_TIMEOUT)
+    if code is None:
+        return set(), f"--list reached {LIST_TIMEOUT} s and was stopped"
+    if code != 0:
+        return set(), f"--list exit {code}: {tail(err or out)}"
+    return {line.removesuffix(": test") for line in out.splitlines() if line.endswith(": test")}, None
+
+
+def run_fault(include_wide=False, show=False, jobs=1, run=subprocess.run, host=None):
+    """Run the fault selection, reporting passed/failed/not_run separately."""
+    host = this_host() if host is None else host
+    tally = Counter()
+    lock = threading.Lock()
+    rows, refused = admitted_faults(host, include_wide)
+    suites, refused_suites = admitted_suites(host)
+    for subject, reason in [*refused_suites, *refused]:
+        report(tally, lock, "not_run", subject, reason)
+    if show:
+        for row in rows:
+            for name in row.tests:
+                print(f"ADMIT   {row.package} {row.binary} {name}")
+        for path, _ in suites:
+            print(f"ADMIT   node {path}")
+        print(f"fault plan: admitted={sum(len(r.tests) for r in rows) + len(suites)} not_run={tally['not_run']} builds={len(workspace_build_groups(rows))}")
+        return 0, 0, tally["not_run"]
+
+    env = dict(os.environ)
+    env.setdefault("LAYERFS_CALLER", "cargo")
+    if "LAYERFS_TEST_POSTGRES_URL" in env and "DBNAME" in env["LAYERFS_TEST_POSTGRES_URL"]:
+        env["LAYERFS_TEST_POSTGRES_URL"] = env["LAYERFS_TEST_POSTGRES_URL"].replace("DBNAME", "lfs_test_0")
+    if any(row.requires == "host_mount" for row in rows) and "LAYERFS_DAEMON" not in env:
+        cmd = ["cargo", "+1.85.1", "build", "--locked", "-p", "layerfs-daemon", "--bin", "layerfs-daemon", "--message-format=json"]
+        print(f"fault: {' '.join(cmd)}", flush=True)
+        code, out, err = bounded(run, cmd, BUILD_TIMEOUT, cwd=ROOT, env=env)
+        why = unfinished(code, BUILD_TIMEOUT, err or out)
+        daemon = artifacts(out).get(("layerfs-daemon", "layerfs-daemon", "bin")) if why is None else None
+        if daemon:
+            env["LAYERFS_DAEMON"] = daemon
+        else:
+            for row in [r for r in rows if r.requires == "host_mount"]:
+                for name in row.tests:
+                    report(tally, lock, "failed", f"{row.package} {row.binary} {name}", f"the daemon build {why or 'left no binary'}")
+            rows = [r for r in rows if r.requires != "host_mount"]
+    if any(req == "mcp_deps" for _, req in suites) and "LAYERFS_CLI" not in env:
+        cmd = ["cargo", "+1.85.1", "build", "--locked", "-p", "layerfs-cli", "--bin", "layerfs", "--message-format=json"]
+        print(f"fault: {' '.join(cmd)}", flush=True)
+        code, out, err = bounded(run, cmd, BUILD_TIMEOUT, cwd=ROOT, env=env)
+        why = unfinished(code, BUILD_TIMEOUT, err or out)
+        cli = artifacts(out).get(("layerfs-cli", "layerfs", "bin")) if why is None else None
+        if cli:
+            env["LAYERFS_CLI"] = cli
+        else:
+            for path, req in [s for s in suites if s[1] == "mcp_deps"]:
+                report(tally, lock, "failed", f"node {path}", f"the cli build {why or 'left no binary'}")
+            suites = [s for s in suites if s[1] != "mcp_deps"]
+    binaries = {}
+    base_target = Path(env.get("CARGO_TARGET_DIR") or ROOT / "target")
+    for kind, feats, bins in workspace_build_groups(rows):
+        benv = dict(env)
+        if kind == "fault":
+            benv["CARGO_TARGET_DIR"] = str(base_target / "fault")
+        cmd = test_build_cmd(feats, bins)
+        print(f"fault: {' '.join(cmd)}", flush=True)
+        code, out, err = bounded(run, cmd, BUILD_TIMEOUT, cwd=ROOT, env=benv)
+        why = unfinished(code, BUILD_TIMEOUT, err or out)
+        found = {} if why else artifacts(out)
+        for row in rows:
+            rkind = "plain" if not row.features else ("fault" if any(f.endswith("-fault") for f in row.features) else "extra")
+            if rkind == kind:
+                exe = None if why else found.get((row.package, row.binary, "test"))
+                binaries[(row.package, row.features, row.binary)] = (exe, why or (None if exe else f"cargo built no {row.binary} test binary"))
+
+    unique_exes = sorted({exe for exe, why in binaries.values() if exe and why is None})
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        listings = dict(zip(unique_exes, pool.map(lambda exe: listed(run, exe), unique_exes)))
+
+    parallel_items, serial_items = [], []
+    for row in rows:
+        exe, why = binaries[(row.package, row.features, row.binary)]
+        names, list_why = listings.get(exe, (set(), why)) if why is None else (set(), why)
+        for name in row.tests:
+            missing = list_why or (f"--list names {len(names)} tests, not this one" if name not in names else None)
+            if missing:
+                report(tally, lock, "failed", f"{row.package} {row.binary} {name}", missing)
+            elif row.serial:
+                serial_items.append((row, exe, name))
+            else:
+                parallel_items.append((row, exe, name))
+
+    def exec_one(item):
+        row, exe, name = item
+        command = [exe, "--exact", name, "--nocapture", *(["--test-threads=1"] if row.serial else [])]
+        started = time.monotonic()
+        code, out, err = bounded(run, command, TEST_TIMEOUT, cwd=ROOT, env=env)
+        verdict, detail = rust_verdict(name, code, out, err)
+        if verdict == "failed":
+            detail += "\n" + tail(f"{out}\n{err}")
+        report(tally, lock, verdict, f"{row.package} {row.binary} {name}", detail or f"{time.monotonic() - started:.2f} s")
+
+    if jobs > 1 and parallel_items:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            list(pool.map(exec_one, parallel_items))
+    else:
+        for item in parallel_items:
+            exec_one(item)
+    for item in serial_items:
+        exec_one(item)
+
+    if suites:
+        addon_err = None
+        for cmd in ADDON_BUILDS:
+            print(f"fault: {' '.join(cmd)}", flush=True)
+            code, out, err = bounded(run, list(cmd), BUILD_TIMEOUT, cwd=ROOT, env=env)
+            addon_err = unfinished(code, BUILD_TIMEOUT, err or out)
+            if addon_err:
+                break
+        for path, _ in suites:
+            subject = f"node {path}"
+            if addon_err:
+                report(tally, lock, "failed", subject, f"the addon build {addon_err}")
+                continue
+            code, out, err = bounded(run, ["node", "--test", "--test-reporter=tap", path], TEST_TIMEOUT, cwd=ROOT, env=env)
+            results = tap_results(out)
+            failed = [name for name, verdict, _ in results if verdict == "failed"]
+            for name, verdict, directive in results:
+                report(tally, lock, verdict, f"{subject} {name}", directive)
+            if not results or (code != 0 and not failed):
+                report(tally, lock, "failed", subject, unfinished(code, TEST_TIMEOUT, out + err) or "ran no test")
+
+    passed, failed, not_run = (tally[v] for v in ("passed", "failed", "not_run"))
+    print(f"fault summary: passed={passed} failed={failed} not_run={not_run}")
+    return passed, failed, not_run
+
+
+def main(argv, run=subprocess.run, host=None):
+    if argv and argv[0] == "fault":
+        rest = argv[1:]
+        include_wide = "--include-wide" in rest
+        show = "--show" in rest
+        jobs = 1
+        i = 0
+        while i < len(rest):
+            if rest[i] in ("--include-wide", "--show"):
+                i += 1
+            elif rest[i] == "--jobs" and i + 1 < len(rest):
+                try:
+                    jobs = int(rest[i + 1])
+                except ValueError as err:
+                    raise SystemExit(f"--jobs must be a positive integer: {rest[i + 1]!r}") from err
+                if jobs < 1:
+                    raise SystemExit(f"--jobs must be >= 1, got {jobs}")
+                i += 2
+            elif rest[i].startswith("--jobs="):
+                raw = rest[i].split("=", 1)[1]
+                try:
+                    jobs = int(raw)
+                except ValueError as err:
+                    raise SystemExit(f"--jobs must be a positive integer: {raw!r}") from err
+                if jobs < 1:
+                    raise SystemExit(f"--jobs must be >= 1, got {jobs}")
+                i += 1
+            else:
+                raise SystemExit(f"unknown fault option: {rest[i]}")
+        passed, failed, not_run = run_fault(include_wide=include_wide, show=show, jobs=jobs, run=run, host=host)
+        if show:
+            return 0
+        if failed > 0:
+            return 1
+        if not_run > 0 or passed == 0:
+            return 2
+        return 0
+    raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
