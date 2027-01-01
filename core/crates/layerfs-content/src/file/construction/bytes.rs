@@ -17,8 +17,8 @@ use super::runs::Hints;
 use crate::error::{ContentError, ContentResult};
 use crate::file::mapping::{self, FileState, MappingBuild, PredecessorBase};
 use crate::object::{
-    encode_bytes_object, AdvisoryPredecessors, AuthenticatedObjects, FinalizedConsumer,
-    FinalizedObject, ObjectId, ObjectRole,
+    AdvisoryPredecessors, AuthenticatedObjects, FinalizedConsumer, FinalizedObject, ObjectId,
+    ObjectRole,
 };
 use crate::policy::{ConstructionCapacities, ConstructionPolicy, Representation};
 
@@ -77,22 +77,14 @@ pub fn whole_file_payload(canonical: &[u8]) -> ContentResult<Option<&[u8]>> {
 
 /// Encodes the canonical object of a whole-file payload.
 ///
-/// The value is assembled in its own allocation and the canonical envelope is a
-/// second one, so an accepted payload of `n` bytes peaks at roughly `2n` plus the
-/// framing, as `content-io.md`'s memory ledger records. The single-allocation cut
-/// is **not** implemented here; this comment says what the code does.
+/// The canonical envelope is reserved exactly via [`begin_whole_file_object`]
+/// and the payload is appended directly into it, so construction holds one
+/// canonical allocation instead of an intermediate value buffer and an envelope.
+/// Both capacity checks run before the allocation.
 pub fn encode_whole_file(
     capacities: &ConstructionCapacities,
     bytes: &[u8],
 ) -> ContentResult<Vec<u8>> {
-    // Complete construction still builds the value in its own allocation and
-    // `encode_bytes_object` allocates the canonical object around it, so this
-    // route's peak is roughly twice the value plus its framing. The whole-file
-    // *edit* route does not use this function: it assembles into the canonical
-    // object's own pre-sized allocation
-    // ([`begin_whole_file_object`] + the assembled payload), which is the cut this
-    // comment used to claim for construction. The memory ledger states that
-    // figure; the comment no longer claims otherwise.
     if bytes.is_empty() || bytes.len() > capacities.whole_file_raw_limit {
         return Err(ContentError::BoundedCapacityExceeded {
             what: "construction.whole_file",
@@ -100,18 +92,15 @@ pub fn encode_whole_file(
             actual: bytes.len() as u64,
         });
     }
-    let mut value = Vec::with_capacity(WHOLE_VALUE_HEADER + bytes.len());
-    value.extend_from_slice(WHOLE_MAGIC);
-    value.extend_from_slice(&WHOLE_VERSION.to_be_bytes());
-    value.extend_from_slice(bytes);
-    let canonical = encode_bytes_object(&value)?;
-    if canonical.len() > capacities.whole_file_canonical_limit {
-        return Err(ContentError::BoundedCapacityExceeded {
-            what: "construction.whole_file_canonical",
-            limit: capacities.whole_file_canonical_limit as u64,
-            actual: canonical.len() as u64,
-        });
-    }
+    let mut canonical = begin_whole_file_object(
+        capacities,
+        u64::try_from(bytes.len()).map_err(|_| ContentError::LengthOverflow)?,
+    )?;
+    let cap = canonical.capacity();
+    let ptr = canonical.as_ptr();
+    canonical.extend_from_slice(bytes);
+    debug_assert_eq!(canonical.as_ptr(), ptr);
+    debug_assert_eq!(canonical.capacity(), cap);
     Ok(canonical)
 }
 

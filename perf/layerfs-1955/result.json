@@ -1,0 +1,362 @@
+{
+  "cases": {
+    "whole_file_construction": {
+      "no_mount": {
+        "goal": "time_ms",
+        "env": {
+          "os": "Linux-6.12.122+deb13-cloud-amd64-x86_64-with-glibc2.41",
+          "cpu": "x86_64, 30 cores",
+          "store": "none (in-memory layerfs-content construction; SQLite Normal unused)",
+          "cache_state": "fresh process per run; 8 pre-built payload buffers constructed into a discarding consumer",
+          "warnings": [
+            "the machine was busy"
+          ]
+        },
+        "small": {
+          "files": 1280,
+          "payload_bytes": 131071,
+          "time_ms": [
+            155.6,
+            41.6
+          ],
+          "cpu_ms": [
+            140.0,
+            30.0
+          ],
+          "peak_memory_mb": [
+            3.7,
+            3.7
+          ],
+          "idle_memory_mb": [
+            0.0,
+            0.0
+          ],
+          "disk_kb": [
+            0.0,
+            0.0
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                149.0,
+                43.3
+              ],
+              [
+                156.5,
+                40.0
+              ],
+              [
+                155.6,
+                41.6
+              ]
+            ],
+            "cpu_ms": [
+              [
+                140.0,
+                40.0
+              ],
+              [
+                150.0,
+                30.0
+              ],
+              [
+                140.0,
+                30.0
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                3.7,
+                3.7
+              ],
+              [
+                3.7,
+                3.8
+              ],
+              [
+                3.7,
+                3.7
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ],
+            "disk_kb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ]
+          },
+          "counts": {
+            "allocations": [
+              2560,
+              1280
+            ],
+            "allocated_kb": [
+              335584,
+              167800
+            ],
+            "peak_live_kb": [
+              262,
+              131
+            ],
+            "files_constructed": [
+              1280,
+              1280
+            ]
+          }
+        },
+        "large": {
+          "files": 1280,
+          "payload_bytes": 1048575,
+          "time_ms": [
+            1611.1,
+            370.1
+          ],
+          "cpu_ms": [
+            1610.0,
+            370.0
+          ],
+          "peak_memory_mb": [
+            12.8,
+            11.9
+          ],
+          "idle_memory_mb": [
+            0.0,
+            0.0
+          ],
+          "disk_kb": [
+            0.0,
+            0.0
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                1738.6,
+                389.4
+              ],
+              [
+                1369.2,
+                370.1
+              ],
+              [
+                1611.1,
+                347.3
+              ]
+            ],
+            "cpu_ms": [
+              [
+                1730.0,
+                380.0
+              ],
+              [
+                1360.0,
+                370.0
+              ],
+              [
+                1610.0,
+                350.0
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                12.3,
+                11.9
+              ],
+              [
+                12.8,
+                11.9
+              ],
+              [
+                12.9,
+                11.9
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ],
+            "disk_kb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ]
+          },
+          "counts": {
+            "allocations": [
+              2560,
+              1280
+            ],
+            "allocated_kb": [
+              2684394,
+              1342205
+            ],
+            "peak_live_kb": [
+              2097,
+              1048
+            ],
+            "files_constructed": [
+              1280,
+              1280
+            ]
+          }
+        },
+        "opposite": {
+          "files": 320,
+          "payload_bytes": 131072,
+          "time_ms": [
+            40.1,
+            36.3
+          ],
+          "cpu_ms": [
+            40.0,
+            30.0
+          ],
+          "peak_memory_mb": [
+            3.6,
+            3.6
+          ],
+          "idle_memory_mb": [
+            0.0,
+            0.0
+          ],
+          "disk_kb": [
+            0.0,
+            0.0
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                36.3,
+                36.3
+              ],
+              [
+                42.2,
+                36.3
+              ],
+              [
+                40.1,
+                36.8
+              ]
+            ],
+            "cpu_ms": [
+              [
+                30.0,
+                30.0
+              ],
+              [
+                40.0,
+                30.0
+              ],
+              [
+                40.0,
+                30.0
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                3.6,
+                3.5
+              ],
+              [
+                3.6,
+                3.6
+              ],
+              [
+                3.6,
+                3.7
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ],
+            "disk_kb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ]
+          },
+          "counts": {
+            "allocations": [
+              5842,
+              5842
+            ],
+            "allocated_kb": [
+              55419,
+              55419
+            ],
+            "peak_live_kb": [
+              73,
+              73
+            ],
+            "files_constructed": [
+              320,
+              320
+            ]
+          }
+        }
+      }
+    }
+  },
+  "main": "12f72b9ca0e40cf6602f15372f3324a79a9810c0acb88fb95f7b8d4431931420fb",
+  "change": "123fc122958a599d305e215b27047f5564d1c16adc7bea60c44c9f088fe5bc04ec"
+}

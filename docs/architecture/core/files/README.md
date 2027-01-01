@@ -127,9 +127,9 @@ Engine callers: Project Init imports with `construct_stream`
 ([`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs));
 Commit builds captured files with `construct_runs`, its predecessor form,
 `construct_next_whole` or an edit ([`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs)).
-A whole-file payload peaks at about twice its size during complete
-construction (value and envelope are separate allocations); the edit route
-and `construct_next_whole` write into one pre-sized object.
+Complete construction (`encode_whole_file`), the edit route, and
+`construct_next_whole` all reserve and write a whole-file payload directly
+into one pre-sized canonical object via `begin_whole_file_object` (#1955).
 
 ### Reads and views
 
