@@ -29,6 +29,14 @@ rb status $B <task>                  # later: have the full tests run on it, and
 - **Which programs?** `test $B <task>` lists them as `<package>/<name>`. Take those of the crate you changed and those that exercise it:
   `'<package>/.*'` is a whole package, `.` everything, `-- <filter>` picks tests. A crate's unit tests are `<package>/<crate>`; naming one
   builds the unit tests of every library, so prefer an integration test while you repeat. In a small project just use `.`.
+- A project can put a plan in `tools/sandbox_plan.py`. For `test $B <task> .` without filters and for the builder's
+  `tests`, the helper sends it a JSON map of executable paths to `package/target` names. It returns a JSON list of
+  `[executable path, exact test name, required environment]` entries. The helper reports these separately as
+  `INCOMPLETE` (exit 2 if there is no new failure). Named programs and filtered runs always run as requested.
+  LayerFS uses the plan for mount tests, an isolated PostgreSQL fixture and thread tests that need a free Linux seccomp
+  listener. The PostgreSQL upgrade test needs both a listener and an isolated server with LAYERFS_TEST_POSTGRES_URL
+  and LAYERFS_TEST_PSQL set. Run the project's default and mount suites in their documented environments before claiming
+  full coverage.
 - **What nobody has run when you publish:** the tests you did not name. Where a [builder](#the-builder) runs, it runs them on `main`
   afterwards. `status $B <task>` says whether it has. If something fails that names your Branch, repair it or take it back. For a change
   whose reach you cannot judge, run `test $B <task> .` first.
@@ -41,7 +49,7 @@ rb status $B <task>                  # later: have the full tests run on it, and
   s. A build may take minutes: start it detached, with a log.
 - **Is a failure yours?** `status` names what fails on `main` since a certain run, what it said, and the Branches published before that run
   (`--all`: also what failed from the start). Otherwise fork a Branch from `main`, `start` it and `test` the same program there, then
-  `done`. A Sandbox has no database server and no kernel mounts, so tests that need them fail in both. The same goes for a format or lint
+  `done`. Check the database and mount requirements of a failing test in both runs. The same goes for a format or lint
   fault in a file you did not touch.
 - `test $B <task> --doc -- <item>` runs documentation tests, when you changed one: no other step does, the builder neither.
 - `run $B <task> '<command>'` does anything else, for example a built program (`"$CARGO_TARGET_DIR/debug/<name>"`; the tests of its package

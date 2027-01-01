@@ -8,6 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_selection
+import sandbox_plan as sandbox
 
 AWAY, FAULT = "another system or cargo feature", "a fault switch (`default --fault`)"
 
@@ -26,6 +27,8 @@ class SelectionAgainstTheTree(unittest.TestCase):
                 tests |= {
                     (package, name, path + test) for _, test in test_selection.tests_of(test_selection.text_of(file))
                 }
+        self.assertFalse(sandbox.LISTENER - tests)
+        self.assertIn(sandbox.POSTGRES, tests)
         self.assertFalse(test_selection.FAULT_CASES - tests)
         self.assertIn(
             ("layerfs-cli", "host_worker_load", "calls::callers_queued_behind_slow_calls_wait_past_the_hello_deadline"),

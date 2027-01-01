@@ -40,6 +40,8 @@ def program(folder, binary, *args):
     if binary not in selected["files"]:
         return PASS
     name = Path(binary).name
+    if excluded := selected["exclude"].get(binary):
+        args = [*args, "--exact", *(word for test in excluded for word in ("--skip", test))]
     with (Path.home() / f"test.{name}.log").open("wb") as log:
         code = execute([binary, *args], log, selected["limit"])
     with (folder / name).open("x") as result:
@@ -57,7 +59,22 @@ SAYS_NOT_RUN = re.compile(
 SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", re.MULTILINE)
 
 
-def run_programs(run, args, names, todo, limit, missing, collect):
+def sandbox_plan(files, skipped):
+    """Ask the project for exact exclusions inside the Sandbox. Each leaves the run incomplete."""
+    hook = Path("tools/sandbox_plan.py")
+    if not hook.is_file():
+        return {}
+    plan = subprocess.run(
+        [sys.executable, "-B", hook], input=json.dumps(files), text=True, capture_output=True, timeout=120, check=True
+    )
+    exclude = {}
+    for binary, test, reason in json.loads(plan.stdout):
+        skipped.append(f"{files[binary]} {test}: needs {reason}")
+        exclude.setdefault(binary, []).append(test)
+    return exclude
+
+
+def run_programs(run, args, names, todo, limit, missing, collect, bulk_skips):
     """Build once, then let Cargo launch the programs with each package's own environment."""
     path = Path.home() / "cargo-test.err"
     with tempfile.TemporaryDirectory() as tmp, path.open("wb") as log:
@@ -78,7 +95,8 @@ def run_programs(run, args, names, todo, limit, missing, collect):
                 if name in todo:
                     files[artifact["executable"]] = name
         missing.extend(sorted(set(todo) - set(files.values())))
-        (folder / "selected").write_text(json.dumps({"files": files, "limit": limit}))
+        exclude = sandbox_plan(files, bulk_skips) if bulk_skips is not None else {}
+        (folder / "selected").write_text(json.dumps({"files": files, "limit": limit, "exclude": exclude}))
         runner = json.dumps([sys.executable, "-B", str(Path(__file__).resolve()), tmp])
         code = subprocess.call(
             [*run, "--config", 'target."cfg(all())".runner=' + runner, "--", *args],
@@ -95,7 +113,7 @@ def run_programs(run, args, names, todo, limit, missing, collect):
             sys.exit(path.read_text(errors="replace")[-6000:] or "Cargo test failed")
 
 
-def tests(cargo, names, todo, args, limit, quiet, doc):
+def tests(cargo, names, todo, args, limit, quiet, doc, bulk=False):
     got = {"programs": 0, "passed": 0, "failed": 0, "ignored": 0, "failing": [], "missing": [], "skipped": []}
     said = []
 
@@ -125,6 +143,7 @@ def tests(cargo, names, todo, args, limit, quiet, doc):
             got["missing"].append(name)
         got["programs"] += 1
 
+    planned = [] if bulk and not args else None
     if not any(flag in args for flag in ("--show-output", "--nocapture", "--no-capture")):
         args = ["--show-output", *args]
     run = [word for word in cargo if word != "--no-run"]
@@ -136,14 +155,19 @@ def tests(cargo, names, todo, args, limit, quiet, doc):
             code = execute([*run, "--", *args], log, limit)
         collect("documentation tests", code, path)
     else:
-        run_programs(run, args, names, todo, limit, got["missing"], collect)
+        run_programs(run, args, names, todo, limit, got["missing"], collect, planned)
+    if planned:
+        got["skipped"].extend(planned)
+        for reason in sorted({line.rsplit(": needs ", 1)[1] for line in planned}):
+            count = sum(line.endswith(": needs " + reason) for line in planned)
+            said.append(f"INCOMPLETE: {reason} ({count})")
     if got["missing"]:
         said.append("NOT RUN: " + ", ".join(got["missing"]))
     elif not got["passed"] and not got["failing"]:
         said.append("NOT RUN: no test ran, check the filter and ignored tests")
     said.extend(got["skipped"][:10])
     got["said"] = "\n".join(said)
-    got["failing"].sort()
+    got["failing"] = sorted(set(got["failing"]))
     print(json.dumps(got))
     return verdict(got["failing"], got["missing"] or got["skipped"], got["passed"])
 

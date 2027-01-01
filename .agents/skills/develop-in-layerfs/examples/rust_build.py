@@ -758,20 +758,6 @@ def c_tests(a):
         failing = {
             x: {"since": at, "landed": who} if x in new else known.get(x) for x in got["failing"] if x not in flaky
         }
-        note(
-            a.build,
-            tested=at,
-            main=main_,
-            programs=got["programs"],
-            passed=got["passed"],
-            failed=len(failing),
-            skipped=len(got["skipped"]),
-            failing=failing,
-            new=new,
-            flaky=flaky,
-            landed=who,
-            output=said[:6000],
-        )
         say(
             "TESTS of source %s: %d programs, %d passed, %d failed; %d new failures%s; %.0f s"
             % (
@@ -788,6 +774,22 @@ def c_tests(a):
             print("NEW FAILURE: %s" % x)
         if new:
             print("published since the last full run: %s" % (", ".join(who) or "?"), flush=True)
+        for x in flaky:
+            print(f"PASSED ON RECHECK: {x}", flush=True)
+        note(
+            a.build,
+            tested=at,
+            main=main_,
+            programs=got["programs"],
+            passed=got["passed"],
+            failed=len(failing),
+            skipped=len(got["skipped"]),
+            failing=failing,
+            new=new,
+            flaky=flaky,
+            landed=who,
+            output=said[:6000],
+        )
         return int(bool(new)) or (2 if got["skipped"] else 0)
     finally:
         end(a.task)
@@ -924,6 +926,7 @@ def programs(conf, a, wanted, args, quiet=False, doc=False):
             "limit": conf.get("limit") or DEFAULT_LIMIT,
             "quiet": quiet,
             "doc": doc,
+            "bulk": wanted == ["."] and not doc,
         }
         must(ws, "cat > ~/rust_test.py", stdin=Path(__file__).with_name("rust_test.py").read_text())
         rc, out, err = long(ws, "python3 -B ~/rust_test.py", env=env_of(conf), execute=check, stdin=json.dumps(request))
@@ -1054,8 +1057,8 @@ def c_status(a):
     if m.get("tested"):
         failing = m["failing"] if isinstance(m["failing"], dict) else dict.fromkeys(m["failing"])
         print(
-            "last full test run: source %s, %d programs, %d tests passed, %d failed"
-            % (m["tested"][:14], m["programs"], m["passed"], len(failing))
+            f"last {'test run' if m.get('skipped') else 'full test run'}: source {m['tested'][:14]}, "
+            f"{m['programs']} programs, {m['passed']} tests passed, {len(failing)} failed"
         )
         if m.get("skipped"):
             print(f"INCOMPLETE: {m['skipped']} skip reports in the last run")
@@ -1094,7 +1097,9 @@ def c_status(a):
                 else "published; %s; %s"
                 % (
                     "in the saved build" if reached(conf.get("main", was)) else "not built yet",
-                    "its tests have run" if reached(m.get("main")) else "the full tests have not run on it yet",
+                    "its tests have run"
+                    if reached(m.get("main")) and not m.get("skipped")
+                    else "the full tests have not run on it yet",
                 ),
             )
         )
