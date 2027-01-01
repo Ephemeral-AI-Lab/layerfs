@@ -41,7 +41,7 @@ pub(crate) trait HistoryStatements {
     /// that sends them together answers each as if it had been sent alone.
     /// A write may be among them only if the caller cannot fail to ask it
     /// once those before it succeeded.
-    fn history_ahead(&self, _: Vec<(&'static str, Vec<Param>)>) -> Result<(), BackendError> {
+    fn history_ahead(&self, _: Vec<(&str, Vec<Param>)>) -> Result<(), BackendError> {
         Ok(())
     }
     /// One statement over parallel column arrays, where the engine binds

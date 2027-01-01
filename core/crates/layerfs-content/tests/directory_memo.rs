@@ -52,6 +52,29 @@ fn a_full_memo_adds_no_directory() {
 }
 
 #[test]
+fn a_full_memo_does_not_clone_a_missed_path_component() {
+    use layerfs_content::compare::{AcrossWork, PathAcross, PathAnswer};
+    use layerfs_content::filesystem::FilesystemRootId;
+
+    let session = support::filesystem::Session::new(1).unwrap();
+    let roots = [FilesystemRootId(session.root)];
+    let count = |name: &str| {
+        let mut path = PathAcross::new(vec![PathName::new(name).unwrap()], true);
+        let mut memo = DirectoryMemo::new(0);
+        let mut work = AcrossWork::default();
+        let before = ALLOCATIONS.get();
+        let found = path
+            .resolve(&session.store, &roots, &mut memo, &mut work)
+            .unwrap();
+        let allocations = ALLOCATIONS.get() - before;
+        assert_eq!(found[0].answer, PathAnswer::Absent);
+        assert!(memo.is_empty());
+        (allocations, work)
+    };
+    assert_eq!(count("a"), count(&"b".repeat(255)));
+}
+
+#[test]
 fn grouped_lookups_borrow_long_names() {
     use layerfs_content::filesystem::tree::entries::TreeTable;
 
@@ -131,4 +154,48 @@ fn checking_resident_rows_allocates_only_the_source_cursors() {
     check_input(&input).unwrap();
     let checked = ALLOCATIONS.get();
     assert_eq!(checked - opened, opened - before);
+}
+
+#[test]
+fn a_warm_serial_walk_allocates_nothing_between_leaves() {
+    use layerfs_content::filesystem::tree::directory::{build_directory, visit_serials};
+    use layerfs_content::filesystem::tree::pages::decoded::{DecodedPages, DECODED_PAGE_BYTES};
+    use layerfs_content::{AuthenticatedObjects, ContentResult};
+    use support::filesystem::{with_objects, TreeStore};
+
+    struct Cached(TreeStore, DecodedPages);
+    impl AuthenticatedObjects for Cached {
+        fn decoded_pages(&self) -> Option<&DecodedPages> {
+            Some(&self.1)
+        }
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            self.0.read_canonical_batch(ids)
+        }
+    }
+
+    let mut reader = Cached(TreeStore::new(), DecodedPages::new(DECODED_PAGE_BYTES));
+    let (root, _) = with_objects(&mut reader.0, |objects| {
+        let names = (1..=1_500).map(|i| Ok((PathName::new(&format!("entry-{i:05}"))?, i)));
+        build_directory(objects, names)
+    })
+    .unwrap();
+    visit_serials(&reader, root, |_| Ok(())).unwrap();
+    let warm = reader.1.work();
+    assert!(warm.pages > 2);
+
+    // The single branch has queued all leaf summaries before the first row.
+    let mut first = None;
+    let mut count = 0;
+    visit_serials(&reader, root, |serial| {
+        first.get_or_insert_with(|| ALLOCATIONS.get());
+        count += 1;
+        assert_eq!(serial, count);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(Some(ALLOCATIONS.get()), first);
+    assert_eq!(count, 1_500);
+    let after = reader.1.work();
+    assert_eq!(after.hits - warm.hits, warm.pages as u64);
+    assert_eq!(after.misses, warm.misses);
 }

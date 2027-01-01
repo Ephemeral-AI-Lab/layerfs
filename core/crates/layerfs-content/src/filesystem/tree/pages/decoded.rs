@@ -278,13 +278,7 @@ fn collect<W, P>(
     let missing: Vec<_> = missing.collect();
     if !missing.is_empty() {
         let ids: Vec<ObjectId> = missing.iter().map(|(page, _)| id(page)).collect();
-        let canonical = reader.read_canonical_shared_batch(&ids)?;
-        if canonical.len() != ids.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: ids.len(),
-                returned: canonical.len(),
-            });
-        }
+        let canonical = crate::object::checked_shared_batch(reader, &ids)?;
         for ((page, slot), bytes) in missing.into_iter().zip(canonical) {
             *slot = Some(decode(page, &bytes)?);
         }

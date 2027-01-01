@@ -1,6 +1,6 @@
 //! Open-file reference counts.
 use super::{state::KernelReference, OpenState};
-use crate::{KernelMount, OpenFile, OverlayError, OverlayResult, ReferenceKind};
+use crate::{KernelMount, OpenFile, OverlayError, OverlayResult};
 
 impl OpenState {
     /// Changes the writeback index in the same job as the exact descriptor.
@@ -51,15 +51,11 @@ impl FileReferences {
     pub fn total(self) -> u64 {
         self.opens + self.lookups
     }
-    pub fn change(&mut self, kind: ReferenceKind, add: bool) -> OverlayResult<()> {
-        let value = match kind {
-            ReferenceKind::File => &mut self.opens,
-            ReferenceKind::Lookup => &mut self.lookups,
-        };
-        *value = if add {
-            value.checked_add(1)
+    pub fn change(&mut self, add: bool) -> OverlayResult<()> {
+        self.opens = if add {
+            self.opens.checked_add(1)
         } else {
-            value.checked_sub(1)
+            self.opens.checked_sub(1)
         }
         .ok_or(OverlayError::Stale)?;
         Ok(())

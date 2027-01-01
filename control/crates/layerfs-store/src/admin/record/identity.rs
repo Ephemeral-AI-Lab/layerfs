@@ -12,14 +12,13 @@
 use crate::admin::open::args::OpenArgs;
 use crate::admin::record::store::{required, StoreKind, StoreRecord, StoreRef};
 use crate::data::project::record::discovery;
+use crate::Result;
 use layerfs_history::{HistoryCatalogConfig, HistoryName};
-use layerfs_home::reply::outcome::{failed, refused};
+use layerfs_home::reply::outcome::{exists, failed, invalid_input, refused, unsupported};
 use layerfs_persistence::{PersistenceConfig, SealedStore, SqlitePersistenceProfile};
 use layerfs_project::store::{CreateRequest, ProjectApi};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// What kind of Store a record describes.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,10 +40,9 @@ pub struct Identity {
 /// `<home>/.stores/<store>`, the name checked as a project name is.
 pub fn store_dir(home: &Path, store: &str) -> Result<PathBuf> {
     HistoryName::new(store).map_err(|_| {
-        refused(
-            "InvalidInput",
-            format!("a Store name is 1-63 lowercase letters, digits, _ . - (not {store:?})"),
-        )
+        invalid_input(format!(
+            "a Store name is 1-63 lowercase letters, digits, _ . - (not {store:?})"
+        ))
     })?;
     Ok(layerfs_home::disk::paths::store_dir(home, store))
 }
@@ -59,16 +57,6 @@ fn load_record(home: &Path, store: &str) -> Result<StoreRecord> {
     let path = record_path(home, store)?;
     StoreRecord::read(home, store)?
         .ok_or_else(|| refused("NoSuchStore", format!("no Store record {}", path.display())))
-}
-
-fn bytes32(value: &SdkValue, key: &str) -> Result<[u8; 32]> {
-    match value.get(key) {
-        Some(SdkValue::Bytes(bytes)) => bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| refused("InvalidInput", format!("Store record {key}"))),
-        _ => Err(refused("InvalidInput", format!("Store record {key}"))),
-    }
 }
 
 /// The identity of the Store a call names: the record a worker was sent
@@ -104,12 +92,15 @@ pub fn identity_in(record: &StoreRecord) -> Result<Identity> {
     };
     let binding = record
         .binding()
-        .ok_or_else(|| refused("InvalidInput", "Store record binding"))?
+        .ok_or_else(|| invalid_input("Store record binding"))?
         .to_vec();
     Ok(Identity {
         kind,
         binding,
-        cursor_key: bytes32(record.to_record(), "cursor")?,
+        cursor_key: record
+            .bytes("cursor")
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| invalid_input("Store record cursor"))?,
     })
 }
 
@@ -157,24 +148,13 @@ pub fn postgresql(open: &OpenArgs) -> Result<bool> {
 pub fn sqlite_only(identity: &Identity, what: &str) -> Result<()> {
     match identity.kind {
         Kind::Sqlite => Ok(()),
-        Kind::Postgresql { .. } => Err(refused(
-            "Unsupported",
-            format!("{what} needs a SQLite Store; this one is a PostgreSQL schema"),
-        )),
+        Kind::Postgresql { .. } => Err(unsupported(format!(
+            "{what} needs a SQLite Store; this one is a PostgreSQL schema"
+        ))),
     }
 }
 
-/// Whether `make_empty`'s own `mkdir` made the Store's directory: the only
-/// ownership that lets its caller reclaim the directory when nothing was
-/// published. A directory another caller (or the user) made is never this
-/// call's to remove.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MadeDirectory {
-    /// This call's `mkdir` created it.
-    ThisCall,
-    /// It was already there.
-    AlreadyThere,
-}
+pub use layerfs_store_service::store::install::Made as MadeDirectory;
 
 /// Creates and seals the empty Store at `<destination>.creating`, then
 /// renames it into place; a failure removes this call's own temporary file.
@@ -186,33 +166,24 @@ pub fn make_empty(
     identity: &Identity,
     policy: layerfs_storage::StoragePolicy,
 ) -> (Result<SealedStore>, MadeDirectory) {
-    let mut made = MadeDirectory::AlreadyThere;
-    let result = create_empty(global, destination, identity, policy, &mut made);
-    (result, made)
+    let made = match layerfs_store_service::store::install::make_private_directory(global) {
+        Ok(made) => made,
+        Err(error) => return (Err(failed(error)), MadeDirectory::AlreadyThere),
+    };
+    (create_empty(destination, identity, policy), made)
 }
 
-/// [`make_empty`]'s steps; `made` records whether this call's own `mkdir`
-/// created `global`.
 fn create_empty(
-    global: &Path,
     destination: &Path,
     identity: &Identity,
     policy: layerfs_storage::StoragePolicy,
-    made: &mut MadeDirectory,
 ) -> Result<SealedStore> {
     use std::os::unix::fs::PermissionsExt;
-    // the one ownership rule an install uses too: this call's own `mkdir`
-    *made = match layerfs_store_service::store::install::make_private_directory(global)
-        .map_err(failed)?
-    {
-        layerfs_store_service::store::install::Made::ThisCall => MadeDirectory::ThisCall,
-        layerfs_store_service::store::install::Made::AlreadyThere => MadeDirectory::AlreadyThere,
-    };
     layerfs_store_service::store::kernel_guard::check(destination)
-        .map_err(|reason| refused("Unsupported", reason.0))?;
+        .map_err(|reason| unsupported(reason.0))?;
     let (target, _) = layerfs_store_service::store::install::paths(destination).map_err(failed)?;
     layerfs_store_service::store::install::absent(&target)
-        .map_err(|error| refused("Exists", format!("{}: {error}", target.display())))?;
+        .map_err(|error| exists(format!("{}: {error}", target.display())))?;
     let mut name = target.as_os_str().to_owned();
     name.push(".creating");
     let temporary = PathBuf::from(name);
@@ -230,13 +201,10 @@ fn create_empty(
                 },
             })
             .map_err(|error| {
-                refused(
-                    "Failed",
-                    format!(
-                        "the Store could not be made: {}",
-                        crate::words::init_error(&error)
-                    ),
-                )
+                failed(format_args!(
+                    "the Store could not be made: {}",
+                    crate::words::init_error(&error)
+                ))
             })?;
         // a daemon opens only a Store file only its user can read
         std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))

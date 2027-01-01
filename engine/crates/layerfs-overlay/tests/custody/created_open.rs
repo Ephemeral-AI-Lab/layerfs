@@ -47,7 +47,7 @@ fn create_open(prepare: bool) -> [OpenStateCounts; 2] {
     let file = applied.file.expect("the reply opens the file");
     db.kernel_close_file(mount, file.serial(), file.owner_id())
         .unwrap();
-    db.kernel_forget(mount, FILE, 1).unwrap();
+    db.kernel_forget_owner(mount, FILE, 1, None).unwrap();
     let left = db.resources().unwrap().open;
     db.close().unwrap();
     [held, left]

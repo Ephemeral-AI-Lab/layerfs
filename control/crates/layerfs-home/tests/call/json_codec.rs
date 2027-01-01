@@ -1,10 +1,7 @@
-//! The JSON text codec: base64 and quoted strings print and read back
-//! exactly as the character-at-a-time codec before them did (the
-//! `oracle` module keeps that codec), so worker frames are unchanged.
-use layerfs_home::json::{base64, parse, print, unbase64};
+//! Check the bulk JSON codec against a character-at-a-time reference.
+use layerfs_home::json::{base64, parse, print, read_value, unbase64};
 use layerfs_protocol::sdk::SdkValue;
 
-/// The codec as it was before the bulk one, kept as the reference.
 mod oracle {
     use std::fmt::Write as _;
 
@@ -61,7 +58,8 @@ mod oracle {
                 n &= (1 << bits) - 1;
             }
         }
-        Some(out)
+        // Six unused bits mean a whole base64 character was dropped.
+        (bits != 6).then_some(out)
     }
 }
 
@@ -98,7 +96,19 @@ fn base64_matches_the_rfc_4648_vectors() {
     ];
     for (plain, coded) in vectors {
         assert_eq!(base64(plain.as_bytes()), coded);
-        assert_eq!(unbase64(coded).as_deref(), Some(plain.as_bytes()));
+        for text in [coded, coded.trim_end_matches('=')] {
+            assert_eq!(unbase64(text).as_deref(), Some(plain.as_bytes()));
+        }
+    }
+}
+
+#[test]
+fn byte_objects_require_complete_groups() {
+    for text in ["Z", "Z=", "Z===", "Zm9vY", "Zm9vY==="] {
+        let doc = format!(r#"{{"base64":"{text}"}}"#);
+        let map = SdkValue::map([("base64", SdkValue::text(text))]);
+        assert_eq!(parse(&doc).unwrap(), map, "{text}");
+        assert_eq!(read_value(&mut doc.as_bytes()).unwrap(), map, "{text}");
     }
 }
 
@@ -123,7 +133,7 @@ fn base64_round_trips_as_before_for_every_short_length_and_a_large_buffer() {
 }
 
 #[test]
-fn unbase64_accepts_and_refuses_exactly_what_it_did() {
+fn unbase64_matches_the_bit_reader() {
     let cases = [
         "",
         "=",

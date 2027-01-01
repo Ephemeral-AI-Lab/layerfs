@@ -1,6 +1,6 @@
 # file family
 
-> **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
+> **Status:** Current architecture guide for LayerFS 2.0.2; maintained with the source.
 
 The `file` calls: read a Branch's files at its head or at a Commit without a mount, and change a Branch one Commit per call, within the [SDK](README.md).
 
@@ -29,7 +29,7 @@ The `file` calls: read a Branch's files at its head or at a Commit without a mou
 | [`file.read`](#fileread) | read, line window | `text` and `size`, or `binary` and `size` | `work` |
 | [`file.stat`](#filestat) | read | `type`, `size`, `mode` | `admin` |
 | [`file.list`](#filelist) | read, paged | `{path, type}` rows | `work` |
-| [`file.glob`](#fileglob) | read, paged | paths | `work` |
+| [`file.glob`](#fileglob) | read, paged | `{path, type}` items | `work` |
 | [`file.grep`](#filegrep) | read, paged | `{path, line, text}` rows | `work` |
 | [`file.history`](#filehistory) | read, paged | `{commit, change}` rows | `admin` |
 | [`file.blame`](#fileblame) | read, line window | `ranges`, `commits` | `admin` |
@@ -147,7 +147,7 @@ long form adds `inode` (the entry's stable serial) and `modified_at`, the
 saved modification time in UTC to the nanosecond, always with nine
 fractional digits (`2026-12-02T00:22:21.136661629Z`), so two times that
 differ below a second read apart (layerfs-project#280). The SDK answer
-carries it as `modifiedNs` beside `modifiedMs`.
+carries it as `modified_at` (ISO-8601 timestamp).
 
 ```console
 $ layerfs file stat shop/api agent /docs/a.txt
@@ -287,6 +287,8 @@ remaining `-A` `following` lines for mid-file splits, plus `skipped`), so later
 pages do not re-scan earlier files or earlier bytes of a large file.
 `--include` and `--exclude` use the same globs as `file glob`. The long
 answer adds `skipped_binary`.
+If a scan reaches a binary window, `--count` keeps matches from earlier
+windows and `skipped_binary` includes that file.
 
 ```console
 $ layerfs file grep shop/api agent 'two|three' /docs/a.txt /src
@@ -466,8 +468,8 @@ Node    await layerfs.file.edit(project, branch, path, { old_string, new_string,
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit`; when set: `unchanged`, `replaced`, `merged`, `overwritten`, `overwritten_count` |
-| long | `commit, unchanged, replaced, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at` |
+| short | `commit`; when set: `unchanged`, `replaced`, `changed_lines`, `changed_lines_omitted`, `merged`, `overwritten`, `overwritten_count` |
+| long | `commit, unchanged, replaced, changed_lines, changed_lines_omitted, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at` |
 | call | writes one call-log line; MCP `work` |
 
 The scan finds non-overlapping matches from left to right. A plain edit
@@ -476,6 +478,25 @@ form reports the count as `replaced` (1 for a plain edit). The short form
 shows it only when more than one match was replaced. The file is
 scanned and its tail shifted in 128 KiB windows. Replace-all keeps
 the byte offsets it needs to shift the tail ([`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)).
+
+**Large replacements.** Since v2.0.2, pass the entire replacement as
+`new_string`. If it exceeds the [256 KiB write window](../../../../engine/crates/layerfs-overlay/src/contract/types.rs),
+the [Store writes it in pieces](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs)
+within the same Commit. There is no need to read and rewrite the whole file.
+This Node example replaces the single occurrence of `two` with 300 KiB of text.
+
+```js
+import { file } from "@layerfs/node";
+
+await file.edit("shop/api", "agent", "/docs/a.txt", {
+  caller: "docs-example",
+  old_string: "two",
+  new_string: "x".repeat(300 * 1024),
+});
+```
+
+The `v2.0.1` release predates this change. It rejects a single replacement
+larger than 256 KiB with `InvalidInput`.
 
 A refused edit can help locate the intended text. For multiple matches the
 message lists the first eight distinct starting lines (1-based), with
@@ -689,8 +710,8 @@ Node    await layerfs.file.apply(project, branch, changes, { expected, unchanged
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count` |
-| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at` |
+| short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count`, `changed_lines`, `changed_lines_omitted` |
+| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, changed_lines, changed_lines_omitted` |
 | call | writes one call-log line; MCP `admin` |
 
 A list of changes applied in order as one Commit: each change sees the ones
@@ -727,6 +748,10 @@ same bounded numbered preview as `file.edit` for text edits and patches.
 
 Any other field is refused `InvalidInput`, so a folder scope sees every path
 ([`file/apply.rs`](../../../../api/crates/layerfs-api/src/families/file/apply.rs)).
+
+For a [large replacement](#fileedit), keep one `op: "edit"` entry with the
+full `new_string`. Since v2.0.2, all its pieces and the other changes in the
+list share one Commit.
 
 Run (content shown as in the [2.0.0 manual](../../../versioned/2.0.0/calls.md#file-14); not run for this page):
 

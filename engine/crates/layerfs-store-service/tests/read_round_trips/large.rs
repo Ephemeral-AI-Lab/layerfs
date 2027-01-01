@@ -2,6 +2,9 @@
 //! backends: the probe's tree (10 folders of 100 files, a 2,000-line text)
 //! plus `/big/` with a small file and four text files of 1, 4, 16 and
 //! 64 MiB on Branch `work`, each chunked and ending in one `needle` line.
+//! The harness opens with its 64 KiB cache. Both searches use their own
+//! bounded read caches, so changing the VFS cache size leaves these pins
+//! unchanged.
 //! R6 widens grep's and glob's windows on PostgreSQL (byte bounds
 //! unchanged); this shape shows the big files' reads are not moved by it
 //! and, measured with `/usr/bin/time -l`, that the peak resident size does

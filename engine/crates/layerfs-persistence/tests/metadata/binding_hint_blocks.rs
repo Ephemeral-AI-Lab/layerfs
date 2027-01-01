@@ -3,7 +3,7 @@
 //! blocks and drops repeats, and a hint no table row could hold is refused
 //! before anything is written.
 use crate::support;
-use layerfs_history::{records::BindingHint, HistoryCatalog, RecentBindings};
+use layerfs_history::{records::BindingHint, HistoryCatalog};
 use support::*;
 
 fn hint(child: u64, parent: u64, name: &str) -> BindingHint {
@@ -111,87 +111,6 @@ fn the_hints_of_many_inodes_are_read_in_parts() {
         };
         assert_eq!(hints.len(), count, "{serial}");
     }
-}
-
-/// 300 projects of one Store name the same inode serials. A part of a read of
-/// recent bindings holds the names of the newest of them, a bounded number of
-/// both; the parts after it go on from there, and give every name once.
-#[test]
-fn recent_bindings_come_in_bounded_parts_the_newest_first() {
-    let t = Temp::new("hint-blocks-recent");
-    let catalog = create(&t.join("db"));
-    let name = |project: u64, child: u64| format!("{child}-of-{project}");
-    for project in 1..=300 {
-        let hints: Vec<_> = (1..=60)
-            .map(|child| hint(child, project, &name(project, child)))
-            .collect();
-        catalog.record_bindings(&hints).unwrap();
-    }
-    let all: Vec<_> = (1..=300)
-        .map(|project| hint(7, project, &name(project, 7)))
-        .collect();
-    assert_eq!(catalog.bindings_of(7).unwrap(), all);
-    // Serials of one group, and one of a group with no block.
-    for asked in [vec![7, 5000], (1..=60).collect::<Vec<_>>()] {
-        let (mut read, mut given, mut parts) = (RecentBindings::default(), Vec::new(), Vec::new());
-        while !read.ended() {
-            let found = catalog.recent_bindings(&asked, &mut read).unwrap();
-            assert!(found.keys().copied().eq(asked.iter().copied()));
-            assert!(found.get(&5000).is_none_or(Vec::is_empty));
-            let part = &found[&7];
-            assert!(found
-                .values()
-                .all(|hints| hints.is_empty() || hints.len() == part.len()));
-            // The projects this part tells of come right before the last ones.
-            let before = all.len() - given.len();
-            assert_eq!(*part, all[before - part.len()..before]);
-            given.extend(part.iter().cloned());
-            parts.push(part.len());
-        }
-        assert_eq!(given.len(), all.len(), "{parts:?}");
-        // The first part takes about 8 KiB of a group. One that asks for a
-        // single name goes on with more, one that asks for sixty does not.
-        assert!((4..20).contains(&parts[0]), "{parts:?}");
-        assert_eq!(parts.len() <= 4, asked.len() == 2, "{parts:?}");
-        assert!(
-            parts.iter().all(|part| part * asked.len() <= 4_000),
-            "{parts:?}"
-        );
-    }
-}
-
-/// Files saved one by one leave a small block each, and the first part holds
-/// them all. A block that cannot be decoded counts as one that is not there.
-#[test]
-fn the_first_recent_part_holds_many_small_blocks_and_skips_a_damaged_one() {
-    let t = Temp::new("hint-blocks-small");
-    let path = t.join("db");
-    let catalog = create(&path);
-    for child in 1..=60 {
-        catalog
-            .record_bindings(&[hint(child, 100, "file.txt")])
-            .unwrap();
-    }
-    let asked: Vec<u64> = (1..=60).collect();
-    let recent = || {
-        let mut read = RecentBindings::default();
-        let found = catalog.recent_bindings(&asked, &mut read).unwrap();
-        assert!(read.ended());
-        found
-    };
-    assert_eq!(recent(), catalog.bindings_of_many(&asked).unwrap());
-    let sql = rusqlite::Connection::open(&path).unwrap();
-    let changed = sql
-        .execute(
-            "UPDATE binding_hint_block SET body = zeroblob(length(body)) WHERE seq = 9",
-            [],
-        )
-        .unwrap();
-    assert_eq!(changed, 1);
-    let found = recent();
-    assert!(found[&9].is_empty());
-    assert_eq!(found.values().filter(|hints| hints.len() == 1).count(), 59);
-    assert!(catalog.bindings_of_many(&asked).is_err());
 }
 
 #[test]

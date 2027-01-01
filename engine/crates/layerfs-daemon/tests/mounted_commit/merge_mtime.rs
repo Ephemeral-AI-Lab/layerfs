@@ -156,13 +156,13 @@ fn prove_publication(label: &str, stamp: bool) {
     let target = fixture.host.directory.join("target");
     let source_root = kernel.join("source");
     fs::create_dir(&source_root).unwrap();
-    let mount = |harness: &Harness, tag| {
-        let token = harness.bind(tag);
-        match harness.try_attach_at(token, &source_root).unwrap().reply {
-            Reply::Ready(ready) => *ready,
+    let mount =
+        |harness: &Harness, tag| match harness.try_mount_at(tag, &source_root).unwrap().reply {
+            Reply::Mounted {
+                ready: Some(ready), ..
+            } => *ready,
             reply => panic!("{reply:?}"),
-        }
-    };
+        };
     let ready = mount(&harness, 1);
     let before = build_and_run(&source_root, &target);
     let unchanged = mtime(&root(&ready).join("Cargo.toml"));

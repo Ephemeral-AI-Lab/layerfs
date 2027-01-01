@@ -18,6 +18,8 @@ CREATE TABLE fs_inode (
     referenced INTEGER NOT NULL DEFAULT 0 CHECK(referenced IN(0,1)),
     -- Content sequence: the Workspace revision that last wrote this row.
     sequence INTEGER NOT NULL DEFAULT 0 CHECK(sequence>=0),
+    -- The mode in the view below this generation; of a folder alone it is read.
+    lower_mode INTEGER NOT NULL CHECK(lower_mode>=0),
     PRIMARY KEY(inode,generation)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX fs_inode_capture ON fs_inode(generation,inode);
@@ -26,8 +28,18 @@ CREATE TABLE fs_entry (
     name BLOB NOT NULL CHECK(length(name)>0 AND length(name)<=255),
     generation INTEGER NOT NULL CHECK(generation>0),
     inode INTEGER CHECK(inode>0),
-    inherited INTEGER NOT NULL CHECK(inherited IN(0,1)),
+    -- The inode that the view below this generation binds to the name; 0: none.
+    inherited INTEGER NOT NULL CHECK(inherited>=0),
     PRIMARY KEY(parent,name,generation)
+) STRICT, WITHOUT ROWID;
+-- A name of a changed file (folder 0); of a changed folder, or one above a
+-- change, its place (1) and those it was moved from (2).
+CREATE TABLE fs_place (
+    inode INTEGER NOT NULL CHECK(inode>0),
+    parent INTEGER NOT NULL CHECK(parent>0),
+    name BLOB NOT NULL CHECK(length(name)>0 AND length(name)<=255),
+    folder INTEGER NOT NULL CHECK(folder IN(0,1,2)),
+    PRIMARY KEY(inode,parent,name)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX fs_entry_capture ON fs_entry(generation,parent,name);
 CREATE TABLE fs_data (
@@ -87,18 +99,16 @@ CREATE INDEX fs_truncate_generation ON fs_truncate(generation,inode,depth);
 PRAGMA application_id=1279676210;
 
 CREATE TABLE cleanup_task (
-    kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 12),
+    kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
     resource INTEGER NOT NULL CHECK(resource>=0),
-    target INTEGER NOT NULL CHECK(target<>0),
+    target INTEGER NOT NULL,
     phase INTEGER NOT NULL DEFAULT 0 CHECK(phase>=0),
-    cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor>=-1),
-    aux INTEGER NOT NULL DEFAULT -1 CHECK(aux>=-1),
+    cursor INTEGER NOT NULL DEFAULT 0,
+    aux INTEGER NOT NULL DEFAULT -1,
+    bound INTEGER NOT NULL DEFAULT 0,
     name BLOB NOT NULL DEFAULT X'' CHECK(length(name)<=255),
-    ready INTEGER NOT NULL DEFAULT 1 CHECK(ready IN(0,1)),
     PRIMARY KEY(kind,resource,target)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX cleanup_task_ready ON cleanup_task(ready,kind,resource,target);
-CREATE INDEX cleanup_task_generation ON cleanup_task(target,kind,resource);
 
 
 CREATE TABLE commit_record (
@@ -110,4 +120,4 @@ CREATE TABLE commit_record (
     PRIMARY KEY(operation,file_scope,kind,key)
 ) STRICT, WITHOUT ROWID;
 
-PRAGMA user_version=40;
+PRAGMA user_version=43;

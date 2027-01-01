@@ -1,5 +1,4 @@
 //! `backend.daemon.workspace.list_changed`: what a Commit would capture now.
-use super::get_storage::selected;
 use crate::workspace::status::changed::{Changed, Page, Position, ROWS};
 use crate::workspace::Service;
 use layerfs_protocol::daemon::{Answer as ControlAnswer, Reply};
@@ -54,8 +53,10 @@ const EMPTY_PAGES: usize = 16;
 /// answers an empty, `partial` list: its changes are lost.
 pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
     let mut page = page(args).map_err(args::failed)?;
-    let workspace = selected(service, args)?;
-    let activity = service.operator_activity(text(args, "path")?);
+    let workspace = service
+        .operator_workspace(text(args, "path")?)
+        .map_err(|e| args::failed(format!("{e:?}")))?;
+    let activity = service.operator_activity(&workspace);
     let under = args.get_text("under");
     let (word, phase, since) = match activity {
         Some((activity, phase, since)) => (
@@ -73,7 +74,6 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
             partial: true,
             next: None,
             held: false,
-            elsewhere: false,
         };
         return Ok(answer(found, [&word, &phase, &since]));
     }

@@ -224,9 +224,10 @@ impl Overlay {
                 }
                 self.add_kernel_lookup(mount, inode.serial)?;
                 if inode.kind == InodeKind::Directory {
-                    self.set_kernel_parent(mount, inode.serial, serial, name)?;
-                } else if inode.kind == InodeKind::File {
-                    self.note_kernel_name(mount, inode.serial, serial, name)?;
+                    self.set_kernel_parent(mount, inode.serial, (serial, true), name)?;
+                } else {
+                    let regular = inode.kind == InodeKind::File;
+                    self.note_kernel_name(mount, (inode.serial, regular), serial, name)?;
                 }
             } else if inode.serial != serial {
                 return Err(OverlayError::Invalid("kernel observation serial"));
@@ -252,7 +253,7 @@ impl Overlay {
             // The descriptor's row names the mount and the kernel
             // request that receives it.
             let key = super::file::kernel_request(request);
-            open_candidate = Some(self.retain_file(Some(mount.owner), key, serial, writable)?);
+            open_candidate = Some(self.retain_file(mount.owner, key, serial, writable)?);
             Ok(())
         });
         KernelObservation {

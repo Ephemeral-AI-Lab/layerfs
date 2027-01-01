@@ -10,7 +10,7 @@ use crate::fault_proxy;
 use crate::testerwr;
 
 use adversary::{assert_linear, commit, verdict, wait_until, write, Gate, Node, Verdict};
-use fault_proxy::{assert_reached, steps, this_turn, Fault};
+use fault_proxy::{assert_reached, steps, Fault, Take};
 use layerfs_store_service::store::CommitError;
 use std::time::Duration;
 use testerwr::*;
@@ -64,10 +64,9 @@ fn rows_refuse_while_quarantined_and_key_levels_survive_the_reopen() {
 
 /// The mount admission session's reopen (it holds the mount keys, #862)
 /// paused at the server messages of its own settle steps (and the first
-/// messages of the mount snapshot after them), a run's turn of them
-/// (`LAYERFS_TEST_TURN`): meanwhile a removal
-/// and a compaction from other sessions are refused, and the keys are
-/// either none or all of them, never a partial set.
+/// messages of the mount snapshot after them): meanwhile a removal and a
+/// compaction from other sessions are refused, and the keys are either none
+/// or all of them, never a partial set.
 #[test]
 fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
     let Some(rig) = rig("wr_pause") else {
@@ -119,7 +118,7 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
     let clean = rig.proxy.disarm().log;
     let mut selected = steps(&clean, Fault::Drop);
     selected.retain(|step| *step < 56);
-    let selected = this_turn("pause", selected);
+    let selected = Take::Whole.of("pause", selected);
     let n = selected.len() as u64;
     let mut answers = std::collections::BTreeMap::<String, u64>::new();
     for step in selected {

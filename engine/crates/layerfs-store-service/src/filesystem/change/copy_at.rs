@@ -168,16 +168,15 @@ impl Mutation<'_> {
                 return Ok(());
             }
             let mut walk = Walker::from_entry(memo, &source.snap, from, top, None);
-            while let Some((path, entry)) = walk.next()? {
-                if source.visibility.hidden(&path).is_some() {
-                    walk.skip(&path);
-                    continue;
-                }
-                let below = match from {
-                    "/" => path.as_str(),
-                    _ => &path[from.len()..],
-                };
-                mutation.place(reader, &entry, &format!("{to}{below}"), scope)?;
+            let hidden = |path: &str| source.visibility.hidden(path).is_some();
+            let prefix = if from == "/" { 0 } else { from.len() };
+            let growth = to.len().saturating_sub(prefix);
+            while let Some((mut path, entry)) = walk.next_leaving(&hidden)? {
+                // The walker keeps its own source path for descent. Reuse
+                // this one after visibility, keeping the slash below root.
+                path.reserve_exact(growth);
+                path.replace_range(..prefix, to);
+                mutation.place(reader, &entry, &path, scope)?;
             }
             Ok(())
         })

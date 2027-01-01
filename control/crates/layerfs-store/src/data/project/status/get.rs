@@ -78,11 +78,18 @@ pub(super) fn answer(
         Listing::Listed(item) => Some(item),
         _ => None,
     };
+    // Decode the index's manifest at most once for the identity comparison.
+    let different = listed.is_some_and(|item| {
+        entry
+            .as_ref()
+            .and_then(ProjectRecord::stack_id)
+            .is_some_and(|stack| stack != item.stack)
+    });
     if let Some(item) = listed {
-        let stale = |old: &ProjectRecord| {
-            old.op().is_none() && old.stack_id().is_some_and(|stack| stack != item.stack)
-        };
-        if entry.as_ref().is_none_or(stale) {
+        if entry
+            .as_ref()
+            .is_none_or(|old| different && state::held(store, name, old).is_none())
+        {
             let stack = SdkValue::text(hex(item.stack.as_slice()));
             let found = ProjectRecord::found(store, name, stack);
             let unresolved = found.ready(home, record).is_err();
@@ -97,6 +104,8 @@ pub(super) fn answer(
     let Some(entry) = entry else {
         return Ok(None);
     };
+    // A pending operation belongs to the recorded Stack, even if the name was reused.
+    let listed = listed.filter(|_| !different);
     Ok(state::derive(home, record, name, &entry, block, said)
         .map(|state| row(&entry, record, &state, listed, stats)))
 }

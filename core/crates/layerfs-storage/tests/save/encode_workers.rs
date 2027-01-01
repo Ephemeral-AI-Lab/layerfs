@@ -148,3 +148,15 @@ fn the_profile_separates_the_workers_wall_from_the_save_threads_wait() {
     assert!(off_thread.wait_ns <= profile.full_ns, "{off_thread:?}");
     reads_back(&store, &objects);
 }
+
+#[test]
+fn metadata_cannot_push_a_small_payload_slice_over_the_worker_threshold() {
+    let store = Arc::new(MemoryMetadata::default());
+    let storage = Storage::new(store.clone()).unwrap();
+    let mut objects = payloads(3, 0);
+    objects.extend((0..300).map(|i| crate::unsettled_pages::directory(i, 0)));
+    save(&storage, &objects);
+    let index = last_profile(&storage).index;
+    assert_eq!((index.ahead_by_workers, index.ahead_by_save), (0, 0));
+    reads_back(&store, &objects);
+}

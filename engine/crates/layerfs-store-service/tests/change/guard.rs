@@ -51,6 +51,47 @@ fn read(fixture: &Fixture, path: &str) -> String {
 }
 
 #[test]
+fn host_attempt_tracks_only_the_original_file_publication() {
+    let fixture = Fixture::new("host-attempt", |source| {
+        fs::write(source.join("a"), b"base").unwrap();
+        1
+    });
+    fixture.fork("feat");
+    let lookup = || {
+        fixture.call(
+            "commit.get",
+            vec![("attempt", t("abababababababababababababababab"))],
+        )
+    };
+    let field = ("_host_attempt", SdkValue::Bytes(vec![0xab; 16]));
+    let first = write(&fixture, "/a", "first", std::slice::from_ref(&field));
+    let second = write(&fixture, "/a", "second", &[]);
+    assert_ne!(head(&first), head(&second));
+    let found = lookup();
+    assert_eq!(found.get_text("commit"), first.get_text("head"));
+    assert_eq!(found.get_text("via"), Some("file"));
+    for attempt in [SdkValue::Bytes(vec![0; 15]), t("bad")] {
+        let error = refused(
+            &fixture,
+            "file.write",
+            vec![
+                ("path", t("/a")),
+                ("content", t("bad")),
+                ("_host_attempt", attempt),
+            ],
+        );
+        assert_eq!(error.code, "InvalidInput");
+    }
+    refused(
+        &fixture,
+        "file.write",
+        vec![("path", t("/a")), ("content", t("duplicate")), field],
+    );
+    assert_eq!(lookup().get_text("commit"), first.get_text("head"));
+    assert_eq!(read(&fixture, "/a"), "second");
+}
+
+#[test]
 fn create_refuses_a_path_the_head_holds() {
     let fixture = Fixture::new("guard-create", |source| {
         fs::write(source.join("a.txt"), b"a\n").unwrap();

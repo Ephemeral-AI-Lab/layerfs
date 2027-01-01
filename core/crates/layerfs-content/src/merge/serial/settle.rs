@@ -198,10 +198,10 @@ impl Ctx<'_, '_> {
     pub(super) fn places(&mut self, files: Run) -> ContentResult<Run> {
         self.moved()?;
         self.settling.placed = true;
-        let mut files = self.deleted(files)?;
+        self.deleted(files)?;
         self.settle()?;
         while std::mem::take(&mut self.settling.again) {
-            files = self.deleted(files)?;
+            self.deleted(files)?;
             self.keep_held()?;
             self.settle()?;
         }

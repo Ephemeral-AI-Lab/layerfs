@@ -1,6 +1,7 @@
 //! Host worker on the real home, with separate admission for management
 //! and for streamed writes.
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use crate::Result;
+use layerfs_home::reply::outcome::{failed, unavailable, unsupported, Outcome};
 use layerfs_machine::route::{record_worker_start_failure, HostHello, HostPaths, HOST_HELD_WRITES};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use nix::poll::{poll, PollFd, PollFlags};
@@ -381,13 +382,10 @@ impl HostServer {
     /// The one admission step of every call and write: refused before any
     /// effect while draining, otherwise counted as admitted under the
     /// returned lock.
-    pub(crate) fn admit(
-        &self,
-        admitted: &mut bool,
-    ) -> Result<MutexGuard<'_, Activity>, SdkRefusal> {
+    pub(crate) fn admit(&self, admitted: &mut bool) -> Result<MutexGuard<'_, Activity>> {
         let mut activity = self.lock();
         if activity.draining {
-            let mut error = refused("Unavailable", "the host worker is draining");
+            let mut error = unavailable("the host worker is draining");
             error.detail = SdkValue::map([("state", SdkValue::text("draining"))]);
             return Err(error);
         }
@@ -425,8 +423,7 @@ impl HostServer {
             (false, crate::admin::host_worker::postgresql::OP) => Operation::PostgresRead,
             (true, crate::admin::host_worker::postgresql::RETIRE) => Operation::PostgresRetire,
             _ => {
-                return Err(refused(
-                    "Unsupported",
+                return Err(unsupported(
                     "the operation is unavailable on this host worker endpoint",
                 ))
             }
@@ -548,7 +545,7 @@ impl HostServer {
         &self,
         store: &str,
         reason: &str,
-        report: &Result<crate::admin::open::close::CloseReport, SdkRefusal>,
+        report: &Result<crate::admin::open::close::CloseReport>,
     ) {
         // Do not put an arbitrary request value into the worker log or ping.
         if layerfs_home::names::StoreName::parse(store).is_err() {
@@ -767,7 +764,7 @@ fn record_startup_panics(home: &Path) -> Arc<AtomicBool> {
 
 /// Runs the host worker with the real home and its lifetime lock.
 /// This entry runs in its own process, above the Store and machine crates.
-pub fn serve_host(home: &Path) -> Result<layerfs_machine::route::accept::Served, SdkRefusal> {
+pub fn serve_host(home: &Path) -> Result<layerfs_machine::route::accept::Served> {
     // before any request, which may carry a PostgreSQL password, is read
     crate::admin::host_worker::postgresql::limit_core_dumps();
     let started = record_startup_panics(home);
@@ -776,12 +773,7 @@ pub fn serve_host(home: &Path) -> Result<layerfs_machine::route::accept::Served,
     let guard = paths
         .try_hold()
         .inspect_err(|error| paths.record_start_failure(&error.message))?
-        .ok_or_else(|| {
-            refused(
-                "Unavailable",
-                "another host worker owns the endpoint for this home",
-            )
-        })?;
+        .ok_or_else(|| unavailable("another host worker owns the endpoint for this home"))?;
     let run = (|| {
         let published = (|| {
             let hello = HostHello::own(&paths)?;

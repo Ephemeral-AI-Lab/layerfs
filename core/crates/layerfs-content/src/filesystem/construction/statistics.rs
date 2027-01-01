@@ -62,20 +62,11 @@ pub const LENGTH_WINDOW: usize = 1024;
 /// The lengths of the regular files the changed rows name are asked a window
 /// at a time, so a Store answers them from its catalogue in one demand instead
 /// of one payload read per file.
-pub fn logical_size_after_with(
-    reader: &dyn AuthenticatedObjects,
-    before: FilesystemRootId,
-    after: FilesystemRootId,
-    known: u64,
-    lengths: &mut dyn FnMut(&[ObjectId]) -> ContentResult<Vec<u64>>,
-) -> ContentResult<u64> {
-    logical_size_and_directories(reader, before, after, known, lengths, None)
-}
-
-/// [`logical_size_after_with`], noting in `directories` every directory
-/// whose listing the change rewrote, from the same difference walk (#810
-/// F4): a Commit's binding hints then need no second walk over the two
-/// inode tables ([`crate::compare::tree::directory_bindings`]).
+///
+/// The same walk notes in `directories` every directory whose listing the
+/// change rewrote (#810 F4): the binding hints of a Commit or merge then need
+/// no second walk over the two inode tables
+/// ([`crate::compare::tree::directory_bindings`]).
 pub fn logical_size_and_directories(
     reader: &dyn AuthenticatedObjects,
     before: FilesystemRootId,
@@ -196,6 +187,16 @@ impl LogicalTransitions {
             .note(serial, before.as_ref(), after.as_ref());
         for (value, sign) in [(after, 1), (before, -1)] {
             if let Some(value) = value.filter(|value| value.kind == InodeKind::RegularFile) {
+                // Adjacent equal roots with the same sign have the same
+                // length. Keep their total weight within one u64 link count.
+                if self.partial.roots.last() == Some(&value.content_root) {
+                    let weight = self.partial.weights.last_mut().unwrap();
+                    let combined = *weight + sign * i128::from(value.namespace_ref_count);
+                    if weight.signum() == sign && combined.unsigned_abs() <= u128::from(u64::MAX) {
+                        *weight = combined;
+                        continue;
+                    }
+                }
                 self.partial.push(&value, sign);
                 if self.partial.roots.len() == LENGTH_WINDOW {
                     let serial = self
@@ -239,7 +240,7 @@ fn add_bytes(left: i128, right: i128) -> ContentResult<i128> {
 
 const WEIGHTED_ROOT_BYTES: usize = crate::object::DIGEST_BYTES + std::mem::size_of::<i128>();
 const WINDOW_BYTES: usize = LENGTH_WINDOW * WEIGHTED_ROOT_BYTES;
-const _: () = assert!(WINDOW_BYTES + std::mem::size_of::<crate::EditRecordChange>() <= 65_536);
+const _: () = assert!(1 + WINDOW_BYTES + std::mem::size_of::<crate::EditRecordChange>() <= 65_536);
 
 /// Pending file roots and each one's signed link count.
 #[derive(Debug, Default)]
@@ -254,21 +255,37 @@ impl Window {
             .push(sign * i128::from(value.namespace_ref_count));
     }
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(WINDOW_BYTES);
+        let unit = self.weights.iter().all(|&weight| weight == 1);
+        let width = if unit {
+            crate::object::DIGEST_BYTES
+        } else {
+            WEIGHTED_ROOT_BYTES
+        };
+        let mut bytes = Vec::with_capacity(1 + LENGTH_WINDOW * width);
+        bytes.push(u8::from(unit));
         for (root, weight) in self.roots.iter().zip(&self.weights) {
             bytes.extend_from_slice(root.as_bytes());
-            bytes.extend_from_slice(&weight.to_be_bytes());
+            if !unit {
+                bytes.extend_from_slice(&weight.to_be_bytes());
+            }
         }
         bytes
     }
     fn fill(&mut self, bytes: &[u8]) -> ContentResult<()> {
-        if bytes.len() != WINDOW_BYTES {
-            return Err(ContentError::InvalidRecord("logical length window size"));
-        }
-        for item in bytes.chunks_exact(WEIGHTED_ROOT_BYTES) {
+        let (bytes, width) = match bytes {
+            [1, roots @ ..] if roots.len() == LENGTH_WINDOW * crate::object::DIGEST_BYTES => {
+                (roots, crate::object::DIGEST_BYTES)
+            }
+            [0, rows @ ..] if rows.len() == WINDOW_BYTES => (rows, WEIGHTED_ROOT_BYTES),
+            _ => return Err(ContentError::InvalidRecord("logical length window size")),
+        };
+        for item in bytes.chunks_exact(width) {
             let (root, weight) = item.split_at(crate::object::DIGEST_BYTES);
-            let weight =
-                i128::from_be_bytes(weight.try_into().map_err(|_| ContentError::UnexpectedEof)?);
+            let weight = if weight.is_empty() {
+                1
+            } else {
+                i128::from_be_bytes(weight.try_into().map_err(|_| ContentError::UnexpectedEof)?)
+            };
             if weight.unsigned_abs() > u128::from(u64::MAX) {
                 return Err(ContentError::InvalidRecord("logical length weight"));
             }

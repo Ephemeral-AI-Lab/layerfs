@@ -30,8 +30,6 @@ fn status(store_session: StoreSession) -> DaemonStatus {
     DaemonStatus {
         instance: [9; 32],
         phase: DaemonPhase::ControlReady,
-        overlay_sqlite: Some("3.50.4".into()),
-        store_sqlite: Some("postgresql/17.6".into()),
         store_session,
         build: build(),
     }
@@ -43,21 +41,17 @@ fn answer(store_session: StoreSession) -> Answer {
     }
 }
 /// The answer up to the trailing fields, byte by byte: magic, correlation,
-/// tag 8, instance, phase, the two version blobs.
-fn before_trailing(phase: u8, versions: [&str; 2]) -> Vec<u8> {
-    let mut bytes = b"LFSA\x04".to_vec();
+/// tag 8, instance, phase. No SQLite version follows since #469.
+fn before_trailing(phase: u8) -> Vec<u8> {
+    let mut bytes = b"LFSA\x05".to_vec();
     bytes.extend_from_slice(&5u64.to_be_bytes());
     bytes.push(8);
     bytes.extend_from_slice(&[9; 32]);
     bytes.push(phase);
-    for text in versions {
-        bytes.extend_from_slice(&(text.len() as u16).to_be_bytes());
-        bytes.extend_from_slice(text.as_bytes());
-    }
     bytes
 }
 fn head() -> Vec<u8> {
-    before_trailing(4, ["3.50.4", "postgresql/17.6"])
+    before_trailing(4)
 }
 /// A blob as the wire writes it: its length, then its bytes.
 fn blob(text: &str) -> Vec<u8> {
@@ -91,14 +85,18 @@ fn a_ready_daemon_says_when_a_connection_is_on_its_reserved_slot() {
     if let Reply::Hello(status) = &mut expected.reply {
         status.phase = DaemonPhase::Recovery;
     }
-    let mut bytes = before_trailing(5, ["3.50.4", "postgresql/17.6"]);
+    let mut bytes = before_trailing(5);
     trailing(&mut bytes);
     assert_eq!(expected.encode().unwrap(), bytes);
     assert_eq!(Answer::decode(&bytes).unwrap(), expected);
-    for (phase, versions) in [(5, ["", ""]), (6, ["3.50.4", "postgresql/17.6"])] {
-        let mut bytes = before_trailing(phase, versions);
+    for phase in [0, 6] {
+        let mut bytes = before_trailing(phase);
         trailing(&mut bytes);
-        assert!(Answer::decode(&bytes).is_err(), "{phase}");
+        assert_eq!(
+            Answer::decode(&bytes).unwrap_err().0,
+            "daemon phase",
+            "{phase}"
+        );
     }
 }
 
@@ -126,7 +124,7 @@ fn an_unknown_store_session_byte_or_a_trailing_byte_is_refused() {
 #[test]
 fn an_answer_without_its_store_session_or_build_is_refused() {
     assert!(Answer::decode(&head()).is_err());
-    assert!(Answer::decode(&before_trailing(1, ["", ""])).is_err());
+    assert!(Answer::decode(&before_trailing(1)).is_err());
     let mut no_build = head();
     no_build.push(StoreSession::Open as u8);
     assert!(Answer::decode(&no_build).is_err());

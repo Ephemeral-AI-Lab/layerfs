@@ -1,0 +1,267 @@
+//! Logical retirement and receipt delivery after revocation.
+use super::super::{
+    kernel::Kernel,
+    registry::{bound_mut, Binding},
+    Failure, KernelEvidence, Service, Success,
+};
+use crate::store::BoundWorkspace;
+use crate::workspace::registry::Work;
+use layerfs_protocol::daemon::{
+    AbortDisposition, CommitKnowledge, ForceUnmounted, ForcedCleanup, Reply, WorkspaceToken,
+};
+
+impl Binding {
+    /// Copy the original outcome under the admission lock, before Closing
+    /// replaces the activity. Never infer a publication from a later head.
+    pub(super) fn closing_commit(&self) -> CommitKnowledge {
+        match (self.work, &self.published) {
+            (Work::Commit(_) | Work::Broken { local: true }, Some(done)) => {
+                CommitKnowledge::Published(Box::new(done.clone()))
+            }
+            (Work::Commit(_) | Work::Broken { .. }, _) => CommitKnowledge::Unknown,
+            _ => CommitKnowledge::Absent,
+        }
+    }
+}
+
+/// Original kernel connection receipt carried to Close.
+type Receipt = Option<Box<KernelEvidence>>;
+
+/// Where a Close failure left the mount from the caller's point of view.
+fn close_phase(detached: bool) -> &'static str {
+    if detached {
+        "force:detached"
+    } else {
+        "force:close"
+    }
+}
+
+impl Success {
+    /// The detach acknowledgement precedes logical Close and cleanup observation.
+    pub(crate) fn detached(
+        token: WorkspaceToken,
+        abort: AbortDisposition,
+        commit: &CommitKnowledge,
+    ) -> Self {
+        Self::reply(Reply::ForceUnmounted(Box::new(ForceUnmounted {
+            token,
+            abort,
+            commit: commit.clone(),
+            cleanup: ForcedCleanup::Held,
+        })))
+    }
+}
+
+impl Service {
+    /// Both kernel routes close after teardown. Keep the original receipt
+    /// even when cleanup cannot be observed.
+    pub(crate) fn close_forced(
+        &self,
+        token: WorkspaceToken,
+        workspace: &BoundWorkspace,
+        kernel: Receipt,
+        abort: AbortDisposition,
+        commit: CommitKnowledge,
+    ) -> Result<Success, Failure> {
+        let kernel = self.closed(token, workspace, kernel, true, &commit)?;
+        let (cleanup, observation_failure) = match self
+            .owner
+            .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
+            .map_err(Failure::Owner)
+        {
+            Ok(true) => (ForcedCleanup::Gone, None),
+            Ok(false) => (ForcedCleanup::Held, None),
+            Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
+        };
+        self.depart(
+            token,
+            Success {
+                reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
+                    token,
+                    abort,
+                    commit,
+                    cleanup,
+                })),
+                commit: None,
+                observation_failure,
+                kernel,
+            },
+            true,
+        )
+    }
+
+    /// Revokes a kernel mount's references in the Workspace's overlay. A
+    /// broken Workspace refuses the job: its references go with its file,
+    /// which its Close deletes, so the teardown goes on.
+    pub(crate) fn revoke_kernel(
+        &self,
+        workspace: &BoundWorkspace,
+        mount: layerfs_overlay::KernelMount,
+    ) -> Result<(), Failure> {
+        match self.job(workspace.route(), |client: &crate::OwnerClient, route| {
+            client.kernel_revoke(route, mount)
+        }) {
+            Err(_) if workspace.broken().is_some() => Ok(()),
+            revoked => revoked,
+        }
+    }
+    /// A logical binding has no kernel owner or detach evidence.
+    pub(super) fn close_logical(
+        &self,
+        token: WorkspaceToken,
+        workspace: &BoundWorkspace,
+        commit: CommitKnowledge,
+    ) -> Result<Success, Failure> {
+        self.closed(token, workspace, None, false, &commit)?;
+        self.depart(
+            token,
+            Success::reply(Reply::Unmounted(token, commit)),
+            false,
+        )
+    }
+    /// The one logical Close. Acknowledged, it hands back its completion with
+    /// the receipts it was given; otherwise the entry keeps them.
+    pub(crate) fn closed(
+        &self,
+        token: WorkspaceToken,
+        workspace: &BoundWorkspace,
+        kernel: Receipt,
+        detached: bool,
+        commit: &CommitKnowledge,
+    ) -> Result<Receipt, Failure> {
+        #[cfg(feature = "daemon-fault")]
+        crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::TeardownClose);
+        match workspace.close() {
+            Ok(()) => Ok(kernel),
+            Err(error) => {
+                let failure = match error {
+                    crate::store::CloseError::Owner(cause) => Failure::Owner(cause),
+                    crate::store::CloseError::Intent(cause) => Failure::History(cause),
+                    crate::store::CloseError::Reader(cause) => {
+                        Failure::Workspace(layerfs_vfs::WorkspaceError::Service(Box::new(cause)))
+                    }
+                };
+                Err(self.unclosed(token, failure, detached, commit))
+            }
+        }
+    }
+    /// Routing removal after an acknowledged Close; the reply is already known.
+    pub(crate) fn depart(
+        &self,
+        token: WorkspaceToken,
+        success: Success,
+        detached: bool,
+    ) -> Result<Success, Failure> {
+        // Keep the generation visible until Store close and checked
+        // namespace retirement finish. Remaining file pins are observable
+        // through the owner's exact (namespace, incarnation) cleanup slot.
+        let retirement = self.owner.retire_namespace(token.namespace);
+        let departed =
+            self.entries
+                .lock()
+                .map_err(|_| Failure::Poisoned)
+                .and_then(|mut entries| {
+                    let binding = bound_mut(&mut entries, token)?;
+                    if retirement.is_err()
+                        && binding
+                            .retirement
+                            .as_ref()
+                            .is_some_and(|r| r.ticket != 0 || r.detached.is_some())
+                    {
+                        return Ok(None);
+                    }
+                    Ok(entries.remove(&token.workspace))
+                });
+        let removed = match departed {
+            Ok(removed) => removed,
+            Err(cause) => {
+                return Err(Failure::After {
+                    phase: close_phase(detached),
+                    cause: Box::new(cause),
+                    original: Box::new(success),
+                });
+            }
+        };
+        if removed.is_some() {
+            drop(removed);
+            self.changes.bump();
+        }
+        if let Err(cause) = retirement {
+            return Err(Failure::After {
+                phase: close_phase(true),
+                cause: Box::new(Failure::Owner(cause)),
+                original: Box::new(success),
+            });
+        }
+        Ok(success)
+    }
+    /// A failed Close never restores admission. Keep its original custody.
+    fn unclosed(
+        &self,
+        token: WorkspaceToken,
+        failure: Failure,
+        detached: bool,
+        commit: &CommitKnowledge,
+    ) -> Failure {
+        if let Ok(mut entries) = self.entries.lock() {
+            if let Ok(binding) = bound_mut(&mut entries, token) {
+                if detached {
+                    binding.kernel = Kernel::Unattached;
+                    binding.target = None;
+                }
+                // A failure releasing the mount says nothing about the
+                // earlier Commit. A retry must report the original outcome.
+                if let Some(retired) = &mut binding.retirement {
+                    // A refused Attach closes synchronously, without a detach
+                    // worker. Save its receipt only for a proven intent refusal.
+                    if retired.ticket == 0 && retired.detached.is_none() {
+                        if binding.workspace.release_pending() {
+                            retired.detached =
+                                Some(Box::new(Reply::UnmountPending(token, commit.clone())));
+                        }
+                        retired.failure = Some(failure.wire().detail);
+                    }
+                }
+                binding.enter(
+                    if matches!(commit, CommitKnowledge::Absent) && !failure.uncertain() {
+                        Work::Idle
+                    } else {
+                        Work::Broken {
+                            local: matches!(commit, CommitKnowledge::Published(_)),
+                        }
+                    },
+                );
+                binding.epoch = binding.epoch.saturating_add(1);
+            }
+        }
+        let mut refusal = failure.wire();
+        refusal.phase = close_phase(detached).into();
+        Failure::Custody(Box::new(refusal))
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(in crate::workspace) fn allow_other_refusal(&self) -> Option<String> {
+        Some(Self::ALLOW_OTHER_OFF_ROUTE.to_owned())
+    }
+    /// FUSE Attach is a Linux capability; elsewhere only NFS serving attaches.
+    /// Neither the writeback cache nor `allow_other` (#1207) is served here
+    /// ([`Self::unserved`]).
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn attach(
+        &self,
+        token: WorkspaceToken,
+        binding: layerfs_history::BranchSnapshot,
+        name: Option<&str>,
+        _: (bool, bool),
+        target: Option<&str>,
+        _timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
+    ) -> Result<Success, Failure> {
+        if let Some(export) = &self.export {
+            return self.attach_export(export, token, binding, (name, target));
+        }
+        Ok(Success::reply(Reply::Mounted {
+            token,
+            binding,
+            ready: None,
+        }))
+    }
+}

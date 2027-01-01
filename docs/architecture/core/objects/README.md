@@ -109,7 +109,6 @@ Physical storage, which pools the values.
         41..73 attribute-tree root, or inline mode u32, mtime s i64,
                mtime ns u32, 16 zero bytes
  pooled body  = 44 B prefix + count x (serial u64 | ordinal u32)
- pooled value = envelope + "LFSIVL1\0" + 73 B value = 94 B
 ```
 
 | Rule | Source |
@@ -225,7 +224,7 @@ records the depths; only Physical storage runs a delta codec.
 | Bytes that do not hash to the ID | `IdentityMismatch` | [`decode.rs`](../../../../core/crates/layerfs-content/src/verify/decode.rs) |
 | Unknown role or kind code, broken summary | `InvalidRecord(label)` | [`output.rs`](../../../../core/crates/layerfs-content/src/object/output.rs), [`inode_leaf.rs`](../../../../core/crates/layerfs-content/src/object/inode_leaf.rs) |
 | Unsupported grammar version | `UnsupportedMappingVersion { version }` | [`inode_leaf.rs`](../../../../core/crates/layerfs-content/src/object/inode_leaf.rs) |
-| Provider returns the wrong count | `BatchCardinality` | [`access.rs`](../../../../core/crates/layerfs-content/src/object/access.rs) |
+| Provider returns the wrong count | `BatchCardinality`. Point defaults and one-ID verification windows unpack exactly one reply. Tree, mapping, attribute and edit readers check the full shared batch before pairing replies with pages. | [`access.rs`](../../../../core/crates/layerfs-content/src/object/access.rs) |
 | A default verified read's answer | `ObjectLimitExceeded` (past 16 MiB, before any hash) or `IdentityMismatch`, from `VerifiedObject::verify` | [`verified.rs`](../../../../core/crates/layerfs-content/src/object/verified.rs) |
 
 Nothing malformed is repaired, converted or re-read.
@@ -240,7 +239,7 @@ Give each command a wall timeout of at most 120 s.
 | [`identity.rs`](../../../../core/crates/layerfs-content/tests/object/identity.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test object identity` | any | Frozen domain and fixture IDs, a damaged byte changes the ID, every envelope malformation, the 8 MiB and 16 MiB ceilings at ±1 |
 | [`admission.rs`](../../../../core/crates/layerfs-content/tests/object/admission.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test object admission` | any | `admit` on all 13 roles: exact references; role confusion, truncation, wrong scope and impossible summaries refused |
 | [`context.rs`](../../../../core/crates/layerfs-content/tests/object/context.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test object context` | any | `validate_context` with one-ID demands; refusals before demands; a provider failure ends without retry |
-| [`inode_leaf.rs`](../../../../core/crates/layerfs-content/tests/object/inode_leaf.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test object inode_leaf` | any | Leaf layout, both metadata forms, the 94-byte pooled value and pooled round trip |
+| [`inode_leaf.rs`](../../../../core/crates/layerfs-content/tests/object/inode_leaf.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test object inode_leaf` | any | Leaf layout, both metadata forms and the pooled round trip |
 | [`lru.rs`](../../../../core/crates/layerfs-content/tests/object/lru.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test object lru` | any | `ObjectLru` eviction order by stamp then key; current-epoch entries kept, incoming admitted up to the limit |
 | [`verified.rs`](../../../../core/crates/layerfs-content/tests/object/verified.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test object verified` | any | `hash` keeps the bytes with their identity; `verify` refuses damaged, misnamed and oversized bytes; the default verified reads check each answer against its ID and the count; a provider that hashes what it returns hands its own objects on |
 | [`object_key.rs`](../../../../core/crates/layerfs-storage/tests/port/object_key.rs) | `cargo +1.85.1 test --locked -p layerfs-storage --test port object_key` | any | `ObjectKey` is plain SHA-256 of sealed pack bytes, separate from `ObjectId` |

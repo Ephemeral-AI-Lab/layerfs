@@ -14,6 +14,32 @@ use std::time::Duration;
 use writes::*;
 
 #[test]
+fn an_opaque_request_id_does_not_alias_a_hex_attempt() {
+    let home = prepare(&["work"]);
+    warm(&home);
+    let exchange = home.dial_writes();
+    let id = "+a000000000000000000000000000000";
+    let mut socket = exchange.socket();
+    socket
+        .write_all(&content_frames(&exchange, id, b"x"))
+        .unwrap();
+    read_go(socket, id);
+    assert!(raw_answer(socket).get("ok").is_some());
+    let key = "0a000000000000000000000000000000";
+    let missing = refused(
+        &home.paths.home,
+        &["commit", "get", "shop/api", "--attempt", key],
+        b"",
+        "NotFound",
+    );
+    assert_eq!(
+        missing.get("detail").unwrap().get_text("code"),
+        Some("NoSuchCommit")
+    );
+    drain(&home);
+}
+
+#[test]
 fn every_write_streams_through_the_worker_as_one_commit() {
     let home = prepare(&["work"]);
     warm(&home);
@@ -315,6 +341,12 @@ fn lost_inputs_and_unread_answers_leave_inspectable_evidence() {
         b"after\n",
     );
     assert_eq!(commits(path, "shop/api", "work"), before + 2);
+    let id = unread.get_text("request_id").unwrap();
+    let found = ok(path, &["commit", "get", "shop/api", "--attempt", id], b"");
+    assert_eq!(
+        found.get_text("commit").unwrap(),
+        unread.get("outcome").unwrap().get_text("head").unwrap()
+    );
     assert_eq!(retained(path).len(), 1);
     // the record names the request and why it was kept (the host machine
     // has no worker node, so no doctor lists it: layerfs-project#227 §1.1)
@@ -526,6 +558,7 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
         assert_eq!(refusal.get_text("message"), Some(message), "{input}");
     }
     // a refused change is named by its index, with the index in its detail
+    let routed_before = routed(path);
     let out = run(br#"[{"op":"write","path":"/q.txt","content":{"base64":"not base64!"}}]"#);
     assert_eq!(out.status.code(), Some(125));
     let refusal = json::parse(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
@@ -537,6 +570,35 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
         refusal.get("detail").and_then(|d| d.get_int("index")),
         Some(0)
     );
+    assert_eq!(routed(path), routed_before + 1);
+
+    // An incomplete final group must not truncate /hello or publish earlier changes.
+    let head = || {
+        ok(path, &["branch", "get", "shop/api", "work"], b"")
+            .get_text("commit")
+            .unwrap()
+            .to_owned()
+    };
+    let original = head();
+    let routed_before = routed(path);
+    let out = run(br#"[{"op":"write","path":"/sentinel","content":"new"},
+             {"op":"write","path":"/hello","content":{"base64":"Z"}}]"#);
+    assert_eq!(out.status.code(), Some(125));
+    let refusal = json::parse(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(refusal.get_text("error"), Some("InvalidInput"));
+    assert_eq!(
+        refusal.get("detail").and_then(|d| d.get_int("index")),
+        Some(1)
+    );
+    assert_eq!(routed(path), routed_before + 1);
+    assert_eq!(head(), original);
+    assert_eq!(read(path, "work", "/hello"), "hello\n");
+    refused(
+        path,
+        &["file", "stat", "shop/api", "work", "/sentinel"],
+        b"",
+        "NotFound",
+    );
     assert_eq!(commits(path, "shop/api", "work"), before);
     // a JSON string is a unified diff, as it is for the packages
     let out = run(br#""--- /dev/null\n+++ b/deferred-patch.txt\n@@ -0,0 +1 @@\n+p\n""#);
@@ -546,7 +608,5 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(commits(path, "shop/api", "work"), before + 1);
-    // the refused lists went through the host worker route
-    assert!(routed(path) > 0);
     drain(&home);
 }

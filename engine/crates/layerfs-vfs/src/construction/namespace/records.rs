@@ -224,18 +224,36 @@ pub(crate) fn change(kind: u32, serial: u64, value: Vec<u8>) -> EditRecordChange
 }
 /// One sealed inode: its dense rank in serial order when it is fresh.
 pub(crate) type Sealed = (Option<u64>, InodeValue);
-/// A `VALUE` row: 0 for an inode of the base or the rank from 1, eight bytes,
-/// then the canonical value.
+/// The first byte is the inode tag. For a single link with inline
+/// metadata, bit 6 marks that the rank replaces the count and the 16
+/// padding bytes are absent. Restore both before canonical validation.
 pub(crate) fn encode_value((rank, value): Sealed) -> Vec<u8> {
-    let mut row = number(rank.map_or(0, |rank| rank + 1));
-    row.extend_from_slice(&encode_inode_value(value));
-    row
+    let rank = rank.map_or(0, |rank| rank + 1).to_be_bytes();
+    let mut bytes = encode_inode_value(value);
+    if bytes[0] & 0x80 != 0 && value.namespace_ref_count == 1 {
+        bytes[0] |= 0x40;
+        bytes[1..9].copy_from_slice(&rank);
+        bytes[..57].to_vec()
+    } else {
+        [&bytes[..], &rank].concat()
+    }
 }
 pub(crate) fn decode_value(row: &[u8]) -> ContentResult<Sealed> {
-    let (rank, value) = row
-        .split_first_chunk::<8>()
-        .ok_or(ContentError::InvalidRecord("captured namespace value"))?;
-    let rank = u64::from_be_bytes(*rank).checked_sub(1);
+    let bad = || ContentError::InvalidRecord("captured namespace value");
+    let mut full = [0; 73];
+    let (rank, value) = match row {
+        [tag, ..] if tag & 0xc0 == 0xc0 && row.len() == 57 => {
+            full[..57].copy_from_slice(row);
+            full[0] &= !0x40;
+            full[1..9].copy_from_slice(&1u64.to_be_bytes());
+            (&row[1..9], &full[..])
+        }
+        _ => {
+            let (value, rank) = row.split_first_chunk::<73>().ok_or_else(bad)?;
+            (rank, &value[..])
+        }
+    };
+    let rank = u64::from_be_bytes(rank.try_into().map_err(|_| bad())?).checked_sub(1);
     Ok((rank, decode_inode_value(value)?))
 }
 pub(crate) fn number(value: u64) -> Vec<u8> {
@@ -315,6 +333,12 @@ impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for Backing<'_, '_,
         self.0
             .borrow_mut()
             .backing(keys, |records| records.apply(changes))
+    }
+    fn release_kinds(&mut self, first: u32, last: u32) -> ContentResult<()> {
+        if let Some(notes) = self.0.borrow().records.notes {
+            notes.borrow_mut().records(0).release_kinds(first, last)?;
+        }
+        Ok(())
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.0

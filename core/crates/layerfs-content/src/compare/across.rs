@@ -147,15 +147,24 @@ impl DirectoryMemo {
         if self.get(directory, &name).is_some() {
             return true;
         }
-        // Full: nothing is added, not even an empty map for a new directory,
-        // so the memo stays bounded by its capacity.
+        self.insert_missing(directory, || name, binding)
+    }
+
+    /// Record a known miss. A full memo needs neither the owned name nor a
+    /// new directory map.
+    fn insert_missing(
+        &mut self,
+        directory: DirectoryRoot,
+        name: impl FnOnce() -> PathName,
+        binding: Option<u64>,
+    ) -> bool {
         if self.len >= self.capacity {
             return false;
         }
         self.entries
             .entry(directory.0)
             .or_default()
-            .insert(name, binding);
+            .insert(name(), binding);
         self.len += 1;
         true
     }
@@ -448,7 +457,10 @@ impl Window<'_> {
         let found = lookup_directories(reader, &keys, &mut work.directories)?;
         for (&(root, slot), binding) in needs.bindings.iter().zip(found) {
             self.bindings.insert((root, slot), binding);
-            memo.insert(DirectoryRoot(root), self.path.names[slot].clone(), binding);
+            // step queued only misses. FirstSlots and the set make each
+            // (root, name) unique, and this loop alone updates the memo.
+            let name = &self.path.names[slot];
+            memo.insert_missing(DirectoryRoot(root), || name.clone(), binding);
         }
         Ok(())
     }

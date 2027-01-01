@@ -6,7 +6,7 @@
 //! codes. A daemon control refusal is the Sandbox's
 //! (`layerfs_sandbox::route::daemon::refusal`).
 use layerfs_history::{CommitId, CommitOutcome};
-use layerfs_protocol::daemon::{CommitKnowledge, ConflictReport, ForcedOutcome, WorkspaceStatus};
+use layerfs_protocol::daemon::{CommitKnowledge, ConflictReport, ForceUnmounted, WorkspaceStatus};
 use layerfs_protocol::sdk::{
     commit_value, conflicts, conflicts_truncated, hex, lww, lww_truncated,
 };
@@ -46,7 +46,7 @@ pub fn mounted(workspace: &MountedWorkspace, branch: &str) -> SdkValue {
 /// receipt names has the writeback cache, and whether a failed kernel
 /// request stopped a FUSE mount. Status itself reads no Store;
 /// `current_head` is the head the caller read separately (`None` when that
-/// read failed).
+/// read failed, which the answer's warning says).
 pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) -> SdkValue {
     let binding = &status.binding;
     let kernel = status.kernel.as_ref();
@@ -127,17 +127,25 @@ fn outcome(
 /// moved; a conflict is the `Conflict` refusal.
 pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
     let value = match reply {
-        CommitReply::Committed(done) | CommitReply::Folded(done) => Ok(outcome(
+        CommitReply::Committed {
+            outcome: done,
+            merged: None,
+            ..
+        } => Ok(outcome(
             done,
             SdkValue::Null,
             SdkValue::List(Vec::new()),
             false,
         )),
-        CommitReply::Merged(done) | CommitReply::MergeFolded(done) => Ok(outcome(
-            &done.outcome,
-            SdkValue::map([("from", head(done.from)), ("head", head(done.head))]),
-            lww(&done.lww),
-            lww_truncated(&done.lww),
+        CommitReply::Committed {
+            outcome: done,
+            merged: Some(merge),
+            ..
+        } => Ok(outcome(
+            done,
+            SdkValue::map([("from", head(merge.from)), ("head", head(merge.head))]),
+            lww(&merge.lww),
+            lww_truncated(&merge.lww),
         )),
         CommitReply::Conflict(report) => Err(SdkRefusal {
             code: "Conflict".to_owned(),
@@ -192,7 +200,7 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
         }),
     }?;
     Ok(match reply {
-        CommitReply::Folded(_) | CommitReply::MergeFolded(_) => layerfs_home::disk::with_field(
+        CommitReply::Committed { folded: true, .. } => layerfs_home::disk::with_field(
             value,
             "warning",
             SdkValue::text("The Workspace kept its previous base and local edits. Check the Branch for the current view."),
@@ -257,14 +265,14 @@ fn commit_notice(commit: &CommitKnowledge) -> SdkValue {
 }
 
 /// What the forced teardown established.
-pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
+pub fn force_unmounted(outcome: &ForceUnmounted) -> SdkValue {
     let text = |value: &dyn std::fmt::Debug| SdkValue::text(format!("{value:?}"));
     SdkValue::map([
         ("kind", SdkValue::text("ForceUnmounted")),
-        ("abort", text(&outcome.facts.abort)),
-        ("detach", text(&outcome.facts.detach)),
+        ("abort", text(&outcome.abort)),
+        ("detach", SdkValue::text("Detached")),
         ("cleanup", text(&outcome.cleanup)),
-        ("commit", commit_notice(&outcome.facts.commit)),
+        ("commit", commit_notice(&outcome.commit)),
     ])
 }
 
@@ -274,54 +282,29 @@ pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
 pub fn unmounted_reclaimed(
     store: &str,
     handed: &[layerfs_sandbox::lifecycle::mount_intents::Bound],
-) -> Result<SdkValue, SdkRefusal> {
+) -> SdkValue {
     match layerfs_sandbox::lifecycle::mount_intents::handed_reclaimed(store, handed) {
-        Some(ending) => Ok(SdkValue::map([
+        Some(ending) => SdkValue::map([
             ("kind", SdkValue::text("Unmounted")),
             (layerfs_sandbox::lifecycle::mount_intents::HANDED, ending),
-        ])),
+        ]),
         None => unmounted(&Unmounted::Closed),
     }
 }
 
-/// What a `Dirty` refusal says of the `listed` changes: "or more" when the
-/// list is `cut`, and no number when a cut list holds none.
-pub fn uncommitted(listed: usize, cut: bool) -> String {
-    let changes = match (listed, cut) {
-        (0, true) => {
-            "uncommitted change(s) that could not be listed (a Commit may be running, or a merge is pending)".to_owned()
-        }
-        (_, true) => format!("{listed} or more uncommitted change(s)"),
-        (_, false) => format!("{listed} uncommitted change(s)"),
-    };
-    format!("{changes}; unmount with discard to drop them")
-}
-
-/// `sandbox.unmount`: Unmounted, or the `Dirty` refusal naming the paths.
-pub fn unmounted(answer: &Unmounted) -> Result<SdkValue, SdkRefusal> {
+/// The terminal receipt for a destructive unmount.
+pub fn unmounted(answer: &Unmounted) -> SdkValue {
     match answer {
-        Unmounted::Closed => Ok(SdkValue::map([("kind", SdkValue::text("Unmounted"))])),
-        Unmounted::ClosedWithCommit(commit) => Ok(SdkValue::map([
+        Unmounted::Closed => SdkValue::map([("kind", SdkValue::text("Unmounted"))]),
+        Unmounted::ClosedWithCommit(commit) => SdkValue::map([
             ("kind", SdkValue::text("Unmounted")),
             ("commit", commit_notice(commit)),
-        ])),
-        Unmounted::Pending(commit) => Ok(SdkValue::map([
+        ]),
+        Unmounted::Pending(commit) => SdkValue::map([
             ("kind", SdkValue::text("Unmounted")),
             ("cleanup", SdkValue::text("Held")),
             ("commit", commit_notice(commit)),
-        ])),
-        Unmounted::Forced(outcome) => Ok(force_unmounted(outcome)),
-        Unmounted::Dirty(report) => Err(SdkRefusal {
-            code: "Dirty".to_owned(),
-            message: uncommitted(report.paths.len(), report.truncated),
-            detail: SdkValue::map([
-                (
-                    "changed",
-                    SdkValue::List(report.paths.iter().map(SdkValue::text).collect()),
-                ),
-                ("pendingMerge", SdkValue::Bool(report.pending_merge)),
-                ("truncated", SdkValue::Bool(report.truncated)),
-            ]),
-        }),
+        ]),
+        Unmounted::Forced(outcome) => force_unmounted(outcome),
     }
 }

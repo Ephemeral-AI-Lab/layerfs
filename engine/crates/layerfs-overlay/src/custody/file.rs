@@ -1,7 +1,6 @@
 //! Exact open-file owners; no descriptor pins a generation chain.
 use crate::{
-    db::integer, reclaim::PAGE, OpenFile, Overlay, OverlayError, OverlayResult, ReferenceKind,
-    WorkspaceState,
+    db::integer, reclaim::PAGE, OpenFile, Overlay, OverlayError, OverlayResult, WorkspaceState,
 };
 
 // Kernel cookies are opaque u64 values on the wire. Process-wide allocation
@@ -24,17 +23,12 @@ impl Overlay {
             })
             .map_err(|_| OverlayError::Invalid("owner identity exhausted"))
     }
-    /// Takes or ends one reference that is no lookup row of the mount.
-    pub(crate) fn file_ref(
-        &self,
-        serial: i64,
-        kind: ReferenceKind,
-        add: bool,
-    ) -> OverlayResult<()> {
+    /// Takes or ends one carried reference on a file.
+    pub(crate) fn file_ref(&self, serial: i64, add: bool) -> OverlayResult<()> {
         let refs = {
             let mut open = self.open.borrow_mut();
             let mut refs = open.custody.rows.get(&serial).copied().unwrap_or_default();
-            refs.change(kind, add)?;
+            refs.change(add)?;
             if refs.total() == 0 {
                 open.custody.remove(serial);
             } else {
@@ -42,42 +36,36 @@ impl Overlay {
             }
             refs
         };
-        if !add && matches!(kind, ReferenceKind::File) && refs.opens == 0 {
+        if !add && refs.opens == 0 {
             self.digest_closed(serial)?;
         }
         if add {
-            if !matches!(kind, ReferenceKind::Lookup) && self.orphan(serial)?.is_some() {
+            if self.orphan(serial)?.is_some() {
                 self.materialize_orphan(serial)?;
-                self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
             }
             return Ok(());
         }
-        self.reference_ended(serial, kind)
+        self.reference_ended(serial)
     }
     /// A reference on the file ended: the last one releases what is left of
     /// it.
-    fn reference_ended(&self, serial: i64, kind: ReferenceKind) -> OverlayResult<()> {
+    fn reference_ended(&self, serial: i64) -> OverlayResult<()> {
         if self.open.borrow().references(serial).total() != 0 {
             return Ok(());
         }
-        self.unreferenced(serial, kind)
+        self.unreferenced(serial, false)
     }
-    /// Nothing references the file any more; `kind` is what ended last.
-    pub(crate) fn unreferenced(&self, serial: i64, kind: ReferenceKind) -> OverlayResult<()> {
+    /// Nothing references the file any more.
+    pub(crate) fn unreferenced(&self, serial: i64, forgotten: bool) -> OverlayResult<()> {
         match self.orphan(serial)? {
             None => self.open.borrow_mut().parents.remove(serial as u64),
             Some(orphan) if self.release_step.replace(false) => {
-                let forgotten = matches!(kind, ReferenceKind::Lookup);
                 if !(forgotten && self.collect_release(serial)?) {
                     let mut page = PAGE;
                     self.finish_release(serial, orphan, &mut page)?
                 }
             }
-            Some(_) => {
-                self.mark_orphan_queued(serial);
-                self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
-                self.wake_orphan(serial)?;
-            }
+            Some(orphan) => self.enqueue_orphan_release(serial, &orphan)?,
         }
         Ok(())
     }
@@ -87,17 +75,16 @@ impl Overlay {
     }
     /// The enclosing owner transaction has already validated current metadata.
     /// `mount` is the kernel connection whose kernel request `request`
-    /// receives the descriptor; without one, `request` is the caller's own.
+    /// receives the descriptor.
     pub(crate) fn retain_file(
         &self,
-        mount: Option<u64>,
+        mount: u64,
         request: i64,
         serial: u64,
         writable: bool,
     ) -> OverlayResult<OpenFile> {
         let owner = self.mint_owner()?;
         let key = integer(serial)?;
-        let mount = mount.unwrap_or(0);
         integer(mount)?;
         let file = OpenFile {
             engine: self.identity,
@@ -111,7 +98,7 @@ impl Overlay {
                 .insert(owner, (mount, request), file, "duplicate open request")?;
             open.kernel_writer(mount, file, true)?;
         }
-        self.file_ref(key, ReferenceKind::File, true)?;
+        self.file_ref(key, true)?;
         Ok(file)
     }
 
@@ -128,10 +115,9 @@ impl Overlay {
             if held != file {
                 return Err(OverlayError::Stale);
             }
-            if mount != 0
-                && !open
-                    .mount
-                    .is_some_and(|(held, revoked)| held.owner == mount && !revoked)
+            if !open
+                .mount
+                .is_some_and(|(held, revoked)| held.owner == mount && !revoked)
             {
                 return Err(OverlayError::Stale);
             }
@@ -148,7 +134,7 @@ impl Overlay {
             let (mount, _) = open.files.remove(file.owner, |held| *held == file)?;
             open.kernel_writer(mount, file, false)?;
         }
-        self.file_ref(integer(file.serial)?, ReferenceKind::File, false)?;
+        self.file_ref(integer(file.serial)?, false)?;
         Ok(())
     }
 }

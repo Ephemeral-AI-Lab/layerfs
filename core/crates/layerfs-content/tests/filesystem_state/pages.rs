@@ -672,4 +672,18 @@ fn list_after_bytes_ahead_isolates_missing_speculative_leaf_without_retry() {
         Some(1),
         "failed speculative leaf must not be retried when reached"
     );
+
+    // A full walk demands the whole group. The same missing leaf now
+    // fails the demand before any callback, even on the first page.
+    let full = FaultReader {
+        store: &store,
+        decoded: DecodedPages::new(DECODED_PAGE_BYTES),
+        blocked: blocked_leaf,
+        counts: RefCell::new(BTreeMap::new()),
+    };
+    let err = layerfs_content::filesystem::tree::directory::visit_serials(&full, root, |_| {
+        panic!("a failed demand must deliver no rows")
+    });
+    assert!(matches!(err, Err(ContentError::MissingObject)));
+    assert_eq!(full.counts.borrow().get(&blocked_leaf).copied(), Some(1));
 }

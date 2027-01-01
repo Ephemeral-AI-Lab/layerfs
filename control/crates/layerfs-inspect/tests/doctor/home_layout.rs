@@ -252,6 +252,16 @@ fn a_workers_data_disk_is_a_worker_root_not_a_home() {
         let fix = fix(&refused).unwrap_or_default();
         assert!(!fix.contains("mv "), "{fix}");
         assert!(!fix.contains("home init"), "{fix}");
+        // the setting this build reads names the root; no 2.0 build reads
+        // LAYERFS_HOME (#1662)
+        assert_eq!(fix, "unset LAYERFS_ROOT");
+        assert!(
+            refused.message.ends_with(
+                "this build writes nothing in it: point LAYERFS_ROOT at your LayerFS root"
+            ),
+            "{}",
+            refused.message
+        );
     }
     // refused before the home lock: no `layerfs.json`, no `layerfs.lock`
     assert_eq!(before, snapshot(&home), "the worker root was written");
@@ -436,10 +446,12 @@ fn home_get_answers_a_worker_root_broken_unsupported_without_moving_it() {
     let fix = answer.get_text("fix").unwrap_or_default();
     assert!(!fix.contains("mv "), "{fix}");
     assert!(!fix.contains("home init"), "{fix}");
+    assert_eq!(fix, "unset LAYERFS_ROOT");
     assert!(
         answer
             .get_text("message")
-            .is_some_and(|message| message.contains("worker root")),
+            .is_some_and(|message| message.contains("worker root")
+                && message.ends_with("point LAYERFS_ROOT at your LayerFS root")),
         "{answer:?}"
     );
     assert_eq!(before, snapshot(&home), "home get wrote in the worker root");
@@ -727,7 +739,7 @@ fn a_worker_root_is_never_adoptable() {
         "{}",
         refused.message
     );
-    assert_eq!(fix(&refused), Some("unset LAYERFS_HOME"));
+    assert_eq!(fix(&refused), Some("unset LAYERFS_ROOT"));
     assert_eq!(before, snapshot(&home), "the worker root was written");
     assert!(!home.join("layerfs.json").exists());
     std::fs::remove_dir_all(home).unwrap();

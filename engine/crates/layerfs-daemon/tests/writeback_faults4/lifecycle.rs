@@ -1,7 +1,7 @@
 //! The pending merge base across the Workspace's own lifecycle: a fold-back
 //! that conflicts and is resolved while another Workspace publishes, a
 //! fold-back conflict settled by a forced Commit followed by an ordinary
-//! merge, a normal unmount after the fold and a remount, and a
+//! merge, a unmount after the fold and a remount, and a
 //! discarding unmount while the merge base is pending.
 use crate::{
     append, bounded_commit, bounded_unmount, check, clean, commit_through, conflict_of, count, del,
@@ -133,41 +133,28 @@ fn conflict_then_forced_then_merge() {
     assert!(problems.is_empty(), "s2: {problems:#?}");
 }
 
-/// Published, not installed; A writes over the merged file and makes the
-/// ordinary changes; a normal unmount resolves the custody (fold-back) and
-/// answers `Dirty`; the Commit publishes the model; a normal unmount ends
-/// the Workspace; a new writeback Workspace W2 of the Branch shows the
-/// model and runs two more merges with B.
+/// Publish late rows, detach and remount. Two further merges must preserve the model.
 #[test]
-fn foldback_normal_unmount_remount() {
-    let (rig, b, d) = setup("wb4-normal-unmount", &scratch, &line1);
+fn foldback_commit_unmount_remount() {
+    let (rig, b, d) = setup("wb4-unmount", &scratch, &line1);
     let mut problems = Vec::new();
     let mut model = head_tree(&rig);
     ordinary_changes(&d.a, &mut model);
     late_append(d.fd, b"A-late\n");
     set(&mut model, &d.name, MERGED_LATE);
-    let first = bounded_unmount(&rig, d.a.token, false, "s3 normal unmount (custody)");
-    match &first {
-        Ok(done) if matches!(done.reply, Reply::Dirty(_)) => {}
-        other => problems.push(format!(
-            "normal unmount with late rows: expected Dirty, got {}",
-            refusal_text(other)
-        )),
-    }
-    let a_alive = !matches!(&first, Ok(done) if matches!(done.reply, Reply::Unmounted(_)));
-    if a_alive {
+    {
         let (done, answers) = commit_through(&rig, d.a.token, 3, "s3 commit");
         println!(
             "WB4 s3: answers {answers:?} conflict {:?}",
             conflict_of(&done)
         );
         if !clean(&done) {
-            problems.push(format!("Commit after the custody unmount: {answers:?}"));
+            problems.push(format!("Commit after fold: {answers:?}"));
         }
         problems.extend(check(&rig, Some(&d.a), &model, "s3 committed"));
-        let gone = bounded_unmount(&rig, d.a.token, false, "s3 normal unmount");
-        if !matches!(&gone, Ok(done) if matches!(done.reply, Reply::Unmounted(_))) {
-            problems.push(format!("normal unmount: {}", refusal_text(&gone)));
+        let gone = bounded_unmount(&rig, d.a.token, "s3 unmount");
+        if !matches!(&gone, Ok(done) if matches!(done.reply, Reply::ForceUnmounted(_))) {
+            problems.push(format!("unmount: {}", refusal_text(&gone)));
             let _ = rig.harness.try_unmount(d.a.token);
         }
     }
@@ -250,8 +237,8 @@ fn pending_merge_base_discard_remount() {
         ));
     }
     drop(fd);
-    let gone = bounded_unmount(&rig, d.a.token, true, "s4 discard");
-    if !matches!(&gone, Ok(done) if matches!(done.reply, Reply::Unmounted(_))) {
+    let gone = bounded_unmount(&rig, d.a.token, "s4 discard");
+    if !matches!(&gone, Ok(done) if matches!(done.reply, Reply::ForceUnmounted(_))) {
         problems.push(format!("discard: {}", refusal_text(&gone)));
     }
     let mut model = published.clone();
@@ -282,9 +269,9 @@ fn pending_merge_base_discard_remount() {
     assert!(problems.is_empty(), "s4: {problems:#?}");
 }
 
-/// A busy discard preserves the second merge base and stays idle.
+/// The next Commit can start with the previous descriptor still open.
 #[test]
-fn busy_discard_after_same_call_fold() {
+fn commit_after_same_call_fold() {
     let (rig, b, d) = setup("wb4-busy-discard", &scratch, &line1);
     let state = || rig.harness.status(d.a.token).activity;
     assert_eq!(
@@ -292,13 +279,6 @@ fn busy_discard_after_same_call_fold() {
         Activity::Idle,
         "fold completed in the publishing Commit"
     );
-    let busy = bounded_unmount(&rig, d.a.token, true, "s5 discard, descriptor held");
-    let text = refusal_text(&busy);
-    assert!(
-        text.contains("Busy") && text.contains("unmount:kernel"),
-        "the kernel holds the mount: {text}"
-    );
-    assert_eq!(state(), Activity::Idle, "no pending repair: {text}");
     // A fresh Commit starts without installing the earlier publication.
     let next = bounded_commit(&rig, d.a.token, "s5 Commit, descriptor held");
     println!("WB4 s5: {} activity {:?}", refusal_text(&next), state());
@@ -307,9 +287,9 @@ fn busy_discard_after_same_call_fold() {
     let (done, answers) = commit_through(&rig, d.a.token, 3, "s5 closed");
     assert!(done.is_ok(), "{answers:?}");
     assert_eq!(state(), Activity::Idle);
-    let gone = bounded_unmount(&rig, d.a.token, true, "s5 discard, closed");
+    let gone = bounded_unmount(&rig, d.a.token, "s5 discard, closed");
     assert!(
-        matches!(&gone, Ok(done) if matches!(done.reply, Reply::Unmounted(_))),
+        matches!(&gone, Ok(done) if matches!(done.reply, Reply::ForceUnmounted(_))),
         "{}",
         refusal_text(&gone)
     );

@@ -95,7 +95,7 @@ filesystem or authority the caller intends.
 | --- | --- |
 | Binding rules for code in this layer | [core guide](../../../core/AGENTS.md) |
 | Repository rules (one attempt, no retry, production LOC, test ceilings) | [repository guide](../../../AGENTS.md) |
-| Dependency direction `core < engine < api`, checked by a guard | [`tools/check_product_boundary.py`](../../../tools/check_product_boundary.py) |
+| Dependency direction `core < engine < control < api`, checked by a guard | [`tools/check_product_boundary.py`](../../../tools/check_product_boundary.py) |
 | No core crate opens a database, pack file, socket or mount | Each topic's Invariants table |
 
 These pages explain the design; they do not replace those rules.

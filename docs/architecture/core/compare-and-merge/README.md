@@ -51,11 +51,11 @@ Both modules work on checked immutable roots and open no database
 | `fs.diff_files` | `line_diff`, `same_file_bytes` | `Equal`, `Text` lines or a binary verdict | same |
 | `file.blame` | `match_lines_with_exactness` | line origins and comparison coverage | [`text/blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs) |
 | `branch.merge` | `unit_changes`, `decide_units`, `revert_units`, `merge_roots`, `stamp_branch_merge` | merged root with destination-relative file and folder times, or `Conflict` and nothing created | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
+| Commit onto a moved head | `merge_roots`, `stamp_workspace_merge`, `MarkedFiles`, `root_changes` | merged root, each file with new content at [the merge's time](merge.md#workspace-commit-merge-times); a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 
 The same timestamp pass prepares Layer publication roots. Full Store verification
 qualifies a differing Layer root against its source Commit by allowing only
 file and symlink mtime changes ([`branch_time.rs`](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)).
-| Commit onto a moved head | `merge_roots`, `stamp_workspace_merge`, `MarkedFiles`, `root_changes` | merged root, each file with new content at [the merge's time](merge.md#workspace-commit-merge-times); a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 
 A conflict is decided, not left open: text files get marker blocks, binary,
 too-large or type conflicts keep one side, and each path is listed with a `ConflictKind`.
@@ -127,7 +127,7 @@ intermediate without an inode record is `Unbound`.
 | Function | Answers | Source |
 | --- | --- | --- |
 | `PathAcross::resolve` | one `PathAnswer` per root: `Entry`, `Absent`, `Symlink`, `Unbound`; with `batched = false` (no round-trip cost, `batched_chain_reads()` false) each root is opened and walked alone with today's reads | [`across.rs`](../../../../core/crates/layerfs-content/src/compare/across.rs) |
-| `DirectoryMemo` | a call's `(directory root, name) -> serial` bindings, absence included, at most the caller's capacity; directory contents are immutable, so an equal root gives an equal binding | same |
+| `DirectoryMemo` | a call's `(directory root, name) -> serial` bindings, absence included, at most the caller's capacity; directory contents are immutable, so an equal root gives an equal binding. A window collects each missing root and name once. The memo takes a copy of the name only when it admits the binding | same |
 | `lookup_tables` | inode values from several tables in one descent, one demand per level, each page checked where each table found it, answers as `lookup_many` per table | [`inode/read.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/inode/read.rs) |
 
 A prediction never answers: a version's answer comes from its own bindings
@@ -160,16 +160,6 @@ requested serial costs no lookup.
 A hint counts only when the tree binds that name to that serial, so a stale
 hint can make naming give up, never give a wrong path.
 
-A caller that needs every binding of an inode, such as a list of the changes
-above a tree, asks for bindings instead of paths. Both functions answer an inode
-whole, with as many bindings as its `namespace_ref_count`, or not at all
-([`bound.rs`](../../../../core/crates/layerfs-content/src/compare/bound.rs)):
-
-| Function | Reads | An inode it cannot answer |
-| --- | --- | --- |
-| `checked_bindings` | the recorded bindings the caller brings, in one inode wave and one wave per directory level | is returned as left over, with those of its bindings that the tree holds: the caller adds to them what an older part of the record has |
-| `walked_bindings` | the directories from the root down, 128 in one demand, until each wanted inode has all its bindings, or until about as many directories were read as the caller allows, every 64 names of a large one counted as one, so that the pages read are bounded too; what waits is bounded for each level, a wide directory is read in parts | is returned as left over; without a limit it fails the walk: the tree lacks bindings its reference count promises |
-
 ### Change lists
 
 ```text
@@ -198,9 +188,10 @@ whole, with as many bindings as its `namespace_ref_count`, or not at all
 ([`climb.rs`](../../../../core/crates/layerfs-content/src/compare/climb.rs)):
 one descent of both inode tables for their folders, then one of the folders'
 listings, a demand for each level. Both this check and read-ahead borrow
-the names in each directory demand from the current window. The reads of
-a plan follow the depth of the tree and its changed pages, not the changed
-names (layerfs-project#448).
+the names in each directory demand from the current window. While choosing
+those windows, read-ahead borrows the paths of active walk frames and owns
+only the paths it builds for further descent. The reads of a plan follow the
+depth of the tree and its changed pages (layerfs-project#448).
 `Plan::make` gives the same plan and checks one name after another; the merge
 uses it. In both, a page that fails is the plan's failure.
 
@@ -230,8 +221,8 @@ inode facts.
 | `same_file_bytes` | equal bytes whatever the roots: shared extents are skipped, unshared bytes compared in 256 KiB windows up to the first difference; a file edited away and back has its old bytes under another root | [`bytes.rs`](../../../../core/crates/layerfs-content/src/compare/bytes.rs) |
 | `same_file_bytes_within`, `same_content` | the same within `limit` bytes; larger files with different roots answer `false` | same |
 | `as_text`, `lines` | UTF-8 with no NUL, else binary; split on every `\n` | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
-| `line_diff`, `match_lines` | longest common subsequence with removals before additions on ties | same |
-| `match_lines_with_exactness` | the same line mapping with a flag indicating whether all two-sided gaps fit the shared table budget | same |
+| `line_diff` | longest common subsequence with removals before additions on ties | same |
+| `match_lines_with_exactness` | the line mapping of the same subsequence, with a flag indicating whether all two-sided gaps fit the shared table budget | same |
 | `Memo` | wraps a reader for one comparison; an `ObjectLru` of 256 objects, so the least recently used go first and never one the current demand uses; upper pages stay because every lookup uses them | [`memo.rs`](../../../../core/crates/layerfs-content/src/compare/memo.rs) |
 
 A diff whose `(m + 1)(n + 1)` table exceeds 2^20 cells keeps the common
@@ -255,8 +246,10 @@ deletion spends no table cells and remains exact.
 | Unequal file roots prove nothing; equality is decided by bytes | [`bytes.rs`](../../../../core/crates/layerfs-content/src/compare/bytes.rs) |
 | A merge walks only the deciding side's changes from the base | [`serial/walk.rs`](../../../../core/crates/layerfs-content/src/merge/serial/walk.rs) |
 | A merge result is an ordinary tree, built by the same backed update as a Commit | `finish` in [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
+| A plan serial fits the same eight-byte slot as a construction serial | Directory headers, final values and fresh markers share the zero-prefix serial key. Chunk and name keys retain both parts. See [`plan/rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
+| One source inode can yield several values | `Plan::assign` reuses the first matching serial. Both assignment readers validate every entry in order without collecting decoded values. Appending requests space for the old record and one entry together. See [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
 | Conflicts and `.lww` decisions are reported in path order | [`merge/roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs) |
-| Merge state beyond its memory hold spills to the caller's records | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Merge and Commit stream private records through a bounded in-memory index. If the index cannot fit them, the operation returns `Capacity` before publication | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 
 ## Limits and failures
 
@@ -272,7 +265,7 @@ deletion spends no table cells and remains exact.
 | Objects one cross-version demand carries | 128 (the directory window; 1 MiB of pages, one storage `PREPARED_LEAVES` window); a wider wave takes more demands | [`across.rs`](../../../../core/crates/layerfs-content/src/compare/across.rs) |
 | `/.lww` files per load | `MAXIMUM_RULE_FILES` 16, includes counted | [`rule/lww.rs`](../../../../core/crates/layerfs-content/src/merge/rule/lww.rs) |
 | Changed serials a bounded merge decides | the caller's `bound`, else `BoundedCapacityExceeded { what: "merge.bound" }`; the publication lane passes `LANE_MERGE_PATHS` = 1,024. Files whose inline mode or time alone the walked side changed are held to 8 times the bound | [`serial/walk.rs`](../../../../core/crates/layerfs-content/src/merge/serial/walk.rs), [`merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
-| Merge state in memory | `HELD_BYTES` 8 MiB, then the caller's records | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Merge state in memory | the caller's private record index with [operation-scoped memory](../../engine/store/README.md#merge-records), or resident records for a caller-bounded walk | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 | Decoded tree pages one merge keeps | `MERGE_PAGE_BYTES` 1 MiB, least recently used go first | [`merge/pages.rs`](../../../../core/crates/layerfs-content/src/merge/pages.rs) |
 | Ours and theirs in different scopes | `InvalidRecord("merge scope")` | [`merge/roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs) |
 | Malformed merge unit | `Units::new` error naming the unit or pattern | [`rule/units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) |
@@ -292,7 +285,7 @@ Each command gets a wall timeout of at most 120 s.
 | [`full_resume.rs`](../../../../core/crates/layerfs-content/tests/compare/full_resume.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare full_resume` | any | A resumed full walk lists the same pairs as an uninterrupted one; reads before the first pair do not grow with the cursor |
 | [`memo.rs`](../../../../core/crates/layerfs-content/tests/compare/memo.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare memo` | any | Past 256 objects, shared upper pages are still read once; a budgeted read counts the hits and gives the provider what they left (#272) |
 | [`across.rs`](../../../../core/crates/layerfs-content/tests/compare/across.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare across` | any | Each version's answer equals walking it alone on seeded random histories; per-window demands on depth-12, 10k-entry, symlink, hardlink, created-path and kind-change histories |
-| [`merge_units.rs`](../../../../core/crates/layerfs-content/tests/merge_units.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test merge_units` | any | Unit admission and coverage; a relink is no change; ours wins a tie |
+| [`merge_units.rs`](../../../../core/crates/layerfs-content/tests/content_cases/merge_units.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test content_cases merge_units::` | any | Unit admission and coverage; a relink is no change; ours wins a tie |
 | [`units.rs`](../../../../engine/crates/layerfs-store-service/tests/merge/units.rs) | `cargo +1.85.1 test --locked -p layerfs-store-service --test merge units` | any | `branch.merge` with `units`: a unit both sides changed comes whole from the later side |
 | [`by_serial.rs`](../../../../engine/crates/layerfs-store-service/tests/merge/by_serial.rs) | `cargo +1.85.1 test --locked -p layerfs-store-service --test merge by_serial` | any | Moves follow their serial; crossed directory moves and delete-against-edit conflict |
 

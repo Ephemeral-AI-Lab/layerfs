@@ -79,7 +79,7 @@ pub(super) fn read(home: &Path) -> Result<Read, Verdict> {
         Layout::WorkerRoot => Err(found(
             "a machine's worker root, not a LayerFS 2.0 home: this build writes nothing in it",
             shown(home, "worker_root"),
-            "no remedy: point LAYERFS_HOME at your home; a worker root is never moved",
+            "no remedy: point LAYERFS_ROOT at your LayerFS root; a worker root is never moved",
         )),
         // a home that lost its `layerfs.json`: its data is there, never
         // moved aside (layerfs-project#752, c6)

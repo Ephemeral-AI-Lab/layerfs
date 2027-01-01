@@ -52,6 +52,7 @@ pub struct Watch {
     pub pause_mutation: Mutex<Option<PauseMutation>>,
     /// One directory window that, once read, waits before the export sees it.
     pub pause_directory: Mutex<Option<PauseMutation>>,
+    pub panic_release: AtomicBool,
     pub obscure_file_close: AtomicBool,
     pub file_closes: Mutex<Vec<u64>>,
     /// Store readers a request took for a base demand: at most one per reply,
@@ -291,6 +292,9 @@ impl RequestServices for Request {
             ));
         } else {
             self.watch.released_after.fetch_add(1, Ordering::AcqRel);
+        }
+        if self.watch.panic_release.swap(false, Ordering::AcqRel) {
+            panic!("injected ticket release panic");
         }
         self.inner.reply_attempted(publication)
     }

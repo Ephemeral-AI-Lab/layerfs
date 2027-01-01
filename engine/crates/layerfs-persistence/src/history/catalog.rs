@@ -27,7 +27,10 @@ impl HistoryProvider {
                     name,
                     source: ForkSource::Layer(stack.head_layer),
                 },
-            )?;
+                None,
+            )?
+            .break_value()
+            .ok_or(HistoryError::Integrity("genesis fork"))?;
             Ok((stack, first))
         })
     }
@@ -79,15 +82,6 @@ impl HistoryCatalog for HistoryProvider {
             self.read_statement(|tx| hints::of_many(tx, &mut read))?;
         }
         Ok(read.found())
-    }
-    fn recent_bindings(
-        &self,
-        children: &[u64],
-        read: &mut RecentBindings,
-    ) -> HistoryResult<RecordedBindings> {
-        let part = hints::Recent::of(children, read);
-        let rows = self.read_statement(|tx| hints::recent(tx, &part))?;
-        part.take(&rows, read)
     }
     fn node_roots(
         &self,
@@ -415,7 +409,23 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
-        self.write(|tx| branch::fork(tx, request))
+        let proof = match self.write(|tx| branch::fork(tx, request, None))? {
+            std::ops::ControlFlow::Break(snapshot) => return Ok(snapshot),
+            std::ops::ControlFlow::Continue(proof) => proof,
+        };
+        let ForkSource::Commit { commit, .. } = request.source else {
+            return Err(HistoryError::Integrity("fork source"));
+        };
+        // The first transaction wrote no Branch. Check merge ancestry once
+        // outside the writer lane, then insert only against the same source.
+        if !self.is_ancestor(NodeId::Commit(commit), NodeId::Commit(proof.0))? {
+            return Err(HistoryError::NotInHistory("Commit"));
+        }
+        self.write(|tx| {
+            branch::fork(tx, request, Some(proof))?
+                .break_value()
+                .ok_or(HistoryError::Integrity("fork proof"))
+        })
     }
 
     fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {
@@ -474,6 +484,10 @@ impl HistoryCatalog for HistoryProvider {
         }
     }
 
+    fn held(&self, holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+        Ok(Box::new(self.held_by(Some(holder))))
+    }
+
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
         self.write(|tx| commit::commit_branch(tx, request))
     }
@@ -499,7 +513,12 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn mark_branch_removed(&self, branch: BranchId, removed_ms: i64) -> HistoryResult<()> {
-        self.write(|tx| super::graph::removal::mark_branch_removed(tx, branch, removed_ms))
+        self.write(|tx| {
+            let record = branch::branch(tx, branch)?.ok_or(HistoryError::Missing(
+                layerfs_history::error::Missing::Branch,
+            ))?;
+            super::graph::removal::mark_branch_removed(tx, &record, removed_ms)
+        })
     }
 
     fn reserve_inodes(&self, request: &ReserveRequest) -> HistoryResult<Reservation> {

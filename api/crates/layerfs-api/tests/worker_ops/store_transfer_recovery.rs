@@ -87,7 +87,7 @@ fn certain_push(phase: &str) -> SdkValue {
                 ("to", t("box")),
             ]),
         ),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(false)),
@@ -153,7 +153,8 @@ fn store_remove_refuses_a_legacy_partial_without_identity() {
         b"partial-bytes"
     );
     std::fs::remove_dir_all(home).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    // the worker may still write its own record there
+    let _ = std::fs::remove_dir_all(root);
 }
 
 fn stage(root: &Path, id: &str, bytes: &[u8]) {
@@ -430,7 +431,7 @@ fn pull_recovery_clears_move_leftovers_and_preserves_unknown_record_fields() {
         ("name", t("store.move")),
         ("phase", t("send")),
         ("args", SdkValue::map([("from", t("box")), ("to", t(host))])),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(false)),

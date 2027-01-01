@@ -1,4 +1,6 @@
 mod attach_choice;
+#[path = "../support/by_id.rs"]
+mod by_id;
 mod capacity_read;
 mod changed_login;
 mod exec_busy;

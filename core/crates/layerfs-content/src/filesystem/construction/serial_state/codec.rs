@@ -23,9 +23,8 @@ pub(crate) const TOPOLOGY_SCANNED: u32 = CONTEXT + 0x24;
 /// Full file-length windows captured from the canonical inode merge.
 pub(crate) const LOGICAL_LENGTHS: u32 = CONTEXT + 0x30;
 /// Binding rows the canonical captured directory merge observes
-/// (`filesystem::binding_changes`): provisional, then certified blocks.
-pub(crate) const BINDING_PROVISIONAL: u32 = CONTEXT + 0x31;
-pub(crate) const BINDING_CERTIFIED: u32 = CONTEXT + 0x32;
+/// (`filesystem::binding_changes`): proved in place.
+pub(crate) const BINDINGS: u32 = CONTEXT + 0x31;
 pub(super) const WINDOW: usize = 65_536;
 
 pub(crate) fn key(kind: u32, serial: u64) -> EditRecordKey {

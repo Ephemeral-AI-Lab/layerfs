@@ -10,7 +10,7 @@ use crate::dispatch::table::Kind::{Bool, Name};
 use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::Context;
 use crate::doctor::{self, STORE};
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, Outcome};
 use layerfs_inspect::doctor::probe::Options;
 use layerfs_inspect::node::kind::{Id, Kind};
 use layerfs_protocol::sdk::SdkValue;
@@ -38,9 +38,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         let record = StoreRecord::read(&context.home, store)?;
         match record.as_ref().and_then(|record| record.kind().ok()) {
             Some(StoreKind::Sqlite) => {
-                return Err(refused(
-                    "InvalidInput",
-                    format!(
+                return Err(invalid_input(format!(
                         "--machine {machine} probes a PostgreSQL Store's connection; {store} is a sqlite Store, which only its own machine reaches"
                     ),
                 ))

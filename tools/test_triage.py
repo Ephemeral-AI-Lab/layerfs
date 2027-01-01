@@ -260,15 +260,189 @@ class ReviewReportTests(unittest.TestCase):
                 self.assertEqual(evidence.judge(args)[2], [])
 
 
+DIAGRAM = """```text
+BEFORE
+ writer A   [read v1]             [write v2]
+ writer B             [read v1]              [write v3]
+                                                 ^ A's change is lost
+AFTER
+ writer A   [read v1]             [write v2]
+ writer B             [read v1]              [refused]
+```"""
+SESSION = '```text\n$ layerfs sandbox get tests --json\n{"state": "ready"}\n$ a | b\n```'
+OPTIONS = "```text\nadds --with\nadds --json\nadds --limit\n```"
+TABLE = "| | Before | After |\n| --- | --- | --- |\n| B writes | A's change is lost | refused |"
+
+
+def explained(shown=f"{DIAGRAM}\n\n{TABLE}", wrong="Two writers save one file, and one change is lost."):
+    return f"## What goes wrong\n\n{wrong}\n\n## Before and after\n\n{shown}\n\n## The change\n\nx\n"
+
+
+class ExplanationTests(unittest.TestCase):
+    def problems(self, body):
+        return evidence.explanation_problems(body)
+
+    def one(self, body, start):
+        problems = self.problems(body)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(problems[0].startswith(start), problems)
+
+    def test_an_explained_change_passes(self):
+        self.assertEqual(self.problems(explained()), [])
+        self.assertEqual(self.problems(explained().replace("## ", "### ").replace("\n", "\r\n")), [])
+
+    def test_every_kind_of_diagram_counts(self):
+        for drawing in (
+            "```mermaid\nflowchart LR\n subgraph BEFORE\n a --> b\n end\n subgraph AFTER\n a --> c\n end\n```",
+            "**Before**\n\n```text\na --> b\nb --> c\n```\n\n**After**\n\n```text\na --> c\nb is gone\n```",
+            "```text\nBEFORE restore --> replaces the Store\nAFTER  restore --> Conflict\n```",
+            "```diff\n-  old.rs   40\n+  new.rs   30\n```",
+            "~~~\nBEFORE a --> b\nAFTER  a --> c\n       b is gone\n~~~",
+            "![before and after](docs/x.png)",
+        ):
+            with self.subTest(drawing):
+                self.assertEqual(self.problems(explained(f"{drawing}\n\n{TABLE}")), [])
+
+    def test_a_missing_or_empty_part_is_named(self):
+        problems = self.problems("## Summary\n\nFixes it.\n")
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(problems[0].startswith("no `## What goes wrong` section"))
+        self.assertTrue(problems[1].startswith("no `## Before and after` section"))
+        self.one(explained(wrong=""), "the `## What goes wrong` section is empty")
+        self.one(explained(wrong="<!-- later -->"), "the `## What goes wrong` section is empty")
+        self.one(explained(DIAGRAM), "no Before | After table")
+        self.one(
+            explained(f"{DIAGRAM}\n\n| | Before | After |\n| --- | --- | --- |\n| B writes | | |"), "no Before | After"
+        )
+
+    def test_output_or_a_command_is_no_diagram(self):
+        for block in (
+            "",
+            "```bash\na | b --> c\nx\ny\n```",
+            "```text\nok\nok\nok\n```",
+            "```text\na --> b\n```",
+            "```diff\n-x\n```",
+            "```text\nbefore: cargo test -- --nocapture\nafter: cargo test -- --exact\n```",
+            "Write `![a](b.png)` to add one.",
+            SESSION,
+            OPTIONS,
+        ):
+            with self.subTest(block):
+                self.one(explained(f"{block}\n\n{TABLE}"), "no diagram under")
+
+    def test_a_quoted_comment_mark_hides_nothing(self):
+        # the arrow of a later diagram once closed a `<!--` quoted before it
+        self.assertEqual(self.problems(explained(wrong="The `<!--` marker is lost.")), [])
+        marked = "```text\nBEFORE <!-- x\nAFTER  a --> c\n```"
+        self.assertEqual(self.problems(explained(f"{marked}\n\n{TABLE}")), [])
+        self.assertEqual(self.problems("<!-- a\n## What goes wrong\n-->\n" + explained(wrong="x <!-- y --> z")), [])
+        self.assertEqual(len(self.problems("<!-- never closed\n" + explained())), 2)
+        for shown in ("Lines with <!-- are lost.", "The ``<!--`` marker is lost.", "Lost:\n\n    <!-- x\n"):
+            with self.subTest(shown):
+                self.assertEqual(self.problems(explained(wrong=shown)), [])
+
+    def test_other_ways_to_write_it_pass(self):
+        steps = (
+            "**Before**\n\n```text\nunmount --> busy\n```\n\n**After** (this change)\n\n```text\nunmount --> done\n```"
+        )
+        for shown in (
+            f"{steps}\n\n{TABLE}",
+            f"- the order:\n\n    ```text\n    BEFORE a --> b\n    AFTER  a --> c\n    ```\n\n{TABLE}",
+            f"{DIAGRAM}\n\n| | Before (`#1848`, main) | After (this) |\n|---|---|---|\n| x | a | b |",
+            f"{DIAGRAM}\n\n| `Before` | **After** |\n|---|---|\n| a | b |",
+            f"{DIAGRAM}\n\nBefore | After\n---|---\na | b",
+            f"```text\nBEFORE daemon <-- reply\nAFTER  daemon <-- two replies\n```\n\n{TABLE}",
+            f"```text\nBEFORE a --> b\n     ```\n## no heading\nAFTER  a --> c\n```\n\n{TABLE}",
+            (
+                "**Before** (main at 2d742f7d, with a writeback Workspace)\n\n```\na --> b\n```\n\n"
+                f"After the fix:\n\n```\na --> c\n```\n\n{TABLE}"
+            ),
+        ):
+            with self.subTest(shown):
+                self.assertEqual(self.problems(explained(shown)), [])
+        self.assertEqual(self.problems(explained().replace("Before and after\n", "Before and after:\n")), [])
+
+    def test_two_drawings_are_the_two_sides_whatever_labels_them(self):
+        block = "```text\nx --> y\ny --> z\n```"
+        for before, after in (
+            ("**Before the fix**", "**After the fix**"),
+            ("Before this change", "After this change"),
+            ("#### Before the fix", "#### After the fix"),
+            ("**Before** — main", "**After** — this change"),
+            ("Before the fix.", "After the fix."),
+            ("1. Before", "2. After"),
+            ("_Before_", "_After_"),
+            ("<summary>Before</summary>", "<summary>After</summary>"),
+            ("**Before**\n\nAfter a full disk, every Commit is refused:", "**After**"),
+            ("**Before**", "**After**\n\nBefore it publishes, the daemon now checks:"),
+        ):
+            with self.subTest(before):
+                self.assertEqual(self.problems(explained(f"{before}\n\n{block}\n\n{after}\n\n{block}\n\n{TABLE}")), [])
+                self.one(explained(f"{before}\n{after}\n\n{block}\n\n{TABLE}"), "the diagram under")
+        captions = f"{block}\n\nBefore\n\n{block}\n\nAfter\n\n{TABLE}"
+        self.assertEqual(self.problems(explained(captions)), [])
+
+    def test_a_reason_does_not_replace_the_diagram(self):
+        self.one(explained(f"No diagram: one message changed.\n\n{TABLE}"), "no diagram under")
+
+    def test_a_drawing_of_one_side_is_not_enough(self):
+        for side in ("BEFORE a --> b\n       b --> c", "a --> b\nb --> c", "AFTER  a --> c\n       b is gone"):
+            with self.subTest(side):
+                self.one(explained(f"```text\n{side}\n```\n\n{TABLE}"), "the diagram under")
+        for prose in ("It fails before the retry and after it.", "Before the fix it hangs.\nAfter it, it does not."):
+            with self.subTest(prose):
+                self.one(explained(f"{prose}\n\n```text\na --> b\nb --> c\n```\n\n{TABLE}"), "the diagram under")
+
+    def test_every_example_of_the_guides_passes(self):
+        guides = triage.EVIDENCE.parent.parent / "guides"
+        for name in ("diagrams.md", "perf-scenarios.md"):
+            blocks, _ = evidence.fenced((guides / name).read_text().split("\n"))
+            self.assertGreaterEqual(len(blocks), 6, name)
+            for language, lines in blocks:
+                drawing = "\n".join([f"```{language}", *lines, "```"])
+                with self.subTest(name, title=lines[0]):
+                    self.assertEqual(self.problems(explained(f"{drawing}\n\n{TABLE}")), [])
+
+    def test_headings_in_a_fence_neither_start_nor_end_a_section(self):
+        quoted = "```markdown\n## What goes wrong\n\n## Before and after\n```\n"
+        self.assertEqual(len(self.problems(quoted)), 2)
+        script = "```bash\n# build\n## test\n```\n\n"
+        self.assertEqual(self.problems(explained(f"{script}{DIAGRAM}\n\n{TABLE}")), [])
+
+    def test_the_template_as_shipped_fails_and_names_every_placeholder(self):
+        template = (triage.EVIDENCE.parent.parent / "templates" / "pr-body.md").read_text()
+        problems = self.problems(template)
+        self.assertIn("placeholders", problems[-1])
+        for placeholder in evidence.EXPLANATION_PLACEHOLDERS:
+            with self.subTest(placeholder):
+                self.assertIn(placeholder, problems[-1])
+
+    def test_only_code_opened_from_the_day_on_is_asked(self):
+        args = argparse.Namespace(repo=REPO, pr=5, issue=None)
+        labels = mock.patch.object(evidence, "repo_labels", return_value=EXISTING)
+        for opened, path, asked in (
+            ("2026-12-31T23:59:59Z", "a.rs", False),
+            ("2027-01-01T00:00:00Z", "a.rs", True),
+            ("2027-01-01T00:00:00Z", "README.md", False),
+        ):
+            pull = json.dumps({"body": "Closes #4\n\nProposed labels: P2, fix\n", "created_at": opened})
+            gh = mock.patch.object(evidence, "gh", return_value=pull)
+            changes = mock.patch.object(evidence, "pr_changes", return_value=(HEAD, "msg", {path: "1"}))
+            with self.subTest(opened, path=path), gh, labels, changes:
+                found = [p for p in evidence.judge(args)[2] if "What goes wrong" in p]
+                self.assertEqual(bool(found), asked)
+
+
 class FinalCheckTests(unittest.TestCase):
     """Which `workspace exec` calls count as the final checks (#1289)."""
 
-    PROJECT, BRANCH = "s/p", "task"
+    TAG, CHECK = "gh:layerfs:7", "gh:layerfs:7:check"
 
     def lines(self, merge_outcome):
         mount = {"call": "workspace.mount", "workspace": "box:task", "argv": ["workspace", "mount", "s/p", "task"]}
         edit = {"call": "file.edit", "commit": "c1", "argv": ["file", "edit", "s/p", "task", "/a"]}
         check = {"call": "workspace.exec", "workspace": "box:task", "exit_code": 0, "logged_at": "t3"}
+        check["tag"] = self.CHECK
         merge = {
             "call": "branch.merge",
             "outcome": merge_outcome,
@@ -277,17 +451,89 @@ class FinalCheckTests(unittest.TestCase):
             "logged_at": "t4",
         }
         edit["logged_at"] = "t1"
-        return [edit, mount, check, merge]
+        return [dict(edit, tag=self.TAG), dict(mount, tag=self.TAG), check, dict(merge, tag=self.TAG)]
 
     def test_an_unchanged_merge_keeps_the_checks_before_it(self):
-        last, runs = evidence.final_checks(self.lines("unchanged"), self.PROJECT, self.BRANCH)
-        self.assertEqual(last, "t1")
+        last, runs = evidence.final_checks(self.lines("unchanged"), "s/p", "task", self.CHECK)
+        self.assertEqual(last["logged_at"], "t1")
         self.assertEqual([run["at"] for run in runs], ["t3"])
 
+    def test_missing_exit_is_unknown_even_on_a_successful_call(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        lines = [edit, mount, dict(check, outcome="ok", exit_code=None)]
+        _, runs = evidence.final_checks(lines, "s/p", "task", self.CHECK)
+        self.assertEqual(evidence.ran(runs), [])
+        self.assertEqual(runs[0]["outcome"], "unknown")
+
     def test_a_merge_that_moved_the_branch_needs_new_checks(self):
-        last, runs = evidence.final_checks(self.lines("merged"), self.PROJECT, self.BRANCH)
-        self.assertEqual(last, "t4")
+        last, runs = evidence.final_checks(self.lines("merged"), "s/p", "task", self.CHECK)
+        self.assertEqual(last["logged_at"], "t4")
         self.assertEqual(runs, [])
+
+    def test_one_stream_keeps_same_second_order_and_only_this_issues_calls(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        edit["logged_at"] = check["logged_at"] = "2027-01-01T00:00:00Z"
+        ordinary = dict(check, tag=self.TAG, exit_code=2)
+        failed = dict(check, exit_code=1)
+        unrelated = [dict(check, tag=tag) for tag in ("gh:layerfs:70", "gh:layerfs:8:check", self.CHECK + ":later")]
+        first = {"items": [failed, *unrelated, ordinary, dict(edit, tag=self.CHECK)], "next_cursor": "c2", "skipped": 1}
+        second = {"items": [mount, edit, check, mount], "skipped": 2}
+        with mock.patch.object(evidence, "layerfs", side_effect=[{"items": [edit]}, first, second]) as call:
+            lines, history, skipped = evidence.call_log("me", self.TAG, pr=True)
+        self.assertEqual(history, lines)
+        words = ("me", "home", "log", "--since", "1798761600000", "--detail", "--limit", "1000")
+        self.assertEqual(call.call_args_list[1:], [mock.call(*words), mock.call(*words, "--cursor", "c2")])
+        self.assertEqual((lines, skipped), ([mount, check, edit, mount, ordinary, failed], 3))
+        _, runs = evidence.final_checks(lines, "s/p", "task", self.CHECK)
+        self.assertEqual([run["exit_code"] for run in runs], [1])
+        self.assertEqual(evidence.notes_on({"kind": "pr", "final_checks": runs}), ["final check 1 on box:task ended 1"])
+
+    def test_issue_keeps_reproduction_failures(self):
+        edit, _, check, _ = self.lines("unchanged")
+        failed = dict(check, exit_code=1)
+        with mock.patch.object(evidence, "layerfs", return_value={"items": [failed, edit]}):
+            lines, _, _ = evidence.call_log("me", self.TAG)
+        self.assertEqual([x["exit_code"] for x in evidence.failures(lines)], [1])
+
+    def test_an_untagged_remount_invalidates_a_handle_without_ids(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        edit["logged_at"] = "2027-01-01T00:00:00Z"
+        items = [check, dict(mount, tag=None), mount, edit]
+        with mock.patch.object(evidence, "layerfs", side_effect=[{"items": [edit]}, {"items": items}]):
+            lines, history, _ = evidence.call_log("me", self.TAG, pr=True)
+        self.assertEqual(lines, [edit, mount, check])
+        self.assertEqual(evidence.final_checks(history, "s/p", "task", self.CHECK), (edit, []))
+
+    def test_a_mounted_branch_needs_sync_after_a_file_edit(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        sync = {"call": "workspace.commit", "workspace": "box:task", "commit": "c1", "outcome": "unchanged"}
+        sync.update(logged_at="2027-01-01T00:00:02Z", duration_ms=1000)
+        overlap = dict(check, logged_at="2027-01-01T00:00:01Z")
+        ambiguous = dict(check, logged_at="2027-01-01T00:00:04Z")
+        lines = [mount, edit, check, sync, overlap, ambiguous, dict(check, logged_at="2027-01-01T00:00:05Z")]
+        last, runs = evidence.final_checks(lines, "s/p", "task", self.CHECK)
+        self.assertEqual(last, edit)
+        self.assertEqual([run["at"] for run in runs], ["2027-01-01T00:00:05Z"])
+
+    def test_unmount_and_handle_reuse_end_the_old_mount(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        unmount = {"call": "workspace.unmount", "workspace": "box:task", "tag": self.TAG}
+        other = dict(mount, argv=["workspace", "mount", "s/p", "other"])
+        lines = [
+            edit,
+            mount,
+            dict(unmount, error="Busy"),
+            check,
+            unmount,
+            dict(check, logged_at="unmounted"),
+            other,
+            dict(check, logged_at="other"),
+            dict(mount, workspace_id="new"),
+            dict(check, logged_at="old", workspace_id="old"),
+            dict(check, logged_at="new", workspace_id="new"),
+        ]
+        _, runs = evidence.final_checks(lines, "s/p", "task", self.CHECK)
+        self.assertEqual([run["at"] for run in runs], ["t3", "new"])
 
 
 class PlanTests(unittest.TestCase):
@@ -816,19 +1062,31 @@ class RefusedFinalCheckTests(unittest.TestCase):
         self.assertEqual(notes, ["final check 1 on box:task ended Busy", "final check 2 on box:task ended 1"])
 
     def test_make_refuses_when_every_exec_was_refused(self):
+        self.assert_make_refused({"error": "Busy"}, "c1", "ran to an exit code")
+
+    def test_make_refuses_an_ordinary_exec_or_a_missing_result(self):
+        self.assert_make_refused({"tag": "gh:layerfs:7", "exit_code": 0}, "c1", "ran to an exit code")
+        self.assert_make_refused({}, "c1", "ran to an exit code")
+
+    def test_make_refuses_a_branch_that_moved_without_a_tagged_write(self):
+        self.assert_make_refused({"exit_code": 0}, "c2", "last tagged change c1 differs from Branch head c2")
+
+    def assert_make_refused(self, result, head, reason):
         mount = {"call": "workspace.mount", "workspace": "box:task", "argv": ["workspace", "mount", "s/p", "task"]}
         edit = {"call": "file.edit", "commit": "c1", "argv": ["file", "edit", "s/p", "task", "/a"], "logged_at": "t1"}
-        refused = {"call": "workspace.exec", "workspace": "box:task", "error": "Busy", "logged_at": "t2"}
+        run = {"call": "workspace.exec", "workspace": "box:task", "tag": "gh:layerfs:7:check", "logged_at": "t2"}
+        mount["tag"] = edit["tag"] = "gh:layerfs:7"
+        run.update(result)
         with tempfile.TemporaryDirectory() as out:
             args = argparse.Namespace(
                 tag="gh:layerfs:7", caller="me", kind="pr", project="s/p", branch="task", tree=".", base="main", out=out
             )
             with (
-                mock.patch.object(evidence, "call_log", return_value=([edit, mount, refused], 0)),
+                mock.patch.object(evidence, "call_log", return_value=([edit, mount, run], [edit, mount, run], 0)),
                 mock.patch.object(evidence, "environment", return_value={}),
-                mock.patch.object(evidence, "layerfs", return_value={"commit": "c1"}),
+                mock.patch.object(evidence, "layerfs", return_value={"commit": head}),
                 mock.patch.object(evidence, "changed_files", return_value={"a.py": "1"}) as changed,
-                self.assertRaisesRegex(evidence.Refused, "ran to an exit code"),
+                self.assertRaisesRegex(evidence.Refused, reason),
             ):
                 evidence.make(args)
         changed.assert_not_called()

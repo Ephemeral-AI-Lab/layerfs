@@ -92,6 +92,27 @@ slot and its position in the run, including the rank of a fresh serial.
 On the resident route more than `ordering_bytes / 16` rows is
 `ObjectLimitExceeded`.
 
+## Record lifetime
+
+For a one-shot record, `take` reads and removes a sealed value. The
+default uses a guarded deletion. An exclusive owner can consume the slot
+in place. An absent value stays absent and a failed guard is terminal.
+
+The caller can retire an inclusive range of its private record kinds with
+[`release_kinds`](../../../../core/crates/layerfs-content/src/records.rs)
+after all cursors and point reads over those kinds have finished. Providers
+can reclaim those records at once. Correctness never depends on immediate
+reclamation. No subsequent pass may read or reuse those kinds in that scope.
+
+Construction retires topology evidence once validation succeeds. After the final
+inode reader closes, cleanup retires dropped parents, rebuilt roots, counts and
+reference rows. A single gain or loss fits in one byte (tags 2 and 3).
+Other tallies keep both full counters under tag 1. Full length windows with
+unit positive weights hold just the ordered digests. Other windows retain
+the signed weights. A tag and exact byte length distinguish the two shapes.
+The scope guard stays live, as do logical lengths and binding
+rows needed by the caller after construction.
+
 ## state/
 
 With backed serial state the operation keeps counts, dropped parents and
@@ -132,16 +153,17 @@ references belong to [Objects](../objects/README.md).
 ```text
  logical_size(root) = sum over inode rows of
                       file length x namespace_ref_count  (regular files)
- logical_size_after_with(before, after, known, lengths)
+ logical_size_and_directories(before, after, known, lengths, directories)
    = known + sum over changed inode rows of
      (+ after length x count) (- before length x count)
      lengths asked in windows of LENGTH_WINDOW = 1024 roots
+   and notes in directories each directory whose listing changed
 ```
 
 | Function | Reads | Used by |
 | --- | --- | --- |
 | `logical_size` | every inode leaf, one window at a time, and each file's state | tests, as the oracle for Project Init's logical bytes, which Init sums from its scan instead ([`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs), #818 I1) |
-| `logical_size_after_with` | only inode pages that differ between the two tables | Commit and Branch history ([`commit/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs), [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs)) |
+| `logical_size_and_directories` | only inode pages that differ between the two tables | a Branch merge, and a Commit that merged or whose tree was rewritten, through [`store/changes.rs`](../../../../engine/crates/layerfs-store-service/src/store/changes.rs); the usual Commit counts from its construction (`LogicalChanges`) |
 
 A hard-linked file counts once per binding; directories and symlinks count
 zero. These are logical bytes, independent of encoding and storage.

@@ -1,5 +1,5 @@
 //! Second outside-in fault round against Workspaces mounted with the kernel
-//! writeback cache (`AttachWith { writeback: true }`), aimed at the round-1
+//! writeback cache (`Attach { writeback: true }`), aimed at the round-1
 //! mechanisms: the install's reference recheck ("published, not installed"),
 //! the drain by recorded kernel names, and the entry release before a
 //! refusal. Expectations come from the documented writeback
@@ -42,7 +42,7 @@ mod small_commits;
 
 use layerfs_daemon::workspace::{Failure, Success};
 use layerfs_history::CommitOutcome;
-use layerfs_protocol::daemon::{Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{Reply, Request, WorkspaceToken};
 use layerfs_store_service::store::CommitError;
 use model::{Flat, FILE};
 use std::{
@@ -64,8 +64,16 @@ pub const PAGE: usize = 4096;
 /// up to date); `None` for a content conflict (nothing published).
 pub fn tree_of(rig: &rig::Rig, done: &Success, what: &str) -> Option<Flat> {
     let outcome = match &done.reply {
-        Reply::Committed(outcome) => outcome,
-        Reply::MergeCommitted(merged) | Reply::MergeFolded(merged) => &merged.outcome,
+        Reply::Committed {
+            outcome,
+            merged: None,
+            folded: false,
+        } => outcome,
+        Reply::Committed {
+            outcome,
+            merged: Some(_),
+            ..
+        } => outcome,
         Reply::Conflict(_) => return None,
         other => panic!("{what}: unexpected reply {other:?}"),
     };
@@ -104,14 +112,16 @@ pub fn timed_commit(
     let (send, receive) = mpsc::channel();
     let started = Instant::now();
     std::thread::spawn(move || {
-        let done =
-            service.execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
+        let done = service.execute_control(&Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
                 caller: None,
                 token,
                 force: false,
                 message: None,
                 expected: None,
-            }));
+            },
+            None,
+        ));
         let _ = send.send(done);
     });
     let done = receive
@@ -123,38 +133,45 @@ pub fn timed_commit(
 pub fn bounded_unmount(
     rig: &rig::Rig,
     token: WorkspaceToken,
-    discard: bool,
     what: &str,
 ) -> Result<Success, Failure> {
     let service = rig.harness.service.clone();
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = send
-            .send(service.execute_control(&Request::Unmount(UnmountControl { token, discard })));
+        let _ = send.send(service.unmount(token));
     });
     let done = receive
         .recv_timeout(Duration::from_secs(30))
         .unwrap_or_else(|_| panic!("{what}: unmount did not return within 30 s (hang)"));
-    println!(
-        "WB2 {what}: unmount(discard={discard}) -> {}",
-        outcome(&done)
-    );
+    println!("WB2 {what}: unmount -> {}", outcome(&done));
     done
 }
 /// A bounded one-line description of a control answer.
 pub fn outcome(done: &Result<Success, Failure>) -> String {
     match done {
         Ok(done) => match &done.reply {
-            Reply::Committed(CommitOutcome::Committed { .. }) => "Committed".into(),
-            Reply::Committed(CommitOutcome::UpToDate { .. }) => "UpToDate".into(),
-            Reply::MergeCommitted(_) => "MergeCommitted".into(),
-            Reply::MergeFolded(_) => "MergeFolded".into(),
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { .. },
+                merged: None,
+                folded: false,
+            } => "Committed".into(),
+            Reply::Committed {
+                outcome: CommitOutcome::UpToDate { .. },
+                merged: None,
+                folded: false,
+            } => "UpToDate".into(),
+            Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            } => "MergeCommitted".into(),
+            Reply::Committed {
+                merged: Some(_),
+                folded: true,
+                ..
+            } => "MergeFolded".into(),
             Reply::Conflict(_) => "Conflict".into(),
-            Reply::Unmounted(_) => "Unmounted".into(),
-            Reply::Dirty(report) => {
-                let text = format!("Dirty {report:?}");
-                text.chars().take(400).collect()
-            }
+            Reply::ForceUnmounted(_) => "ForceUnmounted".into(),
             other => format!("{other:?}").chars().take(400).collect(),
         },
         Err(failure) => short(failure),

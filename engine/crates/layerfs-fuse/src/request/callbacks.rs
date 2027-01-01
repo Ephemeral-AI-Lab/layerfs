@@ -44,7 +44,7 @@ impl Filesystem for KernelFilesystem {
             .map_err(|_| io::Error::other("duplicate kernel initialization"))
     }
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let _timed = self.accounting.timed(Opcode::Lookup);
+        let _timed = self.shared.accounting.timed(Opcode::Lookup);
         if name.as_bytes().len() > 255 {
             return self.refuse(
                 Opcode::Lookup,
@@ -77,11 +77,11 @@ impl Filesystem for KernelFilesystem {
         );
     }
     fn forget(&self, req: &Request, inode: INodeNo, count: u64) {
-        let _timed = self.accounting.timed(Opcode::Forget);
+        let _timed = self.shared.accounting.timed(Opcode::Forget);
         self.forget_unit(req.unique().0, inode, count);
     }
     fn getattr(&self, req: &Request, inode: INodeNo, handle: Option<FileHandle>, reply: ReplyAttr) {
-        let _timed = self.accounting.timed(Opcode::Getattr);
+        let _timed = self.shared.accounting.timed(Opcode::Getattr);
         let Some((permit, reply)) =
             self.receive_request(Opcode::Getattr, ReadReply::Attr(reply), 0)
         else {
@@ -100,7 +100,7 @@ impl Filesystem for KernelFilesystem {
         );
     }
     fn readlink(&self, req: &Request, inode: INodeNo, reply: ReplyData) {
-        let _timed = self.accounting.timed(Opcode::Readlink);
+        let _timed = self.shared.accounting.timed(Opcode::Readlink);
         let Some((permit, reply)) =
             self.receive_request(Opcode::Readlink, ReadReply::Link(reply), 0)
         else {
@@ -119,7 +119,7 @@ impl Filesystem for KernelFilesystem {
         );
     }
     fn open(&self, req: &Request, inode: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let _timed = self.accounting.timed(Opcode::Open);
+        let _timed = self.shared.accounting.timed(Opcode::Open);
         let Some((permit, reply)) =
             self.receive_request(Opcode::Open, ReadReply::Open(reply, false), 0)
         else {
@@ -153,8 +153,8 @@ impl Filesystem for KernelFilesystem {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let _timed = self.accounting.timed(Opcode::Read);
-        self.accounting.read_size(size);
+        let _timed = self.shared.accounting.timed(Opcode::Read);
+        self.shared.accounting.read_size(size);
         let Some((permit, reply)) =
             self.receive_request(Opcode::Read, ReadReply::Data(reply, offset, size), 0)
         else {
@@ -185,13 +185,13 @@ impl Filesystem for KernelFilesystem {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        let _timed = self.accounting.timed(Opcode::Release);
+        let _timed = self.shared.accounting.timed(Opcode::Release);
         let Some((permit, reply)) =
             self.receive_reply(Opcode::Release, 0, reply, ReplyEmpty::error)
         else {
             return;
         };
-        let serial = self.identity.serial(inode);
+        let serial = self.shared.identity.serial(inode);
         let shared = self.shared.clone();
         let request = req.unique().0;
         self.serve(
@@ -229,7 +229,7 @@ impl Filesystem for KernelFilesystem {
         );
     }
     fn opendir(&self, req: &Request, inode: INodeNo, _: OpenFlags, reply: ReplyOpen) {
-        let _timed = self.accounting.timed(Opcode::Opendir);
+        let _timed = self.shared.accounting.timed(Opcode::Opendir);
         let Some((permit, reply)) =
             self.receive_request(Opcode::Opendir, ReadReply::Open(reply, true), 0)
         else {
@@ -255,7 +255,7 @@ impl Filesystem for KernelFilesystem {
         offset: u64,
         reply: ReplyDirectory,
     ) {
-        let _timed = self.accounting.timed(Opcode::Readdir);
+        let _timed = self.shared.accounting.timed(Opcode::Readdir);
         self.read_directory(req, inode, handle, offset, reply);
     }
     fn releasedir(
@@ -266,7 +266,7 @@ impl Filesystem for KernelFilesystem {
         _: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        let _timed = self.accounting.timed(Opcode::Releasedir);
+        let _timed = self.shared.accounting.timed(Opcode::Releasedir);
         self.release_directory(req, inode, handle, reply);
     }
 
@@ -276,19 +276,19 @@ impl Filesystem for KernelFilesystem {
     // kernel writes its dirty pages out (and reports a refused write-out to
     // the caller) before it would send FLUSH or FSYNC, so the answer stays.
     fn flush(&self, _: &Request, _: INodeNo, _: FileHandle, _: LockOwner, reply: ReplyEmpty) {
-        let _timed = self.accounting.timed(Opcode::Flush);
+        let _timed = self.shared.accounting.timed(Opcode::Flush);
         self.refuse(Opcode::Flush, reply, ReplyEmpty::error, unsynchronized());
     }
     fn fsync(&self, _: &Request, _: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
-        let _timed = self.accounting.timed(Opcode::Fsync);
+        let _timed = self.shared.accounting.timed(Opcode::Fsync);
         self.refuse(Opcode::Fsync, reply, ReplyEmpty::error, unsynchronized());
     }
     fn fsyncdir(&self, _: &Request, _: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
-        let _timed = self.accounting.timed(Opcode::Fsyncdir);
+        let _timed = self.shared.accounting.timed(Opcode::Fsyncdir);
         self.refuse(Opcode::Fsyncdir, reply, ReplyEmpty::error, unsynchronized());
     }
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
-        let _timed = self.accounting.timed(Opcode::Statfs);
+        let _timed = self.shared.accounting.timed(Opcode::Statfs);
         self.inline(
             Opcode::Statfs,
             reply,
@@ -308,19 +308,19 @@ impl Filesystem for KernelFilesystem {
         _: u32,
         reply: ReplyEmpty,
     ) {
-        let _timed = self.accounting.timed(Opcode::Setxattr);
+        let _timed = self.shared.accounting.timed(Opcode::Setxattr);
         self.refuse(Opcode::Setxattr, reply, ReplyEmpty::error, absent());
     }
     fn getxattr(&self, _: &Request, _: INodeNo, _: &OsStr, _: u32, reply: ReplyXattr) {
-        let _timed = self.accounting.timed(Opcode::Getxattr);
+        let _timed = self.shared.accounting.timed(Opcode::Getxattr);
         self.refuse(Opcode::Getxattr, reply, ReplyXattr::error, absent());
     }
     fn listxattr(&self, _: &Request, _: INodeNo, _: u32, reply: ReplyXattr) {
-        let _timed = self.accounting.timed(Opcode::Listxattr);
+        let _timed = self.shared.accounting.timed(Opcode::Listxattr);
         self.refuse(Opcode::Listxattr, reply, ReplyXattr::error, absent());
     }
     fn removexattr(&self, _: &Request, _: INodeNo, _: &OsStr, reply: ReplyEmpty) {
-        let _timed = self.accounting.timed(Opcode::Removexattr);
+        let _timed = self.shared.accounting.timed(Opcode::Removexattr);
         self.refuse(Opcode::Removexattr, reply, ReplyEmpty::error, absent());
     }
 
@@ -343,8 +343,8 @@ impl Filesystem for KernelFilesystem {
         _: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let _timed = self.accounting.timed(Opcode::Setattr);
-        let serial = self.identity.serial(inode);
+        let _timed = self.shared.accounting.timed(Opcode::Setattr);
+        let serial = self.shared.identity.serial(inode);
         let reply = MutationReply::Attr(reply, serial.unwrap_or(0));
         let Some((permit, reply)) =
             self.receive_reply(Opcode::Setattr, 0, reply, MutationReply::error)
@@ -372,7 +372,7 @@ impl Filesystem for KernelFilesystem {
         // Only a size change travels through the descriptor: it must keep
         // working after the last name is removed.
         let handle = handle.filter(|_| size.is_some()).map(|handle| handle.0);
-        let identity = (self.identity.uid, self.identity.gid);
+        let identity = (self.shared.identity.uid, self.shared.identity.gid);
         self.mutate(
             permit,
             req.unique().0,
@@ -395,7 +395,7 @@ impl Filesystem for KernelFilesystem {
         _rdev: u32,
         reply: ReplyEntry,
     ) {
-        let _timed = self.accounting.timed(Opcode::Mknod);
+        let _timed = self.shared.accounting.timed(Opcode::Mknod);
         self.named(
             Opcode::Mknod,
             req.unique().0,
@@ -416,7 +416,7 @@ impl Filesystem for KernelFilesystem {
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        let _timed = self.accounting.timed(Opcode::Mkdir);
+        let _timed = self.shared.accounting.timed(Opcode::Mkdir);
         self.named(
             Opcode::Mkdir,
             req.unique().0,
@@ -429,7 +429,7 @@ impl Filesystem for KernelFilesystem {
         );
     }
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let _timed = self.accounting.timed(Opcode::Unlink);
+        let _timed = self.shared.accounting.timed(Opcode::Unlink);
         self.named(
             Opcode::Unlink,
             req.unique().0,
@@ -442,7 +442,7 @@ impl Filesystem for KernelFilesystem {
         );
     }
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let _timed = self.accounting.timed(Opcode::Rmdir);
+        let _timed = self.shared.accounting.timed(Opcode::Rmdir);
         self.named(
             Opcode::Rmdir,
             req.unique().0,
@@ -462,7 +462,7 @@ impl Filesystem for KernelFilesystem {
         target: &Path,
         reply: ReplyEntry,
     ) {
-        let _timed = self.accounting.timed(Opcode::Symlink);
+        let _timed = self.shared.accounting.timed(Opcode::Symlink);
         let target = target.as_os_str().as_bytes();
         let page = self.negotiation.get().map_or(0, |value| value.page_size);
         // One page minus one is the longest target the kernel can read back;
@@ -499,8 +499,8 @@ impl Filesystem for KernelFilesystem {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        let _timed = self.accounting.timed(Opcode::Rename);
-        let identity = self.identity;
+        let _timed = self.shared.accounting.timed(Opcode::Rename);
+        let identity = self.shared.identity;
         let flags = flags.bits();
         self.named(
             Opcode::Rename,
@@ -524,8 +524,8 @@ impl Filesystem for KernelFilesystem {
         new_name: &OsStr,
         reply: ReplyEntry,
     ) {
-        let _timed = self.accounting.timed(Opcode::Link);
-        let identity = self.identity;
+        let _timed = self.shared.accounting.timed(Opcode::Link);
+        let identity = self.shared.identity;
         let expected = identity.serial(inode).ok();
         self.named(
             Opcode::Link,
@@ -553,8 +553,8 @@ impl Filesystem for KernelFilesystem {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let _timed = self.accounting.timed(Opcode::Write);
-        self.accounting.write_size(data.len());
+        let _timed = self.shared.accounting.timed(Opcode::Write);
+        self.shared.accounting.write_size(data.len());
         if data.len() > layerfs_overlay::WRITE_WINDOW {
             return self.refuse(Opcode::Write, reply, ReplyWrite::error, Errno::EINVAL);
         }
@@ -582,7 +582,7 @@ impl Filesystem for KernelFilesystem {
         // Only a write-out (a WRITE from cached pages) has no caller: a
         // direct WRITE's error is its writer's answer.
         let writeout = (self.writeback && flags.contains(WriteFlags::FUSE_WRITE_CACHE))
-            .then(|| self.identity.serial(inode).ok())
+            .then(|| self.shared.identity.serial(inode).ok())
             .flatten()
             .map(|serial| Writeout {
                 serial,
@@ -599,7 +599,7 @@ impl Filesystem for KernelFilesystem {
         };
         // The one copy of the window.
         if cached {
-            self.accounting.store_unit();
+            self.shared.accounting.store_unit();
         }
         let position = if append {
             Position::End
@@ -627,7 +627,7 @@ impl Filesystem for KernelFilesystem {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        let _timed = self.accounting.timed(Opcode::Create);
+        let _timed = self.shared.accounting.timed(Opcode::Create);
         let writable = OpenFlags(flags).acc_mode() != OpenAccMode::O_RDONLY;
         self.named(
             Opcode::Create,
@@ -652,7 +652,7 @@ impl Filesystem for KernelFilesystem {
         _: i32,
         reply: ReplyEmpty,
     ) {
-        let _timed = self.accounting.timed(Opcode::Fallocate);
+        let _timed = self.shared.accounting.timed(Opcode::Fallocate);
         self.refuse(Opcode::Fallocate, reply, ReplyEmpty::error, absent());
     }
     fn copy_file_range(
@@ -668,14 +668,14 @@ impl Filesystem for KernelFilesystem {
         _: CopyFileRangeFlags,
         reply: ReplyWrite,
     ) {
-        let _timed = self.accounting.timed(Opcode::CopyFileRange);
+        let _timed = self.shared.accounting.timed(Opcode::CopyFileRange);
         self.refuse(Opcode::CopyFileRange, reply, ReplyWrite::error, absent());
     }
 
     // No capability for these is negotiated; the kernel keeps them local or
     // falls back. ENOSYS states that explicitly rather than by default.
     fn access(&self, _: &Request, _: INodeNo, _: AccessFlags, reply: ReplyEmpty) {
-        let _timed = self.accounting.timed(Opcode::Access);
+        let _timed = self.shared.accounting.timed(Opcode::Access);
         self.refuse(Opcode::Access, reply, ReplyEmpty::error, absent());
     }
     fn readdirplus(
@@ -686,7 +686,7 @@ impl Filesystem for KernelFilesystem {
         _: u64,
         reply: ReplyDirectoryPlus,
     ) {
-        let _timed = self.accounting.timed(Opcode::Readdirplus);
+        let _timed = self.shared.accounting.timed(Opcode::Readdirplus);
         self.refuse(
             Opcode::Readdirplus,
             reply,
@@ -706,7 +706,7 @@ impl Filesystem for KernelFilesystem {
         _: u32,
         reply: ReplyLock,
     ) {
-        let _timed = self.accounting.timed(Opcode::Getlk);
+        let _timed = self.shared.accounting.timed(Opcode::Getlk);
         self.refuse(Opcode::Getlk, reply, ReplyLock::error, absent());
     }
     fn setlk(
@@ -722,11 +722,11 @@ impl Filesystem for KernelFilesystem {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        let _timed = self.accounting.timed(Opcode::Setlk);
+        let _timed = self.shared.accounting.timed(Opcode::Setlk);
         self.refuse(Opcode::Setlk, reply, ReplyEmpty::error, absent());
     }
     fn bmap(&self, _: &Request, _: INodeNo, _: u32, _: u64, reply: ReplyBmap) {
-        let _timed = self.accounting.timed(Opcode::Bmap);
+        let _timed = self.shared.accounting.timed(Opcode::Bmap);
         self.refuse(Opcode::Bmap, reply, ReplyBmap::error, absent());
     }
     fn ioctl(
@@ -740,7 +740,7 @@ impl Filesystem for KernelFilesystem {
         _: u32,
         reply: ReplyIoctl,
     ) {
-        let _timed = self.accounting.timed(Opcode::Ioctl);
+        let _timed = self.shared.accounting.timed(Opcode::Ioctl);
         self.refuse(Opcode::Ioctl, reply, ReplyIoctl::error, absent());
     }
     fn poll(
@@ -753,11 +753,11 @@ impl Filesystem for KernelFilesystem {
         _: PollFlags,
         reply: ReplyPoll,
     ) {
-        let _timed = self.accounting.timed(Opcode::Poll);
+        let _timed = self.shared.accounting.timed(Opcode::Poll);
         self.refuse(Opcode::Poll, reply, ReplyPoll::error, absent());
     }
     fn lseek(&self, _: &Request, _: INodeNo, _: FileHandle, _: i64, _: i32, reply: ReplyLseek) {
-        let _timed = self.accounting.timed(Opcode::Lseek);
+        let _timed = self.shared.accounting.timed(Opcode::Lseek);
         self.refuse(Opcode::Lseek, reply, ReplyLseek::error, absent());
     }
 }

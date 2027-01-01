@@ -4182,7 +4182,7 @@
      "today": [
       "workspace.unmount"
      ],
-     "help": "destroy a Workspace, stop its commands and lose uncommitted changes",
+     "help": "stop commands and permanently destroy the Workspace and its uncommitted changes",
      "cli": "layerfs workspace unmount <workspace>",
      "positionals": [
       {
@@ -4223,9 +4223,9 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"ok\":true,\"outcome\":\"unmounted\",\"warning\":\"Unpublished changes and command output are discarded.\"}"
+       "{\"ok\":true,\"outcome\":\"unmounted\",\"warning\":\"Uncommitted changes and command output are discarded.\"}"
       ],
-      "long": "{\"ok\":true,\"outcome\":\"unmounted\",\"abort\":null,\"detach\":null,\"cleanup\":null,\"commit\":null,\"warning\":\"Unpublished changes and command output are discarded.\"}"
+      "long": "{\"ok\":true,\"outcome\":\"unmounted\",\"abort\":null,\"detach\":null,\"cleanup\":null,\"commit\":null,\"warning\":\"Uncommitted changes and command output are discarded.\"}"
      },
      "dropped": [
       {
@@ -4234,7 +4234,7 @@
        "why": "a thing goes by its own word; the handle is always `sandbox:name`"
       }
      ],
-     "new_work": "Permanently destroy this Workspace. Stop its commands and discard unpublished work. Report detach, cleanup and Commit knowledge separately.",
+     "new_work": "Permanently destroy this Workspace. Stop its commands and discard uncommitted work. Report detach, cleanup and Commit knowledge separately.",
      "refusals": [
       {
        "error": "Unknown",

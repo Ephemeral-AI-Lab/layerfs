@@ -23,6 +23,43 @@ fn refusal(value: &SdkValue) -> String {
 }
 
 #[test]
+fn each_placement_step_requires_a_copy_aware_worker_after_reconnect() {
+    for step in [
+        StoreStep::Snapshot,
+        StoreStep::Read {
+            offset: 0,
+            len: 1,
+            staged: false,
+        },
+        StoreStep::Write {
+            offset: 0,
+            bytes: vec![1],
+        },
+        StoreStep::Verify {
+            bytes: None,
+            sha256: None,
+            heads: None,
+        },
+        StoreStep::Entries,
+    ] {
+        let raw = StepFrame::on("s", step);
+        let plain = raw.encode();
+        let placed = raw.placement("op-1");
+        let encoded = placed.encode();
+        let expected = format!("{}-copy", placed.step.name());
+        assert_eq!(encoded.get_text("op"), Some(expected.as_str()));
+        let decoded = StepFrame::decode_owned(encoded).unwrap();
+        assert_eq!(decoded.step, placed.step);
+        assert_eq!(decoded.store_record, placed.store_record);
+        assert_eq!(StepFrame::decode(&plain).unwrap().step, placed.step);
+    }
+    assert_eq!(
+        refusal(&frame("entries-copy", vec![("store", t("s"))])),
+        "missing Store copy identity"
+    );
+}
+
+#[test]
 fn owned_write_step_keeps_the_same_chunk_through_encoding_and_decoding() {
     let bytes = vec![1, 2, 3];
     let address = bytes.as_ptr();

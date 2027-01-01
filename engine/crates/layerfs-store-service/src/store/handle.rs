@@ -95,11 +95,9 @@ pub struct Store {
     pub(crate) idle_producer: super::super::workspace::commit::producer::Producer,
     /// Reserved, unhanded serials per scope, `(next, end)` (#352 F-025 fix 4).
     serial_pool: Mutex<std::collections::HashMap<ObjectId, (u64, u64)>>,
-    /// Where this Store's merges spill past their resident bound: the folder
-    /// of this process's overlay template, set once by application assembly
-    /// ([`Self::set_merge_scratch`]). Unset, a merge past the bound is refused.
+    /// Optional folder for the PostgreSQL Save pack cache.
     merge_scratch: std::sync::OnceLock<layerfs_persistence::MergeScratch>,
-    /// Merge record work of every merge so far, including spill files.
+    /// Merge record work of every merge so far, including peak packed allocation.
     merge_work: Mutex<layerfs_persistence::MergeRecordsWork>,
     /// The writer session's fused Commit (#768 stage 2); a Store without one
     /// makes every Commit on the separate path.
@@ -300,17 +298,11 @@ impl Store {
     pub fn on_read_pause(&self, paused: impl Fn() + Send + Sync + 'static) {
         self.cache.on_read_pause(paused);
     }
-    /// Where this Store's merges spill past their resident bound: a private,
-    /// local, disk-backed folder, the one holding this process's overlay
-    /// template. Application assembly calls this once, before any call is
-    /// served; a later call changes nothing.
+    /// Set the private pack cache folder once during assembly.
     pub fn set_merge_scratch(&self, scratch: layerfs_persistence::MergeScratch) {
         let _ = self.merge_scratch.set(scratch);
     }
-    /// The folder merges spill to, when one was set and is usable; `None`
-    /// means a merge past its resident bound is refused. A host names it in
-    /// its reports, and its assembly can check that the Store spills beside
-    /// its overlay template, on the disk it chose.
+    /// Local pack cache directory, if usable.
     pub fn merge_spill_directory(&self) -> Option<&std::path::Path> {
         self.merge_scratch.get()?.directory()
     }
@@ -342,7 +334,7 @@ impl Store {
         self.counts.producers.fetch_add(1, Ordering::Relaxed);
         let storage = Storage::with_reservations(writer, self.reservations)?;
         // A Save over a PostgreSQL writer (batched chain reads) may spill the
-        // packs it drops from memory into this process's merge spill folder,
+        // packs it drops from memory into this process's pack cache folder,
         // so it reads them back there instead of from the Store (#414). A
         // Store without the folder, or a SQLite Store (it reads its packs
         // locally), Saves as before.
@@ -356,9 +348,7 @@ impl Store {
             None => storage,
         })
     }
-    /// Runs one merge over fresh build records, kept by this process and
-    /// spilled past their resident bound to a private file in the merge
-    /// spill folder, never to the Store; they go when `body` returns.
+    /// One private in-memory record scope, dropped when the body returns.
     /// Returns the records' first failure with the body's result, so a
     /// refused merge reports the cause.
     pub fn merge_records<T>(
@@ -373,10 +363,8 @@ impl Store {
         if let Some(writer) = &self.sqlite_writer {
             writer.start()?;
         }
-        let mut records = match self.merge_scratch.get() {
-            Some(scratch) => scratch.begin(),
-            None => layerfs_persistence::MergeScratch::default().begin(),
-        };
+        let mut records =
+            layerfs_persistence::MergeRecords::memory(layerfs_persistence::RESIDENT_BYTES);
         let value = body(&mut records);
         let failure = records.failure().cloned();
         let work = records.end();
@@ -385,7 +373,7 @@ impl Store {
         }
         Ok((value, failure))
     }
-    /// Merge record work of every merge so far: jobs and spill files.
+    /// Merge record work of every merge so far: jobs and packed memory.
     pub fn merge_record_work(&self) -> layerfs_persistence::MergeRecordsWork {
         self.merge_work
             .lock()

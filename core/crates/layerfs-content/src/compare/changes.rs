@@ -218,7 +218,7 @@ pub struct ChangeWalk<'a> {
 impl<'a> Frame<'a> {
     /// The folder as the walk goes on in it, when the plan leads the walk
     /// there.
-    fn folder(&self) -> Option<Folder<'a>> {
+    fn folder(&self) -> Option<Folder<'a, '_>> {
         let Children::Planned(planned) = &self.children else {
             return None;
         };
@@ -229,7 +229,7 @@ impl<'a> Frame<'a> {
             })
             .collect();
         Some(Folder {
-            path: self.path.clone(),
+            path: self.path.as_str().into(),
             serial: planned.serial,
             dirty: planned.dirty.clone(),
             children,

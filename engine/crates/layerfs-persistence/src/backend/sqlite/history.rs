@@ -193,6 +193,7 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
         "gc_intent_mount_insert" => Ok(include_str!(
             "../../../sql/sqlite/gc/intent/mount_insert.sql"
         )),
+        "gc_intent_live" => Ok(include_str!("../../../sql/sqlite/gc/intent/live.sql")),
         "gc_intent_release" => Ok(include_str!("../../../sql/sqlite/gc/intent/release.sql")),
         "gc_intent_release_done" => Ok(include_str!(
             "../../../sql/sqlite/gc/intent/release_done.sql"

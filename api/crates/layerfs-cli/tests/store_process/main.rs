@@ -4,6 +4,9 @@ mod closed;
 mod common;
 mod compact_kill;
 mod concurrent_reads;
+#[cfg(all(target_os = "linux", feature = "store-fault"))]
+#[path = "../stage_stop/gate.rs"]
+pub mod gate;
 #[path = "../support/invariants.rs"]
 mod invariants;
 mod move_kill;

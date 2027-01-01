@@ -15,6 +15,10 @@ this process has open, and moves or removes a sqlite Store's file.
 | Used by | [Sandboxes](../sandboxes/README.md), [Backups](../backups/README.md), [Doctor](../doctor/README.md), [API: store](../../api/sdk/store.md), [branch](../../api/sdk/branch.md), [commit](../../api/sdk/commit.md), [file](../../api/sdk/file.md), [project](../../api/sdk/project.md) |
 | Flows | [Call](../../flows/call.md), [Init](../../flows/init.md), [Commit](../../flows/commit.md) |
 
+Release builds compile `layerfs-store` as one code generation unit to
+reduce the executable pages touched during maintenance. The SQLite
+page cache, transfer buffers and on-disk format are unchanged.
+
 ## Picture
 
 ```text
@@ -57,10 +61,10 @@ full per-call table is "Where each call runs" in [Control](../README.md).
 | Resolve | `<store>/<project>` split and both records read; a bare name `InvalidInput` | [`resolve.rs`](../../../../control/crates/layerfs-store/src/admin/route/resolve.rs) |
 | Store calls | `branch`, `commit`, `file` (and project stats): each call translated once to one engine method (snake_case to camelCase, absent options not sent) and run on its route | [`calls/`](../../../../control/crates/layerfs-store/src/data/mod.rs), [`route/methods.rs`](../../../../control/crates/layerfs-store/src/admin/route/methods.rs) |
 | Placement plan | PostgreSQL: this process. sqlite: this process when the machine's platform executor is `Local` on this host (`macos-host` on macOS and `linux-host` on Linux); else that machine's worker (`docker` on every host) | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs) |
-| Settle & leftovers | `settle` decides any dead `store.move`, `backup.create`, `store.compact` (without deleting artifacts under the writer lane), `store.upgrade`, `store.remove`, `store.create`, `backup.restore` (from the staged file's `(dev, ino)`, reading the local Store catalog via `projects_in_diagnostic` to rebuild project records when installed; the project entries themselves are read and written under the home lock, and an entry a live project operation holds that the write would rewrite or remove refuses `Busy` on a write call, the restore's `op` kept, while a lease or mount leaves recovery to explicit maintenance, as a dead `op` blocks nothing; #373 review F7), or released `worker-close` fence (`Uncertain` or `Stale`) via `touch` (`settle_dead`), through the settle core ([`record/settle.rs`](../../../../control/crates/layerfs-home/src/record/settle.rs) in `layerfs-home`: one decision with no lock held, one write under the Store's lock, the home's too for `backup.restore`, only if the record and the `op` id are unchanged, else `Conflict`); a dead `store.remove` keeps the copies it had not deleted as `store_copy` leftovers; converts dead `op` into `last_op { name, phase, at, outcome: "stopped" }` (but a dead `store.upgrade` that died at its commit point ends as the run's success would, no `last_op`, when the Store's format reads `current` or `newer`, and keeps its `op` when the format cannot be read: B4, #373 review F3, F14); a later successful completion of the same call clears `last_op` while keeping any `last_op` of another call; records `leftovers` (`store_copy`, `partial`, `backup_staged`, `restore_staging`, `compaction`); and deletes non-compaction leftovers lazily through the one cleanup entry point (`leftovers::clean`, [Leftover cleanup](#leftover-cleanup)) without ever blocking or marking `broken` `unresolved` | [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs), [`leftovers.rs`](../../../../control/crates/layerfs-store/src/admin/record/leftovers.rs), [`restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs), [`live.rs`](../../../../control/crates/layerfs-store/src/admin/status/live.rs) |
+| Settle & leftovers | `settle` decides any dead `store.move`, `backup.create`, `store.compact` (without deleting artifacts under the writer lane), `store.upgrade`, `store.remove`, `store.create`, `backup.restore` (from the staged file's `(dev, ino)`, reading the local Store catalog via `projects_in_diagnostic` to rebuild project records when installed; the project entries themselves are read and written under the home lock, and an entry a live project operation holds that the write would rewrite or remove refuses `Busy` on a write call, the restore's `op` kept, while a lease or mount leaves recovery to explicit maintenance, as a dead `op` blocks nothing; #373 review F7), or released `worker-close` fence (`Uncertain` or `Stale`) via `touch` (`settle_dead`), through [explicit Store recovery](explicit-recovery.md) (one decision outside locks except the worker lease check, one write under the Store's lock, the home's too for `backup.restore`, only if the record and the `op` id are unchanged, else `Conflict`); a dead `store.remove` keeps the copies it had not deleted as `store_copy` leftovers; converts dead `op` into `last_op { name, phase, at, outcome: "stopped" }` (but a dead `store.upgrade` that died at its commit point ends as the run's success would, no `last_op`, when the Store's format reads `current` or `newer`, and keeps its `op` when the format cannot be read: B4, #373 review F3, F14); a later successful completion of the same call clears `last_op` while keeping any `last_op` of another call; records `leftovers` (`store_copy`, `partial`, `backup_staged`, `restore_staging`, `compaction`); and deletes non-compaction leftovers lazily through the one cleanup entry point (`leftovers::clean`, [Leftover cleanup](#leftover-cleanup)) without ever blocking or marking `broken` `unresolved` | [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs), [`leftovers.rs`](../../../../control/crates/layerfs-store/src/admin/record/leftovers.rs), [`restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs), [`live.rs`](../../../../control/crates/layerfs-store/src/admin/status/live.rs) |
 | Compaction route | The home marker stays at `mark` during progress. SQLite publishes by file replacement and PostgreSQL by its swap transaction. The engine records `compact-op` and `gc_op` remain authoritative for recovery and accounting. PostgreSQL dials the Store's URL here; a sqlite file here is rebuilt in this process; a sqlite Store on another machine is rebuilt by that machine's worker (`store.compact` worker operation) while this process holds the Store's lease (spec S6, #42 D5); a stop there sends one `store.cancel` once the run's first phase came back, from a thread nobody joins, bounded by `executor::READ`, and the run's answer decides the outcome (`upgrade::call_stoppable`, shared with a worker upgrade; stopfix C1) | [`compact.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact.rs) |
-| Leases | every process using a Store holds `store/<s>/open/<pid>`: the opener, or for a worker Store the host process sending calls; one file per process, removed by its last holder | [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs) |
-| Open-Store cache | one open Store per path per process, shared by the caller's route and a worker; closed by a reaper after 60 s unused, never while a call runs; each reaper tick runs store cache, PostgreSQL reader and pool sweeps under `catch_unwind`, clearing cache poison and recording panics so later ticks keep running | [`cache.rs`](../../../../control/crates/layerfs-store/src/admin/open/cache.rs), [`close.rs`](../../../../control/crates/layerfs-store/src/admin/open/close.rs) |
+| Leases | every process using a Store holds `store/<s>/open/<pid>`: the opener, or for a worker Store the host process sending calls; holders share one path per process. The last holder unlinks the file before releasing any worker users lock. Older PID-only holders still block exclusive file operations | [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs) |
+| Open-Store cache | One entry per path owns a service client and its lease. Only a host slot retains the home, binding and cursor for admission. The cache drops the opening arguments, including the PostgreSQL dial URL. A pending idle checkpoint borrows that client by path and blocks close until it publishes its result. The reaper closes entries after 60 s unused and isolates panics in the Store, PostgreSQL reader and pool sweeps. | [`cache.rs`](../../../../control/crates/layerfs-store/src/admin/open/cache.rs), [`close.rs`](../../../../control/crates/layerfs-store/src/admin/open/close.rs) |
 | WAL checkpoint | when the last call on a SQLite Store returns, or a Sandbox on it closes, its WAL is checkpointed and truncated once while the Store stays open; one that cannot complete waits for the idle close | same |
 | Store service | one engine `StoreService` per Store path per process, opened by the first client and closed by the last; its private overlays live under a random name in the temp directory | [`service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs) |
 | State | `store.list`, `store.get`, `home.get --with tree`: from the records only, `busy` (live `op`), `blocked` (machine not ready, `blocked_by`), `broken` with the reason the last live read recorded (`missing`, `unreachable`) or `unsupported`, else `ready`; dead Store `op`s settle into `last_op` on the next call that takes the Store's record for an operation and never show `broken` `unresolved`; `store.get --with live` reads the Store where it lives and observes it only: it never settles a dead `op` (R4; the next call that takes the record for an operation does), and writes `broken` only when that reason changed; reads leave stale leases | [`state.rs`](../../../../control/crates/layerfs-store/src/admin/status/state.rs) `recorded`, [`live.rs`](../../../../control/crates/layerfs-store/src/admin/status/live.rs), [`list.rs`](../../../../control/crates/layerfs-store/src/admin/status/list.rs) |
@@ -95,22 +99,28 @@ and `store.remove` routing through
 [`sqlite::family::ended_with`](../../../../control/crates/layerfs-store/src/backend/sqlite/family.rs)):
 a cooperative `Stopped` settles `op` (at the reported `phase`) into
 `last_op { name, phase, at, outcome: "stopped" }`, an ordinary refusal drops
-`op` (or restores `previous`) without writing `last_op`, and an uncertain
+`op` without writing `last_op`, and an uncertain
 outcome (`Unknown` or `store.move`'s non-`Stopped` `record` failure) marks `op`
 `uncertain: true` (`intent::leave` clears `owner` on paths that call it—directly
 or via `intent::end_refusal` for `store.upgrade`, `store.compact`, `backup.create`,
 and `backup.restore`—whereas `sqlite::family::ended_with` for `store.move` and
-`store.remove` saves `op.as_uncertain()` and preserves `owner`). Home and Store lock waits (`lock::home::take_stoppable` / `store::lock_stoppable`) wake on a stop request, at a call's own stop checks; `store.upgrade` saves a recovery point before dispatch and can stop while waiting for that write. Once dispatched, progress never rewrites the Store record; `intent::end_refusal` settles a `Stopped` under the Store lock with the lock's ordinary bounded wait (`120 s`), as every other end does: waiting for a lock is not a retry, so a stop whose Store lock another call holds for a moment still writes `last_op { outcome: "stopped" }` before it answers. No end's failure is dropped (#373 B6): an end (`intent::end_refusal`, `finish_with_stop`, `leave`) that still cannot be written (a lock held past the wait, a record that cannot be read or written) leaves the `op` on the record, retired in this process (`Op::end_in_process`), and answers `intent::unended` (the cause's code, the message saying the record still names the `op` as running in this process, which other processes read until it ends, when the next maintenance call settles it); the call keeps its own answer and carries that failure beside it (`intent::beside` / `with_settle`: the message `; settling its entry failed too: …` and `detail.settle { code, message }`; a cleanup's `; cleaning up failed too: …` and `detail.cleanup`). A failure beside an answer, or inside one, keeps its words without its own `; nothing was changed`, which a lock's expiry says of its own wait only (`intent::cause_words`, #373 review F1); an end whose Store record is gone (a remove's folder delete took it) says the record is gone, never that it still names the `op` (F2). A compaction's marker is advisory: a failure to write it goes beside a refusal, and to `sweep.jsonl` beside a report, which has no place for it. A leftover cleanup's delete on another machine (`leftovers::copy`, #373 B3) carries its end's failure the same way, so it no longer reads its own `op` as another call's. A host-worker hand-off that stops restores the record the same way. A dead Store `op` (whether certain or `uncertain: true`)
-does not block calls or make the Store `broken` `unresolved`; instead, the next
-explicit maintenance call settles it (decided once outside the locks, written once under the Store's lock if nothing changed, else `Conflict`) into
-`last_op { name, phase, at, outcome: "stopped" }` alongside any implied
-`leftovers`, and a later successful completion of the same operation (`last_op.name`)
-clears `last_op` while preserving any `last_op` from a different operation
+`store.remove` saves `op.as_uncertain()` and preserves `owner`). Home and Store lock waits (`lock::home::take_stoppable` / `store::lock_stoppable`) wake on a stop request, at a call's own stop checks; `store.upgrade` saves a recovery point before dispatch and can stop while waiting for that write. Once dispatched, progress never rewrites the Store record; `intent::end_refusal` settles a `Stopped` under the Store lock with the lock's ordinary bounded wait (`120 s`), as every other end does: waiting for a lock is not a retry, so a stop whose Store lock another call holds for a moment still writes `last_op { outcome: "stopped" }` before it answers. No end's failure is dropped (#373 B6): an end (`intent::end_refusal`, `finish_with_stop`, `leave`) that still cannot be written (a lock held past the wait, a record that cannot be read or written) leaves the `op` on the record, retired in this process (`Op::end_in_process`), and answers `intent::unended` (the cause's code, the message saying the record still names the `op` as running in this process, which other processes read until it ends, when the next maintenance call settles it); the call keeps its own answer and carries that failure beside it (`intent::beside` / `with_settle`: the message `; settling its entry failed too: …` and `detail.settle { code, message }`; a cleanup's `; cleaning up failed too: …` and `detail.cleanup`). A failure beside an answer, or inside one, keeps its words without its own `; nothing was changed`, which a lock's expiry says of its own wait only (`intent::cause_words`, #373 review F1); an end whose Store record is gone (a remove's folder delete took it) says the record is gone, never that it still names the `op` (F2). A compaction's marker is advisory: a failure to write it goes beside a refusal, and to `sweep.jsonl` beside a report, which has no place for it. A leftover cleanup's delete on another machine (`leftovers::copy`, #373 B3) carries its end's failure the same way, so it no longer reads its own `op` as another call's. A host-worker hand-off that stops restores the record the same way. A dead Store `op` does not block ordinary reads. An explicit maintenance call
+checks the evidence outside locks, then compares the full record under the
+Store lock before writing. An interrupted move can leave a stopped
+`last_op` and a cleanup entry. A confirmed upgrade instead clears its
+intent and any previous upgrade history. For an uncertain compaction at
+`mark`, once the engine rules out a live run, recovery drops the marker
+and preserves the previous history. Backup and restore use their own
+transfer evidence. Successful completion clears only history for the
+same operation
 ([`store.rs`](../../../../control/crates/layerfs-store/src/admin/record/store.rs)
-`unblocked` / `clear_last_op_for`, [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs)
+`unblocked` / `finish_op`, [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs)
 `settle_dead` / `touch`). Ordinary opens, worker admission and mounts
 read the published location and check live ownership without resolving a
-past operation. Old and new records keep their pending evidence, including
+past operation. Diagnostics and explicit maintenance derive the same optional
+move residue from the recorded machine and route. Only a source still named
+by the record can imply new residue. Publication already records the old
+copy. An unreadable route grants no cleanup rights. Old and new records keep their pending evidence, including
 `incoming_on` and leftovers, for explicit maintenance. Records-only recovery
 leaves remote results pending. PostgreSQL connection updates, attach and
 detach preserve pending maintenance evidence, including on refused calls
@@ -118,7 +128,7 @@ and dry runs. Outside the shared worker-close fence, an unfamiliar operation nam
 reader. Full recovery (`touch`) refuses `Busy` for an unknown operation or while
 an operation may still run. `intent::begin`
 and `mark` never settle an `op`: `begin` refuses `Busy` on a dead one the
-settle core kept, and `mark` records nothing.
+recovery kept, and `mark` records nothing.
 Without an `op`, a Store's state comes from its records only
 ([`state.rs`](../../../../control/crates/layerfs-store/src/admin/status/state.rs) `recorded`):
 `blocked` while its machine is not ready, `broken` with the reason the last
@@ -146,6 +156,11 @@ A live competing Store operation keeps its intent and the new compaction
 returns `Busy`. The Store's ordinary admission continues to govern
 independent SDK and Sandbox holders.
 
+For SQLite the engine keeps its own marker locked while the run is active,
+including the gap between installing the file and settling the intent.
+A new marker reports `mark` throughout. Progress events still name each
+step. Old markers retain their original phase and process evidence.
+
 The worker records maintenance and drain close outcomes in
 `log/worker-close.jsonl`, including the checkpoint result and observed WAL
 presence. Valid WAL may remain while another process holds the Store.
@@ -153,9 +168,22 @@ presence. Valid WAL may remain while another process holds the Store.
 A lost or malformed close answer reports `Unknown` with its request ID and
 keeps the `worker-close` fence. While the recorded worker still holds its
 Store lease, a later maintenance operation keeps that fence without replaying
-`store.close` and refuses `InUse`; once release or proved death of the worker
-is observed, `settle::touch` or `handoff::recover` settles the fence into
-`last_op` and proceeds without sending the previous close again.
+`store.close` and refuses `InUse`. Explicit maintenance checks the exact
+worker's PID file under the Store lock. An incomplete identity on a live
+PID still prevents release. Admission checks all holders separately.
+The fence settles only after release or proved death. A new fence discovered during admission blocks
+the call even when its caller died after sending the close. Native and
+guest workers retain their PID files for older readers. Local opens and
+worker caches share one kernel lock per process and Store until final close,
+even if a caller dies or its PID file disappears. The lock file is
+`store/.<name>.users.lock`, outside the folder a removal replaces.
+Maintenance checks old leases under the Store lock. Removal takes the
+exclusive users lock directly, without creating a transient PID file,
+and retains it through local unlink. Upgrade, in-place restore and disconnect
+also take it exclusively. Move steps take it on the machine accessing the
+file. Each acquisition is one nonblocking attempt. PostgreSQL still uses
+database coordination between homes. A lock cannot establish the result of
+a missing worker reply or replace the mixed-version close fence.
 
 ### Leftover cleanup
 
@@ -180,11 +208,10 @@ clean(caller.when):
       record unchanged, Store idle but for the host worker's own lease (C2),
       stop read a last time -> op store.move@retire written -> Retire/Remove sent
       (no stop read after it) -> op and entry dropped
-    backup_staged: Unstage under the Store's backup.lock -> entry dropped
-    restore_staging: under the home and Store locks, every ended .restore-*
-      of the home swept -> entry dropped only if none of this Store's was
-      left (F6; another Store's, or one naming none, does not keep it, N3,
-      #373 review item 6)
+    backup_staged (legacy): Unstage under the Store's backup.lock -> entry dropped
+    restore_staging (legacy): under the home and Store locks, sweep
+      ended folders naming this Store and drop the entry if none remain
+      (F6, N3, #373 review item 6)
     init_staged: worker discard -> entry dropped
   failure: Strict (remove, project.delete) -> the answer
            Before, Stopped -> the answer

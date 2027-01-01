@@ -79,6 +79,101 @@ fn a_cancel_before_registration_is_consumed_by_start() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A close takes no lock: this one is held throughout every other round, as by
+/// a caller that stands still. A starting command that its close did not end is
+/// refused.
+#[test]
+fn a_close_ends_or_refuses_a_command_that_starts_beside_it() {
+    use layerfs_sandbox::exec::settle::cancel_all;
+    use std::os::unix::process::CommandExt;
+    let dir = folder("close");
+    for round in 0..200 {
+        let workspace = format!("{round:04x}");
+        let id = ExecId::parse("e1").unwrap();
+        let made = ExecRecord::new(&id, &workspace, ("/w/1", None));
+        let running = Running::start(&dir, "s1", &made).unwrap();
+        let mut command = std::process::Command::new("/bin/sleep");
+        let mut child = command.arg("60").process_group(0).spawn().unwrap();
+        let (pgid, leader) = (child.id(), LocalProcess::observe(child.id()).unwrap());
+        let stop = Stop::Group { pgid, leader };
+        if round % 2 == 0 {
+            running.spawned(&stop).unwrap();
+            let _held = layerfs_sandbox::record::lock_in(&dir, "s1").unwrap();
+            cancel_all(&dir, Some(&workspace)).unwrap();
+        }
+        let ready = std::sync::Barrier::new(2);
+        let told = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                cancel_all(&dir, Some(&workspace)).unwrap();
+            });
+            ready.wait();
+            for _ in 0..round * 50 {
+                std::hint::spin_loop();
+            }
+            running.spawned(&stop)
+        });
+        let ended = !layerfs_sandbox::cancel::running(&stop).unwrap();
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert!(ended || told.is_err(), "round {round}: it runs on");
+        // refused or not, its handle was recorded before the mark was looked for
+        let recorded = exec::read(&exec::file(&dir, &workspace, "e1")).unwrap();
+        assert_eq!(recorded.unwrap().stop, Some(stop), "round {round}");
+        assert!(running.end().unwrap(), "its caller hears it was cancelled");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An unmount takes the Workspace's folder away, records and mark together, and
+/// may do so before the caller of a command it ended looks.
+#[test]
+fn a_caller_hears_cancelled_also_when_its_workspace_is_gone() {
+    let dir = folder("gone");
+    let id = ExecId::parse("e1").unwrap();
+    for gone in [false, true] {
+        let made = ExecRecord::new(&id, WORKSPACE, ("/w/1", None));
+        let running = Running::start(&dir, "s1", &made).unwrap();
+        layerfs_sandbox::exec::settle::cancel_all(&dir, Some(WORKSPACE)).unwrap();
+        let file = exec::file(&dir, WORKSPACE, "e1");
+        let workspace = file.parent().unwrap().parent().unwrap();
+        if gone {
+            std::fs::remove_dir_all(workspace).unwrap();
+        }
+        assert!(running.end().unwrap(), "gone: {gone}");
+        // what ends one command leaves the folder, and its mark, in place
+        assert_eq!(workspace.exists(), !gone);
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A forced removal takes no lock. A command held up as it starts does not go on
+/// in a Sandbox that was made under the same name meanwhile, which has no mark.
+#[test]
+fn a_command_does_not_start_in_a_sandbox_made_anew() {
+    let dir = folder("anew");
+    let id = ExecId::parse("e1").unwrap();
+    let made = ExecRecord::new(&id, WORKSPACE, ("/w/1", None));
+    for anew in [false, true] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let started = Running::start_checked(&dir, "s1", &made, || {
+            std::fs::remove_dir_all(&dir).unwrap();
+            if anew {
+                std::fs::create_dir(&dir).unwrap();
+                layerfs_sandbox::record::lock_in(&dir, "s1").unwrap();
+            }
+            Ok(())
+        });
+        let refused = started.err().expect("it is refused");
+        assert_eq!(refused.code, "NoSuchSandbox");
+        // nothing of it is left there
+        assert_eq!(dir.exists(), anew);
+        assert!(!dir.join("workspace").exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn expired_pending_cancel_does_not_affect_id_reuse_or_other_workspaces() {
     let dir = folder("expired");
@@ -135,7 +230,7 @@ fn a_detached_exec_record_is_cancelled_settled_and_reaped_when_descendant_ends()
     assert_eq!(exec::running(&dir).unwrap().len(), 1);
 
     // Without force, settle refuses Busy while the detached descendant still runs.
-    let busy = settle(&dir, "s1", Some(WORKSPACE), false).unwrap_err();
+    let busy = settle(&dir, "s1", false).unwrap_err();
     assert_eq!(busy.code, "Busy");
 
     // Cancel ends the background descendant and removes the detached record.
@@ -170,7 +265,7 @@ fn a_detached_exec_record_is_cancelled_settled_and_reaped_when_descendant_ends()
     assert!(exec::read(&file2).unwrap().unwrap().detached);
     assert!(exec::running(&dir).unwrap().is_empty());
 
-    settle(&dir, "s1", Some(WORKSPACE), false).unwrap();
+    settle(&dir, "s1", false).unwrap();
     assert!(exec::read(&file2).unwrap().is_none());
 
     std::fs::remove_dir_all(dir).unwrap();
@@ -221,7 +316,7 @@ fn a_claimed_detached_record_blocks_reuse_and_preserves_cas_across_concurrent_ca
         .err()
         .expect("reuse must be refused Exists");
     assert_eq!(reuse.code, "Exists");
-    let busy = settle(&dir, "s1", Some(WORKSPACE), false).unwrap_err();
+    let busy = settle(&dir, "s1", false).unwrap_err();
     assert_eq!(busy.code, "Busy");
 
     // Simulate the canceller crashing while holding the claim.
@@ -229,7 +324,7 @@ fn a_claimed_detached_record_blocks_reuse_and_preserves_cas_across_concurrent_ca
     crashed.owner = dead_owner();
     layerfs_home::disk::write_entity(&file, &crashed.encode()).unwrap();
     assert!(!crashed.owned());
-    settle(&dir, "s1", Some(WORKSPACE), false).unwrap();
+    settle(&dir, "s1", false).unwrap();
     assert!(exec::read(&file).unwrap().is_none());
     let restarted = Running::start(&dir, "s1", &made).unwrap();
     assert!(!restarted.end().unwrap());
@@ -284,7 +379,7 @@ fn settle_recheck_does_not_treat_newly_detached_record_as_stale() {
     // unlocked in listed(), then waits on lock_in() while we flip it to detached: true.
     let guard = lock_in(&dir, "s1").unwrap();
     let dir_bg = dir.clone();
-    let handle = std::thread::spawn(move || settle(&dir_bg, "s1", Some(WORKSPACE), false));
+    let handle = std::thread::spawn(move || settle(&dir_bg, "s1", false));
     std::thread::sleep(Duration::from_millis(50));
     record.detached = true;
     layerfs_home::disk::write_entity(&file, &record.encode()).unwrap();

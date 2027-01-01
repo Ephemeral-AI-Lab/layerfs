@@ -332,6 +332,55 @@ fn host_mode_mounts_runs_commits_and_ends_idle() {
     // the short form does not
     let same = ok(&home, "workspace.commit", &[("workspace", t("host:work"))]);
     assert!(same.get("timings").is_none(), "{same:?}");
+    // folder-scoped exec starts in the scope folder or an in-scope `cwd` (#1844)
+    let work_real = Path::new(&path).canonicalize().unwrap();
+    std::fs::create_dir_all(work_real.join("web/src")).unwrap();
+    let web_scope = layerfs_api::Scope::parse(&SdkValue::map([
+        ("project", t("shop/api")),
+        ("folder", t("/web")),
+    ]))
+    .unwrap();
+    let scoped_exec = |extra: &[(&str, SdkValue)]| {
+        let mut args = vec![("workspace", t("host:work")), ("command", t("pwd"))];
+        args.extend(extra.iter().cloned());
+        let args = SdkValue::Map(args.into_iter().map(|(n, v)| (n.to_owned(), v)).collect());
+        layerfs_api::call_scoped(
+            Some(crate::root::root_of(&home)),
+            Some(&web_scope),
+            "workspace.exec",
+            args,
+            &mut |_| {},
+            layerfs_api::Client::Rust,
+        )
+    };
+    // default start folder (already passed before #1844; guards omitted `cwd`)
+    let at_default = scoped_exec(&[]).expect("scoped exec without cwd");
+    assert_eq!(
+        at_default.get("exit_code"),
+        Some(&SdkValue::Int(0)),
+        "{at_default:?}"
+    );
+    assert_eq!(
+        at_default.get_text("stdout"),
+        Some(format!("{}/web\n", work_real.display()).as_str())
+    );
+    for (cwd, suffix) in [("/web", "web"), ("/web/src", "web/src")] {
+        let at_cwd = scoped_exec(&[("cwd", t(cwd))]).expect(cwd);
+        assert_eq!(
+            at_cwd.get("exit_code"),
+            Some(&SdkValue::Int(0)),
+            "{cwd}: {at_cwd:?}"
+        );
+        assert_eq!(
+            at_cwd.get_text("stdout"),
+            Some(format!("{}/{suffix}\n", work_real.display()).as_str())
+        );
+    }
+    let out = scoped_exec(&[("cwd", t("/"))]).unwrap_err();
+    assert_eq!(
+        (out.code.as_str(), out.message.as_str()),
+        ("InvalidInput", "out of scope: path")
+    );
     // the host environment is built in: never removed
     let (code, message) = refused(&home, "sandbox.remove", &[("sandbox", t("host"))]);
     assert_eq!(code, "InvalidInput", "{message}");

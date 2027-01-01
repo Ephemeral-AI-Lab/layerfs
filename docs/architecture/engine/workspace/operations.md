@@ -47,7 +47,7 @@ it only fills the client's caches.
 | A removed inode keeps a row with `nlink` 0, so serial-addressed access does not fall through to the base | [`remove.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/remove.rs) |
 | A removed inode the kernel still refers to (an open file, a working directory) takes mode, time and size changes, as on a local file system | [`attributes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/attributes.rs) |
 | Moving a directory to another parent needs ancestry evidence: a path caller passes `destination_path`, walked from the root and verified; a kernel caller uses the connection's retained parent index | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs), [`outcomes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/outcomes.rs) |
-| The retained parent index keeps, per kernel-known directory, its parent and its name there, written by LOOKUP, MKDIR, a READDIRPLUS handle and a rename (to another parent or in place). An install rewrites none of it, and a merged install can move a directory the kernel holds as a cwd or descriptor with no LOOKUP to follow. So a kernel rename of a directory checks every link from the destination up to the root against the current view (the parent must still bind that name to that directory) before its cycle check; a link that no longer holds is `AncestryMismatch` (EINVAL), and the next LOOKUP of that directory records its current place | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs), [`mutation.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/mutation.rs), [`directory.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/directory.rs) |
+| The retained parent index keeps, per kernel-known directory, its parent and its name there, written by LOOKUP, MKDIR, a READDIRPLUS handle and a rename (to another parent or in place). A merged install can move a directory the kernel holds as a cwd or descriptor with no LOOKUP to follow, and its rows are corrected only right after the install. So a kernel rename of a directory checks every link from the destination up to the root against the current view (the parent must still bind that name to that directory) before its cycle check; a link that no longer holds is `AncestryMismatch` (EINVAL), and the next LOOKUP of that directory records its current place | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs), [`mutation.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/mutation.rs), [`directory.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/directory.rs) |
 | Ordinary rename onto the same inode succeeds without changes. No-replace returns `Exists` for an occupied destination, including the source name itself or another hard link to it. | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs) |
 | A file renamed over a file records a `predecessor`, offered to Commit as a delta base | same |
 | Parent `entries` moves in the same row as the binding; leaving range is an error, never clamped | [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
@@ -130,8 +130,12 @@ that request's own claim (#1637), under that request's revision. A request
 written from the end backward keeps the end of the chunk it begins in; the
 request that ends where it began completes that chunk, and its claim
 reaches past its own end no further than the keeping request's own bytes,
-under that request's revision. The overlay honours either part only while
-nothing else was published to the file.
+under that request's revision. The recognizer reuses the slot's last-use counter
+as a stamp. A write with a pending chunk carries that stamp until publication.
+Only a matching slot, file and byte range can receive the revision. Replacing
+or evicting the slot loses at most a reuse opportunity. At counter saturation
+the recognizer stops issuing stamps. The overlay honours either part only
+while nothing else was published to the file.
 
 | Recognition constant | Value |
 | --- | --- |

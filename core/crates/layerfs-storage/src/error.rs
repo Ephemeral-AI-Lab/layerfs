@@ -114,7 +114,7 @@ impl StorageError {
                 error
                     .get_ref()
                     .and_then(|inner| inner.downcast_ref::<crate::port::PersistenceError>()),
-                Some(crate::port::PersistenceError::Refused { status }) if status == "Capacity"
+                Some(crate::port::PersistenceError::Refused { status }) if status == "Capacity" || status.starts_with("Capacity: ")
             ),
             Self::CleanupFailed { original, cleanup } => {
                 !cleanup.is_unknown_outcome() && original.is_capacity_refusal()

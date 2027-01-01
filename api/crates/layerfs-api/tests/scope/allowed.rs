@@ -418,3 +418,147 @@ fn a_scoped_workspace_call_needs_a_workspace_of_its_project() {
     assert!(refused.unwrap_err().1.contains("out of scope: project"));
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn a_scoped_exec_starts_in_its_folder_or_a_cwd_inside_it() {
+    let home = tempdir("exec-cwd");
+    home::open(&home).unwrap();
+    let exec = layerfs_api::find("workspace.exec").unwrap();
+    let scoped = scope("shop/api", Some("agent"));
+
+    // omitted or null `cwd` defaults to the scope folder without rewriting `command`
+    let cmd = "pwd; echo 'ok'";
+    for given in [
+        map(&[("workspace", t("mine:w")), ("command", t(cmd))]),
+        map(&[
+            ("workspace", t("mine:w")),
+            ("command", t(cmd)),
+            ("cwd", SdkValue::Null),
+        ]),
+    ] {
+        let applied = scoped.apply(exec, given).unwrap();
+        assert_eq!(applied.get_text("cwd"), Some("/web"));
+        assert_eq!(applied.get_text("command"), Some(cmd));
+        assert_eq!(applied.get_text("in_project"), Some("shop/api"));
+        assert_eq!(applied.get_text("namespace"), Some("agent"));
+    }
+
+    // a canonical `cwd` inside the scope folder stays as given
+    for cwd in ["/web", "/web/src", "/web/src/components"] {
+        let applied = scoped
+            .apply(
+                exec,
+                map(&[
+                    ("workspace", t("mine:w")),
+                    ("command", t("pwd")),
+                    ("cwd", t(cwd)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(applied.get_text("cwd"), Some(cwd));
+        assert_eq!(applied.get_text("command"), Some("pwd"));
+    }
+
+    // an out-of-scope or non-canonical `cwd` is refused before dispatch
+    for bad in [
+        "/",
+        "/other",
+        "/webapp",
+        "web",
+        "web/src",
+        "/web/",
+        "/web/src/",
+        "/web/.",
+        "/web/..",
+        "/web/../other",
+        "",
+    ] {
+        let refused = scoped
+            .apply(
+                exec,
+                map(&[
+                    ("workspace", t("mine:w")),
+                    ("command", t("pwd")),
+                    ("cwd", t(bad)),
+                ]),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, "InvalidInput", "{bad:?}");
+        assert_eq!(refused.message, "out of scope: path", "{bad:?}");
+
+        let refused = call(
+            &home,
+            Some(&scoped),
+            "workspace.exec",
+            &[
+                ("workspace", t("nosuch:w")),
+                ("command", t("pwd")),
+                ("cwd", t(bad)),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            (refused.0.as_str(), refused.1.as_str()),
+            ("InvalidInput", "out of scope: path"),
+            "{bad:?}"
+        );
+    }
+
+    // root folder scope admits `/` and canonical subpaths, and refuses non-canonical forms
+    let root_scope = Scope::parse(&map(&[
+        ("project", t("shop/api")),
+        ("folder", t("/")),
+        ("branch", t("agent")),
+    ]))
+    .unwrap();
+    let applied = root_scope
+        .apply(
+            exec,
+            map(&[("workspace", t("mine:w")), ("command", t("pwd"))]),
+        )
+        .unwrap();
+    assert_eq!(applied.get_text("cwd"), Some("/"));
+    assert_eq!(applied.get_text("command"), Some("pwd"));
+    for cwd in ["/", "/web", "/web/src"] {
+        let applied = root_scope
+            .apply(
+                exec,
+                map(&[
+                    ("workspace", t("mine:w")),
+                    ("command", t("pwd")),
+                    ("cwd", t(cwd)),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(applied.get_text("cwd"), Some(cwd));
+    }
+    for bad in ["web", "/web/", ""] {
+        let refused = root_scope
+            .apply(
+                exec,
+                map(&[
+                    ("workspace", t("mine:w")),
+                    ("command", t("pwd")),
+                    ("cwd", t(bad)),
+                ]),
+            )
+            .unwrap_err();
+        assert_eq!(refused.message, "out of scope: path", "{bad:?}");
+    }
+
+    // a scope without a Branch namespace or with quotes in its folder still sets `cwd` cleanly
+    let quoted_no_ns =
+        Scope::parse(&map(&[("project", t("shop/api")), ("folder", t("/it's"))])).unwrap();
+    let applied = quoted_no_ns
+        .apply(
+            exec,
+            map(&[("workspace", t("mine:w")), ("command", t("# comment"))]),
+        )
+        .unwrap();
+    assert_eq!(applied.get_text("cwd"), Some("/it's"));
+    assert_eq!(applied.get_text("command"), Some("# comment"));
+    assert_eq!(applied.get_text("in_project"), Some("shop/api"));
+    assert_eq!(applied.get("namespace"), None);
+
+    std::fs::remove_dir_all(home).unwrap();
+}

@@ -1,5 +1,5 @@
 //! Moving the pieces of a lower layer into the layer above it, one bounded
-//! step at a time, for a folded capture and for an orphan's migration.
+//! step at a time, for a folded capture.
 use super::rows::Piece;
 use crate::{db::integer, layers::Layer, sql, Overlay, OverlayResult, StatementKind, CELL_BYTES};
 

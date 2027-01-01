@@ -1,7 +1,7 @@
 //! S3 multipart upload: create, equal-sized parts, complete; abort on any
 //! failure, a stop included. Each request is sent once. An abort is a new
 //! request that discards the upload, not a resend of the failed one.
-use crate::backup::bucket::driver::{Metadata, Span};
+use crate::backup::bucket::driver::{Metadata, Span, UploadCheck};
 use crate::backup::bucket::error::RemoteError;
 use crate::backup::s3_api::client::{hash_span, metadata_headers, refused, xml_text, S3Client};
 use crate::backup::s3_api::http::Body;
@@ -41,6 +41,7 @@ pub(crate) fn upload(
     file: &mut File,
     span: Span,
     metadata: &Metadata,
+    mut check: Option<&mut UploadCheck>,
 ) -> Result<(), RemoteError> {
     let size = part_size(span.length, client.config().part_size)?;
     let max_request = client.config().limits.max_request;
@@ -62,7 +63,15 @@ pub(crate) fn upload(
                 length: size.min(span.length - offset),
             };
             let number = etags.len() as u64 + 1;
-            etags.push(send_part(client, object, &upload, number, file, part)?);
+            etags.push(send_part(
+                client,
+                object,
+                &upload,
+                number,
+                file,
+                part,
+                check.as_deref_mut(),
+            )?);
             offset += part.length;
         }
         crate::backup::bucket::progress::check_stop()?;
@@ -120,6 +129,7 @@ fn send_part(
     number: u64,
     file: &mut File,
     span: Span,
+    check: Option<&mut UploadCheck>,
 ) -> Result<String, RemoteError> {
     let payload = hash_span(file, span)?;
     let reply = client.send(
@@ -130,7 +140,7 @@ fn send_part(
             ("uploadId", upload.to_owned()),
         ],
         BTreeMap::new(),
-        Body::File { file, span },
+        Body::File { file, span, check },
         payload,
         None,
     )?;

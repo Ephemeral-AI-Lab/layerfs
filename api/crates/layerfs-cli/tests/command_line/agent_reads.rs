@@ -2,11 +2,12 @@
 //! `file glob`, `grep -i` and `-n`, a `file read --limit` past 2000 lines,
 //! a grep page's next command line, and the message of a publication of
 //! main.
-use crate::common::{bare_layerfs, remove_home, run, run_with_stdin, tempdir, text};
+use crate::common::{bare_layerfs, remove_home, run, run_with_stdin, tempdir, text, LAYERFS};
+use layerfs_cli::view::quote;
 use layerfs_home::json;
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output, Stdio};
 
 fn ok(out: Output) -> String {
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -177,5 +178,111 @@ fn a_publication_shows_the_message_of_the_commit_it_published() {
     assert_eq!(got.get_text("root").map(str::len), Some(64), "{got:?}");
     let listed = ok(call(&home, &["commit", "list", "s/p", "main"]));
     assert!(listed.contains(": corpus: 12 files"), "{listed}");
+    remove_home(&home);
+}
+
+#[test]
+fn more_line_handles_double_dash_on_file_and_paged_calls() {
+    let home = session("agent-more-ddash");
+    ok(file(&home, "write", &["/many.txt"], b"1\n2\n3\n4\n"));
+    ok(file(&home, "write", &["/dash.txt"], b"-x\n-x\n--\n--\n"));
+    let run_more = |err: &str| {
+        let rest = err
+            .trim_end()
+            .strip_prefix("more: layerfs ")
+            .unwrap_or_else(|| panic!("missing more line: {err:?}"));
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("{} {rest}", quote(LAYERFS)))
+            .env("LAYERFS_ROOT", crate::root::root_of(&home))
+            .env_remove("LAYERFS_LOGS")
+            .env_remove("LAYERFS_LOGS_TAG")
+            .stdin(Stdio::null());
+        let out = run(&mut command);
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    // trailing `--` on `file read` must not turn continuation options into positionals (#1675)
+    let page = file(&home, "read", &["/many.txt", "--limit", "2", "--"], b"");
+    assert_eq!(page.status.code(), Some(0), "{}", text(&page.stderr));
+    assert_eq!(text(&page.stdout), "     1\t1\n     2\t2\n");
+    let err = text(&page.stderr);
+    assert!(
+        err.starts_with("more: layerfs file read s/p dev /many.txt --limit 2 --at ")
+            && err.ends_with(" --line 3\n"),
+        "{err:?}"
+    );
+    assert_eq!(
+        run_more(&err),
+        (Some(0), "     3\t3\n     4\t4\n".to_owned(), String::new())
+    );
+
+    // non-trailing `--` stays attached to its literal word while trailing `--` is dropped
+    for (pattern, first, second) in [
+        ("-x", "/dash.txt:1:-x\n", "/dash.txt:2:-x\n"),
+        ("--", "/dash.txt:3:--\n", "/dash.txt:4:--\n"),
+    ] {
+        let page = file(
+            &home,
+            "grep",
+            &["--", pattern, "/dash.txt", "--limit", "1", "--"],
+            b"",
+        );
+        assert_eq!(page.status.code(), Some(0), "{}", text(&page.stderr));
+        assert_eq!(text(&page.stdout), first);
+        let err = text(&page.stderr);
+        let prefix =
+            format!("more: layerfs file grep s/p dev -- {pattern} /dash.txt --limit 1 --cursor ");
+        assert!(
+            err.starts_with(&prefix) && !err.ends_with(" --\n"),
+            "{err:?}"
+        );
+        assert_eq!(run_more(&err), (Some(0), second.to_owned(), String::new()));
+    }
+
+    // `--` as an option's value stays intact; a trailing `--` after it is still dropped
+    for args in [
+        &["/many.txt", "--limit", "2", "--caller", "--"][..],
+        &["/many.txt", "--limit", "2", "--caller", "--", "--"][..],
+    ] {
+        let page = file(&home, "read", args, b"");
+        assert_eq!(
+            page.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            text(&page.stderr)
+        );
+        let err = text(&page.stderr);
+        assert!(
+            err.starts_with(
+                "more: layerfs file read s/p dev /many.txt --limit 2 --caller -- --at "
+            ) && err.ends_with(" --line 3\n"),
+            "{args:?}: {err:?}"
+        );
+        assert_eq!(
+            run_more(&err),
+            (Some(0), "     3\t3\n     4\t4\n".to_owned(), String::new())
+        );
+    }
+
+    // non-`file` paginated calls place continuation options before a trailing `--`
+    let page = call(&home, &["branch", "list", "s/p", "--limit", "1", "--"]);
+    assert_eq!(page.status.code(), Some(0), "{}", text(&page.stderr));
+    let page1 = text(&page.stdout);
+    let err = text(&page.stderr);
+    assert!(
+        err.starts_with("more: layerfs branch list s/p --limit 1 --cursor ")
+            && err.ends_with(" --\n"),
+        "{err:?}"
+    );
+    let (code, next_out, next_err) = run_more(&err);
+    assert_eq!((code, next_err.as_str()), (Some(0), ""), "{next_out}");
+    let both = format!("{page1}{next_out}");
+    assert!(
+        both.contains("dev") && both.contains("main") && page1 != next_out,
+        "{both}"
+    );
+
     remove_home(&home);
 }

@@ -8,7 +8,7 @@ use layerfs_protocol::daemon::{Call, ControlCode, ControlRefusal, Request, Works
 use layerfs_protocol::provision::install::ControlError;
 use layerfs_sandbox::internal::{ControlCause, ControlFailure, ControlPhase};
 use layerfs_sandbox::{LaunchFailure, LaunchPhase, RuntimeError, WireFailure};
-use layerfs_sandbox::{MountFailure, OperationCause, OperationFailure, SandboxCause};
+use layerfs_sandbox::{OperationCause, OperationFailure, SandboxCause};
 
 fn no_debug(text: &str) {
     for debug in ["{", "}", "Some(", "Protocol(", "Failure", "Os ", "kind:"] {
@@ -84,11 +84,6 @@ fn a_connection_failure_and_a_daemon_refusal_read_as_words() {
         }),
     };
     assert_eq!(refused.to_string(), "the Workspace is busy");
-    let mount = MountFailure {
-        bound: None,
-        failure: Box::new(refused),
-    };
-    assert_eq!(mount.to_string(), "the Workspace is busy");
     no_debug(&exchange.to_string());
 }
 

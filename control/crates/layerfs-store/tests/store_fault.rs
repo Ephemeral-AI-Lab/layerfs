@@ -387,7 +387,7 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
                     let _ = read_frame(&mut stream);
                     let _ = write_frame(&mut stream, &Hello::own().to_frame());
                     if let Ok(Some(req)) = read_frame(&mut stream) {
-                        if req.get_text("op") == Some("store.upgrade") {
+                        if req.get_text("op") == Some("store.upgrade_fenced") {
                             let progress = SdkValue::map([(
                                 "event",
                                 SdkValue::map([(
@@ -650,7 +650,7 @@ fn upgrade_copy(copy: thread_limit::Copy) {
                     let _ = read_frame(&mut stream);
                     let _ = write_frame(&mut stream, &Hello::own().to_frame());
                     if let Ok(Some(req)) = read_frame(&mut stream) {
-                        if req.get_text("op") == Some("store.upgrade") {
+                        if req.get_text("op") == Some("store.upgrade_fenced") {
                             served.fetch_add(1, Ordering::AcqRel);
                             let progress = SdkValue::map([(
                                 "event",
@@ -973,6 +973,15 @@ impl Drop for StageGate {
 /// decision had not seen.
 #[test]
 fn a_restore_settle_reads_project_entries_again_under_the_home_lock() {
+    late_entry(false);
+}
+
+#[test]
+fn restore_recovery_preserves_an_entry_completed_after_the_catalog_read() {
+    late_entry(true);
+}
+
+fn late_entry(completed: bool) {
     use layerfs_store::admin::record::leftovers::{clean, Caller};
     use layerfs_store::admin::stage::gate::{GATE_ENV, POINT_ENV};
     use layerfs_store::data::project::record::intent::claim;
@@ -1003,7 +1012,7 @@ fn a_restore_settle_reads_project_entries_again_under_the_home_lock() {
         ("name", SdkValue::text("backup.restore")),
         ("phase", SdkValue::text("install")),
         ("args", args),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(true)),
@@ -1043,6 +1052,12 @@ fn a_restore_settle_reads_project_entries_again_under_the_home_lock() {
                 // between the decision and its write, an Init claims a
                 // project the restored Store does not hold
                 claim(&home, "shop", "late", "check").unwrap();
+                if completed {
+                    let _home = layerfs_home::lock::home::take(&home).unwrap();
+                    ProjectRecord::initialised("shop", "late", SdkValue::Int(42))
+                        .write(&home)
+                        .unwrap();
+                }
                 parked.write_all(b"g").unwrap();
                 return true;
             }
@@ -1061,14 +1076,13 @@ fn a_restore_settle_reads_project_entries_again_under_the_home_lock() {
     let refusal = settled.expect_err("the settle removed an entry claimed after its decision");
     assert_eq!(refusal.code, "Busy", "{refusal:?}");
     let entry = ProjectRecord::read(&home, "shop", "late").unwrap();
-    assert!(
-        entry
-            .as_ref()
-            .and_then(ProjectRecord::op)
-            .is_some_and(|op| op.mine()),
-        "the live claim changed: {:?}",
-        entry.as_ref().map(ProjectRecord::to_record)
-    );
+    let entry = entry.expect("preserved late entry");
+    if completed {
+        assert_eq!(entry.to_record().get_int("stack"), Some(42));
+        assert!(entry.op().is_none());
+    } else {
+        assert!(entry.op().is_some_and(|op| op.mine()));
+    }
     let record = StoreRecord::of(&home, "shop").unwrap();
     assert_eq!(
         record.op().map(|op| op.id().to_owned()).as_deref(),

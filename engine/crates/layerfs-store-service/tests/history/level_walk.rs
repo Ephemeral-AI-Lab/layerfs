@@ -276,7 +276,20 @@ fn hard_links_to_a_chunked_file_span_two_length_windows() {
         2 + 2 * (small + 2)
     });
     let check = |path: &str, files: usize, bytes: usize| {
+        let before = fixture.service.store.work();
         let stats = fixture.call("project.stats", vec![("path", SdkValue::text(path))]);
+        let after = fixture.service.store.work();
+        // Whole-tree counts measure hidden paths. Subtrees measure visible ones.
+        let measured = if path == "/" {
+            2 * (small + 2) - files
+        } else {
+            files
+        };
+        assert_eq!(after.length_ids - before.length_ids, measured as u64);
+        assert_eq!(
+            after.length_batches - before.length_batches,
+            measured.div_ceil(LENGTH_WINDOW) as u64
+        );
         assert_eq!(stats.get("complete"), Some(&SdkValue::Bool(true)));
         assert_eq!(stats.get_int("files"), Some(files as i64), "{stats:?}");
         assert_eq!(stats.get_int("logical"), Some(bytes as i64), "{stats:?}");

@@ -11,7 +11,7 @@ use super::requests::{FileWrite, Guard};
 use super::Content;
 use crate::admin::route::methods::Args;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, with_fix, Outcome};
 use layerfs_home::reply::values::{map_of, shown};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -33,10 +33,9 @@ pub(super) fn mode(text: Option<&str>) -> Result<Option<i64>, SdkRefusal> {
 }
 
 pub(super) fn not_a_mode(text: &str) -> SdkRefusal {
-    refused(
-        "InvalidInput",
-        format!("`mode` is octal text of four digits, 0000 to 7777, such as 0644; not `{text}`"),
-    )
+    invalid_input(format!(
+        "`mode` is octal text of four digits, 0000 to 7777, such as 0644; not `{text}`"
+    ))
 }
 
 /// The paths of a Commit's overwritten (`.lww`) decisions, the first 20,

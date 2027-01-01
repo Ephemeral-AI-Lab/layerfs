@@ -571,6 +571,18 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> StreamedRow
             pass: Pass::new(VALUE, decode_value),
         }))
     }
+    fn retire_inodes_through(&self, serial: u64) -> ContentResult<()> {
+        let mut owner = self.shared.borrow_mut();
+        owner.ready()?;
+        if let Some(notes) = owner.records.notes {
+            notes
+                .borrow_mut()
+                .records(0)
+                .release_prefix(key(VALUE, serial))
+                .map_err(|error| owner.content(error))?;
+        }
+        Ok(())
+    }
     fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>> {
         verify(self.shared, self.context)?;
         self.count(|work| &mut work.fresh_opens);
@@ -597,6 +609,18 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> StreamedRow
             return Err(self.fail(ContentError::InvalidRecord(
                 "captured namespace point window",
             )));
+        }
+        // A dense demand fits a single ordered window. Keep its decoded
+        // ranks for the following points instead of seeking each key.
+        if serials.len() == RECORD_ROWS
+            && serials
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+        {
+            return serials
+                .iter()
+                .map(|&serial| Ok(self.sealed(serial)?.map(|(_, value)| value)))
+                .collect();
         }
         let mut answers = serials
             .iter()

@@ -136,13 +136,23 @@ pub fn record(b: &Bench, taken: &Taken, kind: u32, serial: u64) -> Option<Vec<u8
     .unwrap()
     .value
 }
-/// The sealed value of one serial behind its rank among the fresh ones: eight
-/// bytes, 0 for an inode of the base or the rank from 1.
+/// Decode the embedded or appended rank with the sealed value. Zero marks a
+/// base inode. Fresh inodes are numbered from one.
 pub fn sealed(b: &Bench, taken: &Taken, serial: u64) -> Option<(Option<u64>, InodeValue)> {
     let row = record(b, taken, VALUE, serial)?;
-    let (rank, value) = row.split_first_chunk::<8>().unwrap();
-    let rank = u64::from_be_bytes(*rank).checked_sub(1);
-    Some((rank, decode_inode_value(value).unwrap()))
+    let (mut value, rank) = if row.len() == 57 {
+        assert_eq!(row[0] & 0xc0, 0xc0);
+        let mut value = row.clone();
+        value[0] ^= 0x40;
+        value[1..9].copy_from_slice(&1u64.to_be_bytes());
+        (value, &row[1..9])
+    } else {
+        assert_eq!(row.len(), 81);
+        (row[..73].to_vec(), &row[73..])
+    };
+    value.resize(73, 0);
+    let rank = u64::from_be_bytes(rank.try_into().unwrap()).checked_sub(1);
+    Some((rank, decode_inode_value(&value).unwrap()))
 }
 /// The caller's real fences after every consumer of the custody has ended.
 pub fn release(b: &Bench, taken: Taken, custody: CapturedNamespaceCustody) {
@@ -209,7 +219,9 @@ pub fn hold(b: &Bench, serial: u64) -> OpenFile {
         });
     assert!(opened.result.is_ok(), "{:?}", opened.result);
     let file = opened.open_candidate.unwrap();
-    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, serial, 1, None)
+        .unwrap();
     file
 }
 pub fn unhold(b: &Bench, file: OpenFile) {
@@ -235,7 +247,9 @@ pub fn look(b: &Bench, serial: u64) -> u64 {
 }
 pub fn unlook(b: &Bench, serial: u64) {
     let mount = b.overlay.retained_kernel_mount().unwrap().unwrap();
-    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, serial, 1, None)
+        .unwrap();
 }
 /// Bounded maintenance until idle.
 pub fn drain(b: &Bench) {

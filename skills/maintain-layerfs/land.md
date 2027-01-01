@@ -75,7 +75,8 @@ lands after the merge in its own pull request, but only when it does not
    merge refuses: stop and ask rather than fetching more.
 
 4. **Fix with `file` calls** on `pr-<pr>`, then run the final checks on it
-   in a Sandbox, under the tag (develop-in-layerfs
+   in a Sandbox. Use the [check tag](../contribute-to-layerfs/contribute/pull-request.md)
+   for each final `workspace exec` and the base tag for other calls (develop-in-layerfs
    [work](../develop-in-layerfs/references/work.md)).
 5. **Make the evidence** for the contributor's change and the fix together,
    on a host mount of `pr-<pr>`:
@@ -155,7 +156,7 @@ author's: ask for it in the [reply](decide.md#reply).
 
 Merge when the review record names the current head, `evidence.py check`
 answers `PASS`, no finding that
-[holds the change](classify.md#a-finding) is open, the price is accepted, and a mount proof the tier asks for has run
+[holds the change](classify.md#a-finding) is open, the price is accepted, a `feat` change in the `layerfs` repository patches `HISTORY.md`, and a mount proof the tier asks for has run
 ([maintainer review](maintainer-review.md)). If `main` moved since the checks,
 merge it in (steps 2 and 3 above, on a new `pr-<pr>-2`), build, and rerun the
 tests it reaches: a clean git merge can still not compile. Only documents moved?

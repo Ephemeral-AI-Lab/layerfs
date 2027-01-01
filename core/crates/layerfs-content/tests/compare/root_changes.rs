@@ -226,3 +226,39 @@ fn locate_descends_into_a_directory_on_either_side_of_a_full_kind_group() {
         assert_eq!(paths[&target], "/zz/target", "{files} files before it");
     }
 }
+
+#[test]
+fn locate_classifies_the_whole_group_before_taking_the_first_directory_by_name() {
+    use layerfs_content::filesystem::tree::entries::{locate, TreeTable};
+    use layerfs_content::ContentError;
+
+    // The directory with the lower serial sorts last. Only one directory
+    // after the root fits, and the target has a name in both.
+    let mut shape = Shape::new();
+    let z = shape.dir(ROOT, "z");
+    let a = shape.dir(ROOT, "a");
+    let target = shape.file(z, "last");
+    shape.link(a, "first", target);
+    let mut tail = 0;
+    for i in 0..513 {
+        tail = shape.file(ROOT, &format!("m{i:04}"));
+    }
+    let mut tree = shape.build();
+    let table = TreeTable::open(&tree.store, tree.root).unwrap();
+    let wanted = [target].into();
+    let reader = CountingProvider::new(&tree.store);
+    let paths = locate(&reader, &table, &wanted, 2).unwrap();
+    assert_eq!(paths[&target], "/a/first");
+
+    // Classification must still read the last inode leaf even though
+    // either earlier directory would fill the queue.
+    let probe = CountingProvider::new(&tree.store);
+    table.value(&probe, tail).unwrap().unwrap();
+    let leaf = probe.calls().last().unwrap()[0];
+    assert!(reader.demanded().contains(&leaf));
+    tree.store.overwrite(leaf, Vec::new());
+    assert!(matches!(
+        locate(&tree.store, &table, &wanted, 2),
+        Err(ContentError::IdentityMismatch)
+    ));
+}

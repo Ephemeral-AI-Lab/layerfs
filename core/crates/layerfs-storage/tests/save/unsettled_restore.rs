@@ -151,14 +151,20 @@ fn objects() -> &'static [FinalizedObject] {
 
 /// The base in flight loses, then `fault` at read `nth`. How the Save ended,
 /// and which call that read was; `None` when the Save read less often.
+/// `gated` holds the base's wave at the gate, so a wave that does not carry
+/// it runs first.
 fn faulted(
     store: &Arc<MemoryMetadata>,
     nth: usize,
     fault: Fault,
+    gated: bool,
 ) -> (StorageResult<WriteOutcome>, Option<&'static str>) {
     let (handle, script) = Peered::new(store.clone());
     let storage = Storage::new(handle).unwrap();
     let (other, hook) = (store.clone(), script.clone());
+    if gated {
+        *script.gated.lock().unwrap() = Some(first()[0].id());
+    }
     let reached = Arc::new(Mutex::new(None));
     let seen = reached.clone();
     let wins = Box::new(move || {
@@ -174,7 +180,10 @@ fn faulted(
             fault(&other)
         }));
     });
-    script.steps.lock().unwrap().push_back(Step::Other(wins));
+    // The base's own wave takes the step, whichever wave runs first: it lands,
+    // and is checked, only after the other writer's store (#1718) and once
+    // the fault is armed.
+    *script.named.lock().unwrap() = Some((first()[0].id(), Step::Other(wins)));
     let waits = 41 + 1 + 140;
     let ended = saved(&storage, &script, objects(), |at| {
         if at == waits {
@@ -197,7 +206,7 @@ fn a_failed_call_while_a_record_is_checked_fails_the_save_as_itself() {
         let mut nth = 0;
         loop {
             let store = empty();
-            let (ended, reached) = faulted(&store, nth, fault);
+            let (ended, reached) = faulted(&store, nth, fault, false);
             if reached.is_none() {
                 ended.unwrap();
                 break;
@@ -234,7 +243,7 @@ fn damaged_at_each_read(what: &str, fault: Fault, said: fn(&StorageError) -> boo
     let (mut nth, mut unreadable, mut well) = (0, 0, Vec::new());
     loop {
         let store = empty();
-        let (ended, read) = faulted(&store, nth, fault);
+        let (ended, read) = faulted(&store, nth, fault, false);
         let Some(call) = read else {
             ended.unwrap();
             break;
@@ -284,6 +293,20 @@ fn damage_in_the_winners_chain_is_reported_and_not_stored_over() {
     damaged_at_each_read("another pack", swapped, another);
 }
 
+/// Whichever wave runs first, the wave that carries the base lands after the
+/// other writer's store: the base loses, and the file noted on it is stored
+/// whole (#1718).
+#[test]
+fn the_base_loses_whichever_wave_runs_first() {
+    let store = empty();
+    // No read meets the fault: the race alone is what is checked.
+    let (ended, _) = faulted(&store, 1_000, (|_| Ok(())) as Fault, true);
+    let outcome = ended.unwrap();
+    assert_eq!(outcome.reused, 1, "the base lost, and nothing else");
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.objects[&late().id()].base, None, "stored whole");
+}
+
 /// A lost object is compared with the winner, not with this Save's own record
 /// of it: a winner that does not read fails the Save, in flight or not.
 #[test]
@@ -297,14 +320,20 @@ fn a_lost_object_is_compared_with_the_stored_record() {
                 damage(store, &[version(cap())]);
             }
         };
-        let other = store.clone();
-        let step = Box::new(move || {
-            other_stores(&other, &chain(cap()));
-            wins(&other);
+        // Hold the base itself until the other writer has stored its chain
+        // and, in the damaged case, changed its pack.
+        let mut objects = first();
+        let sent = objects.len();
+        *script.gated.lock().unwrap() = Some(objects[0].id());
+        objects.extend(payloads(120, 200));
+        let in_flight = saved(&storage, &script, &objects, |at| {
+            if at == sent {
+                other_stores(&store, &chain(cap()));
+                wins(&store);
+                script.open();
+            }
         });
-        script.steps.lock().unwrap().push_back(Step::Other(step));
-        let objects = [first(), payloads(120, 200)].concat();
-        let in_flight = saved(&storage, &script, &objects, |_| ());
+        assert!(!script.timed_out(), "the base was released by the writer");
 
         // Nothing in flight: the file loses while it waits in its open pack.
         let store = empty();

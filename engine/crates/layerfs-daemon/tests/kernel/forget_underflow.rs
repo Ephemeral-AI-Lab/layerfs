@@ -8,7 +8,7 @@
 //! The kernel alone never forgets more than it was replied. The adversarial
 //! state is therefore made through the public owner port, and the request is
 //! the kernel's own: on a live mount a name is looked up, the engine's lookup
-//! count is reduced by `|job_client: &layerfs_daemon::OwnerClient, job_route| job_client.kernel_forget(job_route)` through the owner client, and the
+//! count is reduced by `kernel_forget_owner` through the owner client, and the
 //! kernel's FORGET is then asked for by reclaim of the test container's own
 //! memory cgroup (`memory.reclaim`; never a system-wide cache drop).
 //!
@@ -20,7 +20,7 @@
 //!   (`layerfs-overlay` `lifetime/kernel.rs`, `checked_sub`).
 //!
 //! The control Service reports the failure without guessing a decrement.
-//! A plain unmount leaves the Workspace in place. Discard and force release
+//! Destructive teardown releases
 //! the failed request only after the workers exit and the mount is gone.
 //!
 //! Attempt 1 of this file failed in the test's own bookkeeping, not the
@@ -37,11 +37,12 @@
 //! (`layerfs-fuse` `request/inline.rs`).
 #![cfg(target_os = "linux")]
 use crate::mounted;
+use crate::mounted::MountWork;
 use crate::reclaim::Reclaim;
 use crate::rig;
 use layerfs_daemon::OwnerClient;
-use layerfs_overlay::{CleanupState, KernelMount};
-use layerfs_protocol::daemon::{MountWork, Reply, Request, WorkspaceToken};
+use layerfs_overlay::KernelMount;
+use layerfs_protocol::daemon::{Reply, Request, WorkspaceToken};
 use layerfs_vfs::Route;
 use mounted::{mount_entry, Harness};
 use rig::{root, stamp_tree, Rig};
@@ -126,7 +127,12 @@ fn engine_mount(client: &OwnerClient, route: Route) -> Option<KernelMount> {
         client,
         route,
         |job_client: &layerfs_store_service::OwnerClient, job_route| {
-            job_client.kernel_retained_mount(job_route)
+            job_client.call(
+                job_route,
+                layerfs_store_service::ServiceClass::General,
+                None,
+                |db| db.retained_kernel_mount(),
+            )
         },
     )
 }
@@ -141,7 +147,7 @@ fn decrement(
     count: u64,
 ) -> Result<(), String> {
     client
-        .kernel_forget(route, mount, serial, count)
+        .kernel_forget_owner(route, mount, serial, count, None)
         .map_err(|error| format!("{error:?}"))
 }
 /// The engine serial of a kernel inode other than the root: the reversible
@@ -176,7 +182,7 @@ fn seen(client: &OwnerClient) -> Seen {
     }
 }
 fn work(harness: &Harness, token: WorkspaceToken) -> MountWork {
-    harness.status(token).kernel.unwrap().work.unwrap()
+    harness.mount_work(token)
 }
 /// Two consecutive observations with nothing received or admitted and no
 /// request completed in between. A readiness wait before one attempt.
@@ -257,7 +263,7 @@ fn refused_at_the_service(reduced: Reduced) {
     );
     let h = &rig.harness;
     let client = h.owner.client();
-    let helper = h.bind(1);
+    let helper = h.mount(1).token;
     if reduced == Reduced::TooSmall {
         crate::fusectl::mount();
     }
@@ -323,36 +329,34 @@ fn refused_at_the_service(reduced: Reduced) {
         stolen.owner_details
     );
 
-    // The kernel's own FORGET of the inode, delivered and disposed. Every
-    // Status and every count observation of the test is itself one owner
-    // job (`control/status.rs`, `|job_client: &layerfs_daemon::OwnerClient, job_route| job_client.state(job_route)`; `|job_client: &layerfs_daemon::OwnerClient, job_route| job_client.resources(job_route)`), so
-    // they are counted and subtracted.
-    let (mut requests, mut observations) = (0, 0);
+    // Session counters and the doctor's stopped cause do not submit owner jobs.
+    let mut requests = 0;
     before("the kernel's FORGET unit was delivered", RECLAIM, || {
         requests += 1;
-        observations += 1;
         reclaim.request();
+        // The unit is counted before it takes a receive slot and its failure
+        // is kept after: only the retained cause, published with the
+        // retained count under one lock, shows the refusal settled.
         let now = work(h, token);
-        now.forget_units == 1 && (now.active, now.retained) == (0, 1)
+        now.forget_units == 1 && now.active == 0 && stopped_by(h, token).is_some()
     });
     let refused = work(h, token);
+    // Count before the resource observation below submits its own job.
+    let submitted = client.diagnostics().unwrap().jobs.iter().sum::<u64>() - jobs;
     let after = seen(observed.overlay());
     let cause = stopped_by(h, token);
     println!("{name}: the doctor's row: stopped={cause:?}");
     checks.that(cause.is_some(), || {
         format!("{name}: the doctor's row does not say the mount stopped")
     });
-    // One Status call and one resource observation of this Workspace.
-    observations += 2;
-    let submitted = client.diagnostics().unwrap().jobs.iter().sum::<u64>() - jobs - observations;
     println!(
-        "{name}: reclaim_requests={requests} kernel work {staged:?} -> {refused:?} owner_jobs_since_staged={submitted} (beside the test's {observations} observations) engine_counts_equal_reduced={}",
+        "{name}: reclaim_requests={requests} kernel work {staged:?} -> {refused:?} owner_jobs_since_staged={submitted} engine_counts_equal_reduced={}",
         after == stolen
     );
     // Refused and retained: the unit is kept with its failure, uncompleted,
     // and its receive worker is free.
     checks.that(
-        (refused.forget_units, refused.retained, refused.active) == (1, 1, 0)
+        (refused.forget_units, refused.active, refused.retained) == (1, 0, 1)
             && refused.terminal == 0
             && refused.completed == staged.completed
             && refused.served == staged.served + 1,
@@ -402,45 +406,60 @@ fn refused_at_the_service(reduced: Reduced) {
     assert_eq!(listed_stopped(h, token), Some(true));
     let status = h.status(token);
     println!(
-        "{name}: before the Unmount: activity={:?} phase={:?}",
+        "{name}: before the Unmount: activity={:?} mounted={:?}",
         status.activity,
-        status.kernel.as_ref().map(|kernel| kernel.phase)
+        status.kernel.as_ref().map(|kernel| kernel.mounted)
     );
 
     drop(observed);
-    assert!(h.try_unmount_kept(token).is_err());
     assert!(mount_entry(&ready.directory).is_some());
     assert_eq!(stopped_by(h, token), cause);
-    assert_eq!(work(h, token).retained, 1);
-    match reduced {
-        Reduced::Absent => {
-            h.unmount(&ready);
-        }
-        Reduced::TooSmall => {
-            let done = h.try_force(token, false).unwrap();
-            assert!(matches!(done.reply, Reply::ForceUnmounted(_)));
-            assert!(mount_entry(&ready.directory).is_none());
-        }
-    }
+    assert_eq!(work(h, token).forget_units, 1);
+    end_with_retained_forget(h, token);
+    assert!(mount_entry(&ready.directory).is_none());
     drop(guard);
     within("broken Workspace released", || {
         client
             .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
             .unwrap()
-            == CleanupState::Gone
     });
     let again = rig.mount(3);
     let guard = Mounted(again.directory.clone());
     assert_eq!(fs::read(root(&again).join("single")).unwrap(), b"single\n");
     h.unmount(&again);
     drop(guard);
-    assert_eq!(
-        h.try_unmount(helper).unwrap().reply,
-        Reply::Unmounted(helper)
-    );
+    assert!(matches!(
+        h.release(helper).unwrap().reply,
+        Reply::ForceUnmounted(done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(client);
     rig.finish();
     checks.done(&name);
+}
+
+// The receipt records the refused FORGET, even after the connection
+// drained: the in-process drain receipt still counts the one retained
+// request. The caller checks that actual namespace custody disappears.
+fn end_with_retained_forget(h: &Harness, token: WorkspaceToken) {
+    let done = h.try_unmount(token).unwrap();
+    let Reply::ForceUnmounted(closed) = done.reply else {
+        panic!("missing forced receipt")
+    };
+    assert_eq!(closed.token, token);
+    let drained = done
+        .kernel
+        .as_ref()
+        .expect("the drained connection receipt");
+    assert_eq!(
+        (
+            drained.work.active,
+            drained.work.retained,
+            drained.opcodes.forget_units
+        ),
+        (0, 1, 1),
+        "{:?}",
+        drained.work
+    );
 }
 
 /// FP-31, the kernel's FORGET of a reference the engine no longer records:
@@ -479,7 +498,7 @@ fn fp31_a_kernel_forget_of_two_against_a_row_of_one_underflows_and_the_row_keeps
 /// Unlink evicts the last name on this mount without reclaiming any other
 /// mount's pages. The kernel sends FORGET for its own outstanding lookup.
 #[test]
-fn unlink_of_the_last_name_with_a_missing_lookup_allows_both_broken_exits() {
+fn unlink_with_a_missing_lookup_releases_each_broken_generation() {
     crate::fusectl::mount();
     let rig = Rig::built("forget-unlink", |source| {
         fs::write(source.join("single"), b"single\n").unwrap();
@@ -487,7 +506,7 @@ fn unlink_of_the_last_name_with_a_missing_lookup_allows_both_broken_exits() {
     });
     let h = &rig.harness;
     let client = h.owner.client();
-    for (tag, force) in [(2, false), (3, true)] {
+    for tag in [2, 3] {
         let ready = rig.mount(tag);
         let _guard = Mounted(ready.directory.clone());
         let token = ready.token;
@@ -497,22 +516,18 @@ fn unlink_of_the_last_name_with_a_missing_lookup_allows_both_broken_exits() {
         let mount = engine_mount(&client, route).unwrap();
         decrement(&client, route, mount, serial(inode), 1).unwrap();
         fs::remove_file(file).unwrap();
-        within("failed FORGET", || work(h, token).retained == 1);
+        within("failed FORGET", || {
+            let now = work(h, token);
+            now.forget_units == 1 && now.active == 0 && stopped_by(h, token).is_some()
+        });
         assert!(stopped_by(h, token).is_some());
-        assert!(h.try_unmount_kept(token).is_err());
         assert!(mount_entry(&ready.directory).is_some());
-        if force {
-            let done = h.try_force(token, false).unwrap();
-            assert!(matches!(done.reply, Reply::ForceUnmounted(_)));
-        } else {
-            h.unmount(&ready);
-        }
+        end_with_retained_forget(h, token);
         assert!(mount_entry(&ready.directory).is_none());
         within("namespace gone", || {
             client
                 .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
                 .unwrap()
-                == CleanupState::Gone
         });
     }
     let again = rig.mount(4);

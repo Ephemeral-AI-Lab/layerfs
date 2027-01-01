@@ -2,8 +2,8 @@
 //! failures a Commit reports.
 //!
 //! On a writeback mount the kernel holds dirty pages of files open for
-//! writing and writes them out later. Before a Commit, a status (through
-//! [`layerfs_protocol::daemon::Request::Drain`]) and a normal unmount, the
+//! writing and writes them out later. Before Commit or status (through
+//! [`layerfs_protocol::daemon::Request::Drain`]), the
 //! daemon drains: every regular file the mount holds open through a writable
 //! handle is opened through the mount by a name the kernel itself gave it
 //! (overlay `kernel/names.rs`: recorded at LOOKUP, READDIRPLUS, CREATE,
@@ -27,13 +27,7 @@
 //! refused WRITE, that the writer's own `fsync`, `msync` or `close` consumed
 //! before any drain.
 //!
-//! A normal unmount, after its drain and dirty check, refuses `Failed` (phase
-//! `unmount:writeback`) while the record holds a failure the next Commit
-//! would report: a view with no change left would otherwise end the record
-//! unseen. The record stays. A Commit reports it, clears it and publishes
-//! nothing, and the unmount can follow; a discard or forced unmount drops it.
-//! A failure recorded between that check and the detach ends with the mount,
-//! as a change written there does.
+//! Destructive unmount drops the record along with uncommitted writes.
 //!
 //! The walk follows the name's chain from the mount directory one
 //! component at a time with `openat`: each directory `O_PATH |
@@ -67,7 +61,7 @@
 //! is the report that cannot be missed. It comes once for a write-out that
 //! had ended by then.
 use super::{
-    registry::{attachable, bound, bound_mut},
+    registry::{bound, bound_mut},
     Failure, Service, Success,
 };
 use crate::store::BoundWorkspace;
@@ -78,7 +72,7 @@ use layerfs_content::{
 };
 use layerfs_overlay::{KernelNames, CHANGED_ROWS};
 use layerfs_protocol::{
-    daemon::{ControlCode, Reply, WorkspaceToken},
+    daemon::{ControlCode, MountOptions, Reply, WorkspaceToken},
     sdk::{SdkRefusal, SdkValue},
 };
 use std::{
@@ -108,24 +102,21 @@ pub(crate) struct Fsyncs {
 }
 
 impl Service {
-    /// A writeback Attach the route or kernel cannot serve: `Unsupported`
-    /// (phase `attach:writeback`), with no fallback to the default profile.
-    /// Only a binding an Attach could still admit (no kernel connection, no
-    /// operation, no custody) is touched: any other is refused as a second
-    /// Attach is, with no side effect. The bind before it is released
-    /// first: its caller sends no unmount after this refusal, and a fresh
-    /// binding's overlay file must not stay behind. A binding no kernel
-    /// ever served holds only what its bind wrote (its marker frontier's
-    /// whiteouts), no user work, so it is released with discard and
-    /// `released: false` means only a close that failed. One served before
-    /// is released as a normal unmount without discard would, and kept with
-    /// `released: false` when it has changes.
-    pub(crate) fn refuse_writeback(
-        &self,
-        token: WorkspaceToken,
-        message: &str,
-    ) -> Result<Success, Failure> {
-        self.refuse_attach(token, "attach:writeback", message)
+    /// The `Unsupported` answer to mount options this daemon cannot serve,
+    /// asked before the bind, so nothing is bound for it. A kernel without
+    /// the writeback cache is known only once it answers a mount: `attach`
+    /// undoes that one.
+    pub(crate) fn unserved(&self, options: &MountOptions) -> Option<Reply> {
+        let refused = |phase, why| Some(Self::unsupported(phase, why, true));
+        if let (true, Some(why)) = (options.allow_other, self.allow_other_refusal()) {
+            return refused("attach:allow-other", &why);
+        }
+        if options.writeback && (self.export.is_some() || self.kernel.is_none()) {
+            let why =
+                "the kernel writeback cache needs a FUSE mount, which this daemon does not serve";
+            return refused("attach:writeback", why);
+        }
+        None
     }
     /// Why an `allow_other` Attach (#1207) is refused by a daemon whose
     /// mounts are not the `fuse-user` route: the direct FUSE route, NFS, and
@@ -133,38 +124,17 @@ impl Service {
     pub(crate) const ALLOW_OTHER_OFF_ROUTE: &'static str =
         "allow_other is a host-mount option of the fuse-user route (host mode on Linux); \
          this daemon's mounts take no such choice: mount without --allow-other";
-    /// [`Self::refuse_writeback`] for any mount profile an Attach asked for
-    /// and this daemon cannot serve, under its own `phase`
-    /// (`attach:allow-other`, #1207): the same release of the bind before
-    /// it, and the same `Unsupported` answer.
-    pub(crate) fn refuse_attach(
-        &self,
-        token: WorkspaceToken,
-        phase: &str,
-        message: &str,
-    ) -> Result<Success, Failure> {
-        let discard = {
-            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            let binding = bound(&entries, token)?;
-            attachable(token, binding)?;
-            !binding.attached
-        };
-        let control = layerfs_protocol::daemon::UnmountControl { token, discard };
-        let released = matches!(
-            self.unmount(control),
-            Ok(Success {
-                reply: Reply::Unmounted(_),
-                ..
-            })
-        );
-        Ok(Success::reply(Reply::SdkRefused(SdkRefusal {
+    /// Mount options refused under `phase`, with no fallback to a mount
+    /// without them; `released`: nothing stays bound.
+    pub(crate) fn unsupported(phase: &str, message: &str, released: bool) -> Reply {
+        Reply::SdkRefused(SdkRefusal {
             code: "Unsupported".into(),
             message: message.into(),
             detail: SdkValue::map([
                 ("phase", SdkValue::text(phase)),
                 ("released", SdkValue::Bool(released)),
             ]),
-        })))
+        })
     }
     /// Answers [`layerfs_protocol::daemon::Request::Drain`]: a drain of a
     /// writeback Workspace, the client's write-back of one served over NFS
@@ -172,7 +142,7 @@ impl Service {
     pub(crate) fn drain_request(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         crate::telemetry::timed("drain", |_| {
             self.drain(token, "drain")?;
-            self.flush_client(token, "drain", false)
+            self.flush_client(token, "drain")
         })?;
         Ok(Success::reply(Reply::Drained(token)))
     }
@@ -209,29 +179,6 @@ impl Service {
             "commit:writeback",
             format!(
                 "the kernel's write-out of {} file(s) was refused since the last Commit: {listed}",
-                failed.len(),
-            ),
-        ))
-    }
-    /// A normal unmount's check, after its drain and dirty check: a recorded
-    /// write-out failure the next Commit would report refuses it `Failed`
-    /// (phase `unmount:writeback`). The record is left for that Commit.
-    pub(crate) fn refuse_unreported(&self, token: WorkspaceToken) -> Result<(), Failure> {
-        let (workspace, failed) = self.recorded_writeout_failures(token)?;
-        if failed.is_empty() {
-            return Ok(());
-        }
-        let failed = self.reportable(token, &workspace, failed)?;
-        if failed.is_empty() {
-            return Ok(());
-        }
-        let listed = self.listed(&workspace, &failed);
-        Err(Failure::kernel(
-            ControlCode::Failed,
-            "unmount:writeback",
-            format!(
-                "the kernel's write-out of {} file(s) was refused and no Commit has reported it; \
-                 a Commit reports it and clears it, an unmount with discard drops it: {listed}",
                 failed.len(),
             ),
         ))
@@ -431,16 +378,15 @@ impl Service {
         if !binding.writeback {
             return None;
         }
-        match &binding.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => {
-                let invalidator = attached.session.invalidator()?;
-                Some(Arc::new(move |parent, name: &[u8]| {
-                    let _ = invalidator.entry_bytes(parent, name);
-                }))
-            }
-            _ => None,
+        #[cfg(target_os = "linux")]
+        {
+            let invalidator = binding.kernel.session()?.invalidator()?;
+            Some(Arc::new(move |parent, name: &[u8]| {
+                let _ = invalidator.entry_bytes(parent, name);
+            }))
         }
+        #[cfg(not(target_os = "linux"))]
+        None
     }
     /// Whether the bound Workspace is mounted with writeback, and its
     /// Workspace and mount directory while that mount serves.
@@ -450,14 +396,13 @@ impl Service {
         if !binding.writeback {
             return Ok((false, None));
         }
-        let serving = match &binding.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => Some((
-                binding.workspace.clone(),
-                attached.session.directory().to_path_buf(),
-            )),
-            _ => None,
-        };
+        #[cfg(target_os = "linux")]
+        let serving = binding
+            .kernel
+            .session()
+            .map(|session| (binding.workspace.clone(), session.directory().to_path_buf()));
+        #[cfg(not(target_os = "linux"))]
+        let serving = None;
         Ok((true, serving))
     }
     /// Takes the serials the write-out record holds.
@@ -467,11 +412,13 @@ impl Service {
     ) -> Result<(Arc<BoundWorkspace>, Vec<u64>), Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let binding = bound_mut(&mut entries, token)?;
-        let failed = match &binding.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => attached.session.take_writeout_failures(),
-            _ => Vec::new(),
-        };
+        #[cfg(target_os = "linux")]
+        let failed = binding
+            .kernel
+            .session()
+            .map_or_else(Vec::new, |session| session.take_writeout_failures());
+        #[cfg(not(target_os = "linux"))]
+        let failed = Vec::new();
         Ok((binding.workspace.clone(), failed))
     }
     /// One drain `fsync`'s answer. A failed one is recorded at once, so a
@@ -490,16 +437,14 @@ impl Service {
             drained.unflushed.push(serial);
         }
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        match &bound(&entries, token)?.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => {
-                if answered {
-                    attached.session.writeout_flushed(serial);
-                } else {
-                    attached.session.record_writeout_failure(serial);
-                }
+        let _binding = bound(&entries, token)?;
+        #[cfg(target_os = "linux")]
+        if let Some(session) = _binding.kernel.session() {
+            if answered {
+                session.writeout_flushed(serial);
+            } else {
+                session.record_writeout_failure(serial);
             }
-            _ => {}
         }
         Ok(())
     }
@@ -514,20 +459,6 @@ impl Service {
         })?;
         Ok(serials.into_iter().collect())
     }
-    /// The serials the write-out record holds, left there.
-    fn recorded_writeout_failures(
-        &self,
-        token: WorkspaceToken,
-    ) -> Result<(Arc<BoundWorkspace>, Vec<u64>), Failure> {
-        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        let binding = bound(&entries, token)?;
-        let failed = match &binding.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => attached.session.writeout_failures(),
-            _ => Vec::new(),
-        };
-        Ok((binding.workspace.clone(), failed))
-    }
     /// After a Commit read the record: marks `named` and keeps only the marks
     /// of `running` (`KernelSession::settle_writeouts`).
     fn settle_marks(
@@ -537,30 +468,26 @@ impl Service {
         named: &[u64],
     ) -> Result<(), Failure> {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        match &bound(&entries, token)?.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => {
-                attached.session.settle_writeouts(running, named);
-            }
-            _ => {
-                let _ = (running, named);
-            }
+        let binding = bound(&entries, token)?;
+        #[cfg(target_os = "linux")]
+        if let Some(session) = binding.kernel.session() {
+            session.settle_writeouts(running, named);
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (binding, running, named);
         Ok(())
     }
     /// Those of `serials` that are marked.
     fn early_named(&self, token: WorkspaceToken, serials: &[u64]) -> Result<Vec<u64>, Failure> {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        Ok(match &bound(&entries, token)?.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => {
-                attached.session.early_named_writeouts(serials)
-            }
-            _ => {
-                let _ = serials;
-                Vec::new()
-            }
-        })
+        let binding = bound(&entries, token)?;
+        #[cfg(target_os = "linux")]
+        if let Some(session) = binding.kernel.session() {
+            return Ok(session.early_named_writeouts(serials));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (binding, serials);
+        Ok(Vec::new())
     }
     /// Those of `serials` with no name left: a link count of zero, or no
     /// local row and no inode in the base.
@@ -628,11 +555,11 @@ impl Service {
             let window = self.job(route, |client, route| {
                 client.changed_names(route, after.clone(), CHANGED_ROWS)
             })?;
-            let Some((last, _)) = window.last() else {
+            let Some((last, ..)) = window.last() else {
                 break;
             };
             after = Some((last.parent, last.name.clone()));
-            for (entry, _) in window {
+            for (entry, ..) in window {
                 if let Some(serial) = entry.serial {
                     local
                         .entry(serial)

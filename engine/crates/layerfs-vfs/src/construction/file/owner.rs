@@ -172,7 +172,15 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         records_scope: IndexedOperationRecordScope,
     ) -> Result<Self, CapturedFileCustody> {
         let paged = Paged::default();
-        Self::prepare_in(workspace, provider, reader, serial, records_scope, paged)
+        Self::prepare_in(
+            workspace,
+            provider,
+            reader,
+            serial,
+            records_scope,
+            paged,
+            None,
+        )
     }
     /// [`Self::prepare`] with what the page of the file has of it.
     ///
@@ -189,11 +197,14 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         serial: u64,
         records_scope: IndexedOperationRecordScope,
         paged: Paged<'_>,
+        notes: Option<&'a std::cell::RefCell<dyn crate::CommitNotes + 'a>>,
     ) -> Result<Self, CapturedFileCustody> {
+        let mut records = IndexedConstructionRecords::new(provider, records_scope);
+        records.notes = notes;
         let mut owner = Self {
             provider,
             shared: Shared::new(State {
-                records: IndexedConstructionRecords::new(provider, records_scope),
+                records,
                 failure: None,
                 work: CapturedFileWork::default(),
                 window: Default::default(),

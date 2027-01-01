@@ -13,12 +13,12 @@ use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, FilesystemResult, FinalizedConsumer,
     FinalizedObject, ObjectId,
 };
-use layerfs_overlay::{Capture, IndexedOperationRecordScope};
+use layerfs_overlay::Capture;
+use layerfs_persistence::{MergeRecords, RESIDENT_BYTES};
 use layerfs_storage::{Save, SaveSink};
 use layerfs_telemetry::timer::{Timing, TimingNode, TimingReport};
 use layerfs_vfs::{
-    CapturedNamespace, CapturedNamespaceAttempt, ConstructedObjects, IndexedEditRecords,
-    WorkspaceError,
+    CapturedNamespace, CapturedNamespaceAttempt, ConstructedObjects, WorkspaceError,
 };
 use std::{cell::RefCell, convert::Infallible, sync::Arc};
 
@@ -29,7 +29,7 @@ pub(super) struct Candidate {
 
 pub(super) struct CapturedLogical {
     changes: LogicalChanges,
-    scope: IndexedOperationRecordScope,
+    records: Box<MergeRecords>,
 }
 
 impl CapturedLogical {
@@ -39,7 +39,6 @@ impl CapturedLogical {
 
     pub(super) fn count(
         mut self,
-        owner: &crate::OwnerClient,
         reader: &layerfs_storage::Reader<'_>,
         known: u64,
     ) -> Result<
@@ -50,19 +49,43 @@ impl CapturedLogical {
         ),
         CommitError,
     > {
-        let bindings = self
-            .changes
-            .take_bindings()
-            .map(|bindings| super::hints::CapturedBindings::new(bindings, self.scope));
-        let mut records = IndexedEditRecords::new(owner, self.scope);
-        let counted = super::run::with_file_lengths(reader, |lengths| {
-            self.changes.count(&mut records, known, lengths)
+        let bindings = self.changes.take_bindings();
+        let counted = crate::store::changes::with_file_lengths(reader, |lengths| {
+            self.changes.count(self.records.as_mut(), known, lengths)
         });
-        match (counted, records.into_custody().failure) {
-            (Err(CommitError::Content { error, .. }), Some(original)) => {
-                Err(original_cause(error, Some(original), || None))
-            }
-            (counted, _) => counted.map(|(size, directories)| (size, directories, bindings)),
+        if let Some(error) = self.records.failure() {
+            return Err(CommitError::Storage(error.clone().into()));
+        }
+        let (size, directories) = counted?;
+        let bindings =
+            bindings.map(|changes| super::hints::CapturedBindings::new(changes, self.records));
+        Ok((size, directories, bindings))
+    }
+}
+
+/// One private index for the captured namespace and one short-lived index
+/// for the changed file. File construction cannot interleave namespace
+/// writes, so a file can use exactly the budget left by the namespace.
+struct Notes {
+    namespace: MergeRecords,
+    file: Option<MergeRecords>,
+}
+
+impl layerfs_vfs::CommitNotes for Notes {
+    fn records(&mut self, file_scope: u64) -> &mut dyn layerfs_content::IndexedEditBacking {
+        if file_scope == 0 {
+            &mut self.namespace
+        } else {
+            self.file
+                .get_or_insert_with(|| MergeRecords::memory(self.namespace.remaining_bytes()))
+        }
+    }
+
+    fn finish_file(&mut self) {
+        // A refusal belongs to the whole attempt. Keep its original cause
+        // until the caller classifies the outcome.
+        if self.file.as_ref().and_then(MergeRecords::failure).is_none() {
+            self.file = None;
         }
     }
 }
@@ -102,7 +125,7 @@ impl BoundWorkspace {
         options: &CommitOptions,
         via: layerfs_history::CommitVia,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
-        layerfs_persistence::one_call(|| self.commit_captured_once(options, (via, None)))
+        self.commit_captured_identified(options, via, None)
     }
     /// Use the caller's lookup identity for this Workspace publication.
     pub fn commit_captured_attempt(
@@ -110,9 +133,15 @@ impl BoundWorkspace {
         options: &CommitOptions,
         attempt: Option<layerfs_history::CommitAttempt>,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
-        layerfs_persistence::one_call(|| {
-            self.commit_captured_once(options, (layerfs_history::CommitVia::Workspace, attempt))
-        })
+        self.commit_captured_identified(options, layerfs_history::CommitVia::Workspace, attempt)
+    }
+    pub(crate) fn commit_captured_identified(
+        &self,
+        options: &CommitOptions,
+        via: layerfs_history::CommitVia,
+        attempt: Option<layerfs_history::CommitAttempt>,
+    ) -> Result<CommitSuccess, Box<CommitFailure>> {
+        layerfs_persistence::one_call(|| self.commit_captured_once(options, (via, attempt)))
     }
     fn commit_captured_once(
         &self,
@@ -239,18 +268,23 @@ impl BoundWorkspace {
             let produce = move |objects: &dyn AuthenticatedObjects,
                                 consumer: &mut dyn FinalizedConsumer| {
                 let digests = super::digests::StoreDigests(&*history);
+                let notes = RefCell::new(Notes {
+                    namespace: MergeRecords::memory(RESIDENT_BYTES),
+                    file: None,
+                });
                 let namespace = CapturedNamespace::new(
                     operation.workspace(),
                     operation.overlay(),
                     reader,
                     owner,
                 )
+                .with_notes(&notes)
                 .with_digests(&digests)
                 .with_inode_read_ahead(planned_reads);
                 if !recording {
                     let attempt =
                         namespace.construct_untimed(policy, &capacities, objects, consumer);
-                    return (attempt, None, operation);
+                    return (attempt, None, operation, notes.into_inner());
                 }
                 let (attempt, report) = Timing::record("producer", |root| {
                     Ok::<_, Infallible>(namespace.construct(
@@ -262,7 +296,7 @@ impl BoundWorkspace {
                     ))
                 });
                 let attempt = attempt.unwrap_or_else(|never| match never {});
-                (attempt, Some(report), operation)
+                (attempt, Some(report), operation, notes.into_inner())
             };
             // A refused PostgreSQL demand or input window can leave objects
             // in the producer's private batch. Keep any acknowledged batches
@@ -281,10 +315,10 @@ impl BoundWorkspace {
                 locators.as_ref(),
                 queue_slots,
                 produce,
-                move |(attempt, _, _)| !planned_reads || attempt.result.is_ok(),
+                move |(attempt, _, _, _)| !planned_reads || attempt.result.is_ok(),
             );
             if let Ok(Piped {
-                produced: (_, Some(report), _),
+                produced: (_, Some(report), _, _),
                 accept,
                 ..
             }) = &piped
@@ -304,7 +338,7 @@ impl BoundWorkspace {
         .unwrap_or_else(|never| match never {})
         .map_err(|_| CommitError::Context("commit construction thread not started"))?;
         let Piped {
-            produced: (attempt, _, operation),
+            produced: (attempt, _, operation, notes),
             rejected,
             handoff,
             ..
@@ -321,6 +355,14 @@ impl BoundWorkspace {
         }
         held.work = Some(custody.work);
         held.handoff = handoff;
+        if let Some(error) = notes
+            .namespace
+            .failure()
+            .or_else(|| notes.file.as_ref().and_then(MergeRecords::failure))
+        {
+            held.custody = Some(Box::new(custody));
+            return Err(CommitError::Storage(error.clone().into()));
+        }
         // Exactly one slot holds the first original cause: the namespace's or
         // reader's, else the failing file's own or its record scope's, else
         // the namespace record scope's.
@@ -339,10 +381,7 @@ impl BoundWorkspace {
                 held.counters = Some(built.counters);
                 let logical = logical_changes.map(|changes| CapturedLogical {
                     changes,
-                    scope: IndexedOperationRecordScope {
-                        owner,
-                        file_scope: 0,
-                    },
+                    records: Box::new(notes.namespace),
                 });
                 Ok(Candidate {
                     root: built.root,
@@ -356,8 +395,8 @@ impl BoundWorkspace {
         }
     }
     /// Hands to the overlay's reclaim thread what a Commit's releases left
-    /// queued: the captured generation's retired rows and the attempt's
-    /// operation records. It returns without running a step. The daemon calls
+    /// queued: the captured generation's retired rows and operation owner.
+    /// It returns without running a step. The daemon calls
     /// it after it answered the Commit. Without it the next job of this
     /// Workspace hands them over, and terminal close deletes them with the
     /// file. A failed step is retained as the Workspace's maintenance

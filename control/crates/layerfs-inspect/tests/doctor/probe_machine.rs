@@ -8,8 +8,9 @@
 #![cfg(feature = "machine")]
 use layerfs_home::disk::{paths, write_entity};
 use layerfs_home::names::HOST_MACHINE;
-use layerfs_inspect::doctor::probe::machine::install::bundle_at;
+use layerfs_inspect::doctor::probe::machine::install::{bundle_at, host_daemon};
 use layerfs_inspect::doctor::probe::machine::provider::{judge, Judged};
+use layerfs_inspect::doctor::probe::machine::share;
 use layerfs_inspect::doctor::probe::{self, Options, Probe};
 use layerfs_inspect::doctor::verdict::{Reason, Status, Verdict};
 use layerfs_inspect::home::get::Build;
@@ -350,16 +351,22 @@ fn the_host_machine_s_daemon_is_checked_against_this_build() {
     assert_eq!(other.evidence.get_text("path"), Some(shown.as_str()));
     assert_eq!(other.evidence.get_text("commit"), Some(theirs));
     assert_eq!(other.evidence.get("matches"), Some(&SdkValue::Bool(false)));
-    // the same commit; a build that cannot compare
-    assert_eq!(
-        machine_with(&home, HOST_MACHINE, &with(theirs)),
-        Verdict::ok()
-    );
-    assert_eq!(machine(&home, HOST_MACHINE), Verdict::ok());
+    // A matching or unknown build clears the daemon check. A WSL host
+    // can still have a sharing notice, which outranks a stopped provider.
+    assert_eq!(host_daemon(with(theirs).build), None);
+    assert_eq!(host_daemon(Options::default().build), None);
+    let sharing = share::check();
+    let expected = sharing.clone().unwrap_or_else(Verdict::ok);
+    assert_eq!(machine_with(&home, HOST_MACHINE, &with(theirs)), expected);
+    assert_eq!(machine(&home, HOST_MACHINE), expected);
     // stopped on purpose: a notice
     record(&home, HOST_MACHINE, fields(vec![("state", t("stopped"))]));
     let stopped = machine(&home, HOST_MACHINE);
-    is(&stopped, Status::Notice, "machine.provider");
+    if let Some(notice) = sharing {
+        assert_eq!(stopped, notice);
+    } else {
+        is(&stopped, Status::Notice, "machine.provider");
+    }
     // its daemon outranks the notice
     let found = machine_with(&home, HOST_MACHINE, &with(ours));
     is(&found, Status::Warning, "machine.daemon");

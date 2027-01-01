@@ -7,6 +7,7 @@ pub mod decide;
 pub(crate) mod outcome;
 mod pages;
 pub(crate) mod plan;
+mod replaced;
 pub(crate) mod roots;
 pub mod rule;
 pub(crate) mod serial;

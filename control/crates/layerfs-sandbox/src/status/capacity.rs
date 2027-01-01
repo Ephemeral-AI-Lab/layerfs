@@ -22,8 +22,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The daemon's operator read model of control admission and retained
-/// connection failures.
+/// The daemon's control-capacity read model (`{ open, limit }`).
 pub const OPERATION: &str = layerfs_protocol::daemon::OPERATION;
 
 /// How long one daemon query may take: connecting, its Hello and its one

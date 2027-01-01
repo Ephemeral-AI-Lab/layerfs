@@ -829,6 +829,10 @@ fn a_worker_root_or_a_home_without_its_marker_fails_the_layout() {
     let found = verdict(&home);
     assert_eq!(layout(&found).get_text("layout"), Some("worker_root"));
     assert!(found.message.as_deref().unwrap().contains("worker root"));
+    assert_eq!(
+        found.no_fix_reason.as_deref(),
+        Some("no remedy: point LAYERFS_ROOT at your LayerFS root; a worker root is never moved")
+    );
     std::fs::remove_dir_all(home).unwrap();
     // a home that lost its marker: its data stays, adopting it is unproven
     let home = new_home("no-marker");

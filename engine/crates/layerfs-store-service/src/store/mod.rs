@@ -1,5 +1,6 @@
 //! The Store: opening it (`open`), its in-process handle and ports shared
 //! by one daemon's Workspaces, its install and the kernel guard.
+pub(crate) mod changes;
 pub mod handle;
 pub mod install;
 pub mod kernel_guard;
@@ -7,7 +8,6 @@ pub mod open;
 pub mod ports;
 pub mod recognizer;
 pub use super::workspace::bind::run::checked_base;
-pub use super::workspace::commit::hints::record_new_bindings;
 pub use super::workspace::commit::hints::CatalogHints;
 pub use super::workspace::commit::live::LIVE_CONFLICT_PATHS;
 pub use super::workspace::commit::merge::{Stale, StaleError, LANE_MERGE_PATHS};

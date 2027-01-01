@@ -28,8 +28,8 @@ pub const SHA256: &str = "layerfs-sha256";
 pub const LAYOUT: &str = "layerfs-layout";
 /// Metadata key of the whole file's size in bytes (decimal).
 pub const BYTES: &str = "layerfs-bytes";
-const WHOLE: &str = "whole";
-const PIECES: &str = "pieces";
+pub(crate) const WHOLE: &str = "whole";
+pub(crate) const PIECES: &str = "pieces";
 /// Largest manifest a download reads into memory.
 pub const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MANIFEST_HEADER: &str = "layerfs-pieces 1";
@@ -177,49 +177,71 @@ pub fn upload_announced(
         .map_err(|e| local("stat upload source", e))?
         .len();
     progress::begin("hash", Some(size));
-    let (bytes, sha256) = hash_file(path, None, true)?;
+    // Hash the piece boundaries and the whole file over the very same
+    // buffers. Once announced, neither a piece nor its digest may drift.
+    let count = limits.pieces(size);
+    // Even the shortest manifest entry takes 73 bytes. Bound the plan
+    // before allocation and check the exact encoded size before sending.
+    if count > MAX_MANIFEST / 73 {
+        return Err(RemoteError::Invalid("manifest too large".to_owned()));
+    }
+    let mut pieces = Vec::new();
+    let piece_size = if count == 0 { 0 } else { limits.piece_size };
+    let (bytes, sha256) = hash_file_with(
+        path,
+        Some(Span {
+            offset: 0,
+            length: size,
+        }),
+        Some((piece_size, &mut pieces)),
+        None,
+    )?;
     progress::check_stop()?;
     announce(bytes, &sha256)?;
     let mut tagged = metadata.clone();
     tagged.insert(SHA256.to_owned(), hex(&sha256));
     tagged.insert(BYTES.to_owned(), bytes.to_string());
-    let count = limits.pieces(bytes);
     progress::begin("upload", Some(bytes));
     progress::check_stop()?;
     if count == 0 {
         tagged.insert(LAYOUT.to_owned(), WHOLE.to_owned());
-        driver.upload_file(name, path, None, &tagged)?;
+        driver.put(name, path, None, &tagged, Some((bytes, sha256)))?;
     } else {
-        let mut manifest = Manifest {
+        let manifest = Manifest {
             bytes,
             sha256,
-            piece_size: limits.piece_size,
-            pieces: Vec::new(),
+            piece_size,
+            pieces,
         };
+        let text = manifest.encode();
+        if text.len() as u64 > MAX_MANIFEST {
+            return Err(RemoteError::Invalid("manifest too large".to_owned()));
+        }
         progress::pieces(0, count);
-        for index in 0..count {
+        for (index, entry) in manifest.pieces.iter().enumerate() {
             progress::check_stop()?;
-            let offset = index * limits.piece_size;
+            let index = index as u64;
             let span = Span {
-                offset,
-                length: limits.piece_size.min(bytes - offset),
+                offset: index * piece_size,
+                length: entry.bytes,
             };
-            let (length, digest) = hash_file(path, Some(span), false)?;
-            progress::check_stop()?;
             let mut piece = Metadata::new();
-            piece.insert(SHA256.to_owned(), hex(&digest));
-            driver.upload_file(&piece_name(name, index), path, Some(span), &piece)?;
-            manifest.pieces.push(Piece {
-                bytes: length,
-                sha256: digest,
-            });
+            piece.insert(SHA256.to_owned(), hex(&entry.sha256));
+            driver.put(
+                &piece_name(name, index),
+                path,
+                Some(span),
+                &piece,
+                Some((entry.bytes, entry.sha256)),
+            )?;
             progress::pieces(index + 1, count);
         }
         progress::check_stop()?;
         tagged.insert(LAYOUT.to_owned(), PIECES.to_owned());
-        let staged = Staged::write(path, manifest.encode().as_bytes())?;
-        // the manifest is not the file's bytes
-        progress::quiet(|| driver.upload_file(name, &staged.0, None, &tagged))?;
+        let staged = Staged::write(path, text.as_bytes())?;
+        // The metadata names the original file. Sign and verify the manifest itself.
+        let body = (text.len() as u64, self::sha256(text.as_bytes()));
+        progress::quiet(|| driver.put(name, &staged.0, None, &tagged, Some(body)))?;
     }
     Ok(Moved {
         bytes,
@@ -311,7 +333,7 @@ fn remove_pieces_from(driver: &dyn Driver, name: &str, from: u64) -> Result<(), 
 
 /// The byte count and sha256 of `path` (or `span` of it).
 pub fn sha256_file(path: &Path, span: Option<Span>) -> Result<(u64, [u8; 32]), RemoteError> {
-    hash_file_with(path, span, false, None)
+    hash_file_with(path, span, None, None)
 }
 
 /// [`sha256_file`], checking `stop` between 8 MiB hashing chunks.
@@ -320,7 +342,7 @@ pub fn sha256_file_stoppable(
     span: Option<Span>,
     stop: Option<&AtomicBool>,
 ) -> Result<(u64, [u8; 32]), RemoteError> {
-    hash_file_with(path, span, false, stop)
+    hash_file_with(path, span, None, stop)
 }
 
 /// [`sha256_file`] over the whole file, calling `on_bytes(done, total)` at
@@ -396,20 +418,12 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// [`sha256_file`], reporting the bytes hashed to this thread's progress
-/// when `report`.
-fn hash_file(
-    path: &Path,
-    span: Option<Span>,
-    report: bool,
-) -> Result<(u64, [u8; 32]), RemoteError> {
-    hash_file_with(path, span, report, None)
-}
-
+/// During upload, report progress and collect the manifest entries if
+/// the object exceeds the provider's one-object limit.
 fn hash_file_with(
     path: &Path,
     span: Option<Span>,
-    report: bool,
+    mut upload: Option<(u64, &mut Vec<Piece>)>,
     stop: Option<&AtomicBool>,
 ) -> Result<(u64, [u8; 32]), RemoteError> {
     let stopped = |stop: Option<&AtomicBool>| stop.is_some_and(|s| s.load(Ordering::Acquire));
@@ -420,13 +434,21 @@ fn hash_file_with(
     file.seek(SeekFrom::Start(span.offset))
         .map_err(|e| local("seek", e))?;
     let mut digest = Hashing::new(io::sink());
-    digest.report = report;
+    digest.report = upload.is_some();
+    let mut part = Sha256::new();
+    let mut part_bytes = 0;
     let mut buf = [0u8; 64 * 1024];
     let mut left = span.length;
     let mut n = 0u64;
     let mut since_check = 0u64;
     while left > 0 {
-        let want = left.min(buf.len() as u64) as usize;
+        let mut want = left.min(buf.len() as u64);
+        if let Some((size, _)) = &upload {
+            if *size > 0 {
+                want = want.min(*size - part_bytes);
+            }
+        }
+        let want = want as usize;
         let read = file.read(&mut buf[..want]).map_err(|e| local("read", e))?;
         if read == 0 {
             break;
@@ -436,6 +458,19 @@ fn hash_file_with(
             .map_err(|e| local("read", e))?;
         n += read as u64;
         left -= read as u64;
+        if let Some((size, pieces)) = &mut upload {
+            if *size > 0 {
+                part.update(&buf[..read]);
+                part_bytes += read as u64;
+                if part_bytes == *size || left == 0 {
+                    pieces.push(Piece {
+                        bytes: part_bytes,
+                        sha256: part.finalize_reset().into(),
+                    });
+                    part_bytes = 0;
+                }
+            }
+        }
         since_check += read as u64;
         if since_check >= progress::StopMeter::CHUNK {
             since_check %= progress::StopMeter::CHUNK;

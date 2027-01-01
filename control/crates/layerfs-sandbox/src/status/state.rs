@@ -3,10 +3,8 @@
 //! probe, so `sandbox list`, `sandbox get`, the home's tree, the Sandbox
 //! doctor and the Workspace calls all say the same thing of it.
 //!
-//! In order: a live owner's `op` is `busy` (`create` or `remove`); a dead
-//! `sandbox.create` or `sandbox.remove` `op` is ignored on read (settling
-//! into `last_op` on the next write); a record with no runtime
-//! ([`SandboxRecord::has_runtime`]) is `broken` `missing`; a machine that
+//! In order: a record with no runtime ([`SandboxRecord::has_runtime`]) is
+//! `broken` `missing`; a machine that
 //! is not ready makes it `blocked` (a machine start or stop closes the
 //! Sandboxes on it, one root, one build, 2026-12-09); a
 //! record of the retired docker backend is `broken` `unsupported`;
@@ -16,7 +14,6 @@
 //!
 //! A Workspace's state comes from its daemon's `activity` ([`activity`]).
 use super::super::record::SandboxRecord;
-use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::state::{Reason, State};
 use layerfs_machine::record::machine::MachineRecord;
@@ -47,15 +44,6 @@ impl SandboxRecord {
     /// [`Self::status`] with whether its record names a runtime (`runtime`).
     fn status_with(&self, machine: &State, runtime: bool) -> State {
         let broken = |reason| State::broken(reason, Some(&remove_fix(self.name())));
-        if let Some(op) = self.op() {
-            if op.standing() == Standing::Running {
-                return State::Busy {
-                    name: op.word().to_owned(),
-                    phase: op.phase().to_owned(),
-                    started_ms: op.started_ms(),
-                };
-            }
-        }
         if !runtime {
             return broken(Reason::Missing);
         }
@@ -86,14 +74,9 @@ impl SandboxRecord {
     /// Why the Sandbox is broken for `reason`, as a sentence.
     fn why(&self, reason: Reason) -> String {
         match reason {
-            Reason::Unresolved => match self.op() {
-                Some(op) => format!(
-                    "the outcome of its {} (phase {}) is not known",
-                    op.word(),
-                    op.phase()
-                ),
-                None => "a stop of its runtime was attempted and its outcome is not known".into(),
-            },
+            Reason::Unresolved => {
+                "a stop of its runtime was attempted and its outcome is not known".into()
+            }
             Reason::Missing => "it has no runtime: its create never recorded one".to_owned(),
             Reason::Unsupported => "it was started by the retired docker backend; removing it \
                                     removes its records and leaves its container"
@@ -141,20 +124,34 @@ pub fn unmount_fix(workspace: &str) -> String {
 /// `broken` flag: broken, `failed` and `local_failure` are `failed`;
 /// `uncertain` is `unresolved`; idle is ready, others busy or `unknown`.
 pub fn activity(activity: &str, broken: bool, workspace: &str) -> State {
-    let busy = |name: &str| State::Busy {
+    let broken = broken || activity == "failed";
+    workspace_state(activity, broken, Some(activity), None, workspace)
+}
+
+/// A Workspace's state from its daemon's `activity` and `broken` flag:
+/// broken is `failed` with unmount; idle is ready;
+/// busy activities stay busy, `uncertain` unresolved, `local_failure` failed.
+pub fn workspace_state(
+    activity: &str,
+    broken: bool,
+    phase: Option<&str>,
+    since_ms: Option<i64>,
+    ws: &str,
+) -> State {
+    let busy = |name: &str, first: &str| State::Busy {
         name: name.to_owned(),
-        phase: activity.to_owned(),
-        started_ms: None,
+        phase: phase.unwrap_or(first).to_owned(),
+        started_ms: since_ms,
     };
-    let fix = unmount_fix(workspace);
+    let fix = || unmount_fix(ws);
     match activity {
-        _ if broken => State::broken(Reason::Failed, Some(&fix)),
-        "uncertain" => State::broken(Reason::Unresolved, Some(&fix)),
-        "failed" | "local_failure" => State::broken(Reason::Failed, Some(&fix)),
+        _ if broken => State::broken(Reason::Failed, Some(&fix())),
+        "uncertain" => State::broken(Reason::Unresolved, Some(&fix())),
+        "local_failure" => State::broken(Reason::Failed, Some(&fix())),
+        "attaching" => busy("mount", "attach"),
+        "committing" => busy("commit", "publish"),
+        "closing" => busy("unmount", "close"),
         "idle" => State::Ready,
-        "attaching" => busy("mount"),
-        "committing" => busy("commit"),
-        "closing" => busy("unmount"),
         _ => State::Unknown { observed_ms: None },
     }
 }

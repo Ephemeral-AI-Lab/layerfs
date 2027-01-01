@@ -40,7 +40,6 @@ impl Overlay {
                 reader,
                 "duplicate captured request",
             )?;
-            self.captured_reference(capture.generation.0, true)?;
             Ok(reader)
         })
     }
@@ -55,27 +54,6 @@ impl Overlay {
             != Some(reader)
         {
             return Err(OverlayError::Stale);
-        }
-        Ok(())
-    }
-    fn captured_reference(&self, generation: i64, add: bool) -> OverlayResult<()> {
-        let mut open = self.open.borrow_mut();
-        let count = open
-            .captured_generations
-            .rows
-            .get(&generation)
-            .copied()
-            .unwrap_or(0);
-        let next = if add {
-            count.checked_add(1)
-        } else {
-            count.checked_sub(1)
-        }
-        .ok_or(OverlayError::Stale)?;
-        if next == 0 {
-            open.captured_generations.remove(generation);
-        } else {
-            open.captured_generations.put(generation, next);
         }
         Ok(())
     }
@@ -165,13 +143,10 @@ impl Overlay {
     pub fn release_captured_reader(&self, reader: CapturedReader) -> OverlayResult<()> {
         self.atomic_cleanup(|| {
             self.check_captured_reader(reader)?;
-            let c = reader.capture;
             self.open
                 .borrow_mut()
                 .captured
                 .remove(reader.owner, |held| *held == reader)?;
-            self.captured_reference(c.generation.0, false)?;
-            self.wake_generation(c.generation.0)?;
             Ok(())
         })
     }

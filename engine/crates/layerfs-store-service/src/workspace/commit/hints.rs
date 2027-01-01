@@ -2,49 +2,23 @@
 //! (the daemon's Commit and merge; host Init records its own tree's).
 use super::outcome::CommitError;
 use layerfs_content::compare::tree::directory_bindings_from;
-use layerfs_content::compare::{
-    directory_bindings, new_bindings, BindingHints, ChangedDirectories,
-};
-use layerfs_content::filesystem::tree::entries::TreeTable;
-use layerfs_content::filesystem::FilesystemRootId;
+use layerfs_content::compare::{directory_bindings, BindingHints, ChangedDirectories};
 use layerfs_content::filesystem::{
     construction::captured_bindings::BindingChanges, name::path::PathName,
 };
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult};
-use layerfs_history::{BindingHint, HistoryCatalog, HistoryError};
-use layerfs_overlay::IndexedOperationRecordScope;
-use layerfs_vfs::IndexedEditRecords;
+use layerfs_history::{catalog::write_bindings, BindingHint, HistoryCatalog, HistoryError};
+use layerfs_persistence::MergeRecords;
 use std::cell::RefCell;
 
 /// Rows one hint write transaction carries.
 const BATCH: usize = layerfs_persistence::HINT_BATCH_ROWS;
 
-/// Records every name binding `right` holds that `left` does not, in bounded
-/// write transactions, and returns how many rows it recorded. `left` is a
-/// saved tree whose bindings are already recorded; Init, which has none,
-/// records every binding of its tree. Work follows the change between them.
-pub fn record_new_bindings(
-    reader: &dyn AuthenticatedObjects,
-    catalog: &dyn HistoryCatalog,
-    left: Option<FilesystemRootId>,
-    right: FilesystemRootId,
-) -> Result<u64, CommitError> {
-    let left = left
-        .map(|root| TreeTable::open(reader, root))
-        .transpose()
-        .map_err(CommitError::from)?;
-    let right = TreeTable::open(reader, right).map_err(CommitError::from)?;
-    record_binding_rows(
-        |rows| catalog.record_bindings(rows),
-        |visit| new_bindings(reader, left.as_ref(), &right, visit),
-    )
-}
-
 /// Records the new bindings of the changed `directories`, read a window of
-/// directories at a time (#810 F1, `directory_bindings`). A Commit takes
-/// them from its logical count's walk (`logical_after`, #810 F4), so the
-/// two inode tables are walked once.
-pub(super) fn record_directory_bindings(
+/// directories at a time (#810 F1, `directory_bindings`). They come from the
+/// walk that counted the logical size (`changes::between`, #810 F4), so the two
+/// inode tables are walked once, or from a Commit's own construction.
+pub(crate) fn record_directory_bindings(
     reader: &dyn AuthenticatedObjects,
     catalog: &dyn HistoryCatalog,
     directories: &ChangedDirectories,
@@ -59,45 +33,17 @@ pub(super) fn record_directory_bindings(
 
 fn record_directory_bindings_from(
     reader: &dyn AuthenticatedObjects,
-    record: impl FnMut(&[BindingHint]) -> Result<(), HistoryError>,
+    mut record: impl FnMut(&[BindingHint]) -> Result<(), HistoryError>,
     directories: &ChangedDirectories,
     start: Option<(u64, &PathName)>,
 ) -> Result<u64, CommitError> {
-    record_binding_rows(record, |visit| {
-        directory_bindings_from(reader, directories, start, visit)
-    })
-}
-
-fn record_binding_rows(
-    mut record: impl FnMut(&[BindingHint]) -> Result<(), HistoryError>,
-    walk: impl FnOnce(&mut dyn FnMut(u64, u64, &PathName) -> ContentResult<()>) -> ContentResult<()>,
-) -> Result<u64, CommitError> {
-    let (mut rows, mut recorded, mut failure) = (Vec::new(), 0u64, None);
-    let walked = walk(&mut |child, parent, name| {
-        rows.push(BindingHint {
-            child,
-            parent,
-            name: name.as_bytes().to_vec(),
-        });
-        if rows.len() == BATCH {
-            if let Err(error) = record(&rows) {
-                failure = Some(error);
-                return Err(ContentError::OutputRejected);
-            }
-            recorded += rows.len() as u64;
-            rows.clear();
-        }
-        Ok(())
-    });
-    if let Some(error) = failure {
-        return Err(CommitError::History(error));
-    }
-    walked.map_err(CommitError::from)?;
-    if !rows.is_empty() {
-        record(&rows).map_err(CommitError::History)?;
-        recorded += rows.len() as u64;
-    }
-    Ok(recorded)
+    write_bindings(
+        BATCH,
+        |rows| record(rows).map_err(CommitError::History),
+        |visit| {
+            directory_bindings_from(reader, directories, start, visit).map_err(CommitError::from)
+        },
+    )
 }
 
 pub(super) enum CollectedBindings {
@@ -107,34 +53,31 @@ pub(super) enum CollectedBindings {
 
 pub(super) struct CapturedBindings {
     changes: BindingChanges,
-    scope: IndexedOperationRecordScope,
+    records: Box<MergeRecords>,
 }
 
 impl CapturedBindings {
-    pub(super) fn new(changes: BindingChanges, scope: IndexedOperationRecordScope) -> Self {
-        Self { changes, scope }
+    pub(super) fn new(changes: BindingChanges, records: Box<MergeRecords>) -> Self {
+        Self { changes, records }
     }
 
     fn walk(
-        self,
-        owner: &crate::OwnerClient,
+        mut self,
         visit: &mut dyn FnMut(u64, u64, &PathName) -> ContentResult<()>,
     ) -> Result<(), CommitError> {
-        let mut records = IndexedEditRecords::new(owner, self.scope);
-        self.changes.visit(&mut records, visit).map_err(|error| {
-            super::captured::original_cause(error, records.into_custody().failure, || None)
-        })
+        let result = self.changes.visit(self.records.as_mut(), visit);
+        match self.records.failure() {
+            Some(error) => Err(CommitError::Storage(error.clone().into())),
+            None => result.map_err(CommitError::from),
+        }
     }
 
-    pub(super) fn collect(
-        self,
-        owner: &crate::OwnerClient,
-    ) -> Result<CollectedBindings, CommitError> {
+    pub(super) fn collect(self) -> Result<CollectedBindings, CommitError> {
         if self.changes.len() > BATCH as u64 {
             return Ok(CollectedBindings::Overflow(BindingOverflow::Captured(self)));
         }
         let mut rows = Vec::with_capacity(self.changes.len() as usize);
-        self.walk(owner, &mut |child, parent, name| {
+        self.walk(&mut |child, parent, name| {
             rows.push(BindingHint {
                 child,
                 parent,
@@ -145,43 +88,19 @@ impl CapturedBindings {
         Ok(CollectedBindings::Fits(rows))
     }
 
-    pub(super) fn record(
-        self,
-        owner: &crate::OwnerClient,
-        catalog: &dyn HistoryCatalog,
-    ) -> Result<(), CommitError> {
-        self.record_with(owner, |rows| catalog.record_bindings(rows))
+    pub(super) fn record(self, catalog: &dyn HistoryCatalog) -> Result<(), CommitError> {
+        self.record_with(|rows| catalog.record_bindings(rows))
     }
 
     fn record_with(
         self,
-        owner: &crate::OwnerClient,
         mut record: impl FnMut(&[BindingHint]) -> Result<(), HistoryError>,
     ) -> Result<(), CommitError> {
-        let mut rows = Vec::new();
-        let mut failure = None;
-        let walked = self.walk(owner, &mut |child, parent, name| {
-            rows.push(BindingHint {
-                child,
-                parent,
-                name: name.as_bytes().to_vec(),
-            });
-            if rows.len() == BATCH {
-                if let Err(error) = record(&rows) {
-                    failure = Some(error);
-                    return Err(ContentError::OutputRejected);
-                }
-                rows.clear();
-            }
-            Ok(())
-        });
-        if let Some(error) = failure {
-            return Err(CommitError::History(error));
-        }
-        walked?;
-        if !rows.is_empty() {
-            record(&rows).map_err(CommitError::History)?;
-        }
+        write_bindings(
+            BATCH,
+            |rows| record(rows).map_err(CommitError::History),
+            |visit| self.walk(visit),
+        )?;
         Ok(())
     }
 }
@@ -199,7 +118,6 @@ impl BindingOverflow {
     /// Records the prefix and remaining rows after the held Save publishes.
     pub(super) fn record(
         self,
-        owner: &crate::OwnerClient,
         reader: &dyn AuthenticatedObjects,
         catalog: &dyn HistoryCatalog,
         directories: &ChangedDirectories,
@@ -222,9 +140,7 @@ impl BindingOverflow {
                 )?;
                 Ok(())
             }
-            Self::Captured(plan) => {
-                plan.record_with(owner, |rows| catalog.record_overflow_bindings(rows))
-            }
+            Self::Captured(plan) => plan.record_with(|rows| catalog.record_overflow_bindings(rows)),
         }
     }
 }

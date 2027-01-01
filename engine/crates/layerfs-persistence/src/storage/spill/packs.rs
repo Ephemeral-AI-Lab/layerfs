@@ -1,8 +1,8 @@
 //! A Save's spilled packs (#414, `layerfs_storage::port::PackSpill`) in the
-//! merge spill's container (`merge_rows.rs`): one private SQLite file per
-//! Save in the same folder, created under a fresh name and unlinked at once,
-//! with the same settings, the same `record(kind, key, value)` table and
-//! the same sweep of names a killed process left. A pack is one record:
+//! local pack container (`merge_rows.rs`): one private SQLite file per
+//! Save in the overlay template folder, created under a fresh name and unlinked at once,
+//! with a `record(kind, key, value)` table and a startup sweep for names
+//! a killed process left. A pack is one record:
 //! kind [`PACK_KIND`], key its pack id (8 bytes, big-endian), value its
 //! sealed bytes exactly as published. Nothing new is stored and nothing
 //! reaches the Store; the file goes with its connection when the Save ends.
@@ -64,7 +64,7 @@ impl PackSpills for PackSpillFolder {
         // spill: concurrent Saves each count the others' unused budget, so
         // pack spills keep the floor, less at most one pack (about 16 MiB)
         // charged but not yet written per spilling Save. Other users of the
-        // folder (overlays, merge spills) are not counted. Any other failure
+        // folder (overlays) are not counted. Any other failure
         // to examine the folder fails the Save.
         let unavailable = |cause: &dyn std::fmt::Display| PersistenceError::Refused {
             status: format!(

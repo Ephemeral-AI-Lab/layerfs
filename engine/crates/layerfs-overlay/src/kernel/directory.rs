@@ -1,7 +1,7 @@
 //! Exact kernel directory owners and retained current parent relationships.
 use crate::{
     db::integer, open::KernelParent, KernelDirectory, KernelLink, KernelMount, Overlay,
-    OverlayError, OverlayResult, ReferenceKind,
+    OverlayError, OverlayResult,
 };
 impl Overlay {
     /// Called by the deciding lookup/mutation transaction for a directory only,
@@ -11,7 +11,7 @@ impl Overlay {
         &self,
         mount: KernelMount,
         serial: u64,
-        parent: u64,
+        (parent, known): (u64, bool),
         name: &[u8],
     ) -> OverlayResult<()> {
         integer(serial)?;
@@ -19,6 +19,7 @@ impl Overlay {
         self.open.borrow_mut().parents.put(
             serial,
             KernelParent {
+                known,
                 owner: mount.owner,
                 parent,
                 name: name.into(),
@@ -70,7 +71,7 @@ impl Overlay {
                 .insert(owner, request, held, "duplicate directory request")?;
             state.open_cookies(owner)?;
         }
-        self.file_ref(integer(serial)?, ReferenceKind::File, true)?;
+        self.file_ref(integer(serial)?, true)?;
         Ok(directory)
     }
     /// RELEASEDIR in one visit: the fence reads the Workspace and checks the
@@ -109,7 +110,7 @@ impl Overlay {
             state.directories.remove(owner, exact)?;
             state.close_cookies(owner)?;
         }
-        self.file_ref(integer(directory.serial)?, ReferenceKind::File, false)
+        self.file_ref(integer(directory.serial)?, false)
     }
 }
 /// Published replies one RELEASEDIR deletes in its own job, one maintenance

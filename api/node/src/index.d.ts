@@ -76,6 +76,9 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+/** Kept for callers that import the type. Unmount takes only common options. */
+export type WorkspaceUnmountOptions = CallOptions;
+
 export interface ClientOptions {
   /** The LayerFS root: default `LAYERFS_ROOT`, else `~/.layerfs`. Its home is `<root>/home`, or the root itself while it holds `layerfs.json`. */
   root?: string;
@@ -465,9 +468,6 @@ export interface WorkspaceCommitOptions extends CallOptions {
   on_progress?: ProgressHandler;
 }
 
-/** Options of `workspace.unmount`; an unknown option is refused. */
-export type WorkspaceUnmountOptions = CallOptions;
-
 /** Options of `workspace.status`; an unknown option is refused. */
 export interface WorkspaceStatusOptions extends CallOptions {
   path?: string;
@@ -803,9 +803,8 @@ export interface WorkspaceFamily {
   cancel(workspace: string, options?: WorkspaceCancelOptions): Promise<Result>;
   /** commit a Workspace's changes to its Branch */
   commit(workspace: string, options?: WorkspaceCommitOptions): Promise<Result>;
-  /** end a Workspace */
-  /** Permanently destroy this Workspace, stop commands and lose unpublished edits. */
-  unmount(workspace: string, options?: WorkspaceUnmountOptions): Promise<Result>;
+  /** stop commands and permanently destroy the Workspace and its uncommitted changes */
+  unmount(workspace: string, options?: CallOptions): Promise<Result>;
   /** a Workspace's uncommitted changes, and whether its Branch moved */
   status(workspace: string, options?: WorkspaceStatusOptions): Promise<Result>;
   /** every uncommitted change of a Workspace, one page at a time */

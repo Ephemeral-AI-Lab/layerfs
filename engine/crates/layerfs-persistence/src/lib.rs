@@ -31,7 +31,7 @@ pub use backend::postgresql::session::connection::{
 pub use backend::postgresql::session::first::FirstRead;
 pub use backend::postgresql::session::reopen::one_call;
 pub use backend::sqlite::acquisition::AcquisitionProvider;
-pub use backend::sqlite::compact::{compact_op_status, CompactOpStatus};
+pub use backend::sqlite::compact::{checked_compact_op_status, compact_op_status, CompactOpStatus};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use backend::sqlite::lifecycle::headroom::STORE_HEADROOM_BYTES;
 pub use backend::sqlite::lifecycle::heads::{heads_digest, read_heads};
@@ -73,7 +73,7 @@ pub use postgres::config::{
 pub use storage::local_disk::{local_filesystem, one_kernel, NotLocal, LOCAL_NAMES};
 pub(crate) use storage::publication;
 pub use storage::spill::merge_records::{
-    MergeRecords, MergeRecordsWork, MergeScratch, BUFFER_BYTES, MERGE_LEASE, RESIDENT_BYTES,
+    MergeRecords, MergeRecordsWork, MergeScratch, MERGE_LEASE, RESIDENT_BYTES,
 };
 pub use storage::spill::sort::unnamed_file;
 pub use storage_provider::StorageProvider;

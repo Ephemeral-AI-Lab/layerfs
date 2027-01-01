@@ -45,6 +45,17 @@ History SQL is written once as SQLite text and runs on PostgreSQL unchanged
 except the statements PostgreSQL replaces
 ([`statements.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/history/statements.rs)).
 
+## Compaction decisions and reports
+
+Both databases use [the same threshold and receipt](../../../../engine/crates/layerfs-persistence/src/gc/compact.rs).
+A nonempty Store rebuilds when reclaimable bytes reach 10% of the bytes stored
+at the mark. SQLite includes all dead records in retained packs. PostgreSQL
+includes only those records it can repack. On a fresh run, both report wholly dead
+pack bytes as the bound and refined totals. When PostgreSQL resumes cleanup,
+the saved totals also include the bytes reclaimed by repacking retained packs.
+SQLite reports the value of its free pages. PostgreSQL reports zero reusable bytes with `postgresql-in-place`.
+A resumed run uses the same receipt builder as a new run.
+
 ## What it does
 
 | Behaviour | Detail | Source |
@@ -58,7 +69,7 @@ except the statements PostgreSQL replaces
 | History catalog | `HistoryProvider` implements the core `HistoryCatalog`; each call is one transaction (`run(false, ..)` to read, `run(true, ..)` to write; the two lookup aids with no lane row on PostgreSQL) on either engine. | [`catalog.rs`](../../../../engine/crates/layerfs-persistence/src/history/catalog.rs), [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/history/statement/transaction.rs) |
 | Allocation | `reserve` advances `next_pack_id` and `next_ordinal` in one write; a publication may hand back an unused ordinal tail only while the cursor still ends there. | [`metadata/allocation.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/allocation.rs) |
 | Locations and signatures | `locate` accepts only rows asked for, once each; `object_location` is insert-only, so the first publication of an object wins and later ones report it `lost`. The signature ring is an upsert by slot that keeps the newer stamp. | [`locations.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/locations.rs), [`signatures.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/signatures.rs) |
-| Value and hint blocks | Inode values and binding hints live in append-only blocks of at most 4,000 bytes and 255 entries, each ending in a CRC32C checked on every decode. Encoding is field packing only, so each entry expands to its exact canonical bytes. A group of 64 serials has one hint block of every write that named one of them, in any project, so `bindings_of_many` reads at most 8,192 blocks in one statement and the rest in further ones, and it copies only the names of the serials asked for. `recent_bindings`, for the list of a Workspace's changes, reads the newest blocks first and in parts of one statement each: the first takes 8 KiB and 64 blocks of a group, each further one eight times as much, and none more than 2 MiB of all groups together (and one block of each). It keeps the names of the serials asked for, and a block that does not decode counts as missing. The caller checks each part against its tree before it asks for the next, only for the groups with a serial still open, and for three parts at most. | [`blocks/`](../../../../engine/crates/layerfs-persistence/src/storage/blocks), [`metadata/values.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/values.rs) |
+| Value and hint blocks | Inode values and binding hints live in append-only blocks of at most 4,000 bytes and 255 entries, each ending in a CRC32C checked on every decode. Encoding is field packing only, so each entry expands to its exact canonical bytes. A group of 64 serials has one hint block of every write that named one of them, in any project, so `bindings_of_many` reads at most 8,192 blocks in one statement and the rest in further ones, and it copies only the names of the serials asked for. | [`blocks/`](../../../../engine/crates/layerfs-persistence/src/storage/blocks), [`metadata/values.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/values.rs) |
 | Object reads | `read_packs`, `read_pack_selection` and `read_scoped_pack` read rows that never change once visible, so they run without `BEGIN`. SQLite takes the core defaults of `locate_chains` and `read_groups` (`locate`, whole packs), ignores a published locator's `base` and keeps `batched_chain_reads` false; PostgreSQL answers them from ancestor lists and ranged reads and turns it on ([delta chains](postgresql.md#delta-chains)). | [`storage/objects.rs`](../../../../engine/crates/layerfs-persistence/src/storage/objects.rs) |
 | Storage publication | `publish` validates a batch without SQL, then writes packs, locations, value blocks, the released ordinal tail and signatures in one short write. | [`publication.rs`](../../../../engine/crates/layerfs-persistence/src/storage/publication.rs) |
 | The publish lane | `publish_lane()` holds one admission turn plus the cross-process writer (SQLite) or the `store_lane` row (PostgreSQL) across several short transactions, so a Commit's head check, merge step and publish run as one step. | [`sqlite/lane/publication.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/publication.rs), [`backend/postgresql/lane.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/lane.rs) |
@@ -80,7 +91,7 @@ except the statements PostgreSQL replaces
 | Catalog call | One write transaction does | Refusals and outcomes | Source |
 | --- | --- | --- | --- |
 | `initialize_layerstack` | Insert the stack and its genesis Layer | name or identity taken: `Integrity` | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
-| `fork` | Insert one Branch row at a Layer, or at a Commit on the source Branch's first-parent chain; nothing is copied | Commit not in history: `NotInHistory` | [`branch.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/branch.rs) |
+| `fork` | Insert one Branch row at a Layer, or at a Commit in the source Branch's history (head, same-run, absorption and first-parent checks in the write transaction; unpublished non-first-parent DAG verification runs in a read transaction without holding the writer lane and revalidates the head and epoch); nothing is copied | Commit not in history: `NotInHistory`; concurrent head or epoch change during ancestry verification: `Conflict` | [`branch.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/branch.rs), [`catalog.rs`](../../../../engine/crates/layerfs-persistence/src/history/catalog.rs) |
 | `commit_branch` | Check the expected head and base (and `required_head`), insert or verify the Commit, record its lineage, advance the Branch from the head it read | moved head: `HeadMoved` unless `force` with the same base; another `required_head`, or an advance that matches no row: `HeadMoved`; same root: `UpToDate` | [`commit.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/commit.rs) |
 | `add_layer`, `add_layer_with_root` | Publish a Branch Commit as a Layer on the stack head and record the Layers it overwrote. The prepared root can differ from the source Commit in file mtimes. | `HeadMoved`, `StackMoved`, `BaseMismatch`; outcomes `UpToDate`, `NoChanges` | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
 | `merge_branch` | Check both sides still sit at the merged nodes, then insert a new Branch: a fast-forward to a Layer or Commit, or a merge Commit with `second_parent` | moved side: `StackMoved` / `HeadMoved` | [`merge.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/merge.rs) |
@@ -125,36 +136,65 @@ one statement. Work that grows with the Commit runs before the lane
 `fork`, `merge_branch` and `add_layer` check their expected heads inside their
 own write transaction, which the one writer already orders.
 
+### Counting a saved tree and its new names
+
+After the Save is finished, the new tree's logical size and new names are taken
+from what changed since a root whose size is known. The usual Commit has both
+from its own construction and compares no trees. Two finished trees are compared
+by a Branch merge, and by a Commit whose construction does not have exactly those
+two roots: it merged with a head that moved, or hidden paths were taken out of
+its tree.
+
+The comparison is one walk
+([`changes::between`](../../../../engine/crates/layerfs-store-service/src/store/changes.rs)):
+it counts the logical bytes, with file lengths from the Store catalogue, and
+notes the directories whose listing changed. The binding hints are then read
+from those directories (`record_directory_bindings`), and only a change of more
+directories than Content retains is walked a second time. A Branch merge compares
+the left side's stored root, which the known size and the recorded names belong
+to, with the merged, stamped root, also when `units` took the other side's copy
+of a folder or a hidden path left that side first. Equal roots add nothing and
+read nothing.
+
 ### Merge records
 
-A merge's records (`Store::merge_records`: `branch.merge`, its merge units,
-`branch.publish`'s time stamps, a Commit's merge and time stamps before the
-lane, and taking hidden paths out of a tree from before their hide, which a
-Commit's merge in the lane may also do) are that
-one operation's working state. They stay in the process doing the work and
-are never sent to the Store: a merge costs the Store no transaction on either
-engine ([`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs),
-[`merge_rows.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_rows.rs)).
+Each Merge, unit revert, timestamp pass or whiteout removal gets an
+independent private index. [`Store::merge_records`](../../../../engine/crates/layerfs-store-service/src/store/handle.rs)
+retains the SQLite writer readiness check. The records themselves issue no
+SQL statements, open no file and hold no overlay lock. Each guarded batch
+checks all expected bytes before its first mutation. A mismatch reports
+the first differing position and leaves the index unchanged.
 
-```text
- records <= RESIDENT_BYTES (8 MiB)   in memory; no statement, no file
- past it                             one private SQLite file of this operation
-                                     in the spill folder; a 256 KiB write-back
-                                     buffer flushed in one local transaction;
-                                     reads by (kind, key), windows as key ranges
- end, refusal, panic, kill           the file goes with its one connection
-```
+[`MemoryRows`](../../../../engine/crates/layerfs-persistence/src/storage/spill/memory_rows.rs)
+packs live values in sorted rows of at most 64 keys per kind. Serial
+keys store only their eight-byte suffix. A row that needs nonzero prefixes
+stores them alongside its slots, preserving full key order. Seeks start
+strictly after the cursor. Each key/value page contains at most 64 keys and
+64 KiB of values. The end flag accounts for the next row even at exact
+boundaries. Unused kinds can be released after their last pass.
+
+[`MergeRecords`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs)
+charges the outer vector, slot, prefix and value capacities before growth.
+For a growing payload, spare capacity is limited by the remaining key
+slots and the larger of the added width and the average width so far.
+A full page of single-link inline inode values requests 64 times 57 payload bytes.
+Additions of 512 bytes or more request only the missing space. Splits
+and removals shrink buffers when they become at most half full.
+The default allowance is 100 MiB per index, allocated on demand. It excludes
+caller batches, returned pages, allocator overhead, the Save and other
+operations. Work counters distinguish current and peak retained allocation.
+If the index cannot grow, the operation discards it and returns the first
+`Capacity` refusal. No partial root is published. There is no disk fallback.
+
+### Save pack cache
 
 | Rule | Value | Source |
 | --- | --- | --- |
-| Spill folder | the folder of the process's overlay template, set once at assembly (`Store::set_merge_scratch`): the host worker's and SDK's private `layerfs-store-v2-<pid>-<random>/` (in `TMPDIR` when that is on a local disk, else in the home's `tmp/` when the home is one of this build's or a worker's root, else in `TMPDIR`: chosen by that rule alone, and a folder that cannot be made refuses the Store's open `Failed`, never another folder tried; one not on a local disk takes the folder, and merges past the bound there are refused; made as `.layerfs-store-pending-<pid>-<random>/`, locked, then renamed to its name in the same folder, so a sweep never meets one unlocked and concurrent opens never sweep each other's (a process ended between the two leaves an empty pending folder, never removed); locked by its process, removed with its service, and after a kill by the next process making one in the same folder, which removes only this user's unlocked `layerfs-store-v2-*` folders, and only where the folder's locks cover every process (a local disk, tmpfs or overlayfs) and no other user can rename its entries (this user's and private, or sticky); an older build's unlocked `layerfs-store-<pid>-` folders are left to the system), a Sandbox daemon's `overlay/` on the Sandbox's disk, set by the one constructor of every daemon path (opened at startup, installed). Never `TMPDIR` blindly, never `SQLITE_TMPDIR` | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs), [`admin/open/service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs), [`serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
-| Disk only | the folder must pass the Store's filesystem check (ext4, xfs, btrfs; apfs, hfs): a tmpfs folder is never used, and a merge past the bound there is refused `Unsupported`, naming the folder and its filesystem. The check is the SQLite lock allowlist, so a daemon whose folder is on zfs, f2fs or bcachefs refuses a merge past 8 MiB on a PostgreSQL Store too, where it spilled to the server before | [`local_disk.rs`](../../../../engine/crates/layerfs-persistence/src/storage/local_disk.rs) |
+| Spill folder | the folder of the process's overlay template, set once at assembly (`Store::set_merge_scratch`): the host worker's and SDK's private `layerfs-store-v2-<pid>-<random>/` (in `TMPDIR` when that is on a local disk, else in the home's `tmp/` when the home is one of this build's or a worker's root, else in `TMPDIR`: chosen by that rule alone, and a folder that cannot be made refuses the Store's open `Failed`, never another folder tried; one not on a local disk takes the folder, and disables the pack cache there; made as `.layerfs-store-pending-<pid>-<random>/`, locked, then renamed to its name in the same folder, so a sweep never meets one unlocked and concurrent opens never sweep each other's (a process ended between the two leaves an empty pending folder, never removed); locked by its process, removed with its service, and after a kill by the next process making one in the same folder, which removes only this user's unlocked `layerfs-store-v2-*` folders, and only where the folder's locks cover every process (a local disk, tmpfs or overlayfs) and no other user can rename its entries (this user's and private, or sticky); an older build's unlocked `layerfs-store-<pid>-` folders are left to the system), a Sandbox daemon's `overlay/` on the Sandbox's disk, set by the one constructor of every daemon path (opened at startup, installed). Never `TMPDIR` blindly, never `SQLITE_TMPDIR` | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs), [`admin/open/service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs), [`serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
+| Disk only | Pack caching requires a local disk. A missing or unsupported folder disables it. | [`local_disk.rs`](../../../../engine/crates/layerfs-persistence/src/storage/local_disk.rs) |
 | No name | created `0600` under `.layerfs-merge-<pid>-<random>-<n>`, configured, then unlinked; a process killed between the two leaves the name: in a daemon's `overlay/` the next daemon removes it as it assembles, before any merge (`MergeScratch::sweep` in the daemon's Service constructor), and a host worker's or SDK's folder goes whole (see Spill folder) | [`merge_rows.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_rows.rs) |
-| Settings | `locking_mode=EXCLUSIVE`, `journal_mode=MEMORY`, `synchronous=OFF`, `temp_store=MEMORY`, `cache_size` 2 MiB, `mmap_size=0`, each read back; table `record(kind, key, value)` with a rowid and a unique index on `(kind, key)`, so a row up to 4 KiB stays on its page. Every statement (point read, both key windows, put, delete) reads that index: `MergeRecordsWork`'s `spill_scan_steps`, `spill_sorts` and `spill_auto_indexes` (SQLite's statement counters) stay 0, and a test holds them there | same |
-| Memory | at most 8 MiB of records resident; at the spill those plus a 2 MiB page cache; spilled, the 256 KiB buffer, the page cache and one flush's journal in memory | same |
-| Disk | about 1.0 to 1.7 times the operation's peak live record bytes (values of 100 bytes to 60 KiB, random keys), freed at its end; a spill, not a cap. Concurrent operations each have their own | same |
-| Failures | the call is refused with the class as its code and a message in words naming the folder: `Capacity` (`the merge spill in <dir>: …`) for a full disk, `Failed` (`the merge spill in <dir>: disk I/O error`) for a write past a quota or file size limit (SQLite's I/O error), `Unavailable` (`the merge spill in <dir>: …`) for a folder removed or unwritable after assembly, `Unsupported` (`the merge spill directory <dir> is on filesystem tmpfs (0x1021994), not ext4, xfs or btrfs; …`, or `cannot be examined: …`) for one missing or not on a local disk at assembly, `Unavailable` (`this Store was opened without a merge spill directory …`) for a Store with none; nothing is published and nothing is left | same, [`lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) `merge_failure` |
-| Save pack spill (#414) | a PostgreSQL Store's producer hands each Save `MergeScratch::pack_spills`: one more file of this container in the same folder, with the same rules (no name, settings, disk only, goes with its connection), holding the own packs the Save dropped from memory under kind `PACK` (`0x5041434b`), keyed by the big-endian pack id, each put its own local transaction. The Save decides once, at its first drop, whether it spills: not if the folder is gone (removed since assembly), or if its disk has less free (`statvfs`) than what every spill in the process may still write (4 GiB less what they hold, the smaller of a read before and one after `statvfs`) plus a 1 GiB floor; such a Save reads the Store as before, counted `spill_off`, not an error. Spilling Saves then keep the floor, less at most one pack (about 16 MiB) per spilling Save. Disk: at most 2 GiB or 65,536 packs per Save and 4 GiB for every Save in the process together, in file bytes (an atomic budget charged each pack plus 8 KiB and about 0.1% for its pages, which are 4 KiB, set and read back, at each put and given back when the spill drops); a bound reached stops new puts, not the Save. Failures: a folder that is there but cannot be used, and a refused open, put or read fail the Save with that refusal (`... the pack spill in <dir>: ...`), as a merge spill fails its merge, and a record missing or not authenticating fails it `Integrity` | [`packs.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/packs.rs), [`store/handle.rs`](../../../../engine/crates/layerfs-store-service/src/store/handle.rs) `producer` |
+| Settings | `locking_mode=EXCLUSIVE`, `journal_mode=MEMORY`, `synchronous=OFF`, `temp_store=MEMORY`, `cache_size` 2 MiB, `mmap_size=0`, each read back; table `record(kind, key, value)` with a rowid and a unique index on `(kind, key)`, so a row up to 4 KiB stays on its page. | same |
+| Save pack spill (#414) | a PostgreSQL Store's producer hands each Save `MergeScratch::pack_spills`: one more file of this container in the same folder, with the same rules (no name, settings, disk only, goes with its connection), holding the own packs the Save dropped from memory under kind `PACK` (`0x5041434b`), keyed by the big-endian pack id, each put its own local transaction. The Save decides once, at its first drop, whether it spills: not if the folder is gone (removed since assembly), or if its disk has less free (`statvfs`) than what every spill in the process may still write (4 GiB less what they hold, the smaller of a read before and one after `statvfs`) plus a 1 GiB floor; such a Save reads the Store as before, counted `spill_off`, not an error. Spilling Saves then keep the floor, less at most one pack (about 16 MiB) per spilling Save. Disk: at most 2 GiB or 65,536 packs per Save and 4 GiB for every Save in the process together, in file bytes (an atomic budget charged each pack plus 8 KiB and about 0.1% for its pages, which are 4 KiB, set and read back, at each put and given back when the spill drops); a bound reached stops new puts, not the Save. Failures: a folder that is there but cannot be used, and a refused open, put or read fail the Save with that refusal (`... the pack spill in <dir>: ...`), and a record missing or not authenticating fails it `Integrity` | [`packs.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/packs.rs), [`store/handle.rs`](../../../../engine/crates/layerfs-store-service/src/store/handle.rs) `producer` |
 
 ## Invariants
 

@@ -276,8 +276,8 @@ fn a_worker_sends_the_total_to_the_caller_s_writer() {
     }
 }
 
-/// A stand-in worker whose estimate is below the bytes it streams (as a
-/// hard link makes it): `total` follows `done` up and `finalize` is exact.
+/// A stand-in worker whose estimate is below the bytes it streams.
+/// `total` follows `done` up and `finalize` is exact.
 #[test]
 fn a_worker_estimate_below_the_bytes_written_is_raised_to_done() {
     let home = private_home("est-home");

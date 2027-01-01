@@ -90,7 +90,7 @@ machine's worker, or in a Sandbox's daemon.
 | `store.attach` | records; the Store's address and login are dialled here for a locally executing machine | `store.reach`: the machine's check | — | [`src/admin/with_users.rs`](../../../control/crates/layerfs-store/src/admin/with_users.rs) |
 | `backup.create` | uploads to the bucket | `store.file` `stage`, `read`, `unstage` | — | [`jobs/create.rs`](../../../control/crates/layerfs-store/src/backup/jobs/create.rs) |
 | `machine.*`, `store.create`, `store.connect`, `store.disconnect`, `store.detach`, `backup.connect`, `backup.disconnect`, `backup.list`, `backup.restore` | all of it | — | — | [Machines](machines/README.md), [Backups](backups/README.md) |
-| `sandbox.create`, `sandbox.remove` | records, intent | `sandbox.host` with the internal host ops `sandbox.create` and `sandbox.close` (the worker runs the same host code on its own `linux-host`) | started, stopped | [`send.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/send.rs), [`remove.rs`](../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs), [`machine/call.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/call.rs) |
+| `sandbox.create`, `sandbox.remove` | records and folder guard | `sandbox.host` with the internal host ops `sandbox.create` and `sandbox.close` (the worker runs the same host code on its own `linux-host`) | started, stopped | [`send.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/send.rs), [`remove.rs`](../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs), [`machine/call.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/call.rs) |
 | `workspace.mount`, `commit`, `unmount`, `status` | — (local machine: dials the daemon) | `sandbox.host`; the worker dials the daemon | serves it | `route.rs` |
 | `workspace.exec` | sends the command | runs `bash -c` through the Sandbox runtime (always the machine) | — | [`exec/call.rs`](../../../control/crates/layerfs-workspace/src/exec/call.rs) |
 | `workspace.cancel` (`--exec E` for one command) | where the record is | an unreached worker answers `{outcome: "unknown"}`, nothing changed | — | `workspace/exec.rs`, [`exec/settle.rs`](../../../control/crates/layerfs-sandbox/src/exec/settle.rs) |
@@ -109,7 +109,7 @@ macOS and Linux, none on Windows) is where a sqlite Store goes when
 `store create` names no machine, one end of every `store move`, and the
 machine a `backup restore` installs on; on a host with none those refuse
 `Unsupported`. This computer is never a machine: see
-[Platforms](machines/platforms.md#host-platformshost).
+[Platforms](machines/platforms.md#host-platformhost).
 
 `plan` reads no worker record and dials nothing; the first worker call
 dials `machine/<m>/worker.json` and a worker not recorded or not answering
@@ -169,17 +169,21 @@ ordinary slots are occupied. Eight ordinary threads and two independently
 reserved management threads serve the admitted connections. Admission uses a
 fixed queue and a capped frame with an absolute deadline. The management
 socket reports worker identity and can request a drain even when every
-ordinary thread is occupied. The drain fences new operations, closes both
+ordinary thread is occupied. The drain fences new operations, closes all three
 listeners, and joins admitted connections before releasing the lifetime lock.
 The idle drain starts after 60 seconds without an admitted call, checked every
 five seconds. Connections that never submit an authenticated operation leave
 the idle deadline unchanged.
 
+The Store method's access classification selects either the read or the
+write route. Each route checks its own host worker allowlist. A read that
+falls back to direct execution skips the write route.
+
 The CLI can route bounded local SQLite reads to the host worker after
 argument and scope checks: `file.read`, `file.stat`, `file.list`,
 `file.glob`, `file.grep`, `file.history`, `file.blame`, `commit.get`,
 `commit.list`, `commit.diff`, `branch.list` (which also answers
-`branch.get`), `project.stats` and the Store-wide `store.stats`
+`branch.get`), `project.stats` and the Store-wide `store.get --with stats` (internal `store.stats`)
 (`ReadMethod`: one list, with its argument and answer checks, for both
 Store kinds; layerfs-project#274). Each answers within the engine's own
 reply budget (48 KiB, 64 KiB for commit and branch list pages), far below
@@ -209,15 +213,21 @@ one `store.write` request each (S2.2). For `file write` and an unscoped
 `file apply`, the CLI opens its stdin or `--from` input but leaves it unread
 when the Store looks eligible. At the call boundary an eligible call
 streams that input in bounded frames, and any other call reads it whole
-and runs directly, as before. A single-change write sends one request
+and runs directly, as before. Both paths translate each apply change in
+place, reusing its field list and key buffers. A borrowed request first
+copies the fields once. A single-change write sends one request
 frame when it fits 64 KiB, and otherwise runs directly. The worker
 commits only after it has read the input's end frame. A failure before the
 caller has written that frame commits nothing and is a definite refusal
 (the worker's own, when it refused early). After it, a lost or invalid
 answer is `Unknown` with the request ID. An engine-uncertain outcome and
 an answer the worker could not deliver are kept under
-`machine/<host>/retained/` and reported by `machine.worker.retained`.
-SDK calls, PostgreSQL writes and guest Stores use their existing routes.
+`machine/<host>/retained/`. The [doctor tree](doctor/README.md) omits
+the host worker. For a file mutation sent through that worker, check the
+[Commit attempt](machines/workers-and-reach.md) using the request ID.
+SDK calls, PostgreSQL Stores without `login_revision` (or when the host
+machine is stopped or a request does not fit), and guest Stores use their
+existing routes.
 The non-streaming metadata writes `branch.fork`, `branch.remove`,
 `branch.merge`, `branch.publish` and `project.hide_path` go to the worker
 the same way on both Store kinds, as one `store.write` request with no body

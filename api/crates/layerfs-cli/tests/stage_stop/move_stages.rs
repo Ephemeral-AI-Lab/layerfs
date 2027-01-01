@@ -215,6 +215,75 @@ fn case(way: Way, point: &str, phase: &str, coop: Coop, committed: bool, how: Ki
     assert_settled_invariants(&h.home, "s", &settled);
 }
 
+#[test]
+fn stopped_snapshot_needs_no_worker_to_remove_the_local_store() {
+    use layerfs_home::disk::paths;
+    let h = home("offline-after-snapshot", Way::Push);
+    let parked = park(
+        &h.home,
+        &["store", "move", "s", WORKER],
+        "store.move",
+        "AfterSnapshot",
+    );
+    let ended = parked.stop(Kill::Sigint).unwrap();
+    assert_eq!(ended.status.code(), Some(130), "{ended:?}");
+    std::fs::remove_file(paths::worker_record(&h.home, WORKER)).unwrap();
+    call(&h.home, &["store", "remove", "s"]);
+    assert!(!paths::store_file(&h.home, "s").exists());
+}
+
+#[test]
+fn a_late_destination_collision_keeps_the_first_piece_recoverable() {
+    use layerfs_home::disk::paths;
+    let h = home("late-collision", Way::Push);
+    let mut parked = park(
+        &h.home,
+        &["store", "move", "s", WORKER],
+        "store.move",
+        "DuringSend",
+    );
+    let target = paths::store_file(&h.worker.root, "s");
+    let partial = target.with_extension("sqlite.incoming");
+    assert!(partial.is_file());
+    std::fs::write(&target, b"foreign").unwrap();
+    parked.go();
+    let ended = parked.ended();
+    assert_eq!(
+        ended.refusal().unwrap().get_text("error"),
+        Some("Exists"),
+        "{ended:?}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"foreign");
+    assert!(partial.is_file());
+    std::fs::remove_file(&target).unwrap();
+    call(&h.home, &["store", "move", "s", WORKER]);
+    assert!(!partial.exists());
+    assert_eq!(branch_heads(&h.home, "s/p"), h.heads);
+}
+
+/// The source remains authoritative even if staging wrote bytes before
+/// reporting a full disk. Retry must clean exactly this operation's copy.
+#[test]
+fn move_close_failure_keeps_the_source_and_allows_explicit_recovery() {
+    use crate::common::{layerfs, run};
+    use layerfs_home::disk::paths;
+    let h = home("close-full", Way::Pull);
+    let source = paths::store_file(&h.worker.root, "s");
+    let local = paths::store_file(&h.home, "s");
+    let words = ["store", "move", "s", HOST_MACHINE];
+    let result = run(layerfs(&h.home, &words).env("LAYERFS_FAIL_MOVE_CLOSE", "1"));
+    assert!(!result.status.success());
+    assert!(source.is_file() && !local.exists());
+    assert!(local.with_extension("sqlite.incoming").is_file());
+    assert_eq!(branch_heads(&h.home, "s/p"), h.heads);
+    call(&h.home, &words);
+    assert!(!source.exists() && local.is_file());
+    assert!(!local.with_extension("sqlite.incoming").exists());
+    assert_eq!(branch_heads(&h.home, "s/p"), h.heads);
+    let data = call(&h.home, &["file", "read", "s/p", "main", "/a.txt"]);
+    assert_eq!(data.get_text("text"), Some(TEXT));
+}
+
 macro_rules! kind {
     (sigkill) => {
         Kill::Sigkill
@@ -263,4 +332,31 @@ cases! {
     pull_before_record: Pull, "BeforeRecord", "record", Stopped("record"), false => sigkill sigint;
     pull_after_record: Pull, "AfterRecord", "retire", Stopped("retire"), true => sigkill sigint;
     pull_after_retire: Pull, "AfterRetire", "retire", Finishes, true => sigkill sigint;
+}
+
+#[test]
+fn an_unmarked_compaction_cannot_clear_another_runs_history() {
+    use layerfs_api::home::{paths, read_record, with_field, write_record};
+    use layerfs_home::record::intent::Op;
+
+    let h = home("competing-compact", Way::Pull);
+    let mut parked = park(
+        &h.home,
+        &["store", "compact", "s"],
+        "store.compact",
+        "BeforeMarker",
+    );
+    let path = paths::store_record(&h.home, "s");
+    let record = read_record(&path).unwrap().unwrap();
+    let other = Op::begin("store.compact", "mark", SdkValue::Null).unwrap();
+    let history = other.last_op("stopped", 42);
+    let record = with_field(record, "last_op", history.clone());
+    let record = with_field(record, "op", other.to_record().clone());
+    write_record(&path, &record).unwrap();
+    parked.go();
+    let ended = parked.ended();
+    assert!(ended.status.success(), "{ended:?}");
+    let after = read_record(&path).unwrap().unwrap();
+    assert_eq!(after.get("op"), Some(other.to_record()));
+    assert_eq!(after.get("last_op"), Some(&history));
 }

@@ -1,6 +1,6 @@
 # store family
 
-> **Status:** Current architecture guide for LayerFS 2.0.1; maintained with the source.
+> **Status:** Current architecture guide for LayerFS 2.0.2; maintained with the source.
 
 The `store` calls: list and read Stores, create a sqlite Store, connect a PostgreSQL database as a Store with its login, attach machines to it, move, remove, compact, upgrade and check a Store, within the [SDK](README.md). `store.doctor` is one of [the doctors](../../control/doctor/README.md).
 
@@ -45,6 +45,7 @@ The `store` calls: list and read Stores, create a sqlite Store, connect a Postgr
 | [`store.upgrade`](#storeupgrade) | both | `{ outcome }` | `admin` |
 | [`store.doctor`](#storedoctor) | both | the doctor report | `admin` |
 | [`store.verify`](#storeverify) | both | the data audit report | `admin` |
+| [`store.tree`](#storetree) | both | the Store and its projects | `admin` |
 
 A sqlite Store is opened with the Normal profile (WAL,
 `synchronous=NORMAL`), the only SQLite Store profile; its record carries the
@@ -66,7 +67,11 @@ owner; `blocked` when a sqlite Store's machine is not ready, with
 else `ready`. A dead Store `op` never makes the Store `broken` `unresolved` or
 blocks subsequent calls: the next call that takes the Store's record for an
 operation settles the dead `op` under the Store's lock into `last_op { name, phase, at, outcome: "stopped" }`
-alongside any implied `leftovers`. A later successful completion of the same
+alongside any implied `leftovers`. Engine maintenance uses the published
+format or run marker. An upgrade already at the target format finishes
+without a stopped result. An uncertain compaction still at its
+initial mark leaves the previous `last_op` untouched.
+A later successful completion of the same
 operation clears `last_op` while preserving any `last_op` of another operation. A live exclusive operation (move, remove,
 upgrade, restore) refuses `Busy` for reads; a live compaction or backup does
 not refuse reads. This is the one records-only derivation `store list`,
@@ -78,7 +83,7 @@ not refuse reads. This is the one records-only derivation `store list`,
 Every Store, from the home's records.
 
 ```text
-CLI     layerfs store list [--machine M] [--with stats]
+CLI     layerfs store list [--machine M] [--with stats,format]
 Node    await layerfs.store.list({ machine, with })
 ```
 
@@ -97,6 +102,7 @@ Node    await layerfs.store.list({ machine, with })
 | `items[].backups[]` short | `bucket` |
 | `items[].backups[]` long | `bucket, file, sha256, heads_sha256, last, attempt` |
 | `--with stats` | adds `size` |
+| `--with format` | adds `format` |
 | call | writes one call-log line; MCP `admin` |
 
 Reads every `store/*/record.json`; a machine's state is derived once for
@@ -709,7 +715,7 @@ CLI     layerfs store repair-mount-holders <project> <branch> <action> [--op HEX
 | --- | --- |
 | `list` | one page of holders by op, read-only |
 | `preview` | the same page (what `settle` and `release` would act on), read-only |
-| `settle` | marks exactly `--op` uncertain, answering `{ action, operation, status: "uncertain" }`; a holder whose `liveness` is `live` is refused `InUse` unless `--force` (or `--legacy` for a row without evidence); a row released since it was listed is `NotFound`; a later call reports `Unresolved`, never `Busy` |
+| `settle` | marks exactly `--op` uncertain, answering `{ action, operation, status: "uncertain" }`; a holder whose `liveness` is `live` is refused `InUse` unless `--force` (or `--legacy` for a row without evidence); a row released since it was listed is `NotFound`; a later call reports `Unresolved`, never `Busy`. A Commit of that mount that starts later and has something to publish is refused (`holder label is gone`), so use `--force` only for a mount that is gone, or whose uncommitted files you have copied out |
 | `release` | needs the preceding settle; retains the row with status `done` and `action=release;operator=NAME;op=HEX` in `evidence` (replacing the `place:v1;...` place tokens a live row keeps there) and clears the owner columns, so the unique owner key cannot block a remount, answering `{ action, operation, status: "done" }`. The row is stamped no earlier than one millisecond after the Branch's newest done row, so a host whose clock is behind still ranks it newest. A Branch keeps its newest 100 done rows: a release deletes the oldest beyond them, never the row it retains. On PostgreSQL the holder's own session keeps its advisory keys until the owner releases its op (that release unlocks them and leaves the done row) or the session closes |
 | `settle_legacy` | marks only mount rows with missing owner or place evidence: `{ action, settled }` |
 | `audit` | one page of the Branch's retained `done` rows, oldest first by `(updated_ms, op)`; the next page starts strictly after the last row, so a release between two pages repeats no row and skips none of the Branch's own (releases are serialized and each is stamped after its Branch's newest done row). The audit selects by project and Branch name, while the stamp follows only the current Branch's rows: after a Branch (or its project) is removed and created again under the same names, a release of the new Branch whose host clock is not past the earlier Branch's newest stamp sorts among the earlier rows, and a cursor already past them misses it; a read without `cursor` returns every retained row. Changes nothing |
@@ -776,23 +782,22 @@ Node    await layerfs.store.compact(store, { on_progress })
 Reclaims one Store's dead bytes by rebuilding it from its live history: the
 only byte-reclaiming call, with no confirm, force or dry run and no
 automatic collection ([`compact.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact.rs)).
-It records a `compact` operation in the Store's record while it runs and
-writes its own operation record beside the Store before the first
-checkpoint; it verifies the rebuilt Store and installs it by rename. A
-definite failure before the rename keeps the old Store and its generation;
-an installed-but-uncertain reply is reported, never deleted. A Store with
-less than 10% dead bytes is `unchanged`: the run marks only and writes
-nothing. On SQLite the dead bytes include the dead records inside packs the
+It records a `compact` operation in the Store's record while it runs.
+On SQLite, `store get --with live` shows `mark` throughout a new run.
+Progress callbacks still name the current step. A legacy marker shows its
+recorded phase. The engine records admission beside the file, verifies the
+rebuild, saves the report and installs by rename. A definite failure before
+the rename keeps the old Store and its generation. After an uncertain
+install, the next call can return the saved report. A Store with less
+than 10% dead bytes is `unchanged` and the mark rolls back without writing
+the Store or creating scratch. On SQLite the dead bytes include the dead records inside packs the
 run keeps, and the rebuild writes each such pack again without them;
 `kept_waste` (`{dead_in_retained_packs_bytes, delta_bases_bytes,
 inode_blocks_bytes}`) reports what the rebuild still kept. A sqlite Store on
 another machine is compacted by that machine's worker, which sends the same
-phases; the call starts no machine. A returned run's record left unresolved
-is settled in `record.json` via `settle::touch` (probing `<store>.compact-op` or
-PostgreSQL `gc_op` outside the Store lock and recording `compaction` in
-`leftovers` without deleting compaction bytes outside the writer lane) and then
-adopted and settled under the engine's writer lane by the next `store compact`,
-which clears `compaction` from `leftovers` once confirmed clean
+phases. The call starts no machine. The next `store compact` adopts the
+engine's marker under the writer lane. A confirmed clean report also clears
+any legacy duplicate `compaction` entry from the Store's `leftovers`
 ([`compact_report.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact_report.rs)).
 Progress phases: `mark`, `build` (byte-counted on SQLite from retained pack
 bytes), `verify`, `install` (SQLite; an `unchanged` run sends `mark` only),
@@ -803,12 +808,14 @@ active.
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Unavailable` | the Store's machine is stopped, records no worker, or its worker does not answer (the Store is `blocked`) | `fix: layerfs machine start <machine>` |
-| `Unavailable` | the machine's worker is of another build | `fix: layerfs machine start <machine>`, which replaces the worker and keeps the machine's Sandboxes |
+| `Unavailable` | the machine's worker is of another build | no `fix`: the message names `layerfs machine start <machine>` with the CLI meant, which replaces the worker and closes the Sandboxes on the machine |
 | `Unavailable` | the machine's record has no `vm_name` (the Store is `blocked`, `outdated`), or a live read found its VM gone (`blocked`, `missing`; LF14); it carries `blocked_by {machine, reason}` and nothing is dialled (LF10) | `fix`: the machine's own, `layerfs store remove <store> && … && layerfs machine remove <machine>` (UI2-8) |
 | `Busy` | a machine operation holds the machine, or a compaction of the Store runs here or in the worker; it carries `op` (`{name: compact, phase, started_at}`) | |
+| `Busy` | PostgreSQL: an import into the Store runs, on any host (raised `BusyOp`). It can name an older import that was killed; if that one was marked uncertain, the kind is `Unresolved` | run it again after the import |
+| `Busy` | PostgreSQL: another connection held a table for longer than the lock timeout (30 s unless set); it carries no detail | run it again |
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
 | `Stopped` | stopped by the caller before install (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite and `null` for PostgreSQL) | |
-| `Unresolved` | the engine's admission met a Store-scope GC intent (compaction) marked uncertain, with no `gc_op` row to settle it (PostgreSQL); it carries the intent's `{entity, phase, op}`. The flag alone decides, not the owner's liveness | no call clears this one: `store compact` meets the same intent again, and `store repair-mount-holders` reaches only project scope. An operator clears it at the engine: `gc_mark_uncertain` on the intent, then `gc_release` (or `gc_release_done`, which keeps a `done` audit row). The `fix` the refusal carries automatically (`layerfs store compact <store>`, from `with_store_fix`) does not apply to this case |
+| `Unresolved` | the engine's admission met the label of another operation that is marked uncertain (PostgreSQL); it carries the intent's `{entity, phase, op}` | of an import or a compaction: run it again once that has ended, and it removes the label. Of a mount, a merge or a removal: `store repair-mount-holders`, which lists such labels and releases one by its `op` |
 | `Unknown` | the reply was lost after the request went out; the dead `op` settles to `last_op` on the next call that takes the record for an operation (and the next `store compact` adopts leftovers) | `fix: layerfs store compact <store>` |
 | `Failed` or `Unknown` | PostgreSQL compaction settled, but releasing its exclusive intent was refused or the release reply was lost. `cleanup` carries `phase: release`, the operation ID (`op`), and the installed `generation`. | `fix: layerfs store compact <store>` |
 | `Capacity` | a real allocation refusal during the rebuild; the old Store is kept | |
@@ -943,7 +950,7 @@ Source: [`store.doctor`](../../../../api/crates/layerfs-api/src/families/store/s
 | `InvalidInput` | a bad name or option; a folder scope | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
 | `NotFound` | no Store of that name | [`store.rs`](../../../../control/crates/layerfs-store/src/admin/record/store.rs) |
 | `Busy`, `Unresolved` | another operation's `op`; an unresolved one is shown by `store get` and cleared by the call its `fix` names | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs) |
-| `Unavailable` | a stopped machine; a machine whose record has no `vm_name` or whose VM is gone, with `blocked_by {machine, reason: outdated | missing}` and the machine's fix (LF10, LF14); a server that does not answer | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`postgresql/open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) |
+| `Unavailable` | a stopped machine; a machine whose record has no `vm_name` or whose VM is gone, with `blocked_by {machine, reason: outdated \| missing}` and the machine's fix (LF10, LF14); a server that does not answer | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`postgresql/open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) |
 | `Unsupported` | new work on a removed platform's machine | [`service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs), [`guard/platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs) |
 | `Unknown` | a step's answer was lost; an uncertain move or remove appends to `log/uncertain.jsonl`, and nothing is cleaned up on a guess | [`sqlite/family.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/family.rs) |
 

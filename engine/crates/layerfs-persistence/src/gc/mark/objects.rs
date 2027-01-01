@@ -240,9 +240,9 @@ impl HistoryProvider {
     }
 
     /// The §6.3 compaction mark: the same closure and digest, with every
-    /// reached object written to the compaction's temp-file visited table
-    /// (`<store>.compact-visited`) when the walk is done. The §7 build attaches
-    /// that same file, so it never rebuilds an in-memory `object_id -> pack`
+    /// reached object written to the compaction's temp-file visited table at
+    /// `scratch` when the walk is done. The §7 build attaches that same file, so
+    /// it never rebuilds an in-memory `object_id -> pack`
     /// map from a second `object_location` scan. On PostgreSQL the visited set
     /// is the `pg_temp` table the Phase M mark fills, so the path is unused.
     ///

@@ -1,18 +1,19 @@
-//! Whole-Sandbox destruction under the beside-folder discovery guard.
+//! Sandbox and daemon destruction under the beside-folder discovery guard.
 //!
-//! Validation of every environment, daemon and Workspace record precedes every
-//! effect. Once runtime death is established, the run folder and private root
-//! go before the binding-scoped Store rows; the retired tombstone and record
+//! Validation of each target's environment, daemon and Workspace records
+//! precedes every effect. Once runtime death is established, its run folder and
+//! private root go before the binding-scoped Store rows. The tombstone and record
 //! folder go last. Every retry re-reads the persisted Workspace records, so a
 //! crash after any completed Store prefix cannot lose the remaining bindings.
 use crate::lifecycle::mount_intents::{recorded_bound, Bound};
+use crate::record::reopen::{Recorded, RecordedDaemon};
 use crate::record::DaemonRecord;
 use crate::route::machine::Host;
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_protocol::StoreKind;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How runtime death is established before Store rows may be discarded.
 pub enum Runtime {
@@ -33,10 +34,19 @@ pub struct Destroyed {
     pub ending: Vec<(String, Vec<Bound>)>,
 }
 
-struct Validated {
-    environment: DaemonRecord,
-    daemons: Vec<(String, DaemonRecord)>,
-    bound: BTreeMap<String, Vec<Bound>>,
+pub(super) struct Target {
+    pub(super) record: DaemonRecord,
+    pub(super) owner: RecordedDaemon,
+    pub(super) running: bool,
+}
+
+/// Admission fixes the targets. A drain can retire a whole daemon, but
+/// cannot authorize a new one or erase our pending Store cleanup.
+pub(super) struct Validated {
+    pub(super) environment: DaemonRecord,
+    environment_handle: Recorded,
+    pub(super) daemons: BTreeMap<String, Target>,
+    pub(super) bound: BTreeMap<String, Vec<Bound>>,
     /// The environment record is already deleted: the marker a validated
     /// attempt wrote before its first effect is the resume authority.
     resume: bool,
@@ -68,40 +78,146 @@ pub fn in_progress(directory: &Path) -> Result<bool, SdkRefusal> {
 /// environment record proves that the runtime stop completed, so this uses
 /// the stopped-runtime deletion semantics and re-reads every surviving
 /// Workspace record for Store cleanup.
-pub fn resume(
-    host: &Host,
-    directory: &Path,
-    extra: &[(String, Vec<Bound>)],
-) -> Result<Destroyed, SdkRefusal> {
-    destroy(host, directory, Runtime::Gone { stopped: true }, extra)
+pub fn resume(host: &Host, directory: &Path) -> Result<Destroyed, SdkRefusal> {
+    destroy(host, directory, Runtime::Gone { stopped: true })
 }
 
-fn validate(host: &Host, id: &str, directory: &Path) -> Result<Validated, SdkRefusal> {
-    let (environment, resume) = match crate::record::discovery::started(directory)? {
-        Some(record) => (record, false),
-        None => {
-            let resumed = layerfs_home::record::file::read_record(&marker(directory))?
-                .as_ref()
-                .and_then(DaemonRecord::decode);
-            match resumed {
-                Some(record) => (record, true),
-                None => {
-                    return Err(refused(
-                        "NoSuchSandbox",
-                        format!("no Sandbox {id} runs on this machine"),
-                    ))
+/// An unrecorded daemon has no discovery records to enumerate its Workspaces.
+/// Its per-Workspace overlay is therefore mandatory custody evidence: every
+/// mount copies `overlay/template.sqlite` to its own namespace database. Any
+/// other overlay entry, an unreadable overlay directory, or a mount under the
+/// daemon folder prevents both signalling and deletion. Check again after
+/// death to close the admission race before removing the folder.
+fn prove_unrecorded_empty(daemon: &crate::Daemon) -> Result<(), SdkRefusal> {
+    let directory = daemon.directory();
+    let unknown = || {
+        refused(
+            "Busy",
+            format!(
+                "unrecorded daemon folder {} cannot prove that it holds no Workspace mount or binding; the folder was kept",
+                directory.display()
+            ),
+        )
+    };
+    let overlay = directory.join("overlay");
+    match std::fs::read_dir(&overlay) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(failed)?;
+                if entry.file_name() != "template.sqlite" {
+                    return Err(unknown());
                 }
             }
         }
-    };
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && daemon.process().is_none_or(|process| process.gone()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(unknown()),
+        Err(error) => return Err(failed(error)),
+    }
+    if !crate::spawn::mounts_under(directory)
+        .map_err(failed)?
+        .is_empty()
+    {
+        return Err(unknown());
+    }
+    Ok(())
+}
+
+/// End one exact daemon. Its mounts may only be cleared after Stop succeeds.
+/// A stopped handle is supplied only after the backend proved death.
+fn retire_daemon(
+    mut daemon: crate::Daemon,
+    grace: Option<u16>,
+    before_delete: impl FnOnce(&crate::Daemon) -> Result<(), SdkRefusal>,
+) -> Result<(), SdkRefusal> {
+    if let Some(seconds) = grace {
+        daemon
+            .stop(seconds)
+            .map_err(crate::route::daemon::refusal::wire)?;
+    }
+    if daemon.process().is_some_and(|process| !process.gone()) {
+        return Err(refused(
+            "Busy",
+            "daemon exit could not be confirmed; cleanup can be retried",
+        ));
+    }
+    before_delete(&daemon)?;
+    daemon.delete().map_err(crate::route::daemon::refusal::wire)
+}
+
+pub(crate) fn unrecorded(daemon: crate::Daemon, grace: u16) -> Result<(), SdkRefusal> {
+    prove_unrecorded_empty(&daemon)?;
+    retire_daemon(daemon, Some(grace), prove_unrecorded_empty)
+}
+
+pub(crate) fn orphan(
+    mut found: Vec<layerfs_os::process::LocalProcess>,
+    make: impl FnOnce(
+        Option<layerfs_os::process::LocalProcess>,
+    ) -> Result<crate::Daemon, crate::RuntimeError>,
+) -> Result<(), crate::RuntimeError> {
+    if found.len() > 1 {
+        return Err(crate::RuntimeError::Protocol(
+            "multiple unrecorded daemon processes name one setup; none was signalled or deleted",
+        ));
+    }
+    unrecorded(make(found.pop())?, 5)
+        .map_err(|e| crate::RuntimeError::Io(std::io::Error::other(e.message)))
+}
+
+fn run_cleanup_refusal(left: Vec<SdkValue>) -> SdkRefusal {
+    let mut refusal = refused(
+        "Failed",
+        "Sandbox runtime roots could not all be removed; Store bindings and records were kept for retry",
+    );
+    refusal.detail = SdkValue::map([("left", SdkValue::List(left))]);
+    refusal
+}
+
+/// A folder name and the record inside it must agree before either can
+/// authorize stopping a daemon or releasing that Store's bindings.
+fn daemon_record(directory: &Path, store: &str) -> Result<DaemonRecord, SdkRefusal> {
+    crate::record::discovery::daemon_record(directory, store)
+        .map_err(|why| refused("Busy", why.message))?
+        .filter(|record| record.store() == Some(store))
+        .ok_or_else(|| refused("Busy", format!("cannot verify the daemon of Store {store}")))
+}
+
+fn environment(directory: &Path, id: &str) -> Result<(DaemonRecord, bool), SdkRefusal> {
+    if let Some(current) = crate::record::discovery::started(directory)? {
+        return Ok((current, false));
+    }
+    layerfs_home::record::file::read_record(&marker(directory))?
+        .as_ref()
+        .and_then(DaemonRecord::decode)
+        .map(|saved| (saved, true))
+        .ok_or_else(|| {
+            refused(
+                "NoSuchSandbox",
+                format!("no Sandbox {id} runs on this machine"),
+            )
+        })
+}
+
+pub(super) fn validate(host: &Host, directory: &Path) -> Result<Validated, SdkRefusal> {
+    let id = host.sandbox()?;
+    let (environment, resume) = environment(directory, id)?;
     // Validate the environment before reading any effect-bearing owner.
-    crate::record::reopen::recorded(host, id, &environment)?;
-    let mut daemons = Vec::new();
+    let environment_handle = crate::record::reopen::recorded(host, id, &environment)?;
+    let mut daemons = BTreeMap::new();
     for store in crate::record::discovery::daemon_stores(directory)? {
-        if let Some(record) = crate::record::discovery::daemon_record(directory, &store)? {
-            crate::record::reopen::recorded_daemon(host, id, &record)?;
-            daemons.push((store, record));
-        }
+        let record = daemon_record(directory, &store)?;
+        let owner = crate::record::reopen::recorded_daemon(host, id, &record)?;
+        let running = owner.running()?;
+        daemons.insert(
+            store,
+            Target {
+                record,
+                owner,
+                running,
+            },
+        );
     }
     let mut bound = BTreeMap::<String, Vec<Bound>>::new();
     let workspace = directory.join("workspace");
@@ -133,6 +249,7 @@ fn validate(host: &Host, id: &str, directory: &Path) -> Result<Validated, SdkRef
     }
     Ok(Validated {
         environment,
+        environment_handle,
         daemons,
         bound,
         resume,
@@ -141,23 +258,65 @@ fn validate(host: &Host, id: &str, directory: &Path) -> Result<Validated, SdkRef
 
 /// Stops and deletes the environment and every recorded daemon, removes the
 /// owned run tree, discards exactly the persisted Workspace bindings, then
-/// removes the record folder. `extra` adds live in-memory bindings for mounted
-/// Workspaces whose record write did not complete; persisted records remain
-/// the retry authority.
-pub fn destroy(
+/// removes the record folder.
+pub fn destroy(host: &Host, directory: &Path, runtime: Runtime) -> Result<Destroyed, SdkRefusal> {
+    finish(host, directory, runtime, validate(host, directory)?)
+}
+
+/// Draining may retire Workspace records. Keep their exact pre-drain bindings,
+/// and never transfer a close to a replacement that reused the Sandbox name.
+pub(super) fn finish_close(
+    host: &Host,
+    directory: &Path,
+    mut validated: Validated,
+    grace: u16,
+) -> Result<Destroyed, SdkRefusal> {
+    let (current, resume) = environment(directory, host.sandbox()?)?;
+    if current != validated.environment {
+        return Err(refused("Busy", "Sandbox changed during close"));
+    }
+    // A Workspace unmount may reclaim its dead daemon under this same
+    // guard. Skip a completed reclaim, never a damaged or replaced record.
+    for (store, target) in std::mem::take(&mut validated.daemons) {
+        let dir = crate::record::discovery::daemon_dir(directory, &store);
+        if !dir.try_exists().map_err(failed)? && !target.owner.running()? {
+            continue;
+        }
+        if daemon_record(directory, &store)? != target.record {
+            return Err(refused("Busy", "daemon changed during close"));
+        }
+        validated.daemons.insert(store, target);
+    }
+    validated.resume = resume;
+    let runtime = if resume {
+        Runtime::Gone { stopped: true }
+    } else {
+        Runtime::Stop(grace)
+    };
+    finish(host, directory, runtime, validated)
+}
+
+fn finish(
     host: &Host,
     directory: &Path,
     runtime: Runtime,
-    extra: &[(String, Vec<Bound>)],
+    validated: Validated,
 ) -> Result<Destroyed, SdkRefusal> {
     let id = host.sandbox()?;
-    let mut validated = validate(host, id, directory)?;
-    for (store, bound) in extra {
-        validated
-            .bound
-            .entry(store.clone())
-            .or_default()
-            .extend(bound.iter().cloned());
+    // No command starts from here, and none that runs outlives its Workspace.
+    // A resumed attempt did this before its first effect.
+    if !validated.resume {
+        crate::exec::settle::cancel_all(directory, None)?;
+    }
+    let mut bindings = validated.bound;
+    // Never feed retired paths into a drain. A replacement can own the name.
+    for store in validated.daemons.keys() {
+        for retired in crate::record::unmount_guard::retired_by(directory, store)? {
+            bindings
+                .entry(store.clone())
+                .or_default()
+                .extend(retired.intent);
+        }
     }
     if !validated.resume {
         layerfs_home::record::file::write_entity(
@@ -167,48 +326,34 @@ pub fn destroy(
     }
     stage("destroy:Validated");
 
-    let mut runtime_stopped = false;
+    let grace = match runtime {
+        Runtime::Stop(grace) => {
+            if let Some(mut owner) = validated.environment_handle.stop_handle()? {
+                owner
+                    .stop(grace)
+                    .map_err(crate::route::daemon::refusal::wire)?;
+            }
+            grace
+        }
+        Runtime::Gone { .. } => 5,
+    };
+    // Only errors after this point carry proof that the runtime has stopped.
     let result = (|| {
-        let grace = match runtime {
-            Runtime::Stop(grace) => {
-                if let Some(mut owner) =
-                    crate::record::reopen::recorded(host, id, &validated.environment)?.for_stop()?
-                {
-                    owner
-                        .stop(grace)
-                        .map_err(crate::route::daemon::refusal::wire)?;
-                }
-                runtime_stopped = true;
-                grace
-            }
-            Runtime::Gone { .. } => {
-                runtime_stopped = true;
-                5
-            }
-        };
         stage("destroy:AfterKill");
-        for (_, record) in &validated.daemons {
-            let recorded = || crate::record::reopen::recorded_daemon(host, id, record);
-            let mut owner = match recorded()?.for_stop()? {
-                Some(mut live) => {
-                    live.stop(grace)
-                        .map_err(crate::route::daemon::refusal::wire)?;
-                    live
-                }
-                None => recorded()?.stopped(),
+        for target in validated.daemons.into_values() {
+            let recorded = target.owner;
+            let (daemon, stop) = match recorded.for_close()? {
+                Some(live) => (live, Some(grace)),
+                None => (recorded.stopped(), None),
             };
-            owner
-                .delete()
-                .map_err(crate::route::daemon::refusal::wire)?;
+            retire_daemon(daemon, stop, |_| Ok(()))?;
         }
         // A resumed attempt already deleted the environment record; its run tree
         // and private root are still removed by `close_run` below.
         let delete_environment =
             !validated.resume && !matches!(runtime, Runtime::Gone { stopped: false });
         if delete_environment {
-            if let Some(mut owner) =
-                crate::record::reopen::recorded(host, id, &validated.environment)?.stopped()
-            {
+            if let Some(mut owner) = validated.environment_handle.stopped() {
                 owner
                     .delete()
                     .map_err(crate::route::daemon::refusal::wire)?;
@@ -216,12 +361,26 @@ pub fn destroy(
         }
         // Also covers a runtime found gone without Delete and a partially deleted
         // private root. Ownership markers keep unrelated Sandboxes untouched.
-        crate::record::sweep::close_run(&host.home, directory, &validated.environment);
+        let swept = crate::record::sweep::close_run(&host.home, directory, &validated.environment);
+        if !swept.failed.is_empty() {
+            let left = swept
+                .failed
+                .into_iter()
+                .map(|(path, why)| {
+                    SdkValue::text(format!(
+                        "runtime root {} was not removed: {why}",
+                        path.display()
+                    ))
+                })
+                .collect();
+            return Err(run_cleanup_refusal(left));
+        }
         stage("destroy:AfterRunDeletion");
 
         let mut left = Vec::new();
         let mut ending = Vec::new();
-        for (store, bound) in validated.bound {
+        // Includes Workspace-only Stores and the caller's live bindings.
+        for (store, bound) in bindings {
             if bound.is_empty() {
                 continue;
             }
@@ -298,15 +457,141 @@ pub fn destroy(
         Ok(Destroyed { left, ending })
     })();
     result.map_err(|mut refusal: SdkRefusal| {
-        if runtime_stopped {
-            refusal.detail = layerfs_home::disk::with_field(
-                refusal.detail,
-                crate::lifecycle::force_remove::RUNTIME_STOPPED,
-                SdkValue::Bool(true),
-            );
-        }
+        refusal.detail = layerfs_home::disk::with_field(
+            refusal.detail,
+            crate::lifecycle::force_remove::RUNTIME_STOPPED,
+            SdkValue::Bool(true),
+        );
         refusal
     })
+}
+
+/// Reclaim exactly one Store. Host mounts can outlive their removed daemon
+/// record. Clean those paths without claiming authority over any Store rows.
+pub(crate) fn destroy_daemon(
+    host: &Host,
+    directory: &Path,
+    store: &str,
+    grace: u16,
+) -> Result<Vec<Bound>, SdkRefusal> {
+    let id = host.sandbox()?;
+    let path = crate::record::discovery::daemon_dir(directory, store).join("record.json");
+    let recorded = match std::fs::symlink_metadata(&path) {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && crate::record::built_ins::is_host(id) =>
+        {
+            None
+        }
+        Ok(meta) if meta.is_file() => {
+            let value = daemon_record(directory, store)?;
+            // A host record with only process identity can prove death
+            // without identifying a run tree. As for a missing host record,
+            // clear its stale Workspaces without deleting a run or Store row.
+            if crate::record::built_ins::is_host(id)
+                && value.directory().is_none()
+                && value.to_record().get("directory").is_none()
+                && crate::record::discovery::process_gone(&value)
+            {
+                None
+            } else {
+                let busy = |why: SdkRefusal| {
+                    crate::lifecycle::serve::unreadable_daemon(id, store, value.pid(), &why)
+                };
+                let owner =
+                    crate::record::reopen::recorded_daemon(host, id, &value).map_err(busy)?;
+                Some(match owner.for_close().map_err(busy)? {
+                    Some(live) => (live, Some(grace)),
+                    None => (owner.stopped(), None),
+                })
+            }
+        }
+        _ => {
+            return Err(refused(
+                "Busy",
+                format!("cannot verify daemon record {}", path.display()),
+            ))
+        }
+    };
+    let records = crate::record::discovery::workspaces(directory)?;
+    let points: Vec<_> = records
+        .iter()
+        .filter(|(_, workspace)| workspace.store() == Some(store))
+        .filter(|(_, workspace)| !crate::record::discovery::used_since(&records, workspace))
+        .filter_map(|(_, workspace)| workspace.path().map(PathBuf::from))
+        .collect();
+    let workspaces = records
+        .into_iter()
+        .filter(|(_, workspace)| workspace.store() == Some(store))
+        .collect::<Vec<_>>();
+    for (json, _) in &workspaces {
+        crate::record::unmount_guard::in_flight(json)?;
+    }
+    // No command starts from here. Those that run are stopped once the mounts
+    // are cleared: one that waits on a mount of this daemon ends only then.
+    // A full disk refuses the mark but must not stop what frees it: `close`
+    // marks again, and forgets no Workspace whose mark or stop failed.
+    for (json, _) in &workspaces {
+        let wsid = crate::record::discovery::commands_id(json);
+        let _ = crate::record::exec::mark_closed(directory, wsid);
+    }
+    let clear = || {
+        let process = cfg!(target_os = "macos") || crate::record::built_ins::is_host(id);
+        let home = process.then(|| directory.join("workspaces"));
+        crate::Daemon::clear_mounts(&points, home.as_deref()).map_err(|error| {
+            refused(
+                "Failed",
+                format!("clearing the mounts of Sandbox {id}'s daemon of Store {store}: {error}"),
+            )
+        })?;
+        if !process && !points.is_empty() {
+            crate::lifecycle::serve::clear_inside(host, (id, directory), &points).map_err(
+                |error| {
+                    refused(
+                        "Failed",
+                        format!(
+                            "clearing the mounts of Sandbox {id}'s daemon of Store {store}: {}",
+                            error.message
+                        ),
+                    )
+                },
+            )?;
+        }
+
+        Ok(())
+    };
+    let handed = if let Some((mut daemon, mut stop)) = recorded {
+        let retired = crate::record::unmount_guard::retired_by(directory, store)?;
+        // The leader must exit before clear, but a child blocked on its own
+        // mount can only exit after clear. Delete then ends the whole group.
+        if let (crate::Daemon::Process(local), Some(seconds)) = (&mut daemon, stop) {
+            local
+                .stop_leader(seconds)
+                .map_err(crate::route::daemon::refusal::wire)?;
+            stop = None;
+        }
+        retire_daemon(daemon, stop, |_| clear())?;
+        let mut bound = workspaces
+            .iter()
+            .map(|(file, record)| Bound::from_record(file, record))
+            .filter(|workspace| workspace.bound.is_some())
+            .collect::<Vec<_>>();
+        bound.extend(retired.iter().filter_map(|receipt| receipt.intent.clone()));
+        let handed = crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
+        for receipt in retired {
+            receipt.collect()?;
+        }
+        handed
+    } else {
+        clear()?;
+        Vec::new()
+    };
+    for (json, _) in &workspaces {
+        crate::record::discovery::close(host, directory, json)?;
+    }
+    crate::lifecycle::registry::forget_daemon(directory, store)?;
+    crate::record::discovery::forget_daemon(directory, store)?;
+    Ok(handed)
 }
 
 /// Explicit records-only removal for an unreadable or retired record. Runtime
@@ -340,11 +625,11 @@ pub fn abandon(mut sandbox: Box<crate::Sandbox>) -> Result<(), String> {
 
 /// Reaches a deterministic fault point only in the test-only build.
 #[cfg(not(feature = "sandbox-fault"))]
-fn stage(_point: &str) {}
+pub(crate) fn stage(_point: &str) {}
 
 /// Reaches a deterministic fault point only in the test-only build.
 #[cfg(feature = "sandbox-fault")]
-fn stage(point: &str) {
+pub(crate) fn stage(point: &str) {
     gate::reach(point)
 }
 

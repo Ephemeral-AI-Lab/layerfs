@@ -212,7 +212,7 @@ const CLOSES: [(&str, Close); 2] = [
         reclaim_daemon(host, &host.store).unwrap();
     }),
     ("unmount", |host, name| {
-        assert!(discovery::forget_orphan(host, name, true).unwrap());
+        assert!(discovery::forget_orphan(host, name).unwrap());
     }),
 ];
 
@@ -222,7 +222,8 @@ fn closing_a_gone_host_workspace_ends_its_own_mount_and_never_a_newer_one_in_its
         eprintln!("SKIPPED stuck host daemon: {reason}");
         return;
     }
-    for (how, close) in CLOSES {
+    let recorded: Close = |host, _| reclaim_daemon(host, &host.store).unwrap();
+    for (how, close) in CLOSES.into_iter().chain([("recorded", recorded)]) {
         let (stuck, waits) = Stuck::start(how, None);
         let home = stuck.directory.join("home");
         disk::private_dir(&home).unwrap();
@@ -259,6 +260,38 @@ fn closing_a_gone_host_workspace_ends_its_own_mount_and_never_a_newer_one_in_its
         );
         assert_eq!(left(), ["new"], "{how}");
         old.write(&file(1)).unwrap();
+        if how == "recorded" {
+            use layerfs_sandbox::record::{DaemonRecord, Local};
+            let host = host("shop");
+            let given =
+                layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), HOST_ENVIRONMENT)
+                    .unwrap();
+            let run = paths::run_root(&home).join(&given).join("daemon/shop");
+            fs::create_dir_all(&run).unwrap();
+            let process = LocalProcess::observe(stuck.child.id()).unwrap();
+            let daemon = DaemonRecord::local(Local {
+                platform: "linux".into(),
+                name: given,
+                container: "ab".repeat(32),
+                runtime: "process",
+                uid: layerfs_home::lock::flock::euid(),
+                gid: layerfs_home::lock::flock::egid(),
+                directory: run.display().to_string(),
+                port: Some(9),
+                process: Some((
+                    process.pid,
+                    process.start,
+                    format!("{:032x}", process.boot.unwrap()),
+                )),
+                image: "local".into(),
+                labels: Vec::new(),
+                network: None,
+            })
+            .of_store("shop", 4);
+            let dir = discovery::daemon_dir(&folder, "shop");
+            fs::create_dir_all(&dir).unwrap();
+            disk::write_record(&dir.join("record.json"), &daemon.to_record()).unwrap();
+        }
         close(&host("shop"), "new");
         assert!(
             ended(waits, Duration::from_secs(3)),

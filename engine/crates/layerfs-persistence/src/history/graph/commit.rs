@@ -5,6 +5,7 @@
 //! refused unless the request forces an overwrite; a forced candidate keeps its
 //! captured parent and reports the head it displaced. There is no stage row.
 
+use super::super::lineage::records::{commit_line, CommitLine};
 use super::super::params;
 use super::super::statement::transaction::{Asked, Transaction};
 use layerfs_content::ObjectId;
@@ -83,20 +84,37 @@ pub(crate) fn ancestry_contains(
     let Some(head) = head else {
         return Ok(false);
     };
-    let target = super::super::lineage::records::commit_line(tx, target)?;
-    let mut current = super::super::lineage::records::commit_line(tx, head)?;
-    loop {
-        if current.depth < target.depth {
-            return Ok(false);
-        }
-        if current.run == target.run {
+    first_parent_contains(
+        tx,
+        target,
+        &commit_line(tx, target)?,
+        &commit_line(tx, head)?,
+    )
+}
+
+/// Reuse the two lineage rows a fork already read. Only the current run
+/// and depth survive a step, regardless of the first-parent chain length.
+pub(crate) fn first_parent_contains(
+    tx: &Transaction<'_>,
+    id: CommitId,
+    target: &CommitLine,
+    head: &CommitLine,
+) -> HistoryResult<bool> {
+    let (mut run, mut depth) = (head.run, head.depth);
+    while depth >= target.depth {
+        if run == target.run {
             return Ok(true);
         }
-        match super::super::lineage::records::commit_line(tx, current.run)?.parent {
-            Some(parent) => current = super::super::lineage::records::commit_line(tx, parent)?,
-            None => return Ok(false),
+        let Some(parent) = commit_line(tx, run)?.parent else {
+            return Ok(false);
+        };
+        if parent == id {
+            return Ok(true);
         }
+        let next = commit_line(tx, parent)?;
+        (run, depth) = (next.run, next.depth);
     }
+    Ok(false)
 }
 
 /// Publishes one candidate against the expected Branch head. The Branch, its

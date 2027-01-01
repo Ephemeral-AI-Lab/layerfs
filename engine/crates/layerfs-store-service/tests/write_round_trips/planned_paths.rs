@@ -212,7 +212,7 @@ fn postgresql_planned_paths_answer_as_before() {
 #[test]
 fn postgresql_unread_refusal_comes_before_the_plan() {
     use adversary::{Service, TestStore};
-    use fault_proxy::{assert_reached, steps, this_turn, Fault, FaultProxy};
+    use fault_proxy::{assert_reached, steps, Fault, FaultProxy, Take};
     let _turn = rt::postgresql_turn();
     let seed: &[(&str, &[u8])] = &[("/dir/inner", b"inner\n")];
     let Some(store) = TestStore::postgres("w6order", seed) else {
@@ -247,7 +247,7 @@ fn postgresql_unread_refusal_comes_before_the_plan() {
     assert_eq!(named(&clean), expected);
     assert!(window.seen > 0, "the call sends something");
     let mut states = std::collections::BTreeMap::<String, Vec<u64>>::new();
-    for n in this_turn("planned", steps(&window.log, Fault::Drop)) {
+    for n in Take::Whole.of("planned", steps(&window.log, Fault::Drop)) {
         let service = Service::open(&store, selection.clone());
         proxy.arm(Some((n, Fault::Drop)));
         let armed = call(&service);

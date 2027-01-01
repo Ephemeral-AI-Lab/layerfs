@@ -50,11 +50,14 @@ fn fingerprint_with(
             hash.update("/absent");
             continue;
         }
+        // Only a descriptor supplied by the writer may be unnamed. Every
+        // pathname used for cleanup still has to be a single-link file.
+        let descriptor = incoming.is_some();
         let meta = incoming
             .take()
             .map_or_else(|| std::fs::symlink_metadata(with_suffix(file, suffix)), Ok);
         match meta {
-            Ok(m) if m.is_file() && m.nlink() == 1 => {
+            Ok(m) if m.is_file() && (m.nlink() == 1 || (descriptor && m.nlink() == 0)) => {
                 // A partial grows with each chunk. A stable birth time keeps
                 // its proof valid across appends. Without that evidence we
                 // update the proof after writing instead. Verified and closed
@@ -108,6 +111,10 @@ pub(super) fn binding(file: &Path, frame: &StepFrame) -> Result<()> {
     else {
         return Err(changed());
     };
+    verify_binding(file, binding)
+}
+
+pub(super) fn verify_binding(file: &Path, binding: &[u8]) -> Result<()> {
     if !layerfs_persistence::diagnostic::sqlite_copy_identity(file, binding)
         .map_err(super::diagnostic::open_refusal)?
     {

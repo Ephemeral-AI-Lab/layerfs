@@ -244,38 +244,16 @@ pub trait AuthenticatedObjects {
     /// [`Self::read_canonical`] as [`Self::read_canonical_shared_batch`] gives
     /// the bodies.
     fn read_canonical_shared(&self, id: ObjectId) -> ContentResult<Arc<Vec<u8>>> {
-        let mut values = self.read_canonical_shared_batch(std::slice::from_ref(&id))?;
-        if values.len() != 1 {
-            return Err(ContentError::BatchCardinality {
-                requested: 1,
-                returned: values.len(),
-            });
-        }
-        values.pop().ok_or(ContentError::BatchCardinality {
-            requested: 1,
-            returned: 0,
-        })
+        single_reply(self.read_canonical_shared_batch(std::slice::from_ref(&id))?)
     }
 
-    /// [`Self::read_canonical_scoped`] as [`Self::read_canonical_shared_batch_scoped`]
-    /// gives the bodies.
+    /// [`Self::read_canonical_shared`] under the caller's timing scope.
     fn read_canonical_shared_scoped(
         &self,
         id: ObjectId,
         scope: TimingScope<'_>,
     ) -> ContentResult<Arc<Vec<u8>>> {
-        let mut values =
-            self.read_canonical_shared_batch_scoped(std::slice::from_ref(&id), scope)?;
-        if values.len() != 1 {
-            return Err(ContentError::BatchCardinality {
-                requested: 1,
-                returned: values.len(),
-            });
-        }
-        values.pop().ok_or(ContentError::BatchCardinality {
-            requested: 1,
-            returned: 0,
-        })
+        single_reply(self.read_canonical_shared_batch_scoped(std::slice::from_ref(&id), scope)?)
     }
 
     /// [`Self::read_canonical_batch`] as objects that carry the identity
@@ -302,17 +280,7 @@ pub trait AuthenticatedObjects {
 
     /// Reads one object; a point read is a one-ID batch.
     fn read_canonical(&self, id: ObjectId) -> ContentResult<Vec<u8>> {
-        let mut values = self.read_canonical_batch(std::slice::from_ref(&id))?;
-        if values.len() != 1 {
-            return Err(ContentError::BatchCardinality {
-                requested: 1,
-                returned: values.len(),
-            });
-        }
-        values.pop().ok_or(ContentError::BatchCardinality {
-            requested: 1,
-            returned: 0,
-        })
+        single_reply(self.read_canonical_batch(std::slice::from_ref(&id))?)
     }
 
     /// Reads every requested object, each into its own result, in request
@@ -404,25 +372,37 @@ pub trait AuthenticatedObjects {
     fn decoded_pages(&self) -> Option<&crate::filesystem::tree::pages::decoded::DecodedPages> {
         None
     }
+}
 
-    /// Reads one object under the caller's timing scope.
-    fn read_canonical_scoped(
-        &self,
-        id: ObjectId,
-        scope: TimingScope<'_>,
-    ) -> ContentResult<Vec<u8>> {
-        let mut values = self.read_canonical_batch_scoped(std::slice::from_ref(&id), scope)?;
-        if values.len() != 1 {
-            return Err(ContentError::BatchCardinality {
-                requested: 1,
-                returned: values.len(),
-            });
-        }
-        values.pop().ok_or(ContentError::BatchCardinality {
+/// Unpack a one-ID demand without changing which provider method served it.
+#[inline]
+pub(crate) fn single_reply<T>(mut values: Vec<T>) -> ContentResult<T> {
+    if values.len() != 1 {
+        return Err(ContentError::BatchCardinality {
             requested: 1,
-            returned: 0,
-        })
+            returned: values.len(),
+        });
     }
+    values.pop().ok_or(ContentError::BatchCardinality {
+        requested: 1,
+        returned: 0,
+    })
+}
+
+/// Check the entire reply before any caller pairs a page with its request.
+#[inline]
+pub(crate) fn checked_shared_batch(
+    reader: &dyn AuthenticatedObjects,
+    ids: &[ObjectId],
+) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+    let values = reader.read_canonical_shared_batch(ids)?;
+    if values.len() != ids.len() {
+        return Err(ContentError::BatchCardinality {
+            requested: ids.len(),
+            returned: values.len(),
+        });
+    }
+    Ok(values)
 }
 
 /// `values` as the verified objects of `ids`: one answer per id, each

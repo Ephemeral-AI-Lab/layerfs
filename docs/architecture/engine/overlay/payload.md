@@ -72,7 +72,7 @@ shrink to `to`:  cut the one row holding `to` (and the piece across it)
   no piece, and one page holds every row at or above boundary:
                  delete those rows and the steps from d; height = d - 1
   otherwise:     epoch + 1; put step (d, boundary, epoch); height = d
-                 queue STALE cleanup (STEPS, STALE_PIECES if any)
+                 queue one SWEEP cleanup for hidden rows
 cell stamped e is stale  <=>  e < epoch of the newest step whose
                               boundary <= cell   (binary search)
 ```
@@ -99,7 +99,7 @@ file bytes [file_offset, file_offset+length) of this layer
 | Pieces come from a write job's `WriteClaims`: whole cells of a claimed range become one piece or extend the piece before it; ragged edges are stored as cells. The engine trusts the claim | [`pieces/rows.rs`](../../../../engine/crates/layerfs-overlay/src/payload/pieces/rows.rs) |
 | At most `WRITE_CLAIMS` (`WRITE_WINDOW / 8192 + 2` = 34) ranges per write job | [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
 | A layer whose `referenced` flag is 0 issues no piece statement; the `pieces_seen` hint false means no piece row exists in the file | [`layers.rs`](../../../../engine/crates/layerfs-overlay/src/payload/layers.rs), [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |
-| Folds and orphan migration move pieces into the layer above, one bounded step at a time | [`pieces/moves.rs`](../../../../engine/crates/layerfs-overlay/src/payload/pieces/moves.rs) |
+| Folds move pieces into the layer above, one bounded step at a time; an orphan keeps its lower layers in place and writes new pieces into generation -1 | [`pieces/moves.rs`](../../../../engine/crates/layerfs-overlay/src/payload/pieces/moves.rs) |
 
 ## Digests
 

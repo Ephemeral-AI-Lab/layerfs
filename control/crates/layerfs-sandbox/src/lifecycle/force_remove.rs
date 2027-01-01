@@ -3,8 +3,7 @@
 //! discovery and live unmount admission: only its runtime stops; the
 //! machine, its Stores and saved history stay. A forced `machine.stop` of
 //! a machine no provider holds stops each Sandbox's runtime the same way
-//! ([`local_host`], `Recorded::stop_now`).
-use crate::lifecycle::mount_intents::{recorded_bound, Bound};
+//! ([`local_host`]).
 use crate::route::machine::{Deploy, Host, Message};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
@@ -55,8 +54,9 @@ pub fn machine_free(home: &Path, machine: &str) -> Result<(), SdkRefusal> {
 
 /// Forced `sandbox.remove` of the Sandbox `host` names, on this process's
 /// kernel: no daemon control call, Store open, active-Workspace refusal or
-/// retry. Its running commands are cancelled first, as every forced close
-/// does (`crate::exec::settle::settle`). The backend's Stop checks the runtime identity and ends its
+/// retry. Its running commands are marked and cancelled before the runtime
+/// stops, as every removal does (`crate::lifecycle::destroy`), so they answer
+/// `cancelled`. The backend's Stop checks the runtime identity and ends its
 /// mounts and processes; its Delete independently checks the physical
 /// detach before the runtime goes. Answers each recorded or `held`
 /// Workspace as `unknown`: its uncommitted changes end with the Sandbox.
@@ -88,39 +88,23 @@ pub(crate) fn close_held(
             format!("no Sandbox {id} is recorded"),
         ));
     };
-    let mut bound = crate::record::discovery::workspaces(directory)?
+    let mut paths = crate::record::discovery::workspaces(directory)?
         .into_iter()
-        .map(|(path, record)| {
-            let store = record.store().unwrap_or_default().to_owned();
-            let bound = Bound {
-                path: (record.path().map(str::to_owned))
-                    .unwrap_or_else(|| path.display().to_string()),
-                bound: recorded_bound(&record),
-            };
-            (store, bound)
-        })
+        .map(|(file, record)| crate::lifecycle::mount_intents::recorded_path(&file, &record))
         .collect::<Vec<_>>();
     for path in held {
-        if !bound.iter().any(|(_, known)| &known.path == path) {
-            let path = path.to_owned();
-            bound.push((String::new(), Bound { path, bound: None }));
+        if !paths.contains(path) {
+            paths.push(path.clone());
         }
-    }
-    // its running commands are each marked and cancelled first (D-10), so
-    // they answer `cancelled`, not the exit of the runtime's kill. A resumed
-    // final deletion has already proven its runtime dead.
-    if !resume {
-        crate::exec::settle::settle(directory, &id, None, true)?;
     }
     let home_record = crate::record::SandboxRecord::read(&host.home, &id)?;
     let destroyed = if resume {
-        crate::lifecycle::destroy::resume(host, directory, &[])?
+        crate::lifecycle::destroy::resume(host, directory)?
     } else {
         crate::lifecycle::destroy::destroy(
             host,
             directory,
             crate::lifecycle::destroy::Runtime::Stop(0),
-            &[],
         )?
     };
     let mut answer = vec![
@@ -128,11 +112,7 @@ pub(crate) fn close_held(
         ("sandbox", SdkValue::text(id)),
         (
             "unknown",
-            SdkValue::List(
-                (bound.into_iter())
-                    .map(|(_, b)| SdkValue::Text(b.path))
-                    .collect(),
-            ),
+            SdkValue::List(paths.into_iter().map(SdkValue::Text).collect()),
         ),
         ("left", SdkValue::List(destroyed.left)),
     ];

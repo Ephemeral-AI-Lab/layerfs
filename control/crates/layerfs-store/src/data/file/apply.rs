@@ -5,7 +5,7 @@ use super::requests::FileApply;
 use super::write::{answer, base, mode, of_change, on_main};
 use super::Change;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -37,10 +37,9 @@ fn not_text_mode(value: &SdkValue) -> SdkRefusal {
         SdkValue::Map(_) => "a map".to_owned(),
         SdkValue::Text(_) | SdkValue::Null => "text".to_owned(),
     };
-    refused(
-        "InvalidInput",
-        format!("`mode` is octal text of four digits, 0000 to 7777, such as 0644; not {given}"),
-    )
+    invalid_input(format!(
+        "`mode` is octal text of four digits, 0000 to 7777, such as 0644; not {given}"
+    ))
 }
 
 /// One change of `file.apply` as the Store takes it: its fields under the
@@ -52,40 +51,36 @@ pub(crate) fn change(change: &Change) -> Result<SdkValue, SdkRefusal> {
 
 /// [`change`] of fields the caller gives up: each value is moved, never
 /// copied (a streamed `file apply` holds one change at a time).
-pub(crate) fn owned_change(input: Vec<(String, SdkValue)>) -> Result<SdkValue, SdkRefusal> {
-    let mut fields = Vec::with_capacity(input.len() + 1);
-    for (name, value) in input {
+pub(crate) fn owned_change(mut fields: Vec<(String, SdkValue)>) -> Result<SdkValue, SdkRefusal> {
+    let mut copy = false;
+    let mut removal = false;
+    for (name, value) in &mut fields {
         if !CHANGE_FIELDS.contains(&name.as_str()) {
-            return Err(refused(
-                "InvalidInput",
-                format!(
-                    "`{name}` is not a change field; a change uses {}",
-                    CHANGE_FIELDS.join(", ")
-                ),
-            ));
+            return Err(invalid_input(format!(
+                "`{name}` is not a change field; a change uses {}",
+                CHANGE_FIELDS.join(", ")
+            )));
         }
-        let field = match (name.as_str(), value) {
-            ("content", value @ SdkValue::Bytes(_)) => ("bytes", value),
-            ("old_string", value) => ("oldText", value),
-            ("new_string", value) => ("newText", value),
-            ("replace_all", value) => ("replaceAll", value),
-            ("mode", SdkValue::Text(text)) => match mode(Some(&text))? {
-                Some(bits) => ("mode", SdkValue::Int(bits)),
-                None => ("mode", SdkValue::Null),
-            },
-            ("mode", SdkValue::Null) => ("mode", SdkValue::Null),
-            ("mode", other) => return Err(not_text_mode(&other)),
-            (other, value) => (other, value),
-        };
-        fields.push((field.0.to_owned(), field.1));
+        match (name.as_str(), &*value) {
+            ("content", SdkValue::Bytes(_)) => "bytes".clone_into(name),
+            ("old_string", _) => "oldText".clone_into(name),
+            ("new_string", _) => "newText".clone_into(name),
+            ("replace_all", _) => "replaceAll".clone_into(name),
+            ("mode", SdkValue::Text(text)) => {
+                *value = mode(Some(text))?.map_or(SdkValue::Null, SdkValue::Int);
+            }
+            ("mode", SdkValue::Null) => {}
+            ("mode", other) => return Err(not_text_mode(other)),
+            ("op", SdkValue::Text(op)) => {
+                copy |= op == "cp";
+                removal |= op == "rm";
+            }
+            _ => {}
+        }
     }
-    let op = |fields: &[(String, SdkValue)], name: &str| {
-        (fields.iter()).any(|(held, value)| held == "op" && *value == SdkValue::text(name))
-    };
-    if op(&fields, "cp") {
+    if copy {
         copy_fields(&mut fields)?;
     }
-    let removal = op(&fields, "rm");
     if removal && !fields.iter().any(|(name, _)| name == "recursive") {
         fields.push(("recursive".to_owned(), SdkValue::Bool(false)));
     }
@@ -97,15 +92,13 @@ pub(crate) fn owned_change(input: Vec<(String, SdkValue)>) -> Result<SdkValue, S
 /// `from`, which the Store calls `from` and `at`.
 fn copy_fields(fields: &mut [(String, SdkValue)]) -> Result<(), SdkRefusal> {
     if !fields.iter().any(|(name, _)| name == "path") {
-        return Err(refused(
-            "InvalidInput",
-            "a cp change names the path copied as `path`, and the Branch or Commit it is copied as as `from`",
+        return Err(invalid_input("a cp change names the path copied as `path`, and the Branch or Commit it is copied as as `from`",
         ));
     }
     for (name, _) in fields.iter_mut() {
         match name.as_str() {
-            "from" => *name = "at".to_owned(),
-            "path" => *name = "from".to_owned(),
+            "from" => "at".clone_into(name),
+            "path" => "from".clone_into(name),
             _ => {}
         }
     }

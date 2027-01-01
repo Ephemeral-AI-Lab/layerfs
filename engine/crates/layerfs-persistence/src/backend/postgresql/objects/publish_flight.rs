@@ -130,7 +130,7 @@ fn send(
         && session.is_writer_busy()
         && !session.admission.held_by_caller()?
     {
-        session.pipeline_on_upload(&requests, &release, |replies, trusted| {
+        session.pipeline_on_upload(false, &requests, &release, |replies, trusted| {
             let verdict = if held_tail && !trusted {
                 Err(BackendError::Unknown)
             } else {
