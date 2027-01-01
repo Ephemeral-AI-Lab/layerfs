@@ -13,17 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_tests
 import test_selection
 
-# These use Parent::admit_only. They need a Linux process without an inherited
-# seccomp listener, which a LayerFS build Sandbox cannot promise.
-LISTENER = test_selection.table(
-    """
-    layerfs-api project_init threads::thread_limit_an_import_whose_constructor_did_not_start_is_refused
-    layerfs-api store threads::thread_limit_an_upgrade_whose_cancel_watcher_did_not_start_changes_nothing
-    layerfs-api store threads::thread_limit_a_postgresql_upgrade_whose_cancel_watcher_did_not_start_sends_nothing
-    layerfs-machine platform tool_threads::thread_limit_a_host_command_whose_stream_threads_did_not_start_runs_nothing
-    layerfs-sandbox image threads::thread_limit_refused_docker_measure_fails_listing_instead_of_returning_compressed_sizes
-    """
-)
 POSTGRES = (
     "layerfs-inspect",
     "doctor",
@@ -36,14 +25,12 @@ def requirement(key, mounts):
         return "default --mount"
     if key == POSTGRES and not os.environ.get("LAYERFS_TEST_POSTGRES_URL"):
         return "default with an isolated PostgreSQL database"
-    if key in LISTENER:
-        return "default on Linux with a free seccomp listener"
     return None
 
 
 def plan(binaries):
     mounts = set(test_selection.mount_targets(test_selection.metadata()))
-    candidates = {k[:2] for k in mounts | LISTENER | {POSTGRES}}
+    candidates = {k[:2] for k in mounts | {POSTGRES}}
     for binary, target in binaries.items():
         program = tuple(target.split("/"))
         if program not in candidates:

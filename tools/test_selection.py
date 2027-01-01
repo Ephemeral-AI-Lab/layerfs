@@ -387,7 +387,6 @@ FAULT_ORDINARY = table(
     layerfs-api calls panic::a_panic_outside_the_guard_is_the_same_unknown_text
     layerfs-api calls panic::panicked_call_is_unknown_and_the_next_call_runs
     layerfs-api calls panic::unknown_panic_json_is_a_wrapped_refusal_in_the_form_asked
-    layerfs-api project_init threads::thread_limit_an_import_whose_constructor_did_not_start_is_refused
     layerfs-api reaper thread_limit_a_host_open_whose_reaper_did_not_start_claims_no_lease
     layerfs-api reaper thread_limit_an_open_whose_reaper_did_not_start_is_refused_with_nothing_held
     layerfs-api worker_fault connection::a_caller_that_never_closes_is_waited_for_once
@@ -428,7 +427,6 @@ FAULT_ORDINARY = table(
     layerfs-machine platform stop_force::native_force_stop_never_stops_the_host
     layerfs-machine platform stop_force::ordinary_apple_stop_retains_grace_and_leaves_a_passing_container
     layerfs-machine platform stop_force::ordinary_docker_stop_retains_grace_period
-    layerfs-machine platform tool_threads::thread_limit_a_host_command_whose_stream_threads_did_not_start_runs_nothing
     layerfs-nfs export fence::a_panicking_call_fences_its_export_and_spares_another_workspace
     layerfs-nfs export fence::a_shutdown_with_a_deadline_returns_at_it_and_a_later_one_finishes
     layerfs-nfs export fence::revoked_export_refuses_even_a_cached_commit
@@ -446,7 +444,6 @@ FAULT_ORDINARY = table(
     layerfs-sandbox daemon exec_start_race::expired_pending_cancel_does_not_affect_id_reuse_or_other_workspaces
     layerfs-sandbox daemon exec_start_race::settle_recheck_does_not_treat_newly_detached_record_as_stale
     layerfs-sandbox image lock::a_dead_owner_is_taken_over_and_a_reused_pid_holds_nothing
-    layerfs-sandbox image threads::thread_limit_refused_docker_measure_fails_listing_instead_of_returning_compressed_sizes
     layerfs-sandbox image threads::thread_limit_refused_docker_reader_rejects_without_cache_fallback_or_invoking_docker
     layerfs-sandbox local exec_threads::drive_failure_from_output_sink_marks_command_attempted
     layerfs-sandbox local exec_threads::sink_panic_still_joins_waiter_before_unwinding

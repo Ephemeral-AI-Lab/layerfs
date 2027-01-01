@@ -33,10 +33,8 @@ rb status $B <task>                  # later: have the full tests run on it, and
   `tests`, the helper sends it a JSON map of executable paths to `package/target` names. It returns a JSON list of
   `[executable path, exact test name, required environment]` entries. The helper reports these separately as
   `INCOMPLETE` (exit 2 if there is no new failure). Named programs and filtered runs always run as requested.
-  LayerFS uses the plan for mount tests, an isolated PostgreSQL fixture and thread tests that need a free Linux seccomp
-  listener. The PostgreSQL upgrade test needs both a listener and an isolated server with LAYERFS_TEST_POSTGRES_URL
-  and LAYERFS_TEST_PSQL set. Run the project's default and mount suites in their documented environments before claiming
-  full coverage.
+  LayerFS uses the plan for mount tests and an isolated PostgreSQL fixture. Run the project's default and mount
+  suites in their documented environments before claiming full coverage.
 - **What nobody has run when you publish:** the tests you did not name. Where a [builder](#the-builder) runs, it runs them on `main`
   afterwards. `status $B <task>` says whether it has. If something fails that names your Branch, repair it or take it back. For a change
   whose reach you cannot judge, run `test $B <task> .` first.

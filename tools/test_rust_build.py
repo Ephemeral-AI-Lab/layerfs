@@ -46,13 +46,11 @@ class SandboxTests(unittest.TestCase):
             rows = list(sandbox.plan({"/deps/t-abc": "p/t", "/deps/u-abc": "p/u"}))
         self.assertEqual(rows, [("/deps/t-abc", "mount::one", "default --mount")])
 
-    def test_database_and_listener_requirements(self):
+    def test_database_requirement(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIn("PostgreSQL", sandbox.requirement(sandbox.POSTGRES, set()))
             os.environ["LAYERFS_TEST_POSTGRES_URL"] = "dbname=scratch"
             self.assertIsNone(sandbox.requirement(sandbox.POSTGRES, set()))
-        for key in sandbox.LISTENER:
-            self.assertIn("listener", sandbox.requirement(key, set()))
 
     def test_status_distinguishes_partial_and_older_full_reports(self):
         args = SimpleNamespace(build="build/demo", source_branch="main", task=None)
