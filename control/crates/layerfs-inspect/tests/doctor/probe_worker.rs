@@ -1,5 +1,5 @@
-//! The worker probe (layerfs-project#227 §2.3): `worker.answer`,
-//! `worker.build` and `worker.retained`, against stand-in workers on
+//! The worker probe (layerfs-project#227 §2.3): `worker.answer` and
+//! `worker.build` of a worker machine's worker, against stand-in workers on
 //! loopback (rewritten from `doctor_machine_target.rs`'s and
 //! `doctor_fixes_host_machine.rs`'s worker endpoint, auth, compatibility
 //! and ping cases). One hello and one ping, sent once; the home is left as
@@ -316,74 +316,6 @@ fn no_time_left_is_not_checked_and_dials_nothing() {
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
-    );
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn the_host_worker_absent_is_ok_and_its_retained_records_a_notice() {
-    let home = home();
-    let host = layerfs_home::names::HOST_MACHINE;
-    layerfs_machine::record::machine::MachineRecord::built_in(
-        host,
-        "0123456789abcdef0123456789abcdef",
-    )
-    .write(&home)
-    .unwrap();
-    // no worker listens: calls run directly
-    assert_eq!(
-        worker(&home, host, probe::budget(Kind::Worker)),
-        Verdict::ok()
-    );
-    // a write outcome kept for a caller
-    let dir = layerfs_store::admin::host_worker::retained::retained_dir(&home);
-    layerfs_home::disk::private_dir(&dir).unwrap();
-    let kept = SdkValue::map([("op", t("commit")), ("state", t("uncertain"))]);
-    write_record(&dir.join("r1.json"), &kept).unwrap();
-    let found = worker(&home, host, probe::budget(Kind::Worker));
-    is(&found, Status::Notice, "worker.retained");
-    assert_eq!(found.evidence.get_int("count"), Some(1));
-    let Some(SdkValue::List(records)) = found.evidence.get("records") else {
-        panic!("{found:?}")
-    };
-    assert_eq!(records[0].get_text("op"), Some("commit"));
-    assert!(
-        dir.join("r1.json").is_file(),
-        "the probe removed the record"
-    );
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn the_host_worker_s_error_says_machine_start_does_not_replace_it() {
-    let home = home();
-    let host = layerfs_home::names::HOST_MACHINE;
-    layerfs_machine::record::machine::MachineRecord::built_in(
-        host,
-        "0123456789abcdef0123456789abcdef",
-    )
-    .write(&home)
-    .unwrap();
-    // no worker listens, and its last start failed (#833)
-    layerfs_machine::route::record_worker_start_failure(&home, "stand-in failure");
-    let found = worker(&home, host, probe::budget(Kind::Worker));
-    is(&found, Status::Error, "worker.answer");
-    assert!(
-        found
-            .message
-            .as_deref()
-            .unwrap()
-            .contains("stand-in failure"),
-        "{found:?}"
-    );
-    // not the worker machines' remedy: `machine start` leaves a running host
-    // worker as it is, and one of another build waits for its idle exit
-    // (#1662)
-    assert_eq!(
-        found.no_fix_reason.as_deref(),
-        Some("no proven remedy (D6): `machine start` does not replace a running host worker; one of another build is refused until its idle exit; no proof test covers it here yet")
     );
     std::fs::remove_dir_all(home).unwrap();
 }

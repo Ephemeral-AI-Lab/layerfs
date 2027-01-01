@@ -201,7 +201,7 @@ is `backup test-write <bucket>`. Data audits use [`store verify` and
        checks.rs            CHECKS
        home/                mod, layout, records, scan, host_identity, disk
        machine/             mod, provider, install, disk
-       worker.rs            hello, build, retained records
+       worker.rs            hello, build
        sandbox.rs           runtime, network
        daemon.rs            channel, Hello `store_session`
        workspace.rs         listed, root, activity

@@ -406,7 +406,6 @@ impl HostPaths {
                         &self.home,
                         layerfs_home::names::HOST_MACHINE,
                     )?;
-                    self.forget_pending_start();
                     child = Some(self.spawn(None)?);
                 }
             }
@@ -424,23 +423,17 @@ impl HostPaths {
     /// close-on-exec (a pipe its own caller waits on) would stay open for
     /// the worker's lifetime.
     pub(super) fn spawn(&self, startup: Option<File>) -> Result<Child, SdkRefusal> {
-        let folder = paths::log_dir(&self.home);
-        disk::private_dir(&folder)?;
-        private_directory(&folder)?;
-        let log = paths::worker_log(&self.home);
-        let opened =
-            socket::private_file(&log, true).map_err(|error| unavailable("worker log", error))?;
-        if opened
+        use layerfs_home::log::rotate::{rotate, ROTATE_AT};
+        let mut log = worker_log(&self.home)?;
+        let size = log
             .metadata()
-            .map_err(|error| unavailable("worker log", error))?
-            .len()
-            >= layerfs_home::log::rotate::ROTATE_AT
-        {
-            layerfs_home::log::rotate::rotate(&log, layerfs_home::log::rotate::ROTATE_AT)
+            .map_err(|error| unavailable("worker log", error))?;
+        // every spawn holds the startup lock, so no other caller rotates
+        if size.len() > ROTATE_AT {
+            rotate(&paths::worker_log(&self.home), ROTATE_AT)
                 .map_err(|error| unavailable("worker log rotation", error))?;
+            log = worker_log(&self.home)?;
         }
-        let log =
-            socket::private_file(&log, true).map_err(|error| unavailable("worker log", error))?;
         let stderr = log
             .try_clone()
             .map_err(|error| unavailable("worker log", error))?;
@@ -472,6 +465,15 @@ impl HostPaths {
             .spawn()
             .map_err(|error| unavailable("startup", error))
     }
+}
+
+/// `log/worker.log` of `home`, opened to append, in its private folder.
+pub(super) fn worker_log(home: &Path) -> Result<File, SdkRefusal> {
+    let folder = paths::log_dir(home);
+    disk::private_dir(&folder)?;
+    private_directory(&folder)?;
+    socket::private_file(&paths::worker_log(home), true)
+        .map_err(|error| unavailable("worker log", error))
 }
 
 pub(super) enum Probe {

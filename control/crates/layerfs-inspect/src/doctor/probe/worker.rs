@@ -10,20 +10,15 @@
 //! - on a stopped machine (its record says so, or, when its worker does
 //!   not answer, its provider): `not_checked, blocked_by` the machine with
 //!   status `notice`; the worker is not dialled;
-//! - `worker.retained` (notice): the host worker keeps write outcomes a
-//!   caller may not know (§8.5), read from the home.
 //!
-//! Neither error carries a fix (D6). On a worker machine `machine start`
-//! replaces a worker that does not answer or is of another build and closes
-//! the Sandboxes on the machine (`REPLACE`); on the host it leaves a running
-//! worker as it is, and one of another build waits for its idle exit
-//! (`HOST_REPLACE`).
+//! Neither error carries a fix (D6): `machine start` replaces a worker that
+//! does not answer or is of another build and closes the Sandboxes on the
+//! machine (`REPLACE`).
 //!
-//! The host machine's worker (`macos-host`, `linux-host`) is probed as
-//! `machine get --with live` probes it (`layerfs_machine::status::worker`):
-//! its startup and lifetime locks are each tried once, never waited on,
-//! and only for a socket with no listener or without its private mode
-//! (the rule in `lib.rs`). No worker is started or replaced.
+//! Only a worker machine's worker is a node of the doctor's tree: the host
+//! machine has none (#900), so its worker, and the write outcomes it keeps
+//! (`worker.retained`, still in the check catalog), are not probed here;
+//! `machine get --with live` shows the host worker's health.
 use super::Probe;
 use crate::doctor::verdict::{Blocked, Reason, Status, Verdict};
 use crate::node::kind::{Id, Kind};
@@ -35,8 +30,6 @@ use std::time::{Duration, Instant};
 pub const ANSWER: &str = "worker.answer";
 /// The build check.
 pub const BUILD: &str = "worker.build";
-/// The retained write records check.
-pub const RETAINED: &str = "worker.retained";
 
 /// The longest the hello and the ping may take together.
 pub const WAIT: Duration = Duration::from_secs(5);
@@ -47,27 +40,12 @@ const REPLACE: &str = "no proven remedy (D6): `machine start` replaces a worker 
 
 /// An error of a worker machine's worker, with no remedy ([`REPLACE`]).
 fn error(check: &'static str, message: impl Into<String>, evidence: SdkValue) -> Verdict {
-    failed(check, message, evidence, REPLACE)
-}
-
-/// An error of `check` with no remedy, for `reason`.
-fn failed(
-    check: &'static str,
-    message: impl Into<String>,
-    evidence: SdkValue,
-    reason: &str,
-) -> Verdict {
-    (Verdict::found(Status::Error, check, message).evidence(evidence)).no_fix(reason)
+    (Verdict::found(Status::Error, check, message).evidence(evidence)).no_fix(REPLACE)
 }
 
 /// The probe.
 pub fn probe(probe: &Probe<'_>) -> Verdict {
-    let name = probe.node.id.name.as_str();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if name == layerfs_home::names::HOST_MACHINE {
-        return host::probe(probe);
-    }
-    guest(probe, name)
+    guest(probe, probe.node.id.name.as_str())
 }
 
 /// A worker machine's worker: the endpoint its `worker.json` saves. On a
@@ -207,111 +185,4 @@ fn code_of(name: &str, refusal: &SdkRefusal) -> SdkValue {
         ("machine", SdkValue::text(name)),
         ("code", SdkValue::text(code)),
     ])
-}
-
-/// The host machine's worker.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod host {
-    use super::{failed, Probe, ANSWER, BUILD, RETAINED};
-    use crate::doctor::verdict::{Reason, Status, Verdict};
-    use layerfs_home::disk::with_field;
-    use layerfs_machine::route::{start_failure, HostObservation, LAUNCH_MACHINE_START};
-    use layerfs_machine::status::worker::{evidence, observe, TIMEOUT};
-    use layerfs_protocol::sdk::SdkValue;
-    use std::path::Path;
-
-    /// Why no call replaces the host worker: `machine start` leaves a
-    /// running one as it is (`lifecycle/host.rs`), and one of another build
-    /// is refused until it exits idle (`route/host/hello.rs`).
-    const HOST_REPLACE: &str = "no proven remedy (D6): `machine start` does not replace a running host worker; one of another build is refused until its idle exit; no proof test covers it here yet";
-
-    /// An error of the host worker, with no remedy: `machine start` does
-    /// not replace it.
-    fn error(check: &'static str, message: impl Into<String>, evidence: SdkValue) -> Verdict {
-        failed(check, message, evidence, HOST_REPLACE)
-    }
-
-    /// One bounded observation of the host worker, then its retained
-    /// write records.
-    pub(super) fn probe(probe: &Probe<'_>) -> Verdict {
-        use HostObservation::*;
-        let home = probe.home;
-        let wait = probe.limit(TIMEOUT);
-        if wait.is_zero() {
-            return Verdict::unchecked(Reason::Timeout, Some(ANSWER));
-        }
-        let observed = observe(home, wait);
-        match &observed {
-            // no worker listens: calls run directly, unless its last start
-            // failed (#833), which shows here while none listens
-            Absent | Stale => {
-                if let Some(record) = start_failure(home) {
-                    let message = start_failed(home, &record);
-                    let evidence = with_field(evidence(&observed), "start_failure", record);
-                    return error(ANSWER, message, evidence);
-                }
-            }
-            // a worker holds its lifetime lock (starting, closing or
-            // wedged) or a start holds the startup lock
-            Owned => return Verdict::unchecked(Reason::Busy, Some(ANSWER)),
-            Incompatible(refusal) => {
-                return error(BUILD, refusal.message.clone(), evidence(&observed));
-            }
-            Unreachable(_, _) if probe.expired() => {
-                return Verdict::unchecked(Reason::Timeout, Some(ANSWER));
-            }
-            Unreachable(_, refusal) => {
-                return error(ANSWER, refusal.message.clone(), evidence(&observed));
-            }
-            Ready(_) | Draining(_) => {}
-        }
-        retained(home)
-    }
-
-    /// The message of a recorded failed start, worded by its cause.
-    fn start_failed(home: &Path, record: &SdkValue) -> String {
-        let message = record.get_text("message").unwrap_or("unknown");
-        let host = layerfs_home::names::HOST_MACHINE;
-        let stopped = layerfs_machine::record::machine::MachineRecord::read(home, host)
-            .ok()
-            .flatten()
-            .is_some_and(|machine| machine.recorded_state() == Some("stopped"));
-        if stopped {
-            return format!(
-                "host machine {host} is stopped: calls are refused until it starts (the last host worker start failed: {message})"
-            );
-        }
-        match record.get_text("launch") {
-            Some(LAUNCH_MACHINE_START) => format!(
-                "the last `machine start {host}` failed before its worker published its endpoints: {message} (see log/worker.log)"
-            ),
-            _ => format!(
-                "the last background start of the host worker failed: {message}; calls run directly until a worker starts (see log/worker.log)"
-            ),
-        }
-    }
-
-    /// `worker.retained`: write outcomes the host worker kept because their
-    /// caller may not know them. Read from the home: it answers whether
-    /// or not a worker runs.
-    fn retained(home: &Path) -> Verdict {
-        const SHOWN: usize = 5;
-        match layerfs_store::admin::host_worker::retained::retained(home, SHOWN) {
-            Ok((0, _)) => Verdict::ok(),
-            Ok((count, records)) => {
-                let dir = layerfs_store::admin::host_worker::retained::retained_dir(home);
-                let message = format!(
-                    "{count} write outcome(s) a caller may not know are kept in {}; check each record's Branch (`commit list`)",
-                    dir.display()
-                );
-                let evidence = SdkValue::map([
-                    ("path", SdkValue::text(dir.display().to_string())),
-                    ("count", SdkValue::Int(count as i64)),
-                    ("records", SdkValue::List(records)),
-                ]);
-                Verdict::found(Status::Notice, RETAINED, message).evidence(evidence)
-            }
-            Err(_) => Verdict::unchecked(Reason::Lost, Some(RETAINED)),
-        }
-    }
 }
