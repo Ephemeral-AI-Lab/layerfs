@@ -101,9 +101,10 @@ fn mount(service: &Service, id: u8, branch: BranchId) -> Result<WorkspaceToken, 
         workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
         target: layerfs_protocol::daemon::BindTarget::Id(branch),
         place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     })?;
     match done.reply {
-        Reply::Bound { token, .. } => Ok(token),
+        Reply::Mounted { token, .. } => Ok(token),
         other => panic!("unexpected mount reply: {other:?}"),
     }
 }
@@ -323,12 +324,6 @@ fn g3_lost_force_reply_spends_ticket_without_second_detach() {
     )));
     let service = Service::with_export(store.clone(), &owner, export.clone());
     let token = mount(&service, 0xb1, fixture.branch).unwrap();
-    let attached = service.execute_control(&Request::attach(token)).unwrap();
-    assert!(
-        matches!(attached.reply, Reply::Ready(_)),
-        "attach: {:?}",
-        attached.reply
-    );
     write_file(&service, token, "/g3", b"g3\n");
 
     let gate = PhaseGate::new();

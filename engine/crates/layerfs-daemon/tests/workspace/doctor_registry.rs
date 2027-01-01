@@ -45,9 +45,10 @@ fn registry_observation_is_complete_read_only_and_detects_membership_changes() {
             workspace: WorkspaceId::from_authority([7; 32]).unwrap(),
             target: layerfs_protocol::daemon::BindTarget::Id(fixture.host.branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
-    let Reply::Bound { token, .. } = bound.reply else {
+    let Reply::Mounted { token, .. } = bound.reply else {
         panic!("bind")
     };
     let generation = empty.get_text("generation").unwrap().to_owned();
@@ -112,9 +113,10 @@ fn registry_observation_is_complete_read_only_and_detects_membership_changes() {
                 workspace: second,
                 target: layerfs_protocol::daemon::BindTarget::Id(branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
-        let Reply::Bound { token, .. } = bound.reply else {
+        let Reply::Mounted { token, .. } = bound.reply else {
             panic!("second bind")
         };
         let before_page = fixture.work();
@@ -135,16 +137,12 @@ fn registry_observation_is_complete_read_only_and_detects_membership_changes() {
         holder.join().unwrap().expect("parked owner job");
         token
     });
-    service
-        .execute_control(&Request::ReleaseUnattached(second_token))
-        .unwrap();
+    service.unmount(second_token).unwrap();
     let Reply::Sdk(released) = page(&service, 0, None) else {
         panic!("registry read")
     };
     assert_eq!(released, one);
-    service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    service.unmount(token).unwrap();
     drop(service);
     fixture.cleanup();
 }

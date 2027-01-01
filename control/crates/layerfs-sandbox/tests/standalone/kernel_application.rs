@@ -1,10 +1,13 @@
 //! Actual Linux daemon binary, protected config and direct Store installation.
 #![cfg(target_os = "linux")]
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[path = "../support/daemon_binary.rs"]
 mod daemon_binary;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{ControlCode, DaemonPhase, HelloRequest, Reply, Request};
 use layerfs_protocol::{
@@ -161,8 +164,11 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
     assert_eq!(after.activity, before.activity);
     let history = support::commits(&installed.manifest, bound.binding.branch.id, 1);
     assert!(history.records.is_empty());
+    let ticket = layerfs_sandbox::internal::workspace(&mut control)
+        .revoke_for_unmount(bound.token)
+        .unwrap();
     layerfs_sandbox::internal::workspace(&mut control)
-        .release_unattached(bound.token)
+        .detach_revoked(bound.token, ticket)
         .unwrap();
     assert_eq!(
         control.call(Request::EndSession).unwrap(),

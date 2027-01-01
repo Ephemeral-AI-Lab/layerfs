@@ -84,13 +84,14 @@ impl Op {
     /// to its caller to end there): [`StoreUrl::Unused`].
     pub fn store_url(self) -> StoreUrl {
         match self {
-            Self::Mount | Self::Commit | Self::Status => StoreUrl::Dialled,
+            Self::Mount | Self::Status => StoreUrl::Dialled,
             Self::SandboxClose => StoreUrl::Cleanup,
             Self::SandboxCreate
             | Self::ListWorkspaces
             | Self::Capacity
             | Self::Exec
             | Self::ExecCancel
+            | Self::Commit
             | Self::Unmount => StoreUrl::Unused,
         }
     }

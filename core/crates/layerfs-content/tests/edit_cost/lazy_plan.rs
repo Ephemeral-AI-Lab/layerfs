@@ -6,9 +6,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use layerfs_content::{
-    apply_edits, construct_bytes, AuthenticatedObjects, ConstructionPolicy, ContentError,
-    ContentResult, Edit, EditRequest, EditSequence, EditSource, FileContent, ObjectId,
+    construct_bytes, AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult, Edit,
+    EditSequence, FileContent, FileRun, IndexedEditSource, ObjectId,
 };
+use support::edits::{apply_edits, EditRequest};
 use support::{disabled_scope, noise, read_back, MemoryStore};
 
 const RUNS: usize = 4_097;
@@ -65,11 +66,11 @@ struct Replacement<'a> {
     refuse_assembly: bool,
 }
 
-impl EditSource for Replacement<'_> {
-    fn replacement_len(&self, index: usize) -> u64 {
-        u64::from(index == 0)
+impl IndexedEditSource for Replacement<'_> {
+    fn replacement_len(&self, index: usize) -> ContentResult<u64> {
+        Ok(u64::from(index == 0))
     }
-    fn read_at(&self, index: usize, offset: u64, output: &mut [u8]) -> ContentResult<usize> {
+    fn read_run_at(&self, index: usize, offset: u64, output: &mut [u8]) -> ContentResult<FileRun> {
         assert_eq!(index, 0);
         assert_eq!(offset, 0);
         let call = self.calls.get() + 1;
@@ -81,11 +82,8 @@ impl EditSource for Replacement<'_> {
                 return Err(ContentError::Io);
             }
         }
-        if output.is_empty() {
-            return Ok(0);
-        }
         output[0] = 0xa7;
-        Ok(1)
+        Ok(FileRun::Data(1))
     }
 }
 
@@ -214,11 +212,11 @@ impl EditSequence for Deletions {
 
 struct EmptyReplacements;
 
-impl EditSource for EmptyReplacements {
-    fn replacement_len(&self, _: usize) -> u64 {
-        0
+impl IndexedEditSource for EmptyReplacements {
+    fn replacement_len(&self, _: usize) -> ContentResult<u64> {
+        Ok(0)
     }
-    fn read_at(&self, _: usize, _: u64, _: &mut [u8]) -> ContentResult<usize> {
+    fn read_run_at(&self, _: usize, _: u64, _: &mut [u8]) -> ContentResult<FileRun> {
         panic!("a generated deletion has no replacement bytes")
     }
 }

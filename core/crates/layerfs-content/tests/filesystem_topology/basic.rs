@@ -8,8 +8,7 @@
 use crate::support;
 
 use layerfs_content::filesystem::{
-    build_filesystem, DirectoryUpdate, FilesystemInput, FilesystemRoot, InodeUpdate, LogicalPath,
-    PathName,
+    build_filesystem, DirectoryUpdate, FilesystemInput, FilesystemRoot, InodeUpdate, PathName,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{ContentError, ObjectId};
@@ -288,9 +287,9 @@ fn a_base_resident_symlink_can_share_one_serial_between_three_names() {
     // comes from all three names, not the caller's inode value.
     let (mut session, link, holder) = symlink_tree(true);
     bind_the_symlink_again(&mut session, link, holder).expect("symlink aliases");
-    let mut read = session.read().unwrap();
+    let read = session.read().unwrap();
     for path in ["link", "second", "holder/third"] {
-        let resolved = read.resolve(&LogicalPath::new(path).unwrap()).unwrap();
+        let resolved = read.resolve(path).unwrap();
         assert_eq!(resolved.serial, link);
         assert_eq!(resolved.value.namespace_ref_count, 3);
     }
@@ -399,12 +398,9 @@ fn a_dropped_directory_emits_no_page_of_its_own() {
         emitted, 3,
         "a directory the batch drops contributes no page: {emitted} objects emitted"
     );
-    let mut read = session.read().expect("reader");
-    assert!(read.stat(&LogicalPath::new("f").unwrap()).is_ok());
-    assert!(matches!(
-        read.stat(&LogicalPath::new("dead").unwrap()),
-        Err(ContentError::PathNotFound)
-    ));
+    let read = session.read().expect("reader");
+    assert!(read.stat("f").is_ok());
+    assert!(matches!(read.stat("dead"), Err(ContentError::PathNotFound)));
 }
 
 #[test]

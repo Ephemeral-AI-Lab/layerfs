@@ -13,7 +13,6 @@ from check_product_boundary import (
     PANIC_BOUNDARIES,
     PANIC_ESCAPES,
     PANIC_MISSING,
-    PANIC_UNGUARDED,
     PANIC_UNWIRED,
     RETIRED_NAME,
     RETIRED_NAMES,
@@ -1340,8 +1339,10 @@ class PanicBoundaryTests(unittest.TestCase):
             )
         for source in (
             "fn answer(shared: &Shared, record: &[u8]) -> Option<Vec<u8>>;",
-            "trait Foo { fn answer(shared: &Shared) -> Option<Vec<u8>>; }\n"
-            "fn unrelated() { catch_unwind(AssertUnwindSafe(|| dispatch())); }\n",
+            (
+                "trait Foo { fn answer(shared: &Shared) -> Option<Vec<u8>>; }\n"
+                "fn unrelated() { catch_unwind(AssertUnwindSafe(|| dispatch())); }\n"
+            ),
             "struct answer;\n",
         ):
             with self.subTest(source=source):
@@ -1366,6 +1367,22 @@ class PanicBoundaryTests(unittest.TestCase):
             [self.outside(self.NFS, 4, "dispatch(", "answer")],
         )
 
+    def test_eager_dispatch_is_outside_the_panic_guard(self):
+        for expression in ("{ dispatch(); || () }", "AssertUnwindSafe({ dispatch(); || () })"):
+            source = "fn answer() { catch_unwind(" + expression + "); }"
+            self.assertEqual(self.findings({self.NFS: source}), [self.outside(self.NFS, 1, "dispatch(", "answer")])
+
+    def test_both_routes_must_take_the_guarded_node_closure(self):
+        source = (self.REPOSITORY / self.NODE_CALL).read_text()
+        for old, new in [
+            ("submit(run)", "submit(|| {})"),
+            ("spawn(run)", "spawn(|| {})"),
+            ("let run = move ||", "let run = || {}; let decoy = move ||"),
+        ]:
+            with self.subTest(old=old):
+                self.assertIn(old, source)
+                self.assertTrue(self.findings({self.NODE_CALL: source.replace(old, new)}))
+
     def test_the_helpers_must_hand_the_work_on(self):
         call_json = (
             "fn run(families: &'static [Family]) -> Ran { (scoped(families), false) }\n"
@@ -1388,7 +1405,7 @@ class PanicBoundaryTests(unittest.TestCase):
             found,
             [
                 (self.CALL_JSON, 1, PANIC_UNWIRED.format(call="call_scoped_with_stop(", function="run")),
-                (self.NODE_CALL, 1, PANIC_UNWIRED.format(call="self.control.submit(", function="start")),
+                (self.NODE_CALL, 1, PANIC_UNWIRED.format(call="self.control.submit(run)", function="start")),
                 (self.NODE_CALL, 1, PANIC_UNWIRED.format(call=".spawn(run)", function="start")),
             ],
         )

@@ -8,7 +8,7 @@
 //! The kernel alone never forgets more than it was replied. The adversarial
 //! state is therefore made through the public owner port, and the request is
 //! the kernel's own: on a live mount a name is looked up, the engine's lookup
-//! count is reduced by `|job_client: &layerfs_daemon::OwnerClient, job_route| job_client.kernel_forget(job_route)` through the owner client, and the
+//! count is reduced by `kernel_forget_owner` through the owner client, and the
 //! kernel's FORGET is then asked for by reclaim of the test container's own
 //! memory cgroup (`memory.reclaim`; never a system-wide cache drop).
 //!
@@ -127,7 +127,12 @@ fn engine_mount(client: &OwnerClient, route: Route) -> Option<KernelMount> {
         client,
         route,
         |job_client: &layerfs_store_service::OwnerClient, job_route| {
-            job_client.kernel_retained_mount(job_route)
+            job_client.call(
+                job_route,
+                layerfs_store_service::ServiceClass::General,
+                None,
+                |db| db.retained_kernel_mount(),
+            )
         },
     )
 }
@@ -142,7 +147,7 @@ fn decrement(
     count: u64,
 ) -> Result<(), String> {
     client
-        .kernel_forget(route, mount, serial, count)
+        .kernel_forget_owner(route, mount, serial, count, None)
         .map_err(|error| format!("{error:?}"))
 }
 /// The engine serial of a kernel inode other than the root: the reversible
@@ -258,7 +263,7 @@ fn refused_at_the_service(reduced: Reduced) {
     );
     let h = &rig.harness;
     let client = h.owner.client();
-    let helper = h.bind(1);
+    let helper = h.mount(1).token;
     if reduced == Reduced::TooSmall {
         crate::fusectl::mount();
     }
@@ -423,10 +428,10 @@ fn refused_at_the_service(reduced: Reduced) {
     assert_eq!(fs::read(root(&again).join("single")).unwrap(), b"single\n");
     h.unmount(&again);
     drop(guard);
-    assert_eq!(
+    assert!(matches!(
         h.release(helper).unwrap().reply,
-        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(client);
     rig.finish();
     checks.done(&name);

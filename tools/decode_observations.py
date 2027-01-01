@@ -30,7 +30,7 @@ import sys
 PREFIX = '{"layerfs_observation":'
 
 OPERATIONS = {
-    1: "Mount",
+    1: "Mount",  # retired, the bind alone; older traces only
     2: "Commit",
     3: "Status",
     4: "Unmount",
@@ -38,7 +38,7 @@ OPERATIONS = {
     6: "History",
     7: "Hello",
     8: "EndSession",
-    9: "Attach",
+    9: "Attach",  # retired, older traces only
     10: "Locate",  # retired, older traces only
     11: "ForceUnmount",
     12: "Observed",
@@ -57,8 +57,9 @@ OPERATIONS = {
     27: "ForceUnmount",
     29: "DetachRevoked",
     30: "RevokeForUnmount",
-    31: "ReleaseUnattached",
+    31: "ReleaseUnattached",  # retired, older traces only
     32: "ResumeRelease",
+    33: "Mount",
 }
 STATEMENT_KINDS = [
     "startup",

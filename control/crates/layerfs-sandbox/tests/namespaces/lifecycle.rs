@@ -908,6 +908,21 @@ pub(crate) fn started(
             .map_err(|failure| format!("{:?}", failure.cause))
     });
     let stop = told.recv_timeout(Duration::from_secs(10)).unwrap();
+    // told while its process, still the helper's, waits for what to run
+    let Stop::Cgroup { path } = &stop else {
+        panic!("{stop:?}")
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let waits = || {
+        let procs = fs::read_to_string(path.join("cgroup.procs")).expect("its group is gone");
+        let first = procs.lines().next().expect("its group is empty");
+        let program = fs::read(format!("/proc/{first}/cmdline")).expect("it ended");
+        String::from_utf8_lossy(&program).contains("layerfs-sandbox-helper")
+    };
+    while waits() {
+        assert!(std::time::Instant::now() < until, "it never ran");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     (stop, thread)
 }
 
@@ -2435,8 +2450,8 @@ fn a_command_inherits_none_of_its_creator_s_open_descriptors() {
 }
 
 /// Output the root process wrote before it exited is returned even when the
-/// answer reaches the drain limit first: a lock held by another call or by an
-/// unmount delays the run past `POST_EXIT_DRAIN` after the root's end, and a
+/// answer reaches the drain limit first: a slow reader of its first output
+/// delays the run past `POST_EXIT_DRAIN` after the root's end, and a
 /// background descendant still holds the pipe (no `POLLHUP`, data waiting).
 #[test]
 fn output_written_before_a_late_answer_is_not_lost() {
@@ -2448,7 +2463,11 @@ fn output_written_before_a_late_answer_is_not_lost() {
     let provider = fixture.provider().unwrap();
     let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
     let sleep_secs = layerfs_sandbox::spawn::POST_EXIT_DRAIN.as_secs() + 6;
-    let script = format!("setsid /bin/sleep {sleep_secs} & /bin/echo started");
+    // the rest is more than one read takes, and written once the first is read
+    let script = format!(
+        "/bin/echo first; until [ -e read ]; do /bin/sleep 0.01; done; \
+         setsid /bin/sleep {sleep_secs} & printf %040000d 7"
+    );
     let request = ExecRequest {
         identity: CommandIdentity { uid: 501, gid: 20 },
         arguments: vec!["/bin/sh".into(), "-c".into(), script],
@@ -2456,26 +2475,37 @@ fn output_written_before_a_late_answer_is_not_lost() {
         directory: SANDBOX_HOME.into(),
         stdin: None,
     };
-    // what `ExecRecord::spawned` does under the Sandbox's record lock: here
-    // the lock is held for longer than the drain limit after the root exits
-    let mut told = |_: &Stop| {
-        std::thread::sleep(layerfs_sandbox::spawn::POST_EXIT_DRAIN + Duration::from_millis(200));
-        Ok(())
-    };
+    struct Late(PathBuf, Vec<u8>);
+    impl std::io::Write for Late {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                fs::write(&self.0, "")?;
+                std::thread::sleep(layerfs_sandbox::spawn::POST_EXIT_DRAIN * 5);
+            }
+            self.1.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut told = |_: &Stop| Ok(());
     let slot = ExecSlot {
         workspace: "ws1",
         exec: "late1",
         spawned: &mut told,
     };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let read = sandbox.directory().join("tmp/read");
+    let (mut out, mut err) = (Late(read, Vec::new()), Vec::new());
     let exit = sandbox
         .run_in(&request, Some(slot), &mut out, &mut err)
         .unwrap();
     assert_eq!((exit.code, err.len()), (0, 0));
     assert!(exit.output_held, "the background child holds the pipe");
-    assert_eq!(
-        out, b"started\n",
-        "output written before the root exited was lost"
+    assert!(
+        out.1 == format!("first\n{:040000}", 7).into_bytes(),
+        "output written before the root exited was lost: {} of 40006 bytes came",
+        out.1.len()
     );
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();

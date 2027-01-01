@@ -34,6 +34,8 @@ pub struct Overlay {
     /// when a job fails, so it is exact:
     /// while false no orphan row and no orphan-domain inode row exists.
     pub(crate) orphan_seen: Cell<bool>,
+    /// Whether an installed merge is not followed yet (`namespace/places.rs`).
+    pub(crate) unfollowed: Cell<bool>,
     /// Whether this engine has ever written a reference piece. Set before
     /// the only statement that inserts one and restored when a job fails, so
     /// while it is false no piece row exists and no path issues a piece
@@ -83,12 +85,14 @@ type RowWrite = (&'static str, &'static [usize]);
 /// One decided write of an inode row. The values are in the order of the
 /// parameters of `INODE_INSERT`.
 pub(crate) struct InodeRow {
-    pub values: [i64; 14],
+    pub values: [i64; 15],
     pub write: RowWrite,
 }
 impl InodeRow {
     const ALL: &'static [usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-    pub const INSERT: RowWrite = (sql::INODE_INSERT, Self::ALL);
+    /// The mode below is a fact of the first write alone.
+    const FIRST: &'static [usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+    pub const INSERT: RowWrite = (sql::INODE_INSERT, Self::FIRST);
     pub const UPDATE: RowWrite = (sql::INODE_UPDATE, Self::ALL);
     pub const FILE: RowWrite = (sql::INODE_UPDATE_FILE, &[0, 1, 3, 4, 5, 6, 7, 13]);
     pub const DIRECTORY: RowWrite = (sql::INODE_UPDATE_DIRECTORY, &[0, 1, 4, 5, 10, 13]);
@@ -336,7 +340,7 @@ impl Overlay {
     }
     fn execute_inode_row(&self, row: &InodeRow) -> OverlayResult<()> {
         let (sql, places) = row.write;
-        let mut values: [&dyn ToSql; 14] = [&0_i64; 14];
+        let mut values: [&dyn ToSql; 15] = [&0_i64; 15];
         for (value, place) in values.iter_mut().zip(places) {
             *value = &row.values[*place];
         }

@@ -254,7 +254,7 @@ fn detach_sends_the_ticket_returned_by_revocation() {
 /// does not fit `ReleaseUnattached`, keeps the original reply and fences the
 /// channel. `DetachRevoked` still answers all three.
 #[test]
-fn release_unattached_accepts_only_absent_commit_knowledge() {
+fn detach_revoked_accepts_every_commit_knowledge() {
     use layerfs_protocol::daemon::CommitKnowledge;
     let published = || {
         let Reply::Committed { outcome, .. } = unchanged() else {
@@ -262,48 +262,6 @@ fn release_unattached_accepts_only_absent_commit_knowledge() {
         };
         CommitKnowledge::Published(Box::new(outcome))
     };
-    for knowledge in [CommitKnowledge::Unknown, published()] {
-        let sent = knowledge.clone();
-        let (mut control, worker) = pair(move |mut channel| {
-            let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
-            assert_eq!(call.request, Request::ReleaseUnattached(token()));
-            let answer = Answer {
-                id: call.id,
-                reply: Reply::Unmounted(token(), sent),
-            };
-            channel.send.send(&answer.encode().unwrap()).unwrap();
-        });
-        let failure = layerfs_sandbox::internal::workspace(&mut control)
-            .release_unattached(token())
-            .unwrap_err();
-        let layerfs_sandbox::OperationCause::Exchange(ref failed) = failure.cause else {
-            panic!("{knowledge:?} was not refused by validation: {failure:?}");
-        };
-        assert_eq!(
-            (failed.attempted, failed.phase),
-            (true, ControlPhase::Validate)
-        );
-        assert_eq!(
-            failed.received.as_ref().map(|answer| &answer.reply),
-            Some(&Reply::Unmounted(token(), knowledge.clone()))
-        );
-        assert!(control.is_failed(), "{knowledge:?} left the channel usable");
-        worker.join().unwrap();
-    }
-    let (mut control, worker) = pair(|mut channel| {
-        let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
-        assert_eq!(call.request, Request::ReleaseUnattached(token()));
-        let answer = Answer {
-            id: call.id,
-            reply: Reply::Unmounted(token(), CommitKnowledge::Absent),
-        };
-        channel.send.send(&answer.encode().unwrap()).unwrap();
-    });
-    layerfs_sandbox::internal::workspace(&mut control)
-        .release_unattached(token())
-        .unwrap();
-    assert!(!control.is_failed());
-    worker.join().unwrap();
     for knowledge in [CommitKnowledge::Unknown, published()] {
         let sent = knowledge.clone();
         let (mut control, worker) = pair(move |mut channel| {

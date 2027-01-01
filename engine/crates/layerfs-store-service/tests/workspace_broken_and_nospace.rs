@@ -8,6 +8,8 @@ mod installed;
 #[allow(dead_code)]
 #[path = "support/live.rs"]
 mod live;
+#[path = "support/reclaim_pin.rs"]
+mod reclaim_pin;
 #[allow(dead_code)]
 #[path = "support/sdk.rs"]
 mod support;
@@ -20,7 +22,7 @@ use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_store_service::store::{
     BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitPhase,
 };
-use layerfs_store_service::{methods, MaintenanceHold, OwnerError, ServiceClass};
+use layerfs_store_service::{methods, OwnerError, ServiceClass};
 use layerfs_vfs::{Operation, Outcome, Position, Time, ViewStat};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -96,13 +98,22 @@ fn create_file(apply: &dyn Fn(Operation) -> Option<ViewStat>, parent: u64, name:
 
 struct Folding {
     workspace: Arc<BoundWorkspace>,
-    hold: MaintenanceHold,
+    /// Keeps the fold from its first step on the reclaim thread.
+    pin: reclaim_pin::ReclaimPin,
+    /// The Workspace whose lock the pin holds.
+    pinned: BoundWorkspace,
     room: Vec<u64>,
+}
+impl Folding {
+    /// Lets the reclaim thread run the fold; the pinned Workspace closes.
+    fn release(pin: reclaim_pin::ReclaimPin, pinned: BoundWorkspace) {
+        pin.release();
+        pinned.close().unwrap();
+    }
 }
 
 fn folding_in_full_overlay(fixture: &support::Fixture, id: u8) -> Folding {
     let workspace = Arc::new(live::bind(fixture, id, "lane"));
-    let route = workspace.route();
     mutate(&workspace, 9600, |root, apply| {
         for index in 0..200 {
             let name = format!("cap-{index:03}");
@@ -115,7 +126,8 @@ fn folding_in_full_overlay(fixture: &support::Fixture, id: u8) -> Folding {
             });
         }
     });
-    let hold = fixture.owner.client().hold_maintenance(route).unwrap();
+    let pinned = live::bind(fixture, id + 0x10, "lane");
+    let pin = reclaim_pin::ReclaimPin::hold(&fixture.owner.client(), pinned.route());
     let mut room = Vec::new();
     let failure = workspace
         .commit(|_, _, _| {
@@ -158,7 +170,8 @@ fn folding_in_full_overlay(fixture: &support::Fixture, id: u8) -> Folding {
     assert!(failure.locally_settled, "{failure:?}");
     Folding {
         workspace,
-        hold,
+        pin,
+        pinned,
         room,
     }
 }
@@ -181,10 +194,11 @@ fn no_space_maintenance_failure_does_not_break_workspace_and_recovers_via_ask_ag
     let fixture = quota_fixture("nospace-not-broken");
     let Folding {
         workspace,
-        hold,
+        pin,
+        pinned,
         room,
     } = folding_in_full_overlay(&fixture, 0x91);
-    drop(hold);
+    Folding::release(pin, pinned);
 
     until("NoSpace maintenance failure recorded", || {
         matches!(
@@ -248,7 +262,10 @@ fn no_space_maintenance_failure_does_not_break_workspace_and_recovers_via_ask_ag
 fn non_space_maintenance_failure_marks_broken_preserves_first_cause_and_allows_store_calls() {
     let fixture = quota_fixture("non-space-breaks-workspace");
     let Folding {
-        workspace, hold, ..
+        workspace,
+        pin,
+        pinned,
+        ..
     } = folding_in_full_overlay(&fixture, 0x92);
     let peer = live::bind(&fixture, 0x93, "lane");
     let route = workspace.route();
@@ -258,7 +275,7 @@ fn non_space_maintenance_failure_marks_broken_preserves_first_cause_and_allows_s
         .join(format!("{}.sqlite", route.namespace()));
     let extra_link = overlay_file.with_extension("second-name");
     std::fs::hard_link(&overlay_file, &extra_link).unwrap();
-    drop(hold);
+    Folding::release(pin, pinned);
 
     until("Workspace breaks on non-space maintenance failure", || {
         workspace.broken().is_some()

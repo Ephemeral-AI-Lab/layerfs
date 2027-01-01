@@ -56,7 +56,7 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
         ),
         Request::Status(token),
         Request::RevokeForUnmount(token),
-        Request::attach(token),
+        Request::Drain(token),
     ] {
         let ordinary = Call {
             id: 1,

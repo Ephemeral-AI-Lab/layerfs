@@ -59,7 +59,7 @@ impl Overlay {
                             r.get::<_, i64>(0)?,
                             r.get::<_, Vec<u8>>(1)?,
                             r.get::<_, Option<i64>>(2)?,
-                            r.get::<_, bool>(3)?,
+                            r.get::<_, i64>(3)?,
                         ))
                     },
                 )?
@@ -75,7 +75,16 @@ impl Overlay {
                     )?
                     .pop();
                 let final_serial = active.unwrap_or(serial);
-                let delta = if final_serial.is_some() || inherited {
+                let delta = if final_serial.is_some() || inherited != 0 {
+                    if active.is_some() {
+                        // its row says what the folded one bound: that one's holds
+                        self.unbind_name(
+                            StatementKind::DirectoryEntry,
+                            parent,
+                            &name,
+                            state.active.0,
+                        )?;
+                    }
                     self.bind_name(&state, parent, &name, final_serial, inherited)?;
                     i64::from(active.is_none())
                 } else if active.is_some() {
@@ -187,10 +196,11 @@ impl Overlay {
         }
         self.execute(
             StatementKind::Inode,
-            "UPDATE fs_inode SET inherited_cutoff=min(inherited_cutoff,?3)
+            "UPDATE fs_inode SET inherited_cutoff=min(inherited_cutoff,?3),lower_mode=(
+                SELECT lower_mode FROM fs_inode WHERE inode=?1 AND generation=?4)
             WHERE inode=?1 AND generation=?2",
-            &[&serial, &top.gen, &integer(bottom.cutoff)?],
-            32,
+            &[&serial, &top.gen, &integer(bottom.cutoff)?, &item.target],
+            40,
         )?;
         self.drop_inode(StatementKind::Reclaim, serial, item.target)?;
         self.advance_item(item, 1, serial, -1, &[])?;

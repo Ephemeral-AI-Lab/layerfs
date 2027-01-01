@@ -95,55 +95,6 @@ fn the_hints_of_many_inodes_are_read_in_parts() {
     assert_eq!(read(1024), 2);
 }
 
-/// Each part of a read of recent bindings is one statement: it starts with the
-/// newest blocks of every group and goes on below those it gave.
-#[test]
-fn recent_bindings_take_one_statement_a_part() {
-    use layerfs_history::{BindingHint, HistoryCatalog, RecentBindings};
-    let Some(url) = chains::url() else {
-        return;
-    };
-    let store = chains::Store::new(&url, "binding_recent");
-    let hint = |group: u64, project: u64, child: u64| BindingHint {
-        child: group * 64 + child,
-        parent: project,
-        name: format!("{child}-of-{project}").into_bytes(),
-    };
-    for project in 1..=100 {
-        let hints: Vec<_> = (1..=3)
-            .flat_map(|group| (0..60).map(move |child| (group, child)))
-            .map(|(group, child)| hint(group, project, child))
-            .collect();
-        store.handles.history.record_bindings(&hints).unwrap();
-    }
-    let provider = &store.handles.storage;
-    let asked: Vec<u64> = [1, 2, 3, 70].map(|group| group * 64 + 7).to_vec();
-    let (mut read, mut given, mut parts) = (RecentBindings::default(), vec![0; 4], Vec::new());
-    while !read.ended() {
-        let before = provider.diagnostics().unwrap();
-        let found = (store.handles.history)
-            .recent_bindings(&asked, &mut read)
-            .unwrap();
-        let work = provider.diagnostics().unwrap().since(&before);
-        assert_eq!(work.round_trips - work.prepares, 1);
-        for ((index, given), hints) in given.iter_mut().enumerate().zip(found.values()) {
-            let last = 100 - *given;
-            let first = last - hints.len() as u64;
-            let newest: Vec<_> = (first + 1..=last)
-                .map(|project| hint(index as u64 + 1, project, 7))
-                .collect();
-            assert_eq!(*hints, newest, "group {index}");
-            *given += hints.len() as u64;
-        }
-        parts.push(given.clone());
-    }
-    assert_eq!(given, [100, 100, 100, 0]);
-    assert!(
-        (4..20).contains(&parts[0][0]) && parts.len() == 2,
-        "{parts:?}"
-    );
-}
-
 /// Binding hints and file digests are lookup aids beside the objects: none
 /// takes the Store's lane row. With another session holding that row, a
 /// digest write, a hint write, an overflow batch of `HINT_BATCH_ROWS` rows

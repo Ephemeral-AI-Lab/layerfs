@@ -1,6 +1,5 @@
 """Small source-text guard for the product layer guides; semantic review is still required."""
 
-import os
 import re
 import subprocess
 import sys
@@ -92,7 +91,6 @@ UNSAFE = re.compile(r"\bunsafe\b")
 # reappear in source, tests, tools or current docs. Spelled in parts so this
 # file does not name it. Frozen history keeps what it recorded.
 RETIRED_NAMES = ("LAYERFS_CONSTRUCTION" + "_WORKERS",)
-RETIRED_NAMES_BYTES = tuple(name.encode("utf-8") for name in RETIRED_NAMES)
 RETIRED_NAME = "retired name: removed by the owner (2026-12-02); it must not reappear"
 FROZEN_HISTORY = ("docs/release-notes/", "docs/releases/", "docs/research/")
 # No AI tool or bot is credited on a commit (owner, 2026-12-06): GitHub's
@@ -377,24 +375,15 @@ def crate_directories(root):
     )
 
 
-TEST_PATH_ATTR_RE = re.compile(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]')
-
-
-def test_path_violations(path, source, packages, *, _resolved=False):
+def test_path_violations(path, source, packages):
     """Resolve test includes before checking their owning crate's layer."""
-    if "path" not in source:
-        return []
-    matches = list(TEST_PATH_ATTR_RE.finditer(source))
-    if not matches:
-        return []
-    if not _resolved:
-        packages = {root.resolve(): name for root, name in packages.items()}
+    packages = {root.resolve(): name for root, name in packages.items()}
     path = path.resolve()
     owner = next((root for root in packages if path.is_relative_to(root)), None)
     if owner is None or packages[owner] not in LAYER:
         return []
     found = []
-    for match in matches:
+    for match in re.finditer(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]', source):
         target = (path.parent / match[1]).resolve()
         destination = next((root for root in packages if target.is_relative_to(root)), None)
         if destination is None:
@@ -428,23 +417,6 @@ ENGINES_AND_CLUSTER2 = {
     "layerfs-api",
     "layerfs-api-core",
 }
-DOMAIN_FORBIDDEN_PATTERNS = tuple(
-    (dependency, tuple(dependency.split("-")), re.compile(r"\b" + dependency.replace("-", "[-_]") + r"\b"))
-    for dependency in sorted(ENGINES_AND_CLUSTER2)
-)
-CONCRETE_DAEMON_STORE_RE = re.compile(
-    r"\b(?:layerfs_persistence|layerfs_api|layerfs_bridge|rusqlite|sqlite)\s*::|\b(?:Path|PathBuf)\b"
-)
-LAYERFS_IMPORT_RE = re.compile(r"\b(layerfs_[a-z0-9_]+)\s*::")
-OVERLAY_RETIRED_RE = re.compile(
-    r"\b(?:Dentry|Dentries|DENTRY\w*|dentry\w*|ScratchRecord|SCRATCH_BYTES|"
-    r"OverlayScratch|IndexedScratch\w*|indexed_scratch\w*|owned_scratch\w*|"
-    r"scratch_(?:rows|bytes|page|contains|get|apply|keys\w*)|put_scratch|"
-    r"IndexedScope|IndexedKey|IndexedChange|IndexedApply|ExpectedValue)\b|"
-    r"\b(?:StatementKind|ServiceClass)::Scratch\b|"
-    r"\b(?:TABLE|FROM|INTO|UPDATE|ON)\s+scratch\b|"
-    r"\bpub\s+(?:struct|enum|trait)\s+Scratch\w*\b"
-)
 
 
 # Package directories under core/crates that R7-retire removed. Their source
@@ -461,9 +433,9 @@ RETIRED_PACKAGES = (
 RETIRED_PACKAGE = "retired package; its directory was removed and is not restored"
 
 
-def dependency_violations(source, *, manifest=None):
+def dependency_violations(source):
     """Check production/build and test edges, including target tables and aliases."""
-    manifest = tomllib.loads(source) if manifest is None else manifest
+    manifest = tomllib.loads(source)
     name = manifest.get("package", {}).get("name")
     if name in RETIRED_PACKAGES:
         return [(1, f"{RETIRED_PACKAGE}: {name}")]
@@ -568,19 +540,6 @@ HOST_IDLE_EXIT = (
     "engine/crates/layerfs-daemon/src/application/startup/idle.rs",
     "engine/crates/layerfs-protocol/src/provision/daemon_setup.rs",
 )
-LIFECYCLE_KEYWORDS = (
-    "serve_until_idle",
-    "stop_if_idle",
-    "watch_idle",
-    "idle_exit_s",
-    "IDLE_EXIT_S",
-    "guest_stop",
-    "power_off",
-    "start_after",
-    "OnDemand",
-    "LAYERFS_WORKER_POWEROFF",
-    "LAYERFS_DAEMON_IDLE_EXIT",
-)
 LIFECYCLE_NAMES = re.compile(
     r"\b(?:serve_until_idle|stop_if_idle|watch_idle|idle_exit_s|IDLE_EXIT_S|guest_stop|"
     r"power_off|start_after|OnDemand)\b|LAYERFS_WORKER_POWEROFF|LAYERFS_DAEMON_IDLE_EXIT"
@@ -594,8 +553,6 @@ def lifecycle_violations(path, source):
         return []
     if path.name == "idle.rs":
         return [(1, LIFECYCLE)]
-    if not any(keyword in source for keyword in LIFECYCLE_KEYWORDS):
-        return []
     return [(source.count("\n", 0, match.start()) + 1, LIFECYCLE) for match in LIFECYCLE_NAMES.finditer(source)]
 
 
@@ -631,31 +588,30 @@ def component_violations(path, source):
     if name not in ALLOWED_DEPENDENCIES:
         return found
     if name == "layerfs-daemon" and "/src/store/" in path.as_posix():
-        for match in CONCRETE_DAEMON_STORE_RE.finditer(source):
+        concrete = r"\b(?:layerfs_persistence|layerfs_api|layerfs_bridge|rusqlite|sqlite)\s*::|\b(?:Path|PathBuf)\b"
+        for match in re.finditer(concrete, source):
             found.append(
                 (
                     source.count("\n", 0, match.start()) + 1,
                     "concrete provider/transport/path in daemon store/; use opened Storage/History ports",
                 )
             )
-    if name in DOMAIN_CRATES and ("layerfs-" in source or "layerfs_" in source):
-        for dependency, parts, pattern in DOMAIN_FORBIDDEN_PATTERNS:
-            if any(part not in source for part in parts):
-                continue
-            for match in pattern.finditer(source):
+    if name in DOMAIN_CRATES:
+        for dependency in ENGINES_AND_CLUSTER2:
+            spelling = dependency.replace("-", "[-_]")
+            for match in re.finditer(r"\b" + spelling + r"\b", source):
                 found.append(
                     (source.count("\n", 0, match.start()) + 1, f"domain source names forbidden component {dependency}")
                 )
-    if "layerfs_" in source:
-        for match in LAYERFS_IMPORT_RE.finditer(source):
-            dependency = match[1].replace("_", "-")
-            if dependency != name and dependency not in ALLOWED_DEPENDENCIES[name]:
-                found.append(
-                    (
-                        source.count("\n", 0, match.start()) + 1,
-                        f"forbidden first-party source import {name} -> {dependency}",
-                    )
+    for match in re.finditer(r"\b(layerfs_[a-z0-9_]+)\s*::", source):
+        dependency = match[1].replace("_", "-")
+        if dependency != name and dependency not in ALLOWED_DEPENDENCIES[name]:
+            found.append(
+                (
+                    source.count("\n", 0, match.start()) + 1,
+                    f"forbidden first-party source import {name} -> {dependency}",
                 )
+            )
     return found
 
 
@@ -806,10 +762,9 @@ def unsafe_violations(path, source):
     if crate is None or crate not in UNSAFE_ROOT_ATTR or path.suffix != ".rs":
         return found
     relative = Path(*path.parts[path.parts.index("src") :])
-    if "unsafe" in source:
-        code = "\n".join(line.split("//", 1)[0] for line in source.splitlines())
-        if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or str(relative) not in UNSAFE_AUDITED_MODULE[crate]):
-            found.append((1, "unsafe outside the audited module boundary; see core/AGENTS.md"))
+    code = "\n".join(line.split("//", 1)[0] for line in source.splitlines())
+    if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or str(relative) not in UNSAFE_AUDITED_MODULE[crate]):
+        found.append((1, "unsafe outside the audited module boundary; see core/AGENTS.md"))
     if relative == Path("src/lib.rs") and UNSAFE_ROOT_ATTR[crate] not in source:
         found.append((1, f"crate root must declare {UNSAFE_ROOT_ATTR[crate]}"))
     return found
@@ -836,9 +791,9 @@ def fault_feature_cfg(path, body):
     return False
 
 
-def fault_feature_violations(source, features_to_check=None, *, manifest=None):
+def fault_feature_violations(source, features_to_check=None):
     """No default feature and no dependency edge turns any fault feature on."""
-    manifest = tomllib.loads(source) if manifest is None else manifest
+    manifest = tomllib.loads(source)
     name = manifest.get("package", {}).get("name") or "workspace"
     found = []
     features = manifest.get("features", {})
@@ -1818,7 +1773,7 @@ PANIC_BOUNDARIES = (
         "api/crates/layerfs-node/src/call.rs",
         "start",
         ("call_json_cancellable(",),
-        ("self.control.submit(", ".spawn(run)"),
+        ("self.control.submit(run)", ".spawn(run)"),
         True,
     ),
     # clippy's `redundant_closure` makes this `AssertUnwindSafe(job)`, not `|| job()`.
@@ -1880,24 +1835,53 @@ def function_bodies(tokens, name, masked):
 
 
 def catch_unwind_arguments(tokens, masked, start, end):
-    """`(start, end)` of the argument of each `catch_unwind(...)` call, turbofish or not, in
-    `[start, end)`."""
+    """Only the closure body runs under the guard. Argument construction is eager."""
     spans = []
     for at in positions(tokens, "catch_unwind", masked):
         if not start <= at < end or not called(tokens, at):
             continue
         paren = angle_end(tokens, at + 2) if tokens[at + 1 : at + 2] == ["::"] else at + 1
-        spans.append((paren + 1, matching(tokens, paren)))
+        lo, hi = paren + 1, matching(tokens, paren)
+        if hi >= end:
+            continue
+        if tokens[hi - 1] == ",":
+            hi -= 1
+        if tokens[lo : lo + 4] == ["std", "::", "panic", "::"]:
+            lo += 4
+        if tokens[lo : lo + 2] == ["AssertUnwindSafe", "("] and matching(tokens, lo + 1) == hi - 1:
+            lo, hi = lo + 2, hi - 1
+            if tokens[hi - 1] == ",":
+                hi -= 1
+            if tokens[lo:hi] == ["job"]:
+                spans.append((lo, hi))
+                continue
+        if tokens[lo : lo + 1] == ["move"]:
+            lo += 1
+        if tokens[lo : lo + 2] == ["|", "|"]:
+            spans.append((lo + 2, hi))
     return spans
 
 
 def runs_inside(tokens, sequence, spans):
-    """Whether `sequence` occurs inside one of the `spans`, or the `AssertUnwindSafe(name)` does
-    that `catch_unwind` takes in place of a `name(` closure (clippy's `redundant_closure`)."""
-    forms = [sequence]
-    if len(sequence) == 2:
-        forms.append(["AssertUnwindSafe", "(", sequence[0], ")"])
-    return any(occurrences(tokens, form, lo, hi) for form in forms for lo, hi in spans)
+    """The cancellation workers can hand the job itself to AssertUnwindSafe."""
+    return any(
+        occurrences(tokens, sequence, lo, hi) or (sequence == ["job", "("] and tokens[lo:hi] == ["job"])
+        for lo, hi in spans
+    )
+
+
+def node_run_body(tokens, start, end):
+    """Find the one closure actually submitted to both Node worker routes."""
+    bindings = occurrences(tokens, ["let", "run", "="], start, end)
+    if len(bindings) != 1:
+        return None
+    lo = bindings[0] + 3
+    if tokens[lo] == "move":
+        lo += 1
+    if tokens[lo : lo + 2] != ["|", "|"]:
+        return None
+    lo += 2
+    return closure_body(tokens, end, lo)
 
 
 def panic_boundary_violations(root, include_sdk=True):
@@ -1928,6 +1912,9 @@ def panic_boundary_violations(root, include_sdk=True):
             found.append(missing)
         for definition, start, end in bodies:
             spans = catch_unwind_arguments(tokens, masked, start, end)
+            if node_only and function == "start":
+                body = node_run_body(tokens, start, end)
+                spans = [(lo, hi) for lo, hi in spans if body and body[0] <= lo and hi <= body[1]]
             for call in guarded:
                 sequence = call_tokens(call)
                 places = occurrences(tokens, sequence, start, end)
@@ -1950,7 +1937,10 @@ def panic_boundary_violations(root, include_sdk=True):
                         )
                     )
             for call in wired:
-                if not occurrences(tokens, call_tokens(call), start, end):
+                sites = occurrences(tokens, call_tokens(call), start, end)
+                if node_only and function == "start":
+                    sites = [at for at in sites if body and at >= body[1]]
+                if not sites:
                     found.append(
                         (
                             relative,
@@ -1978,18 +1968,16 @@ def violations(path, source):
     found.extend(overlay_terminology_violations(path, source))
     if path.suffix != ".rs":
         return found
-    if "#" in source:
-        for match in ATTR.finditer(source):
-            body = match[1].strip()
-            if TEST_ATTR.match(body) or (re.match(r"cfg(?:_attr)?\b", body) and TEST_CFG.search(body)):
-                if re.match(r"cfg\b", body) and fault_feature_cfg(path, body):
-                    continue
-                found.append((source.count("\n", 0, match.start()) + 1, "test-only attribute in product source"))
-    if "cfg" in source:
-        for match in CFG_MACRO.finditer(source):
-            if TEST_CFG.search(match[1]):
-                found.append((source.count("\n", 0, match.start()) + 1, "test-only cfg! in product source"))
-    if "```" in source and DOC_CODE.search(source):
+    for match in ATTR.finditer(source):
+        body = match[1].strip()
+        if TEST_ATTR.match(body) or (re.match(r"cfg(?:_attr)?\b", body) and TEST_CFG.search(body)):
+            if re.match(r"cfg\b", body) and fault_feature_cfg(path, body):
+                continue
+            found.append((source.count("\n", 0, match.start()) + 1, "test-only attribute in product source"))
+    for match in CFG_MACRO.finditer(source):
+        if TEST_CFG.search(match[1]):
+            found.append((source.count("\n", 0, match.start()) + 1, "test-only cfg! in product source"))
+    if DOC_CODE.search(source):
         found.append((1, "put fenced executable documentation examples outside src/"))
     found.extend((line, BARE_SPAWN) for line in bare_thread_spawns(source))
     if entry:
@@ -2012,12 +2000,21 @@ def overlay_terminology_violations(path, source):
     """Guard the renamed SQL/API concepts; generic temporary buffers remain valid."""
     if crate_name(path) not in {"layerfs-overlay", "layerfs-vfs", "layerfs-daemon"}:
         return []
+    retired = (
+        r"\b(?:Dentry|Dentries|DENTRY\w*|dentry\w*|ScratchRecord|SCRATCH_BYTES|"
+        r"OverlayScratch|IndexedScratch\w*|indexed_scratch\w*|owned_scratch\w*|"
+        r"scratch_(?:rows|bytes|page|contains|get|apply|keys\w*)|put_scratch|"
+        r"IndexedScope|IndexedKey|IndexedChange|IndexedApply|ExpectedValue)\b|"
+        r"\b(?:StatementKind|ServiceClass)::Scratch\b|"
+        r"\b(?:TABLE|FROM|INTO|UPDATE|ON)\s+scratch\b|"
+        r"\bpub\s+(?:struct|enum|trait)\s+Scratch\w*\b"
+    )
     found = [
         (
             source.count("\n", 0, match.start()) + 1,
             "retired overlay concept name; use directory_entry or operation_record terminology",
         )
-        for match in OVERLAY_RETIRED_RE.finditer(source)
+        for match in re.finditer(retired, source)
     ]
     if "scratch" in path.name or "dentry" in path.name:
         found.append((1, "retired overlay concept filename"))
@@ -2027,8 +2024,6 @@ def overlay_terminology_violations(path, source):
 def retired_name_violations(path, source):
     """A retired name anywhere in a tracked file outside frozen history."""
     if path.as_posix().startswith(FROZEN_HISTORY):
-        return []
-    if not any(name in source for name in RETIRED_NAMES):
         return []
     return [
         (number, RETIRED_NAME)
@@ -2044,25 +2039,15 @@ def tracked_files(root):
     return [Path(name) for name in listed.decode().split("\0") if name]
 
 
-def retired_name_findings(root, *, files=None, skip_paths=()):
+def retired_name_findings(root):
     """`(count, [(path, line, reason)])`: every retired name in the tracked text files under `root`."""
-    files = tracked_files(root) if files is None else files
-    found = []
+    files, found = tracked_files(root), []
     for relative in files:
-        if relative in skip_paths:
-            continue
-        rel_text = relative.as_posix()
-        if rel_text.startswith(FROZEN_HISTORY):
-            continue
         path = root / relative
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            continue
-        if not any(name in raw for name in RETIRED_NAMES_BYTES):
+        if not path.is_file():
             continue
         try:
-            source = raw.decode("utf-8")
+            source = path.read_text()
         except UnicodeDecodeError:
             continue
         found += [(relative, line, reason) for line, reason in retired_name_violations(relative, source)]
@@ -2125,24 +2110,13 @@ def ai_co_authors_main(root, target):
 def production_files(root, include_sdk=True):
     """Known product inputs; tests/examples/tools are deliberately outside this scope."""
     files = set()
-    node_dir = root / "api/crates/layerfs-node"
     for package in crate_directories(root):
-        if not include_sdk and package == node_dir:
+        if not include_sdk and package == root / "api/crates/layerfs-node":
             continue
         if not package.is_dir():
             continue
-        for dirpath, _, filenames in os.walk(package / "src"):
-            for filename in filenames:
-                if filename.endswith((".rs", ".sql")):
-                    full = os.path.join(dirpath, filename)
-                    if os.path.isfile(full):
-                        files.add(Path(full))
-        for dirpath, _, filenames in os.walk(package / "sql"):
-            for filename in filenames:
-                if filename.endswith(".sql"):
-                    full = os.path.join(dirpath, filename)
-                    if os.path.isfile(full):
-                        files.add(Path(full))
+        files.update(path for path in (package / "src").rglob("*") if path.is_file() and path.suffix in (".rs", ".sql"))
+        files.update(path for path in (package / "sql").rglob("*.sql") if path.is_file())
     if not include_sdk:
         return sorted(files)
     files.update(api_javascript_files(root / "api"))
@@ -2169,71 +2143,44 @@ def main():
     if "--ai-co-authors" in sys.argv[1:]:
         rest = sys.argv[sys.argv.index("--ai-co-authors") + 1 :]
         return ai_co_authors_main(root, rest[0] if rest else "origin/main..HEAD")
-    include_sdk = "--skip-sdk" not in sys.argv[1:]
-    files = production_files(root, include_sdk=include_sdk)
-    tracked = tracked_files(root)
-    tracked_set = set(tracked)
-    checked_retired = set()
-    retired_from_source = []
+    files = production_files(root, include_sdk="--skip-sdk" not in sys.argv[1:])
     failures = 0
-    for path in files:
-        relative = path.relative_to(root)
-        text = path.read_text(encoding="utf-8")
-        for line, reason in violations(relative, text):
-            print(f"{relative}:{line}: {reason}")
-            failures += 1
-        if relative in tracked_set:
-            checked_retired.add(relative)
-            retired_from_source.extend(
-                (relative, line, reason) for line, reason in retired_name_violations(relative, text)
-            )
-    for relative, line, reason in panic_boundary_violations(root, include_sdk=include_sdk):
+    for relative, line, reason in source_findings(root, files):
+        print(f"{relative}:{line}: {reason}")
+        failures += 1
+    for relative, line, reason in panic_boundary_violations(root, include_sdk="--skip-sdk" not in sys.argv[1:]):
         print(f"{relative}:{line}: {reason}")
         failures += 1
     for name in RETIRED_PACKAGES:
         if any((root / relative / name).exists() for relative in CRATE_ROOTS):
             print(f"crates/{name}: {RETIRED_PACKAGE}")
             failures += 1
-    manifests = {pkg / "Cargo.toml" for pkg in crate_directories(root) if (pkg / "Cargo.toml").is_file()}
-    parsed = {}
-    packages = {}
+    manifests = {root / "Cargo.toml" for root in crate_directories(root) if (root / "Cargo.toml").is_file()}
+    packages = {manifest.parent: tomllib.loads(manifest.read_text())["package"]["name"] for manifest in manifests}
     for manifest in sorted(manifests):
         manifest_text = manifest.read_text()
-        data = tomllib.loads(manifest_text)
-        parsed[str(manifest.relative_to(root))] = data
-        packages[manifest.parent] = data["package"]["name"]
-        for line, reason in dependency_violations(manifest_text, manifest=data) + fault_feature_violations(
-            manifest_text, manifest=data
-        ):
+        for line, reason in dependency_violations(manifest_text) + fault_feature_violations(manifest_text):
             print(f"{manifest.relative_to(root)}:{line}: {reason}")
             failures += 1
     root_manifest = root / "Cargo.toml"
     if root_manifest.is_file():
-        root_text = root_manifest.read_text(encoding="utf-8")
-        root_data = tomllib.loads(root_text)
-        parsed["Cargo.toml"] = root_data
-        for line, reason in fault_feature_violations(root_text, manifest=root_data):
+        for line, reason in fault_feature_violations(root_manifest.read_text()):
             print(f"{root_manifest.relative_to(root)}:{line}: {reason}")
             failures += 1
+    parsed = {
+        str(path.relative_to(root)): tomllib.loads(path.read_text()) for path in manifests | {root / "Cargo.toml"}
+    }
     config = root / ".cargo/config.toml"
     config = tomllib.loads(config.read_text()) if config.is_file() else {}
     for name, reason in fuser_source_violations(parsed, tomllib.loads((root / "Cargo.lock").read_text()), config):
         print(f"{name}:1: {reason}")
         failures += 1
-    resolved_packages = {pkg.resolve(): name for pkg, name in packages.items()}
     for package in packages:
-        for dirpath, _, filenames in os.walk(package / "tests"):
-            for filename in sorted(filenames):
-                if not filename.endswith(".rs"):
-                    continue
-                path = Path(dirpath, filename)
-                if not path.is_file():
-                    continue
-                for line, reason in test_path_violations(path, path.read_text(), resolved_packages, _resolved=True):
-                    print(f"{path.relative_to(root)}:{line}: {reason}")
-                    failures += 1
-    retired_from_source.extend(retired_name_findings(root, files=tracked, skip_paths=checked_retired)[1])
-    for relative, line, reason in sorted(retired_from_source, key=lambda item: (item[0].as_posix(), item[1])):
+        for path in sorted((package / "tests").rglob("*.rs")):
+            for line, reason in test_path_violations(path, path.read_text(), packages):
+                print(f"{path.relative_to(root)}:{line}: {reason}")
+                failures += 1
+    for relative, line, reason in retired_name_findings(root)[1]:
         print(f"{relative}:{line}: {reason}")
         failures += 1
     if failures:

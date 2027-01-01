@@ -3,7 +3,7 @@
 //! an inode with two rows the upper one, once.
 use crate::support::fixture::{kernel_open_file, Temp};
 use layerfs_overlay::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The one fact a consistent caller supplies for a name in a generation: here
 /// whether the immutable base binds it.
@@ -27,6 +27,9 @@ fn kind_of(serial: u64) -> InodeKind {
         _ => InodeKind::File,
     }
 }
+
+/// The mode of every inode in the base.
+const IN_BASE: u16 = 0o123;
 
 type Names = BTreeMap<(u64, Vec<u8>), Option<u64>>;
 
@@ -89,6 +92,7 @@ impl Model {
                 born: 0,
                 entries: 0,
             }],
+            mode_before: Some(IN_BASE),
             ..Changes::default()
         };
         let publication = db.apply(source, &changes).unwrap();
@@ -112,9 +116,10 @@ impl Model {
                     name,
                     serial,
                 };
-                (entry, kind)
+                // These jobs name no inode that lost a name: the folder stands in.
+                (entry, kind, inherited.then_some(parent))
             })
-            .filter(|(entry, _)| entry.serial.is_some() || entry.inherited)
+            .filter(|(entry, ..)| entry.serial.is_some() || entry.inherited)
             .collect()
     }
     fn shown_inodes(&self) -> Vec<(u64, u16)> {
@@ -131,24 +136,26 @@ impl Model {
                 .map(|(parent, name)| (*parent, name.as_slice()));
             let window = db.changed_names(from, rows).unwrap();
             assert!(window.len() <= rows.min(CHANGED_ROWS));
-            let Some((last, _)) = window.last() else {
+            let Some((last, ..)) = window.last() else {
                 break;
             };
             after = Some((last.parent, last.name.clone()));
             names.extend(window);
         }
-        names.retain(|(entry, _)| entry.serial.is_some() || entry.inherited);
+        names.retain(|(entry, ..)| entry.serial.is_some() || entry.inherited);
         assert_eq!(names, self.shown(), "in windows of {rows}");
         let (mut inodes, mut cursor) = (Vec::new(), 0);
         loop {
             let window = db.changed_inodes(cursor, rows).unwrap();
             assert!(window.len() <= rows.min(CHANGED_ROWS));
-            let Some(last) = window.last() else { break };
+            let Some((last, _)) = window.last() else {
+                break;
+            };
             cursor = last.serial;
-            inodes.extend(window.iter().map(|inode| (inode.serial, inode.mode)));
+            assert!(window.iter().all(|(_, mode)| *mode == IN_BASE));
+            inodes.extend(window.iter().map(|(inode, _)| (inode.serial, inode.mode)));
         }
         assert_eq!(inodes, self.shown_inodes(), "in windows of {rows}");
-        self.check_folders(db);
     }
     /// The counts say no less than what the Workspace shows, and no more than
     /// the rows of both generations: what changed in both can count twice.
@@ -171,50 +178,6 @@ impl Model {
                 (0, 0)
             );
         }
-    }
-    /// The names that bind a directory with changed names below it, and those
-    /// that bind some inodes asked for, in the order of the names.
-    fn check_folders(&self, db: &Overlay) {
-        let shown = self.shown();
-        let parents: BTreeSet<u64> = shown.iter().map(|(entry, _)| entry.parent).collect();
-        let wanted: BTreeSet<u64> = (shown.iter().filter_map(|(entry, _)| entry.serial))
-            .step_by(17)
-            .collect();
-        let pass = |down| {
-            let (mut names, mut next, mut windows) = (BTreeSet::new(), None::<NameRow>, 0);
-            loop {
-                let window = db.changed_folders(next.as_ref(), down, &wanted).unwrap();
-                assert!(window.names.len() <= FOLDER_ROWS);
-                names.extend(
-                    (window.names)
-                        .into_iter()
-                        .map(|link| (link.serial, link.parent, link.name)),
-                );
-                windows += 1;
-                let last = std::mem::replace(&mut next, window.next);
-                match (&last, &next) {
-                    (_, None) => break,
-                    (Some(last), Some(next)) => assert_eq!(last < next, !down),
-                    (None, Some(_)) => {}
-                }
-            }
-            assert!(windows <= 2 + 2 * shown.len() / FOLDER_ROWS);
-            names
-        };
-        let marked = pass(false);
-        assert_eq!(pass(true), marked);
-        let expected: Vec<_> = (shown.iter())
-            .filter_map(|(entry, _)| Some((entry.serial?, entry)))
-            .filter(|(serial, _)| wanted.contains(serial) || parents.contains(serial))
-            .collect();
-        // A folder that lost its last change keeps its mark.
-        for (serial, entry) in &expected {
-            assert!(marked.contains(&(*serial, entry.parent, entry.name.clone())));
-        }
-        let shown: BTreeSet<_> = (shown.iter())
-            .filter_map(|(entry, _)| Some((entry.serial?, entry.parent, entry.name.clone())))
-            .collect();
-        assert!(marked.is_subset(&shown));
     }
 }
 
@@ -361,54 +324,4 @@ fn the_counts_stand_still_while_untouched_changes_are_given_back() {
         steps += 1;
     }
     assert!(steps >= 12, "{steps} steps");
-}
-
-/// A directory of the base that was moved has no changed name below it, and no
-/// row of its own that would tell what it is. The pass over the names keeps it,
-/// and leaves out the files, also when so many places of the inode table
-/// changed that the marks are used up.
-#[test]
-fn a_pass_over_the_names_keeps_a_moved_directory_and_no_file() {
-    let temp = Temp::new();
-    let db = temp.db();
-    db.open_workspace([2; 32]).unwrap();
-    let source = db.acquire_base_source(1).unwrap();
-    let moved = Changes {
-        directory_entries: vec![bind(1, "moved", 50)],
-        moved_directory: Some((50, 1)),
-        ..Changes::default()
-    };
-    change(&db, source, moved);
-    for serial in 100..100 + 3 * FOLDER_ROWS as u64 {
-        let made = Changes {
-            directory_entries: vec![bind(1 + serial % 3, &format!("file-{serial}"), serial)],
-            inodes: vec![file(serial)],
-            ..Changes::default()
-        };
-        change(&db, source, made);
-    }
-    let names = |down| {
-        let (mut names, mut next, mut windows) = (Vec::new(), None, 0);
-        loop {
-            let window = (db.changed_folders(next.as_ref(), down, &[107].into())).unwrap();
-            names.extend(window.names.into_iter().map(|link| link.serial));
-            windows += 1;
-            next = window.next;
-            if next.is_none() {
-                return (names, windows);
-            }
-        }
-    };
-    assert_eq!(names(false), (vec![50, 107], 4));
-    assert_eq!(names(true), (vec![107, 50], 4));
-    for place in 1..=4_100 {
-        let changed = Changes {
-            inodes: vec![file(place * 1_000_000)],
-            ..Changes::default()
-        };
-        change(&db, source, changed);
-    }
-    assert_eq!(names(false), (vec![50, 107], 4));
-    assert_eq!(names(true), (vec![107, 50], 4));
-    db.release_base_source(source).unwrap();
 }

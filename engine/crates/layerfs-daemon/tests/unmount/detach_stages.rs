@@ -61,7 +61,12 @@ fn engine_mount(client: &OwnerClient, route: Route) -> Option<KernelMount> {
         client,
         route,
         |job_client: &layerfs_store_service::OwnerClient, job_route| {
-            job_client.kernel_retained_mount(job_route)
+            job_client.call(
+                job_route,
+                layerfs_store_service::ServiceClass::General,
+                None,
+                |db| db.retained_kernel_mount(),
+            )
         },
     )
 }
@@ -70,7 +75,12 @@ fn mount_state(client: &OwnerClient, route: Route, mount: KernelMount) -> Kernel
         client,
         route,
         |job_client: &layerfs_store_service::OwnerClient, job_route| {
-            job_client.kernel_state(job_route, mount)
+            job_client.call(
+                job_route,
+                layerfs_store_service::ServiceClass::General,
+                None,
+                move |db| db.kernel_mount_state(mount),
+            )
         },
     )
 }
@@ -314,7 +324,7 @@ impl Staged {
         );
         let harness = Harness::new(store.clone(), &fixture.directory, fixture.branch);
         let client = harness.owner.client();
-        let helper = harness.bind(1);
+        let helper = harness.mount(1).token;
         let empty = harness.engine(helper);
         let ready = harness.mount(2);
         let guard = Mounted(ready.directory.clone());
@@ -400,10 +410,10 @@ impl Staged {
         } = self;
         drop((open, caller, guard));
         let closed = harness.release(helper).unwrap();
-        assert_eq!(
+        assert!(matches!(
             closed.reply,
-            Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-        );
+            Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+        ));
         drop(closed);
         harness.stop();
         drop(store);

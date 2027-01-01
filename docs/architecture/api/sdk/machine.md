@@ -592,7 +592,10 @@ mint the ordered `p1:<home id>.worker:<milliseconds>:<nonce>` incarnation,
 write it into the machine's record and pass it to the launched worker as
 `LAYERFS_WORKER_INCARNATION`; the new worker's start sweep closes every
 Sandbox record of the previous incarnation on the worker's side (it ends
-their recorded processes and removes their run folders and records). After
+their recorded processes and removes their run folders and records; one an
+earlier build recorded is never signalled, and goes when its processes are
+proven gone, so its name can be created again after an update; one of the
+retired docker backend stays until a create of its name). After
 the new worker answers, the Stores on that machine are reconciled with the
 token only when `worker.ping` reports the same value. A start that cannot
 confirm the old worker is refused `Failed` before any token is minted, and

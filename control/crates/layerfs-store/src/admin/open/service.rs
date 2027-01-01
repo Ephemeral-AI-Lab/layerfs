@@ -21,6 +21,7 @@
 //! same folder removes it. Each call runs once: a refused or failed call
 //! returns its own error, nothing is sent again.
 use crate::admin::open::args::{OpenArgs, ROUTING};
+use crate::admin::open::lease;
 use crate::admin::record::identity::{identity, Identity, Kind};
 use crate::admin::status::state::{outdated_fix, OLD_STORE};
 use crate::backend::postgresql::open as postgres;
@@ -565,6 +566,33 @@ pub fn with_service<T>(
 /// the call's own arguments `args` (any routing key in them is dropped).
 pub fn call(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
     call_owned(method, open, args, Route::Direct)
+}
+
+/// One read (`commit.get`) of a Store no call here opened, under its own
+/// lease ([`lease_of`]): a sqlite Store's as every call runs it
+/// ([`cache::run`](super::cache::run)), a PostgreSQL Store's on one read
+/// session, no service opened.
+pub fn read(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
+    let lease = lease_of(open)?;
+    match open.postgresql {
+        Some(_) => postgres_read(method, open, args),
+        None => super::cache::run(method, open, args, Some(lease)),
+    }
+}
+
+/// This process's use of the lease of the Store `open` names, for a read of
+/// a Store no call here opened: under a worker's own root, whose records
+/// admit nothing, one held there; else one taken through checked admission.
+/// An operation that holds the Store alone refuses either.
+pub(crate) fn lease_of(open: &OpenArgs) -> Result<lease::Lease, SdkRefusal> {
+    use layerfs_home::disk::layout::{detect, Layout};
+    let (Some(home), Some(store)) = (open.home.as_deref(), open.store.as_deref()) else {
+        return Err(refused("InvalidInput", "a Store read names its Store"));
+    };
+    match detect(home) {
+        Ok(Layout::WorkerRoot) => lease::hold_locked(home, store),
+        _ => lease::hold(home, store),
+    }
 }
 
 pub(crate) fn call_owned(method: &str, open: &OpenArgs, args: SdkValue, owner: Route) -> Outcome {

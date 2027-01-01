@@ -207,7 +207,7 @@ impl Overlay {
         state: &WorkspaceState,
         inode: &Inode,
     ) -> OverlayResult<(bool, Layer)> {
-        self.put_inode_domain(state, inode, false, false)
+        self.put_inode_domain(state, inode, false, false, None)
     }
     /// The same write for one inode of a compound job. `created` is a serial
     /// reserved for this job: no row of it exists, so none is read and its
@@ -222,6 +222,7 @@ impl Overlay {
         inode: &Inode,
         owned: bool,
         created: bool,
+        mode_before: Option<u16>,
     ) -> OverlayResult<(bool, Layer)> {
         let serial = integer(inode.serial)?;
         let has_orphan = self.orphan(serial)?.is_some();
@@ -241,6 +242,9 @@ impl Overlay {
             self.local_row(serial, state.active, state.installed)?
         };
         let active = held.as_ref().is_some_and(|row| row.gen == gen);
+        let lower_mode = (held.as_ref().map(|row| row.inode.mode))
+            .or(mode_before)
+            .unwrap_or(inode.mode);
         let mut write = InodeRow::INSERT;
         // A row this job inserts starts a layer over the length below it. It
         // holds no piece and has no earlier sequence.
@@ -275,6 +279,9 @@ impl Overlay {
         layer.size = inode.size;
         if !active {
             self.touched.borrow_mut().mark_inode(serial);
+            if !created && !orphan {
+                self.keep_places(inode.serial)?;
+            }
         }
         self.put_inode_row(InodeRow {
             write,
@@ -298,6 +305,7 @@ impl Overlay {
                 // value again and nothing is pinned to its rows
                 // (`digest_closed`).
                 state.revision + 1,
+                i64::from(lower_mode),
             ],
         })?;
         if !orphan {
@@ -406,34 +414,38 @@ impl Overlay {
         self.keep_name(parent, name, view, layers);
         Ok(layers)
     }
-    /// Whether binding one name adds a row to the active generation, and
-    /// whether the view below that generation binds the name: an active row
-    /// has recorded it, a lower local row decides it, and otherwise the
-    /// caller's base fact does.
+    /// Whether binding one name adds a row to the active generation, and the
+    /// inode that the view below that generation binds to the name, or 0: a
+    /// lower local row decides it, and otherwise the caller's base fact does.
+    /// An active row has recorded it already and keeps it.
     pub(crate) fn name_inheritance(
         &self,
         state: &WorkspaceState,
         parent: i64,
         name: &[u8],
-        base: bool,
-    ) -> OverlayResult<(bool, bool)> {
+        base: i64,
+    ) -> OverlayResult<(bool, i64)> {
         let layers = self.name_layers(state, parent, name)?;
         // The write that follows renews this entry, also of a new name.
         self.keep_name(parent, name, (state.active.0, state.installed), layers);
         Ok(match layers.active_inherited {
-            Some(inherited) => (false, inherited),
-            None => (true, layers.lower.map_or(base, |serial| serial.is_some())),
+            Some(inherited) => (false, i64::from(inherited)),
+            None => match layers.lower {
+                Some(serial) => (true, serial.map_or(Ok(0), integer)?),
+                None => (true, base),
+            },
         })
     }
     /// Writes one name row at the active generation: a binding or a whiteout,
-    /// with the inheritance its job computed once. Nothing else inserts one.
+    /// with what the view below the generation binds to the name, or 0.
+    /// Nothing else inserts one.
     pub(crate) fn bind_name(
         &self,
         state: &WorkspaceState,
         parent: i64,
         name: &[u8],
         target: Option<i64>,
-        inherited: bool,
+        inherited: i64,
     ) -> OverlayResult<()> {
         self.touched.borrow_mut().mark_name(parent, name);
         self.execute(
@@ -442,7 +454,7 @@ impl Overlay {
             &[&parent, &name, &state.active.0, &target, &inherited],
             33 + name.len() as u64,
         )?;
-        self.renew_name(parent, name, state.active.0, Some((target, inherited)));
+        self.renew_name(parent, name, state.active.0, Some((target, inherited != 0)));
         Ok(())
     }
     /// Deletes the row of one name in one generation; returns the rows deleted.
@@ -470,7 +482,7 @@ impl Overlay {
         parent: i64,
         name: &[u8],
         target: Option<i64>,
-        base: bool,
+        base: i64,
     ) -> OverlayResult<bool> {
         let (added, inherited) = self.name_inheritance(state, parent, name, base)?;
         self.bind_name(state, parent, name, target, inherited)?;
@@ -534,7 +546,7 @@ impl Overlay {
                     parent,
                     &name.name,
                     target,
-                    name.inherited,
+                    i64::from(name.inherited) * integer(inode.serial)?,
                 )?);
             }
             if let Some(cell) = cell {

@@ -38,7 +38,7 @@ impl Kernel {
             // The export's own companion holds no engine reference.
             return self.companion_stat(serial).map(|_| ());
         }
-        let pending_leaf = {
+        {
             let mut table = self.table();
             if table.lookups.contains(&serial) {
                 let tick = table.tick();
@@ -48,15 +48,43 @@ impl Kernel {
             // A directory's OPENDIR and ".." need its named parent. A
             // regular file or symlink needs no binding to one particular name.
             if table.parents.contains_key(&serial) {
-                None
-            } else {
-                Some(table.leaf_recoveries.entry(serial).or_default().clone())
+                drop(table);
+                return self.resolve(serial, 0);
             }
-        };
-        match pending_leaf {
-            Some(pending) => self.recover_leaf(serial, pending),
-            None => self.resolve(serial, 0),
         }
+        // By a name it still has, which a status then knows; or without.
+        if self.found_again(serial) {
+            return Ok(());
+        }
+        let pending = (self.table().leaf_recoveries.entry(serial).or_default()).clone();
+        self.recover_leaf(serial, pending)
+    }
+    /// Whether a LOOKUP of a name `serial` was seen by finds it there. One that
+    /// it no longer has is dropped.
+    fn found_again(&self, serial: u64) -> bool {
+        loop {
+            let Some((parent, name)) = self.table().name_of(serial) else {
+                return false;
+            };
+            match (self.held_reference(parent)).and_then(|()| self.look_up(parent, &name)) {
+                Ok(found) if found == serial => {
+                    self.resolved.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                Ok(_) | Err(Status::NoEnt | Status::Stale | Status::NotDir) => {
+                    self.table().unbind_name(&(parent, name), serial);
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+    /// The serial that `name` in `parent` has now, its reference taken.
+    fn look_up(&self, parent: u64, name: &[u8]) -> Result<u64, Status> {
+        let path = PathName::from_bytes(name).map_err(|_| Status::Stale)?;
+        let looked = KernelReadOperation::Lookup { parent, name: path };
+        let answer = (self.observe(parent, None, looked)).map_err(|refused| refused.status)?;
+        self.entry_taken(&answer.stat, parent, name);
+        Ok(answer.stat.serial)
     }
     fn recover_leaf(&self, serial: u64, pending: Arc<AtomicBool>) -> Result<(), Status> {
         let result = self.request().and_then(|(services, request)| {
@@ -123,20 +151,9 @@ impl Kernel {
         if !parent_held {
             self.resolve(parent, depth + 1)?;
         }
-        let found = PathName::from_bytes(&name)
-            .map_err(|_| Status::Stale)
-            .and_then(|path| {
-                self.observe(
-                    parent,
-                    None,
-                    KernelReadOperation::Lookup { parent, name: path },
-                )
-                .map_err(|refused| refused.status)
-            });
-        match found {
-            Ok(answer) => {
-                self.entry_taken(&answer.stat, parent, &name);
-                if answer.stat.serial == serial {
+        match self.look_up(parent, &name) {
+            Ok(found) => {
+                if found == serial {
                     self.resolved.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }

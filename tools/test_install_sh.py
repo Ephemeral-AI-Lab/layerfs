@@ -14,7 +14,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "install.sh"
 REPO = "Ephemeral-AI-Lab/layerfs"
-STABLE = "v2.0.1"
+STABLE = "v2.0.2"
 TAG = "nightly-20261226-2300"
 NEXT = "nightly-20261227-2300"
 

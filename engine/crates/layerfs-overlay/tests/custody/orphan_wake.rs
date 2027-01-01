@@ -294,15 +294,15 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         lookup_and_unlink(&db, mount, source, 70, 64);
-        assert_eq!(db.deferred_orphan_counts(), (1, 1));
+        assert_eq!(db.deferred_orphan_count(), 1);
         db.release_base_source(source).unwrap();
 
         let capture = db.capture().unwrap();
         db.install(capture, [170; 32]).unwrap();
         assert!(idle(&db));
-        assert_eq!(db.deferred_orphan_counts().0, 1);
+        assert_eq!(db.deferred_orphan_count(), 1);
 
-        db.kernel_forget(mount, 70, 1).unwrap();
+        db.kernel_forget_owner(mount, 70, 1, None).unwrap();
         assert!(idle(&db));
         let end = db.resources().unwrap();
         assert_eq!(end.open.orphan_files, 0);
@@ -319,7 +319,7 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         lookup_and_unlink(&db, mount, source, 71, 64);
-        assert_eq!(db.deferred_orphan_counts(), (1, 1));
+        assert_eq!(db.deferred_orphan_count(), 1);
         db.release_base_source(source).unwrap();
 
         let capture = db.capture().unwrap();
@@ -327,10 +327,10 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         assert!(idle(&db));
         // Folding the failed capture touches the held orphan through put_inode_domain,
         // materializing its generation=-1 row cleanly.
-        assert_eq!(db.deferred_orphan_counts().0, 0);
+        assert_eq!(db.deferred_orphan_count(), 0);
         assert_eq!(db.resources().unwrap().open.orphan_files, 1);
 
-        db.kernel_forget(mount, 71, 1).unwrap();
+        db.kernel_forget_owner(mount, 71, 1, None).unwrap();
         assert!(idle(&db));
         let end = db.resources().unwrap();
         assert_eq!(end.open.orphan_files, 0);
@@ -347,14 +347,14 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         lookup_and_unlink(&db, mount, source, 72, 64);
-        assert_eq!(db.deferred_orphan_counts(), (1, 1));
+        assert_eq!(db.deferred_orphan_count(), 1);
         db.release_base_source(source).unwrap();
 
         let capture = db.capture().unwrap();
         let reader = db.acquire_captured_reader(capture, 1).unwrap();
 
         // FORGET while generation 1 is held by both capture and captured reader.
-        db.kernel_forget(mount, 72, 1).unwrap();
+        db.kernel_forget_owner(mount, 72, 1, None).unwrap();
         assert!(idle(&db));
         assert_eq!(db.resources().unwrap().open.orphan_files, 0);
         // The tombstone in gen 1 is held until capture settles and reader leaves.
@@ -423,7 +423,7 @@ fn forgotten_before_the_reader(
         .unwrap();
     db.reply_attempted(publication).unwrap();
     db.release_base_source(source).unwrap();
-    db.kernel_forget(mount, 7, 1).unwrap();
+    db.kernel_forget_owner(mount, 7, 1, None).unwrap();
     let parked = idle(&db);
 
     let reader = db.acquire_captured_reader(capture, 1).unwrap();

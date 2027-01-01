@@ -1,6 +1,6 @@
 //! One attempted authenticated control exchange, retaining the original unknown.
 use layerfs_protocol::{
-    daemon::{Answer, BindTarget, Call, CommitKnowledge, Reply, Request},
+    daemon::{Answer, BindTarget, Call, ControlCode, Reply, Request},
     duplex::{ChannelError, CloseHandle, Connection},
     provision::install::ControlError,
 };
@@ -10,6 +10,7 @@ pub struct Control {
     connection: Connection,
     next: u64,
     failed: bool,
+    unknown: bool,
 }
 /// Exact point at which the original control exchange stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,6 +57,7 @@ impl Control {
             connection,
             next: 1,
             failed: false,
+            unknown: false,
         }
     }
     /// True once this connection cannot carry another call: an exchange
@@ -65,6 +67,11 @@ impl Control {
     /// sending, so a quarantined connection is never reported as an attempt.
     pub fn is_failed(&self) -> bool {
         self.failed || self.connection.is_quarantined()
+    }
+    /// True when its last answer was a refusal whose outcome is unknown: the
+    /// daemon ends the connection after one, so the pool does not lend it again.
+    pub(super) fn answered_unknown(&self) -> bool {
+        self.unknown
     }
     /// Sends one request record once and awaits the original reply once; no
     /// record follows the request, and the daemon reads none. Typed remote
@@ -115,6 +122,12 @@ impl Control {
                     "original control correlation or result",
                 )));
             }
+            let reply = match &answer.reply {
+                Reply::Observed { reply, .. } => reply.as_ref(),
+                reply => reply,
+            };
+            self.unknown =
+                matches!(reply, Reply::Refused(cause) if cause.code == ControlCode::Unknown);
             if matches!(answer.reply, Reply::SessionEnded) {
                 self.failed = true;
                 phase = ControlPhase::Fence;
@@ -200,12 +213,14 @@ impl Control {
 /// cannot serve is `Unsupported`), and a Drain it could not finish.
 pub(crate) fn refusable(request: &Request) -> bool {
     match request {
-        Request::Attach {
-            writeback,
-            target,
-            allow_other,
-            ..
-        } => *writeback || target.is_some() || *allow_other,
+        Request::Mount {
+            target, options, ..
+        } => {
+            matches!(target, BindTarget::Named { .. })
+                || options.writeback
+                || options.target.is_some()
+                || options.allow_other
+        }
         Request::Drain(_) => true,
         _ => false,
     }
@@ -231,30 +246,23 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
             Request::Mount {
                 workspace, target, ..
             },
-            Reply::Bound { token, binding },
+            Reply::Mounted {
+                token,
+                binding,
+                ready,
+            },
         ) => {
             token.workspace == *workspace
+                && ready.as_deref().is_none_or(|ready| ready.token == *token)
                 && match target {
                     BindTarget::Id(branch) => binding.branch.id == *branch,
                     BindTarget::Named { branch, .. } => binding.branch.name.as_str() == branch,
                 }
         }
-        (
-            Request::Mount {
-                target: BindTarget::Named { .. },
-                ..
-            },
-            Reply::SdkRefused(_),
-        ) => true,
         (Request::Commit(_, _), Reply::Committed { .. } | Reply::Conflict(_)) => true,
         (Request::Status(token), Reply::Status(status)) => *token == status.token,
-        (Request::Attach { token, .. }, Reply::Ready(ready)) => *token == ready.token,
         (request, Reply::SdkRefused(_)) if refusable(request) => true,
         (Request::Drain(token), Reply::Drained(drained)) => token == drained,
-        // An unattached release never published anything: only Absent fits.
-        (Request::ReleaseUnattached(token), Reply::Unmounted(closed, CommitKnowledge::Absent)) => {
-            token == closed
-        }
         (Request::RevokeForUnmount(token), Reply::Revoked(revoked, _)) => token == revoked,
         (
             Request::ResumeRelease(token) | Request::DetachRevoked(token, _),

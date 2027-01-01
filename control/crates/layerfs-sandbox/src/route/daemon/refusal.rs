@@ -87,19 +87,12 @@ pub fn failure(failure: Box<OperationFailure>) -> SdkRefusal {
 }
 
 /// The refusal of one SDK call's `error`: the daemon's refusal as it
-/// answered it, else [`failure`] or [`mount_failure`].
+/// answered it, else [`failure`].
 pub fn sdk_error(error: crate::SdkError) -> SdkRefusal {
     match error {
         crate::SdkError::Refused(refusal) => refusal,
         crate::SdkError::Operation(failed) => failure(failed),
-        crate::SdkError::Mount(failed) => mount_failure(failed),
     }
-}
-
-/// [`failure`] of a mount: the step that stopped, in words, and whether the
-/// Workspace stayed bound.
-pub fn mount_failure(failure: Box<crate::MountFailure>) -> SdkRefusal {
-    uncertain(&failure, failure.failure.attempted())
 }
 
 /// The refusal of a runtime request's `failure` (a stop, delete or reopen

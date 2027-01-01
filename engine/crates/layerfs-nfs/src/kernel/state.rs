@@ -172,6 +172,13 @@ impl Table {
             aliases.push(named.clone());
         }
     }
+    /// A name that `serial` still has, as far as the export knows.
+    pub(crate) fn name_of(&self, serial: u64) -> Option<Named> {
+        let aliases = self.aliases.get(&serial).into_iter().flatten();
+        (self.names.get(&serial).into_iter().chain(aliases))
+            .find(|named| self.by_name.get(*named) == Some(&serial))
+            .cloned()
+    }
     /// Drops `named`, which `serial` no longer holds. Returns whether it did.
     pub(crate) fn unbind_name(&mut self, named: &Named, serial: u64) -> bool {
         if self.by_name.get(named) != Some(&serial) {

@@ -9,6 +9,18 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 /// What one operation answers.
 pub type Outcome = Result<SdkValue, SdkRefusal>;
 
+/// `outcome` with `change` made to what it shows: the answer, or the
+/// refusal's detail.
+pub fn on_either(outcome: Outcome, change: impl FnOnce(SdkValue) -> SdkValue) -> Outcome {
+    match outcome {
+        Ok(answer) => Ok(change(answer)),
+        Err(refusal) => Err(SdkRefusal {
+            detail: change(refusal.detail),
+            ..refusal
+        }),
+    }
+}
+
 /// A refusal with a stable code.
 pub fn refused(code: &str, message: impl Into<String>) -> SdkRefusal {
     SdkRefusal {

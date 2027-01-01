@@ -3,6 +3,7 @@
 //! families; one family's calls; one call's arguments, options, answer and
 //! example.
 use crate::output;
+use crate::planned_removals::{self, DETAILS};
 use crate::style::bold;
 use layerfs_api::{guide, Arg, Call, Kind};
 use std::process::ExitCode;
@@ -207,6 +208,16 @@ fn top() -> String {
         }
     }
     text.push_str(&format!(
+        "\n{}\n{}",
+        bold("Planned for removal in a later release; these still work"),
+        indented(&[
+            "machine and backup, every call",
+            "store attach, detach and move",
+            "--machine on sandbox create and list, and on store create, list and doctor",
+            &format!("Details: {DETAILS}"),
+        ])
+    ));
+    text.push_str(&format!(
         "\n{}\n{}\n",
         bold("Options on every call"),
         indented(OPTIONS)
@@ -248,7 +259,15 @@ fn family_help(family: &str) -> Option<String> {
     );
     let width = calls.iter().map(|c| c.call.len()).max().unwrap_or(0);
     for call in calls.iter() {
-        text.push_str(&format!("  {:<width$}  {}\n", shell(call.call), call.help));
+        let removed = match planned_removals::of_call(call) {
+            Some(_) => " (planned for removal)",
+            None => "",
+        };
+        text.push_str(&format!(
+            "  {:<width$}  {}{removed}\n",
+            shell(call.call),
+            call.help
+        ));
     }
     text.push_str(&format!(
         "\n`layerfs help {} <call>` shows its arguments, options and an example.\n",
@@ -277,6 +296,11 @@ pub fn call_help(call: &Call) -> String {
     let name = call.name();
     let means = |arg: &str| guide::arg(&name, arg).unwrap_or("").to_owned();
     let mut text = format!("{}\n\n{}.\n", bold(&usage(call)), sentence(call.help));
+    let removal =
+        planned_removals::of_call(call).or_else(|| planned_removals::of_machine_option(call));
+    if let Some(removal) = removal {
+        text.push_str(&format!("\n{}\n", removal.line()));
+    }
     let args: Vec<(String, String)> = (call.args.iter())
         .filter(|a| a.kind != Kind::Function)
         .map(|a| (format!("<{}>", shell(a.name)), means(a.name)))

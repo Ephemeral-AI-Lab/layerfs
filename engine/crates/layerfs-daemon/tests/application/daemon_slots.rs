@@ -150,6 +150,9 @@ fn start(label: &str, handshake_ms: u32) -> Daemon {
     let child = Command::new(env!("CARGO_BIN_EXE_layerfs-daemon"))
         .arg("--config")
         .arg(&config)
+        .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
+        .env("LAYERFS_NFS_FORCE", "/usr/bin/true")
+        .env("LAYERFS_NFS_FLUSH", "/usr/bin/true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(File::create(&stderr).unwrap()))
@@ -538,6 +541,9 @@ fn start_ready(
     let child = Command::new(env!("CARGO_BIN_EXE_layerfs-daemon"))
         .arg("--config")
         .arg(&config)
+        .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
+        .env("LAYERFS_NFS_FORCE", "/usr/bin/true")
+        .env("LAYERFS_NFS_FLUSH", "/usr/bin/true")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(File::create(&stderr).unwrap()))
@@ -606,20 +612,18 @@ fn saturated_detach(route: KernelRoute) {
             workspace,
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     );
-    let Reply::Bound { token, .. } = bound else {
-        panic!("bind: {bound:?}")
+    let Reply::Mounted { token, ready, .. } = bound else {
+        panic!("mount: {bound:?}")
     };
     let mounted = |directory: &str| {
         fixture_mounts(&fs::read_to_string("/proc/self/mountinfo").unwrap())
             .any(|path| path == directory)
     };
     let directory = if route == KernelRoute::Fuse {
-        let attached = exchange(&mut holders[0], 3, Request::attach(token));
-        let Reply::Ready(ready) = attached else {
-            panic!("attach: {attached:?}")
-        };
+        let ready = ready.expect("FUSE mount must return ReadyMount");
         assert!(mounted(&ready.directory));
         let file = Path::new(&ready.directory).join("dirty.txt");
         fs::write(&file, b"discard me").unwrap();
@@ -649,7 +653,10 @@ fn saturated_detach(route: KernelRoute) {
         assert!(!mounted(&directory), "still mounted: {directory}");
     } else {
         assert!(
-            matches!(&detached, Reply::Unmounted(actual, layerfs_protocol::daemon::CommitKnowledge::Absent) | Reply::UnmountPending(actual, layerfs_protocol::daemon::CommitKnowledge::Absent) if *actual == token),
+            matches!(
+                &detached,
+                Reply::ForceUnmounted(done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+            ),
             "{detached:?}"
         );
     }
@@ -983,6 +990,7 @@ fn thirty_two_concurrent_commits_are_all_served() {
                                 workspace: WorkspaceId::from_authority(seed).unwrap(),
                                 target: layerfs_protocol::daemon::BindTarget::Id(branch),
                                 place: layerfs_protocol::daemon::MountPlace::default(),
+                                options: layerfs_protocol::daemon::MountOptions::default(),
                             },
                         }
                         .encode()
@@ -993,7 +1001,7 @@ fn thirty_two_concurrent_commits_are_all_served() {
                     .unwrap()
                     .reply
                 {
-                    Reply::Bound { token, .. } => token,
+                    Reply::Mounted { token, .. } => token,
                     other => panic!("slot {index} bind failed: {other:?}"),
                 };
                 {

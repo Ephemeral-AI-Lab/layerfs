@@ -11,7 +11,8 @@ use crate::support::{
 use layerfs_content::filesystem::inode_number;
 use layerfs_content::filesystem::root::FilesystemRootId;
 use layerfs_content::filesystem::tree::attribute::read::{read_portable, AttributeReadWork};
-use layerfs_content::{read_all, FilesystemRead, LogicalPath};
+use layerfs_content::filesystem::tree::entries::TreeTable;
+use layerfs_content::read_all;
 use layerfs_project::{evidence, evidence_time, Initialized};
 use layerfs_storage::Storage;
 use layerfs_telemetry::timer::Timing;
@@ -163,11 +164,9 @@ impl Imported {
     fn file(&self, path: &str) -> (Vec<u8>, i64) {
         let reader = self.store.reader().unwrap();
         let root = FilesystemRootId(self.done.root);
-        let mut view = FilesystemRead::new(&reader, root).unwrap();
-        let inode = view
-            .resolve(&LogicalPath::new(path).unwrap())
-            .unwrap()
-            .value;
+        let tree = TreeTable::open(&reader, root).unwrap();
+        let serial = tree.at(&reader, path).unwrap().expect(path);
+        let inode = tree.value(&reader, serial).unwrap().expect(path);
         let mut work = AttributeReadWork::default();
         let metadata = read_portable(&reader, inode.metadata_root, inode.kind, &mut work).unwrap();
         let mut bytes = Vec::new();
@@ -182,11 +181,8 @@ impl Imported {
     fn inode(&self, path: &str) -> u32 {
         let reader = self.store.reader().unwrap();
         let root = FilesystemRootId(self.done.root);
-        let mut view = FilesystemRead::new(&reader, root).unwrap();
-        let serial = view
-            .resolve(&LogicalPath::new(path).unwrap())
-            .unwrap()
-            .serial;
+        let tree = TreeTable::open(&reader, root).unwrap();
+        let serial = tree.at(&reader, path).unwrap().expect(path);
         inode_number(self.done.root_serial, serial).unwrap() as u32
     }
 }

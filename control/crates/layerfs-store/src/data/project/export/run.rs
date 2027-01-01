@@ -321,7 +321,7 @@ pub fn in_worker(
             events(SdkValue::map([("part", SdkValue::Bytes(part.to_vec()))]))
         })?;
         let mut answer = vec![
-            ("snapshot", SdkValue::text(&pinned.label)),
+            ("snapshot", SdkValue::text(&pinned.snap.label)),
             ("node", SdkValue::text(&pinned.node)),
             ("root", SdkValue::text(&pinned.root)),
             ("build_times", SdkValue::Bool(build.is_some())),

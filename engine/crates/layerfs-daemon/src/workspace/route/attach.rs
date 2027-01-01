@@ -34,6 +34,7 @@ impl Service {
     pub(in crate::workspace) fn attach_kernel(
         &self,
         token: WorkspaceToken,
+        binding: layerfs_history::BranchSnapshot,
         writeback: bool,
         attach: impl FnOnce(&Arc<BoundWorkspace>) -> Result<(Kernel, ReadyMount), Stop>,
     ) -> Result<Success, Failure> {
@@ -44,20 +45,39 @@ impl Service {
         let outcome = match attach(&workspace) {
             Ok((kernel, ready)) => {
                 self.settle(token, kernel, Work::Idle);
-                Ok(Success::reply(Reply::Ready(Box::new(ready))))
+                Ok(Success::reply(Reply::Mounted {
+                    token,
+                    binding,
+                    ready: Some(Box::new(ready)),
+                }))
             }
-            Err(Stop::Broken(kernel, failure)) => {
+            Err(Stop::Broken(kernel, mut failure)) => {
                 self.settle(token, kernel, Work::Broken { local: false });
+                // A broken entry stays in the daemon for explicit cleanup;
+                // answer Unknown so control keeps its Workspace record.
+                if let Failure::Kernel(refusal) = &mut failure {
+                    refusal.code = ControlCode::Unknown;
+                }
                 Err(failure)
             }
             Err(Stop::Unattached(failure)) => {
                 self.settle(token, Kernel::Unattached, Work::Idle);
+                // Undo the fresh binding synchronously before answering so
+                // no unattached Workspace or Store row remains.
+                let undone = self.roll_back(token);
                 if matches!(&failure, Failure::Kernel(kernel) if kernel.phase == "attach:writeback")
                 {
-                    self.refuse_writeback(
-                        token,
-                        "the kernel does not offer the FUSE writeback cache",
-                    )
+                    let why = "the kernel does not offer the FUSE writeback cache";
+                    let refused = Self::unsupported("attach:writeback", why, undone.is_ok());
+                    Ok(Success::reply(refused))
+                } else if let Err(kept) = undone {
+                    let (failed, kept) = (failure.wire().detail, kept.wire().detail);
+                    let said = format!("{failed}; releasing the fresh binding failed too: {kept}");
+                    Err(Failure::kernel(
+                        ControlCode::Unknown,
+                        "mount:rollback",
+                        said,
+                    ))
                 } else {
                     Err(failure)
                 }

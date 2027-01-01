@@ -9,6 +9,19 @@ use crate::{
 };
 /// Longest mount directory a Ready or status record carries.
 pub const MOUNT_DIRECTORY_LIMIT: usize = 1024;
+/// Attachment options carried by the single [`Request::Mount`](super::Request::Mount) request.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MountOptions {
+    /// Negotiate the kernel writeback cache (`FUSE_WRITEBACK_CACHE`);
+    /// refused `Unsupported` on NFS or when the kernel does not offer it.
+    pub writeback: bool,
+    /// Mount home folder name (#846) instead of the namespace number.
+    pub name: Option<String>,
+    /// Explicit existing empty mount directory (host mode `--path`).
+    pub target: Option<String>,
+    /// Mount with `allow_other` on `fuse-user` (#1207).
+    pub allow_other: bool,
+}
 /// Kernel connection identity and the profile actually negotiated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MountReceipt {

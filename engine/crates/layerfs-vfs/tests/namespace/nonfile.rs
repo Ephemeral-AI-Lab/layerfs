@@ -100,11 +100,13 @@ fn looked_up_symlink_and_directory_outlive_their_names_and_failed_captures() {
         kept(round);
     }
     assert_eq!(b.overlay.resources().unwrap().open.orphan_files, 2);
-    b.overlay.kernel_forget(mount, sym, 1).unwrap();
+    b.overlay.kernel_forget_owner(mount, sym, 1, None).unwrap();
     drain(&b);
     assert_eq!(b.overlay.resources().unwrap().open.orphan_files, 1);
     b.overlay.close().unwrap();
-    b.overlay.kernel_forget(mount, directory, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, directory, 1, None)
+        .unwrap();
     assert!(b.overlay.state().unwrap().closed);
     assert_eq!(
         b.overlay.kernel_mount_state(mount).unwrap(),

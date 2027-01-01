@@ -221,9 +221,6 @@ pub(crate) fn arrays(key: &str) -> Option<&'static str> {
         "hint_blocks_of_groups" => Some(include_str!(
             "../../../../sql/postgresql/history/index/hint_blocks_of_groups.sql"
         )),
-        "hint_blocks_recent" => Some(include_str!(
-            "../../../../sql/postgresql/history/index/hint_blocks_recent.sql"
-        )),
         _ => None,
     }
 }

@@ -295,7 +295,7 @@ fn a_workspace_record_round_trips_its_caller() {
         Some("w2"),
         ("api", "shop"),
         ("dev", "/w/2"),
-        2,
+        Some(2),
         Some("dsh_0123456789abcdef0123456789abcdef"),
     );
     made.write(&file).unwrap();

@@ -261,62 +261,58 @@ impl Harness {
             _serial: serial,
         }
     }
-    pub fn bind(&self, tag: u8) -> WorkspaceToken {
+    /// One combined Mount (bind + attach) with explicit options.
+    pub fn try_mount_options(
+        &self,
+        tag: u8,
+        options: layerfs_protocol::daemon::MountOptions,
+    ) -> Result<Success, Failure> {
         let workspace = WorkspaceId::from_authority([tag; 32]).unwrap();
+        self.service.execute_control(&Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(self.branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options,
+        })
+    }
+    pub fn mount(&self, tag: u8) -> ReadyMount {
         match self
-            .service
-            .execute_control(&Request::Mount {
-                workspace,
-                target: layerfs_protocol::daemon::BindTarget::Id(self.branch),
-                place: layerfs_protocol::daemon::MountPlace::default(),
-            })
+            .try_mount_options(tag, layerfs_protocol::daemon::MountOptions::default())
             .unwrap()
             .reply
         {
-            Reply::Bound { token, .. } => token,
+            Reply::Mounted {
+                ready: Some(ready), ..
+            } => *ready,
             other => panic!("{other:?}"),
         }
     }
-    pub fn try_attach(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::attach(token))
+    /// One Mount with an explicit kernel cache profile, attempted once.
+    pub fn try_mount_with(&self, tag: u8, writeback: bool) -> Result<Success, Failure> {
+        self.try_mount_options(
+            tag,
+            layerfs_protocol::daemon::MountOptions {
+                writeback,
+                ..Default::default()
+            },
+        )
     }
-    pub fn attach(&self, token: WorkspaceToken) -> ReadyMount {
-        match self.try_attach(token).unwrap().reply {
-            Reply::Ready(ready) => *ready,
-            other => panic!("{other:?}"),
-        }
-    }
-    pub fn mount(&self, tag: u8) -> ReadyMount {
-        self.attach(self.bind(tag))
-    }
-    /// One Attach with an explicit kernel cache profile, attempted once.
-    pub fn try_attach_with(
-        &self,
-        token: WorkspaceToken,
-        writeback: bool,
-    ) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::Attach {
-            token,
-            writeback,
-            name: None,
-            target: None,
-            allow_other: false,
-        })
-    }
-    /// One Attach at an explicit mount target, attempted once.
-    pub fn try_attach_at(&self, token: WorkspaceToken, target: &Path) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::Attach {
-            token,
-            writeback: false,
-            name: None,
-            target: Some(target.display().to_string()),
-            allow_other: false,
-        })
+    /// One Mount at an explicit mount target, attempted once.
+    pub fn try_mount_at(&self, tag: u8, target: &Path) -> Result<Success, Failure> {
+        self.try_mount_options(
+            tag,
+            layerfs_protocol::daemon::MountOptions {
+                target: Some(target.display().to_string()),
+                ..Default::default()
+            },
+        )
     }
     /// A new Workspace mounted with the kernel writeback cache; Ready on return.
     pub fn mount_writeback(&self, tag: u8) -> ReadyMount {
-        match self.try_attach_with(self.bind(tag), true).unwrap().reply {
-            Reply::Ready(ready) => *ready,
+        match self.try_mount_with(tag, true).unwrap().reply {
+            Reply::Mounted {
+                ready: Some(ready), ..
+            } => *ready,
             other => panic!("{other:?}"),
         }
     }
@@ -365,8 +361,7 @@ impl Harness {
         ))
     }
     pub fn release(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service
-            .execute_control(&Request::ReleaseUnattached(token))
+        self.service.unmount(token)
     }
     pub fn try_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         self.service.unmount(token)
