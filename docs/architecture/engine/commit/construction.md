@@ -346,8 +346,8 @@ existing inode and a positive rank starts at one. Stored inode leaves are unchan
 The captured reader still pages sealed input from the Workspace. The
 producer owns the namespace index, and Content uses the same index through
 `Backing` ([records.rs](../../../../engine/crates/layerfs-vfs/src/construction/namespace/records.rs)).
-While namespace writes pause, one changed file may use the remaining
-part of the 100 MiB index budget. Its records are released before the
+While namespace writes pause, one changed file can grow its own
+index on demand. Its records are released before the
 next file. A full window of consecutive inode requests shares one ordered
 read when the values are present. During the final inode merge, each joined
 window first resolves fresh ranks, dropped parents and base records. Its last

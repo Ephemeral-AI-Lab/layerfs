@@ -108,25 +108,21 @@ glibc keeps freed memory in the arena that held it, and the daemon's
 connection and Commit threads spread a large Commit's buffers over every
 arena ([allocator limits](../../control/sandboxes/backends.md): one per
 processor), so an idle daemon stayed at the peak of its largest Commit
-(layerfs-project#352: 780 MiB idle against 30 MiB fresh). The daemon
-process gives it back once quiet:
+(layerfs-project#352: 780 MiB idle against 30 MiB fresh). The daemon reclaims whole free pages on a background thread.
 
 ```text
-Commit answered (or its answer failed), DetachRevoked,
-a pause of 1 s in the fetches behind the reads
-  -> Quiet::note(): a counter moved, the answer is not delayed
-layerfs-trim (one thread, started by the daemon process where TRIMS)
-  -> sleeps on the counter, no timer
-  -> it moved: wait until it stays still for QUIET (2 s),
-     or LONGEST (10 s) passed since it first moved
-  -> layerfs_os::process::trim(): malloc_trim(0), every arena's whole
-     free pages back to the kernel; then sleep on the counter again
+Commit answered (including failed send) -> Quiet::after_commit()
+DetachRevoked or a read pause           -> Quiet::note()
+  -> layerfs-trim waits for work on Linux with glibc
+  -> Commit requests a trim immediately, at least 2 s after the last trim
+  -> other work waits for 2 s of quiet or 10 s from the first note
+  -> malloc_trim(0) returns whole free pages to the kernel
 ```
 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
-| What is noted | A `Commit` (with or without its caller attempt) or `DetachRevoked` call (also inside `Observed`), after its answer, whether or not the answer was written. A pause of the reads (layerfs-project#413): each thread that fetches behind the reads says once that it had nothing to fetch for 1 s (`Store::on_read_pause`, set by the one constructor of every daemon path). Random reads and files the first 2 MiB cover start no such fetch, so they are never noted | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`frees_memory`), [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
-| When it trims | Once per burst: after `QUIET` with no note, or `LONGEST` after the burst's first note. Notes less than `QUIET` apart trim at most once per 10 s; notes further apart trim after each one | [`process/heap.rs`](../../../../engine/crates/layerfs-os/src/process/heap.rs) |
+| What is noted | A `Commit` (with or without its caller attempt) or `DetachRevoked` call (also inside `Observed`), after its answer, whether or not the answer was written. A pause of the reads (layerfs-project#413): each thread that fetches behind the reads says once that it had nothing to fetch for 1 s (`Store::on_read_pause`, set by the one constructor of every daemon path). Random reads and files the first 2 MiB cover start no such fetch, so they are never noted | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`unobserved` and `reclaim_after_commit`), [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
+| When it trims | The first Commit after an idle interval wakes the watcher immediately after the reply. Commits in the next 2 s share a trailing trim when that interval expires. Read pauses and unmounts cannot postpone a pending Commit trim. On their own they wait for 2 s of quiet or at most 10 s from the first note. The allocator can retain partly used pages. | [`process/heap.rs`](../../../../engine/crates/layerfs-os/src/process/heap.rs) |
 | Where | Only in the daemon process (`cli::run`) and a machine's worker ([Workers](../../control/machines/workers-and-reach.md#giving-memory-back)), and only where `layerfs_os::process::TRIMS` (Linux with glibc); an in-process `Application` notes but never trims. Elsewhere `trim()` does nothing. A watcher thread the OS refuses to start is one stderr line (`layerfs-daemon: heap trim watcher not started: <error>`); the daemon serves on and keeps what it freed | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs), [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 | Cost | The trim takes each arena's lock in turn for that arena's walk alone, so a thread allocating meanwhile waits at most for one arena's walk; the whole trim took 11 to 21 ms in ten trims after eight 24 MiB Commits each, as `tests/standalone/idle_memory.rs`, which makes four now, printed on 14 processors with the daemon's allocator settings (#1269). A page given back is a page fault when used again. `malloc_trim` is in every glibc since 2.8; nothing newer is linked | [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 

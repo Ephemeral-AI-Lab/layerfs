@@ -280,7 +280,7 @@ no change, and a divergent merge of it changes nothing in the destination.
 An advance that brings no file contents still fast-forwards to the incoming
 node, its times included ([`branch.merge`](../../api/sdk/branch.md#branchmerge)).
 The timestamp pass skips equal inode and directory pages,
-keeps its work in bounded merge records, and rewrites metadata with the
+keeps its work in paged merge records, and rewrites metadata with the
 existing inode formats. With `/.lww` rules, the restamp of files ours
 changed reads the base→ours, ours→result and base→theirs inode differences
 in one serial order and looks no serial up. [Timestamp construction](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)
@@ -499,8 +499,8 @@ Callers in the engine:
 Merge records are one operation's working state, kept by the process doing
 the work and never sent to the Store (`Store::merge_records`,
 [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs)):
-the Store supplies the resident record budget. The index refuses a write
-that cannot fit before publication. Construction reads at most 64 records
+the index grows with live records. A failed allocation returns
+`Capacity` before publication. Construction reads at most 64 records
 and 64 KiB of values per page. Its record kinds remain separate from those of
 the planner. Neither engine needs a Store transaction for these records.
 

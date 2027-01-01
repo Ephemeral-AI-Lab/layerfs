@@ -249,7 +249,7 @@ deletion spends no table cells and remains exact.
 | A plan serial fits the same eight-byte slot as a construction serial | Directory headers, final values and fresh markers share the zero-prefix serial key. Chunk and name keys retain both parts. See [`plan/rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
 | One source inode can yield several values | `Plan::assign` reuses the first matching serial. Both assignment readers validate every entry in order without collecting decoded values. Appending requests space for the old record and one entry together. See [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
 | Conflicts and `.lww` decisions are reported in path order | [`merge/roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs) |
-| Merge and Commit stream private records through a bounded in-memory index. If the index cannot fit them, the operation returns `Capacity` before publication | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Merge and Commit stream private records through a paged in-memory index. If allocating a page fails, the operation returns `Capacity` before publication | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 
 ## Limits and failures
 
