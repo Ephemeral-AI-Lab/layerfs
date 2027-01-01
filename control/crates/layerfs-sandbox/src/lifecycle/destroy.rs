@@ -559,14 +559,13 @@ pub(crate) fn destroy_daemon(
     for (json, _) in &workspaces {
         crate::record::unmount_guard::in_flight(json)?;
     }
-    // No command starts from here. Those that run are stopped once the mounts
-    // are cleared: one that waits on a mount of this daemon ends only then.
-    // A full disk refuses the mark but must not stop what frees it: `close`
-    // marks again, and forgets no Workspace whose mark or stop failed.
-    for (json, _) in &workspaces {
-        let wsid = crate::record::discovery::commands_id(json);
-        let _ = crate::record::exec::mark_closed(directory, wsid);
-    }
+    // No command starts from here, and those that run end before their mounts
+    // go. `close` forgets no Workspace whose mark or stop failed.
+    let commands: Vec<_> = (workspaces.iter())
+        .map(|(json, _)| crate::record::discovery::commands_id(json))
+        .collect();
+    let soon = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    crate::exec::settle::settle_mounted(directory, &commands, soon)?;
     let clear = || {
         let points = clear_mounts(id, directory, store)?;
         if !points.is_empty() {
