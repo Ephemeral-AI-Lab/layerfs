@@ -1,4 +1,5 @@
 pub(crate) mod accessors;
+pub(crate) mod drop_paths;
 pub(crate) mod edges;
 pub(crate) mod history;
 pub(crate) mod ids;

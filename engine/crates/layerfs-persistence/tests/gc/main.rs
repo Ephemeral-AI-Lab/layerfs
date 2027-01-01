@@ -1,5 +1,6 @@
 mod admission;
 mod backfill;
+mod drop_paths;
 mod fence;
 mod intent_done;
 mod metrics;

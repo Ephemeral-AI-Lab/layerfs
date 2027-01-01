@@ -28,6 +28,11 @@ pub use crate::backend::sqlite::metadata::locations::locate_width;
 pub use crate::gc::compact::{
     cap_delta_references, rebuild_pays, receipt, ReceiptFacts, DELTA_BASE_REFERENCES_CAP,
 };
+pub use crate::gc::mark::drop_paths::{
+    intersect_skip_inodes, is_expected_dropped_child, plan_drop_path, split_components,
+    DropCollector, DropPathPlan, DropWalkCounters, PathMarkerTrie, TreeReader, TrieMatch,
+    MAX_MEMO_U64_ENTRIES,
+};
 pub use crate::history::spill::{Space, BUDGET_BYTES, LEAST_BUDGET_BYTES};
 pub use crate::storage::spill::packs::{
     room as pack_spill_room, spilled_bytes as pack_spill_bytes,

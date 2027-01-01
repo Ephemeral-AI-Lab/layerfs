@@ -1,0 +1,119 @@
+{
+  "issue": "Ephemeral-AI-Lab/layerfs-project#297",
+  "parent": "Ephemeral-AI-Lab/layerfs-project#482",
+  "status": "library-ready; CLI rename project.hide_path -> project.drop_path --dry-run and GC mark/walk wiring held pending owner Implementation approval per contribute-to-layerfs rule 2",
+  "code_head_before_perf": "1233596bb4169b5a0e9bba5eb1bface46845b0a8543b0587078f2103e71bc25606",
+  "branch_head_measured": "12d03ddb7cfb75b1a2851990fb50a8960457d091bcd6e02bf0fbe2cf3210d98fae",
+  "unit_benchmark_release": {
+    "source": "engine/crates/layerfs-persistence/tests/gc/drop_paths.rs (cargo test --release --locked --offline -p layerfs-persistence --test gc drop_paths -- --nocapture)",
+    "first_run": {
+      "sizes": [
+        {
+          "n_untouched_files": 1000,
+          "commits": 100,
+          "naive_us": 10095,
+          "naive_entries_visited": 100100,
+          "trie_us": 72,
+          "trie_reads": 13,
+          "trie_dir_pages_decoded": 5,
+          "trie_memo_hits": 99,
+          "speedup": 139.8
+        },
+        {
+          "n_untouched_files": 10000,
+          "commits": 100,
+          "naive_us": 64058,
+          "naive_entries_visited": 1000100,
+          "trie_us": 103,
+          "trie_reads": 18,
+          "trie_dir_pages_decoded": 6,
+          "trie_memo_hits": 99,
+          "speedup": 616.9
+        }
+      ],
+      "scaling_10x_slope_trie_time": 1.43,
+      "scaling_10x_slope_trie_reads": 1.38
+    },
+    "isolated_binary_run_for_axes": {
+      "wall_ms": 174.18,
+      "cpu_user_ms": 232.67,
+      "cpu_sys_ms": 16.31,
+      "peak_rss_kib": 37916,
+      "threads": "standard Rust test harness threads (engine adds 0 threads)",
+      "sizes": [
+        {
+          "n_untouched_files": 1000,
+          "commits": 100,
+          "naive_us": 22600,
+          "naive_entries_visited": 100100,
+          "trie_us": 65,
+          "trie_reads": 13,
+          "trie_dir_pages_decoded": 5,
+          "trie_memo_hits": 99,
+          "speedup": 347.3
+        },
+        {
+          "n_untouched_files": 10000,
+          "commits": 100,
+          "naive_us": 69167,
+          "naive_entries_visited": 1000100,
+          "trie_us": 104,
+          "trie_reads": 18,
+          "trie_dir_pages_decoded": 6,
+          "trie_memo_hits": 99,
+          "speedup": 662.8
+        }
+      ],
+      "scaling_10x_slope_trie_time": 1.6,
+      "scaling_10x_slope_trie_reads": 1.38
+    },
+    "six_axes_note": {
+      "wall_time": "65-72 us (n=1k), 103-104 us (n=10k) vs 10.1-69.2 ms naive (139.8x-662.8x faster)",
+      "ram": "peak RSS 37,916 KiB for entire 6-test release binary; memo cache bounded at MAX_MEMO_U64_ENTRIES = 131,072 u64 serials (1 MiB, FIFO eviction)",
+      "disk_bytes_added": 0,
+      "cache": "bounded 131,072-u64 (1 MiB) FIFO memo keyed by (dir_root, inode_root, frontier_bucket); lifetime = single drop-path plan call",
+      "cpu_time": "232.67 ms user + 16.31 ms sys across full 6-test binary",
+      "extra_threads": 0
+    },
+    "limits": {
+      "max_directory_depth": "over-deep trees return Integrity error (covered by over_deep_directory_tree_returns_integrity_error)",
+      "disk_bytes_added": 0,
+      "extra_threads": 0,
+      "memo_bound_u64_entries": 131072,
+      "memo_key": "(dir_root, inode_root, frontier_bucket)"
+    }
+  },
+  "unit_benchmark_debug": {
+    "source": "engine/crates/layerfs-persistence/tests/gc/drop_paths.rs (layerfs-persistence/gc --nocapture, debug build)",
+    "sizes": [
+      {
+        "n_untouched_files": 1000,
+        "commits": 100,
+        "naive_us": 10538,
+        "naive_entries_visited": 100100,
+        "trie_us": 132,
+        "trie_reads": 13,
+        "trie_dir_pages_decoded": 5,
+        "trie_memo_hits": 99,
+        "speedup": 79.7
+      },
+      {
+        "n_untouched_files": 10000,
+        "commits": 100,
+        "naive_us": 78258,
+        "naive_entries_visited": 1000100,
+        "trie_us": 170,
+        "trie_reads": 18,
+        "trie_dir_pages_decoded": 6,
+        "trie_memo_hits": 99,
+        "speedup": 458.1
+      }
+    ],
+    "scaling_10x_slope_trie_time": 1.29,
+    "scaling_10x_slope_trie_reads": 1.38,
+    "disk_bytes_added": 0,
+    "extra_threads": 0,
+    "memo_bound_u64_entries": 131072,
+    "memo_key": "(dir_root, inode_root, frontier_bucket)"
+  }
+}
