@@ -233,7 +233,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             } else if let Some(progress) = event.get("progress") {
                 // one event, one line: `{"phase","done","total"}` and what
                 // else the call sends beside them
-                let _ = writeln!(err, "{}", layerfs_home::json::print(progress));
+                let _ = writeln!(err, "{}", output::json_line(progress));
             }
         }
     };
@@ -270,7 +270,10 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             }
             return crate::signals::answered(output::refusal(&refusal, switches.detail, text));
         }
-        Ok(value) => value,
+        // a command's output and a patch are printed as they are
+        Ok(value) if !text || exits || patch => value,
+        Ok(value) if doctor || verify => output::printable(value, &[]),
+        Ok(value) => view::printable(call, value),
     };
     let printed = match (exits, text) {
         (true, true) => view::exec(&value),

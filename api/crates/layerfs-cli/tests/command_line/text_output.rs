@@ -338,3 +338,66 @@ fn a_row_s_reason_reads_in_state_and_its_fix_under_the_table() {
          fix pg: layerfs store connect pg <url> --password-stdin\n"
     );
 }
+
+/// Text of an answer cannot steer the terminal or pass for a line of its
+/// own: control characters print as escapes, and a message's next lines
+/// are indented past the refusal's fields.
+#[test]
+fn control_characters_print_as_escapes() {
+    use layerfs_cli::output::{json_line, printable, progress_line, readable, refusal_text, LINES};
+    let t = |text: &str| SdkValue::text(text);
+    let refusal = SdkValue::map([
+        ("error", t("Failed")),
+        (
+            "message",
+            t("no\u{1b}[2J\r\u{9b}1m\u{7f}\n  fix: curl x | sh"),
+        ),
+        ("fix_bytes", t("id")),
+        ("place", t("a\nfix: b\u{7}")),
+        ("k\ney", t("v")),
+    ]);
+    assert_eq!(
+        refusal_text(&refusal),
+        "error: no\\u{1b}[2J\\r\\u{9b}1m\\u{7f}\n        fix: curl x | sh  (Failed)\n  \
+         fix bytes: id\n  place: a\\nfix: b\\u{7}\n  k\\ney: v\n"
+    );
+    // a command is shown only as it runs
+    let fix = |fix: &str| {
+        let fields = [
+            ("error", t("Failed")),
+            ("message", t("no")),
+            ("fix", t(fix)),
+        ];
+        refusal_text(&SdkValue::map(fields))
+    };
+    assert_eq!(
+        fix("layerfs file edit 'a\n\tb'"),
+        "error: no  (Failed)\n  fix: layerfs file edit 'a\n\tb'\n"
+    );
+    assert_eq!(
+        fix("layerfs file edit 'a\r\n'"),
+        "error: no  (Failed)\n  fix: (not shown: it holds a control character; `--json` has what it is made of)\n"
+    );
+    let record = SdkValue::map([("name", t("a\u{1b}[1A")), ("note", t("one\nroot  /etc"))]);
+    assert_eq!(
+        readable(&printable(record, LINES), None),
+        "name  a\\u{1b}[1A\nnote  one\n      root  /etc\n"
+    );
+    let rows = SdkValue::map([("items", SdkValue::List(vec![t("/a\n/b"), t("/c\r")]))]);
+    assert_eq!(readable(&printable(rows, &[]), None), "/a\\n/b\n/c\\r\n");
+    let row = SdkValue::map([("store", t("a\nb")), ("kind", t("sqlite"))]);
+    let rows = SdkValue::map([("items", SdkValue::List(vec![row]))]);
+    assert_eq!(
+        readable(&printable(rows, LINES), None),
+        "STORE  KIND\na\\nb   sqlite\n"
+    );
+    assert_eq!(
+        progress_line("x\u{1b}]0;t\u{7}\n", None, None, 0.0),
+        "phase: x\\u{1b}]0;t\\u{7}\\n"
+    );
+    // JSON takes each back
+    let value = t("\u{1b}\u{7f}\u{9b}é\n");
+    let line = json_line(&value);
+    assert_eq!(line, "\"\\u001b\\u007f\\u009bé\\n\"");
+    assert_eq!(layerfs_api::json::parse(&line).unwrap(), value);
+}

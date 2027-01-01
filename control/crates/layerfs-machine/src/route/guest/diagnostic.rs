@@ -1,7 +1,7 @@
 //! One observational hello and ping on a socket with an absolute deadline.
 use super::{
     super::{frame_bytes, read_frame_within, Endpoint, Hello, MAX_HELLO},
-    client::{refusal_of, request},
+    client::{request, worker_refusal},
 };
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_home::reply::values::take_field;
@@ -71,7 +71,7 @@ pub fn diagnostic_connect(
     let frame = read_frame_within(&mut stream, MAX_HELLO)?
         .ok_or_else(|| refused("Unavailable", "worker closed before authenticating"))?;
     if let Some(value) = frame.get("refused") {
-        return Err(refusal_of(value));
+        return Err(worker_refusal(value, &[]));
     }
     if frame.get("ready") != Some(&SdkValue::Bool(true)) {
         return Err(refused("Failed", "worker did not return a ready hello"));
@@ -165,7 +165,7 @@ impl DiagnosticWorker {
         };
         let Some((cancelled, socket)) = cancelled.zip(socket) else {
             self.stream.write_all(&request).map_err(unsent)?;
-            return self.read_answer(maximum, events);
+            return self.read_answer(&request, maximum, events);
         };
         std::thread::scope(|scope| {
             // Start the watcher before sending. One message permits the cancel
@@ -185,7 +185,7 @@ impl DiagnosticWorker {
                 .map_err(unsent)
                 .and_then(|()| {
                     let _ = sent.send(());
-                    self.read_answer(1024 * 1024, events)
+                    self.read_answer(&request, 1024 * 1024, events)
                 });
             drop(sent);
             let _ = watcher.join();
@@ -195,6 +195,7 @@ impl DiagnosticWorker {
 
     fn read_answer(
         &mut self,
+        request: &[u8],
         maximum: usize,
         events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
     ) -> Outcome {
@@ -215,7 +216,7 @@ impl DiagnosticWorker {
                 return Ok(value);
             }
             if let Some(value) = frame.get("refused") {
-                return Err(refusal_of(value));
+                return Err(worker_refusal(value, &[request]));
             }
             return Err(refused("Unknown", "worker returned no diagnostic result"));
         }
@@ -234,7 +235,7 @@ impl DiagnosticWorker {
             return Ok(value);
         }
         if let Some(value) = frame.get("refused") {
-            return Err(refusal_of(value));
+            return Err(worker_refusal(value, &[]));
         }
         Err(refused("Failed", "worker returned no ping result"))
     }

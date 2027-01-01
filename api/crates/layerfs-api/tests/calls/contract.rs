@@ -890,6 +890,14 @@ fn the_codes_and_their_fold_are_the_specification_s() {
         keys(&layerfs_api::refusal::value(&plain, true)),
         long.iter().map(String::as_str).collect::<Vec<_>>()
     );
+    // a field the next call needs never passes for the fix
+    let mut next = plain;
+    let fields = SdkValue::map([("fix", SdkValue::text("id"))]);
+    next.detail = SdkValue::map([("next", fields)]);
+    let short = layerfs_api::refusal::value(&next, false);
+    assert_eq!(keys(&short), ["error", "message"]);
+    let long = layerfs_api::refusal::value(&next, true);
+    assert_eq!(long.get("fix"), Some(&SdkValue::Null));
 }
 
 #[test]
