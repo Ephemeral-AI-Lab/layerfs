@@ -20,7 +20,7 @@ use layerfs_content::AuthenticatedObjects;
 use layerfs_history::error::{RemovedPath, RemovedState};
 use layerfs_history::{HistoryError, LayerStackId, LayerStackRecord, NodeId, PathRemovalRecord};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -284,8 +284,8 @@ impl Visibility {
             return Ok(0);
         }
         let root = path.trim_start_matches('/');
-        let mut found: BTreeSet<String> = BTreeSet::new();
-        let mut walked: Vec<&str> = Vec::new();
+        let mut found = BTreeSet::new();
+        let mut walked = HashSet::new();
         for marker in &self.markers {
             let Ok(relative) = std::str::from_utf8(&marker.path) else {
                 continue;
@@ -293,7 +293,7 @@ impl Visibility {
             if relative.is_empty() || (!root.is_empty() && !governs(root, relative)) {
                 continue;
             }
-            if walked.iter().any(|hidden| governs(hidden, relative)) {
+            if Self::walked_governs(&walked, relative) {
                 // Already counted when the governing hidden directory was walked.
                 continue;
             }
@@ -315,7 +315,7 @@ impl Visibility {
                 // governing frontier and are glob results whenever the pattern
                 // reaches them, so walk the hidden subtree and count each
                 // match; `found` deduplicates a marker on a descendant.
-                walked.push(relative);
+                walked.insert(relative);
                 walk::walk_excluding(
                     Memo::new(pages),
                     snap,
@@ -334,6 +334,20 @@ impl Visibility {
             }
         }
         Ok(found.len() as i64)
+    }
+
+    /// Whether a hidden directory already walked governs `relative`: it is
+    /// the same path or one of its `/`-boundary ancestors.
+    fn walked_governs(walked: &HashSet<&str>, relative: &str) -> bool {
+        // A scan costs less for a few directories. On unusually deep paths,
+        // bound the number of prefix hashes by the size of the alternative scan.
+        if walked.len() < INDEX_AFTER || relative.match_indices('/').nth(walked.len()).is_some() {
+            return walked.iter().any(|hidden| governs(hidden, relative));
+        }
+        walked.contains(relative)
+            || relative
+                .match_indices('/')
+                .any(|(offset, _)| walked.contains(&relative[..offset]))
     }
 }
 

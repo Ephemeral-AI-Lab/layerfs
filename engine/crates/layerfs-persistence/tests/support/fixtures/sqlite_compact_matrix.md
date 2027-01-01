@@ -268,7 +268,7 @@ render; the runner asserts the raw `phase=compact` line and its coarse
   `branch_removal` (7), `project_delete` (4), `epoch_fence` (7),
   `gc_backfill` (5), `kept_objects` (11); the Store-service path suites
   `sdk_path_merge_removal` (7), `sdk_mount_bind_failure` (1),
-  `sdk_path_whiteouts` (10), `sdk_path_hidden_semantics` (4),
+  `sdk_path_whiteouts` (10), `sdk_path_hidden_semantics` (5),
   `sdk_path_removal` (5); and the `layerfs-control
   project_delete_worker` (19), the `layerfs-store
   project_delete` (38), `compact_report_status` (10) and the
