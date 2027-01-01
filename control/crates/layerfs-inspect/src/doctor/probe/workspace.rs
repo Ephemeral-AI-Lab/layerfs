@@ -284,28 +284,20 @@ pub(crate) fn list(
             })))
         }
     };
-    let listed = rows_of(&mut session, &daemon);
+    let listed = rows_of(&mut session);
     session.end();
     listed
 }
 
-/// The whole list through `session` with daemon `daemon`; the
-/// Workspace's verdict when there is none.
-pub(crate) fn rows_of(session: &mut Session, daemon: &Id) -> Result<Vec<Row>, Box<Verdict>> {
+/// The whole list through `session`; the Workspace's verdict when there is
+/// none.
+pub(crate) fn rows_of(session: &mut Session) -> Result<Vec<Row>, Box<Verdict>> {
     match session.status.phase {
         DaemonPhase::ControlReady => pages(session),
-        DaemonPhase::Retained => Err(Box::new(Verdict::blocked(Blocked {
-            by: daemon.clone(),
-            status: Status::Error,
-        }))),
         // the reserved slot serves no Workspace list, so none is asked for
         DaemonPhase::Recovery => Err(Box::new(unchecked(
             Reason::Busy,
             "other calls hold every ordinary control slot of its daemon",
-        ))),
-        _ => Err(Box::new(unchecked(
-            Reason::Busy,
-            "its daemon is still starting",
         ))),
     }
 }

@@ -1,11 +1,7 @@
-//! Kernel source creation and authenticated installation, retaining failures.
-use super::{bytes, support};
+//! Kernel source creation and direct Store opening, retaining failures.
+use super::bytes;
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
-use layerfs_daemon::{
-    bootstrap::{open_store_observed, OpenedStore},
-    install::outcome::StoreSettings,
-    install::receive_install,
-};
+use layerfs_daemon::bootstrap::{open_store_observed, OpenedStore};
 use layerfs_history::{BranchId, HistoryCatalogConfig, HistoryName, LayerStackId};
 use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
 use layerfs_project::store::{InitRequest, ProjectApi};
@@ -241,24 +237,31 @@ impl Fixture {
             .unwrap();
         }
 
-        let settings = StoreSettings::default();
-        let cache_bytes = settings.cache_bytes;
-        let (mut channel, worker) =
-            support::pair(move |channel| receive_install(channel, &destination, settings));
-        let ack = layerfs_project::store::install(&project, &mut channel).unwrap();
-        let installed = worker.join().unwrap();
+        let cache_bytes = 64 * 1024 * 1024;
+        fs::copy(&project.store.path, &destination).unwrap();
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut manifest = project.manifest;
+        let opened = open_store_observed(
+            PersistenceConfig::sqlite(&destination)
+                .with_sqlite_profile(SqlitePersistenceProfile::Normal),
+            &manifest.binding,
+            manifest.cursor_key,
+            16,
+            cache_bytes,
+            layerfs_storage::ReservationBlocks::default(),
+        )
+        .unwrap();
+        manifest.daemon_sqlite = Some(opened.sqlite_version.clone());
         fs::remove_file(project.store.path).unwrap();
         println!(
-            "Q1_INSTALL shape={shape:?} bytes={} records={} max_record={} daemon_sqlite={}",
-            ack.work.sent_bytes,
-            ack.work.sent_records,
-            ack.work.buffer_bytes,
-            installed.manifest.daemon_sqlite.as_deref().unwrap()
+            "Q1_INSTALL shape={shape:?} bytes={} daemon_sqlite={}",
+            manifest.bytes,
+            manifest.daemon_sqlite.as_deref().unwrap()
         );
         Self {
             directory,
-            opened: installed.opened,
-            manifest: installed.manifest,
+            opened,
+            manifest,
             metadata: expected,
             file_metadata,
             root_metadata,

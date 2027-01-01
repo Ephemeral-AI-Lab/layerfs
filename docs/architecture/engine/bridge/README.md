@@ -2,7 +2,7 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The wire contract between a controller and a Workspace daemon: the authenticated channel, every record they exchange, the daemon's private setup and the Store install records.
+The wire contract between a controller and a Workspace daemon: the authenticated channel, every control record they exchange and the daemon's private setup.
 
 | | |
 | --- | --- |
@@ -10,7 +10,7 @@ The wire contract between a controller and a Workspace daemon: the authenticated
 | Crates | `layerfs-protocol` (the wire), `layerfs-os` (process identity, host-name resolution) |
 | Source | [`engine/crates/layerfs-protocol/src`](../../../../engine/crates/layerfs-protocol/src), [`duplex/`](../../../../engine/crates/layerfs-protocol/src/duplex), [`layerfs-os/src`](../../../../engine/crates/layerfs-os/src), [`process/`](../../../../engine/crates/layerfs-os/src/process) |
 | Uses | [Core: History](../../core/history/README.md) (ids, Branch and Commit records), [Core: Objects](../../core/objects/README.md) (node ids) |
-| Used by | [Daemon](../daemon/README.md) (responder), [Project Init](../project-init/README.md) (installer), [Store calls](../store-calls/README.md) (values, record window), [Control: Sandboxes](../../control/sandboxes/README.md) (initiator, `DaemonSetup`), [Store](../store/README.md) (process identity of GC intent owners), [Control: Home](../../control/home/README.md) (keys, process identity), [Control: Stores and projects](../../control/stores-and-projects/README.md) (manifest, resolver), [Control: Doctor](../../control/doctor/README.md) (channel probe, capacity model) |
+| Used by | [Daemon](../daemon/README.md) (responder), [Project Init](../project-init/README.md) (`StoreManifest`), [Store calls](../store-calls/README.md) (values, record window), [Control: Sandboxes](../../control/sandboxes/README.md) (initiator, `DaemonSetup`), [Store](../store/README.md) (process identity of GC intent owners), [Control: Home](../../control/home/README.md) (keys, process identity), [Control: Stores and projects](../../control/stores-and-projects/README.md) (manifest, resolver), [Control: Doctor](../../control/doctor/README.md) (channel probe, capacity model) |
 | Flows | [A call, end to end](../../flows/call.md), [A Workspace session](../../flows/workspace.md), [Project Init](../../flows/init.md) |
 
 This is the only page that defines the controller–daemon wire. The machine
@@ -29,10 +29,8 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
    <=========== Connection { Sender, Receiver } ===========>
      record = u16 BE length | AEAD(plaintext <= 65 519) | 16-byte tag
 
- first record (InitialRecord::decode, by magic)
+ control records (Call::decode)
    "LFSC\x04" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x05"
-   "LFSI\x01" StoreManifest         --> InstallReply           "LFSR\x01"
-              file bytes ... "LFSF\x01" INSTALL_FINISH
 
  out of band: protected config file  "LFSD\x0a" DaemonSetup
 ```
@@ -50,7 +48,6 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 | Counts its work | `ChannelWork`: calls, records, bytes, I/O and crypto attempts, buffer capacity | [`duplex/peer.rs`](../../../../engine/crates/layerfs-protocol/src/duplex/peer.rs) |
 | Says why a socket was refused | `AdmissionNotice`: magic `LAYERFS-CAPACITY`, version 1, reason `NoPoolSlot` or `Starting`, retained-failure count and vacant pool/reserved slots (each saturating at 255). The initiator turns it into `ChannelError::Admission` | [`duplex/admission.rs`](../../../../engine/crates/layerfs-protocol/src/duplex/admission.rs) |
 | Encodes fields one way | fixed bytes (ids, keys, big-endian integers); blob = `u16` length + bytes; text = UTF-8 blob; record = magic + fields, at most `LIMIT` = 65 519, no trailing bytes | [`wire.rs`](../../../../engine/crates/layerfs-protocol/src/wire.rs) |
-| Routes the first record | `InitialRecord::decode` chooses `Control(Call)` or `Install(StoreManifest)` by magic; anything else is refused with no fallback | [`initial_record.rs`](../../../../engine/crates/layerfs-protocol/src/initial_record.rs) |
 | Resolves names with a deadline | `resolve_within` / `resolve_all_within`: numeric IPs directly; otherwise one `getent ahosts` (Linux; in a Sandbox with the runtime layer, `LAYERFS_SANDBOX_RUNTIME`, the bundle's `getent` run by the bundle's loader) or `dscacheutil` (macOS) child, output at most 64 KiB, killed and reaped on every exit; `TimedOut` at the deadline; no shell, no retry, no resolver thread | [`network.rs`](../../../../engine/crates/layerfs-os/src/network.rs) |
 | Names a local process | `LocalProcess { pid, start, boot }` (Linux, macOS) | [`process/identity.rs`](../../../../engine/crates/layerfs-os/src/process/identity.rs) |
 
@@ -117,7 +114,7 @@ decoding. `ForcedCleanup` has no gap since #469: the value of the retired
 | `MountStatus`, `ReadyMount`, `MountReceipt` | `mounted` reports a ready FUSE session still held in the registry or an NFS export before shutdown. FUSE clears it while attempting detach and restores it on confirmed refusal. NFS keeps it set during the client helper call. `ready` and `detached` are absent and false both while unattached and during an Attach, which only `Activity` (`Attaching`) tells apart. The retired phase tags 2 to 7 fail decoding as a boolean. The detached bit records confirmed detach; mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; the receipt names its `KernelRoute` (`Fuse` 0, `Nfs` 1, `FuseUser` 2; `holds_writes` is writeback or `Nfs`), then the negotiated kernel facts (all zero but the window on NFS) | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `ForceUnmounted` | one flat record: token, `abort`, `commit` (`CommitKnowledge`), `ForcedCleanup` (`Held` 1, `Gone` 2, `Unobserved` 3, renumbered by #469). The teardown's counters are not here: a FUSE observation carries them in sections 24 (receive loops), 25 (requests), 26 (opcodes) and 27 (abort); for an NFS Workspace those sections are `unavailable` | [`forced.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |
 | `ConflictReport`, `MergedCommit` | `MergedCommit` holds the merge decisions only (`from`, `head`, `lww`); its publication is the `Committed` reply's `outcome`. Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
-| `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), then one `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; only the byte 0 reads `Unknown`, and an answer without the byte or with a larger one is refused; [Daemon](../daemon/README.md#phases-and-hello)), then the `build` it runs, which the answer must carry | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
+| `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), plus one legacy boolean byte encoded as `0` (accepting `0`/`1` on decode for wire compatibility); status = instance, `DaemonPhase` (`ControlReady` 4, `Recovery` 5: ready, on the reserved slot), then one `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; only the byte 0 reads `Unknown`, and an answer without the byte or with a larger one is refused; [Daemon](../daemon/README.md#phases-and-hello)), then the `build` it runs, which the answer must carry | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
 
 ### SDK values
 
@@ -142,55 +139,35 @@ channel and never in env or argv.
 | `overlay` | Overlay template path; Workspace files go beside it |
 | `mounts` | Mount home; each Workspace mount is a new child |
 | `command_uid`, `command_gid` | Identity presented as every inode's owner |
-| `limits.connections` | Maximum simultaneous ordinary control connections. One additional socket serves installation or recovery |
+| `limits.connections` | Maximum simultaneous ordinary control connections. One additional socket serves recovery |
 | `limits.handshake_ms` | I/O wait during authentication and the first record |
 | `limits.cache_bytes`, `namespaces`, `pager_kib` | Shared immutable cache allowance; admitted Workspaces; overlay pager suggestion |
 | `limits.serial_low_water` | Unconsumed inode serials below which a create reserves early |
-| `store` | `Sqlite { locator, install }` or `Postgres { url, schema, synchronous_commit, authority }` |
+| `store` | `Sqlite { locator, install }` (required `StoreManifest`, encoded with presence byte `1` for wire compatibility) or `Postgres { url, schema, synchronous_commit, authority }` |
 | `idle_exit` | `None` (the daemon never ends by itself), or `Some(IdleExit { after_ms, guard })` for host mode: end after `after_ms` with no bound Workspace once the non-blocking `flock` of the launcher's guard file `guard` succeeds ([Daemon](../daemon/README.md#idle-ending)). An optional trailing section: absent, the record has the bytes it had before the field |
 
 `listen` must parse as a socket address; keys, `command_uid` and
 `command_gid` must be nonzero (never root); `overlay`, `mounts` and an idle
 exit's `guard` must be absolute with no `.` or `..`, at most 4 096 bytes; every limit except
 `cache_bytes` and `serial_low_water` must be nonzero, and so must `after_ms`.
-`Sqlite { install: None }` waits for the one-time install; `Some(manifest)`
-opens the installed Store at startup. A PostgreSQL URL and the cursor key
-are redacted from `Debug`. Source:
+`Sqlite` carries its installed `StoreManifest` and opens the existing Store at
+startup. A PostgreSQL URL and the cursor key are redacted from `Debug`. Source:
 [`daemon_setup.rs`](../../../../engine/crates/layerfs-protocol/src/provision/daemon_setup.rs),
-[`store.rs`](../../../../engine/crates/layerfs-protocol/src/provision/store.rs),
-[`daemon_setup.rs`](../../../../engine/crates/layerfs-protocol/src/provision/daemon_setup.rs).
+[`store.rs`](../../../../engine/crates/layerfs-protocol/src/provision/store.rs).
 
 ### Provisioning
 
-```text
-installer (Project Init)                 daemon (one install per process)
-  StoreManifest "LFSI\x01" ----------->  Request: Normal, locator ==
-                                          configured path, no daemon_sqlite
-                                         Claim: create_new temp, target absent
-              <------------- InstallReply::Ready
-  file bytes in records -------------->  Transfer: count == manifest.bytes
-  INSTALL_FINISH "LFSF\x01" ---------->  Publish: one rename
-                                         Open: check initial Branch and root
-              <------------- Installed(manifest + daemon_sqlite)
-                             or Refused(InstallRefusal)
-```
+`StoreManifest` (`LFSI\x01`) describes an existing SQLite Store inside
+`DaemonSetup` and project records.
 
 | `StoreManifest` field | Rule | Source |
 | --- | --- | --- |
 | `provider` | `Sqlite`; `Postgres` has no sealed file and is refused by `check` | [`manifest.rs`](../../../../engine/crates/layerfs-protocol/src/provision/manifest.rs) |
 | `locator` | Absolute path in the daemon's filesystem, at most 4 096 bytes, no NUL, no trailing `/` | same |
-| `profile` | `StoreProfile::Normal` (wire byte 2, formerly named `Disposable`); the daemon accepts only it. Durable execution is `NOT_RUN — disabled by owner until explicit reauthorization` | [`receive.rs`](../../../../engine/crates/layerfs-daemon/src/install/receive.rs) |
-| `binding`, `cursor_key` | Catalog authority: binding 1–128 bytes, nonzero key; only on the authenticated channel | [`manifest.rs`](../../../../engine/crates/layerfs-protocol/src/provision/manifest.rs) |
+| `profile` | `StoreProfile::Normal` (wire byte 2, formerly named `Disposable`); the daemon accepts only it. Durable execution is `NOT_RUN — disabled by owner until explicit reauthorization` | [`store.rs`](../../../../engine/crates/layerfs-protocol/src/provision/store.rs) |
+| `binding`, `cursor_key` | Catalog authority: binding 1–128 bytes, nonzero key | [`manifest.rs`](../../../../engine/crates/layerfs-protocol/src/provision/manifest.rs) |
 | `stack`, `branch`, `root` | The Init's LayerStack, first Branch and complete root | same |
-| `bytes`, `host_sqlite`, `daemon_sqlite` | Nonzero sealed length; SQLite versions on each side (the daemon's filled only on success) | same |
-
-A refusal carries `InstallPhase` (`Request`, `Claim`, `Transfer`, `Publish`,
-`Open`, `Reply`), `RefusalKind` (`Invalid`, `Exists`, `Busy`, `Failed`,
-`Unknown`), `claim_acknowledged`, `written`, `published`, an OS code and a
-detail of at most 2 048 bytes. Neither is a retry instruction; retained
-files are not removed. Source:
-[`install.rs`](../../../../engine/crates/layerfs-protocol/src/provision/install.rs),
-[`manifest.rs`](../../../../engine/crates/layerfs-protocol/src/provision/manifest.rs).
+| `bytes`, `host_sqlite`, `daemon_sqlite` | Nonzero sealed length; SQLite versions on each side | same |
 
 ### Process identity
 
@@ -208,7 +185,7 @@ either reaching the other.
 
 | Rule | Enforced by |
 | --- | --- |
-| No data service: the wire carries control, SDK values and the one install stream, never a Save or object upload | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs), [`initial_record.rs`](../../../../engine/crates/layerfs-protocol/src/initial_record.rs) |
+| No data service: the wire carries control and SDK values, never a Save or object upload | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | One attempt: any failed send or receive quarantines both directions; later calls are `Quarantined`. No retry, reconnect or replay | [`duplex/channel.rs`](../../../../engine/crates/layerfs-protocol/src/duplex/channel.rs), [`duplex/error.rs`](../../../../engine/crates/layerfs-protocol/src/duplex/error.rs) |
 | A too-large record is `RecordLimit` with nothing sent and no nonce used | [`duplex/channel.rs`](../../../../engine/crates/layerfs-protocol/src/duplex/channel.rs) |
 | The capacity notice admits nothing: it precedes the handshake, carries no secret, and every operation still needs authentication | [`duplex/admission.rs`](../../../../engine/crates/layerfs-protocol/src/duplex/admission.rs) |
@@ -224,7 +201,7 @@ either reaching the other.
 | Plaintext per record | 65 519 bytes (`u16::MAX − 16`) | [`duplex/profile.rs`](../../../../engine/crates/layerfs-protocol/src/duplex/profile.rs) |
 | Handshake message | 256-byte buffers | [`duplex/handshake.rs`](../../../../engine/crates/layerfs-protocol/src/duplex/handshake.rs) |
 | Channel errors | `Io`, `Noise`, `Invalid`, `RecordLimit`, `NonceExhausted`, `Admission(notice)`, `Quarantined`, `CloseFailed` | [`duplex/error.rs`](../../../../engine/crates/layerfs-protocol/src/duplex/error.rs) |
-| Invalid record | `ControlError(<field>)`; failure before send has no remote effect | [`install.rs`](../../../../engine/crates/layerfs-protocol/src/provision/install.rs) |
+| Invalid record | `ControlError(<field>)`; failure before send has no remote effect | [`error.rs`](../../../../engine/crates/layerfs-protocol/src/error.rs) |
 | Named-mount names | each up to 65 535 bytes, sent as given; the daemon refuses invalid names | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | Resolver | `TimedOut` at the deadline; `NotFound` with no address; `Unsupported` off macOS/Linux | [`network.rs`](../../../../engine/crates/layerfs-os/src/network.rs) |
 

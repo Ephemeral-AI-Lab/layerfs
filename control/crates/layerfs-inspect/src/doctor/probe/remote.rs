@@ -381,9 +381,7 @@ fn daemon_subtree(
     });
     // one list for every Workspace of it, through the probe's own session
     let listed = session.and_then(|mut session| {
-        let rows = gate
-            .is_none()
-            .then(|| workspace::rows_of(&mut session, &node.id));
+        let rows = gate.is_none().then(|| workspace::rows_of(&mut session));
         session.end();
         rows
     });

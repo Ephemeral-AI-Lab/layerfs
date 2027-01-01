@@ -101,14 +101,14 @@ impl fmt::Debug for StoreManifest {
     }
 }
 
-// One authenticated control record for sealed Store provisioning.
+// Encoded metadata describing an existing SQLite Store inside DaemonSetup.
 use crate::{
-    provision::install::ControlError,
     wire::{Reader, Writer},
+    ControlError,
 };
 pub(crate) const MAGIC: &[u8] = b"LFSI\x01";
 impl StoreManifest {
-    /// Encodes checked metadata; sealed file bytes are separate duplex records.
+    /// Encodes checked metadata describing an existing SQLite Store.
     pub fn encode(&self) -> Result<Vec<u8>, ControlError> {
         self.check().map_err(ControlError)?;
         let mut out = Writer::new(MAGIC);

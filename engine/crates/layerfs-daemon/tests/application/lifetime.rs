@@ -62,11 +62,20 @@ pub(crate) fn directory(label: &str) -> PathBuf {
     private_directory(&directory);
     directory
 }
-/// A setup with no installed Store: the daemon serves startup control only.
-pub(crate) fn setup(directory: &Path) -> DaemonSetup {
+/// A setup with an installed Store, so the daemon reaches ControlReady.
+pub(crate) fn ready_setup(directory: &Path, label: &str) -> DaemonSetup {
     let mounts = directory.join("mounts");
     private_directory(&mounts);
     let identity = fs::metadata(directory).unwrap();
+    let store = directory.join("store");
+    private_directory(&store);
+    let store = store.join("store.sqlite");
+    let fixture = host::Fixture::new(&format!("lifetime-{label}"), store.to_str());
+    fs::copy(&fixture.project.store.path, &store).unwrap();
+    let mut manifest = fixture.project.manifest.clone();
+    manifest.daemon_sqlite = Some("3.50.4".to_owned());
+    fixture.cleanup();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
     DaemonSetup {
         listen: "127.0.0.1:0".into(),
         private_key: SERVER_PRIVATE,
@@ -88,29 +97,11 @@ pub(crate) fn setup(directory: &Path) -> DaemonSetup {
             serial_low_water: 256,
         },
         store: DaemonStore::Sqlite {
-            locator: directory.join("store/store.sqlite").display().to_string(),
-            install: None,
+            locator: manifest.locator.clone(),
+            install: manifest,
         },
         idle_exit: None,
     }
-}
-/// [`setup`] with an installed Store, so the daemon reaches ControlReady.
-pub(crate) fn ready_setup(directory: &Path, label: &str) -> DaemonSetup {
-    let mut setup = setup(directory);
-    let store = directory.join("store");
-    private_directory(&store);
-    let store = store.join("store.sqlite");
-    let fixture = host::Fixture::new(&format!("lifetime-{label}"), store.to_str());
-    fs::copy(&fixture.project.store.path, &store).unwrap();
-    let mut manifest = fixture.project.manifest.clone();
-    manifest.daemon_sqlite = Some("3.50.4".to_owned());
-    fixture.cleanup();
-    fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
-    setup.store = DaemonStore::Sqlite {
-        locator: manifest.locator.clone(),
-        install: Some(manifest),
-    };
-    setup
 }
 /// [`ready_setup`] with the idle ending after `after_ms` and the guard file
 /// it returns.
@@ -137,7 +128,6 @@ fn control(address: SocketAddr) -> Connection {
     let mut connection = duplex::initiate(stream, &CLIENT_PRIVATE, server).unwrap();
     let hello = Request::Hello(HelloRequest {
         expected_instance: None,
-        wait_for_store: false,
     });
     match exchange(&mut connection, 1, hello) {
         Reply::Hello(status) => {
@@ -152,9 +142,9 @@ fn control(address: SocketAddr) -> Connection {
 pub(crate) fn exchange(connection: &mut Connection, id: u64, request: Request) -> Reply {
     let call = Call { id, request };
     connection.send.send(&call.encode().unwrap()).unwrap();
-    Answer::decode(connection.receive.receive().unwrap())
-        .unwrap()
-        .reply
+    let answer = Answer::decode(connection.receive.receive().unwrap()).unwrap();
+    assert_eq!(answer.id, id);
+    answer.reply
 }
 #[cfg(target_os = "linux")]
 #[test]
@@ -169,7 +159,7 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
         setup.command_gid = 65534;
     }
     let DaemonStore::Sqlite {
-        install: Some(manifest),
+        install: manifest,
         locator,
     } = &setup.store
     else {
@@ -215,7 +205,6 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
         5,
         Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }),
     );
     assert!(matches!(hello, Reply::Hello(status) if status.store_session == StoreSession::Stale));
@@ -323,9 +312,46 @@ pub(crate) fn ended(launched: &mut Launched, limit: Duration) -> Option<std::pro
 }
 
 #[test]
+fn startup_reaches_control_ready_in_one_hello_exchange() {
+    let directory = directory("one-hello");
+    let setup = ready_setup(&directory, "one-hello");
+    let launched = launch(directory, &setup, &[], false, true);
+    let stream =
+        TcpStream::connect_timeout(&launched.address.unwrap(), Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let server = duplex::public_key(&SERVER_PRIVATE).unwrap();
+    let mut connection = duplex::initiate(stream, &CLIENT_PRIVATE, server).unwrap();
+    let reply = exchange(
+        &mut connection,
+        1,
+        Request::Hello(HelloRequest {
+            expected_instance: None,
+        }),
+    );
+    match reply {
+        Reply::Hello(status) => {
+            assert_eq!(status.phase, DaemonPhase::ControlReady);
+            assert_eq!(status.store_session, StoreSession::Open);
+        }
+        other => panic!("unexpected Hello reply: {other:?}"),
+    }
+    assert_eq!(connection.send.work().records, 1);
+    assert_eq!(connection.receive.work().records, 1);
+    let end = exchange(&mut connection, 2, Request::EndSession);
+    assert_eq!(end, Reply::SessionEnded);
+    assert_eq!(connection.send.work().records, 2);
+    assert_eq!(connection.receive.work().records, 2);
+}
+
+#[test]
 fn new_session_puts_the_daemon_in_a_session_of_its_own() {
     let directory = directory("session");
-    let setup = setup(&directory);
+    let setup = ready_setup(&directory, "session");
     let launched = launch(directory, &setup, &["--new-session"], false, true);
     let pid = nix::unistd::Pid::from_raw(launched.child.id() as i32);
     assert_eq!(nix::unistd::getsid(Some(pid)).unwrap(), pid);
@@ -334,7 +360,7 @@ fn new_session_puts_the_daemon_in_a_session_of_its_own() {
 #[test]
 fn without_the_flag_the_daemon_stays_in_its_launcher_s_session() {
     let directory = directory("no-session");
-    let setup = setup(&directory);
+    let setup = ready_setup(&directory, "no-session");
     let launched = launch(directory, &setup, &[], false, true);
     let pid = nix::unistd::Pid::from_raw(launched.child.id() as i32);
     assert_eq!(
@@ -348,7 +374,7 @@ fn without_the_flag_the_daemon_stays_in_its_launcher_s_session() {
 #[test]
 fn a_group_leader_asked_for_a_new_session_does_not_start() {
     let directory = directory("leader");
-    let setup = setup(&directory);
+    let setup = ready_setup(&directory, "leader");
     let mut launched = launch(directory, &setup, &["--new-session"], true, false);
     let status = ended(&mut launched, Duration::from_secs(10)).expect("daemon ended");
     assert!(!status.success());
@@ -362,7 +388,7 @@ fn a_group_leader_asked_for_a_new_session_does_not_start() {
 #[test]
 fn an_unknown_trailing_argument_is_refused() {
     let directory = directory("unknown");
-    let setup = setup(&directory);
+    let setup = ready_setup(&directory, "unknown");
     let mut launched = launch(directory, &setup, &["--other"], false, false);
     let status = ended(&mut launched, Duration::from_secs(10)).expect("daemon ended");
     assert!(!status.success());
@@ -551,8 +577,7 @@ fn a_drain_writes_back_in_a_child_of_the_daemon_s_program() {
     let folder = directory("write-back");
     let setup = ready_setup(&folder, "write-back");
     let DaemonStore::Sqlite {
-        install: Some(manifest),
-        ..
+        install: manifest, ..
     } = &setup.store
     else {
         panic!("missing SQLite fixture");

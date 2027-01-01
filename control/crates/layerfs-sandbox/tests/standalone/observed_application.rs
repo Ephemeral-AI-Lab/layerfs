@@ -81,18 +81,28 @@ fn start(f: &support::Fixture, stderr: File) -> (Process, SocketAddr, Control) {
         overlay: f.directory.join("overlay/overlay.sqlite"),
         mounts: f.directory.join("mounts"),
         serial_low_water: 0,
-        existing_store: None,
+        existing_store: prepare_store(f),
     };
     let (process, address, control, _) = start_with(f, stderr, deployment);
     (process, address, control)
+}
+/// Copies the fixture's sealed Store to its locator once and returns its ready manifest.
+fn prepare_store(f: &support::Fixture) -> StoreManifest {
+    let store_path = PathBuf::from(&f.project.manifest.locator);
+    if !store_path.exists() {
+        fs::copy(&f.project.store.path, &store_path).unwrap();
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut manifest = f.project.manifest.clone();
+    manifest.daemon_sqlite = Some("3.50.4".to_owned());
+    manifest
 }
 /// What one daemon start of a test selects beside the fixture's own values.
 struct Deployment {
     overlay: PathBuf,
     mounts: PathBuf,
     serial_low_water: u64,
-    /// None installs the fixture's Store; Some opens the installed one.
-    existing_store: Option<StoreManifest>,
+    existing_store: StoreManifest,
 }
 /// The private configuration record of one start, written beside the Store.
 fn configure(f: &support::Fixture, deployment: &Deployment) -> PathBuf {
@@ -115,7 +125,7 @@ fn configure(f: &support::Fixture, deployment: &Deployment) -> PathBuf {
             serial_low_water: deployment.serial_low_water,
         },
         store: DaemonStore::Sqlite {
-            locator: f.project.manifest.locator.clone(),
+            locator: deployment.existing_store.locator.clone(),
             install: deployment.existing_store.clone(),
         },
         idle_exit: None,
@@ -164,16 +174,13 @@ fn start_with(
         .trim()
         .parse()
         .unwrap();
-    let mut connection = connect(address);
-    let manifest = match deployment.existing_store {
-        Some(manifest) => manifest,
-        None => {
-            layerfs_sandbox::internal::install(&f.project, &mut connection)
-                .unwrap()
-                .manifest
-        }
-    };
-    (process, address, Control::new(connection), manifest)
+    let connection = connect(address);
+    (
+        process,
+        address,
+        Control::new(connection),
+        deployment.existing_store,
+    )
 }
 fn number(line: &str, name: &str) -> u64 {
     line.split_once(&format!("\"{name}\":"))
@@ -335,9 +342,10 @@ impl Drop for MountGuard {
 }
 /// Owner ruling P-1 through the actual executable (R8b track P-A): the
 /// serial low-water of the private configuration record reaches the Store
-/// the daemon serves, on both startup routes. With 1,023 configured, the
-/// second create of a mounted Workspace makes one early reservation; with 0
-/// it makes none. Creates are ordinary processes of the command identity.
+/// the daemon serves for an existing Store opened at startup. With 1,023
+/// configured, the second create of a mounted Workspace makes one early
+/// reservation; with 0 it makes none. Creates are ordinary processes of the
+/// command identity.
 #[test]
 fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes() {
     support::shared_control();
@@ -350,13 +358,9 @@ fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes()
         "layerfs-observed-low-water-mounts-{}",
         std::process::id()
     ));
-    let mut manifest: Option<StoreManifest> = None;
+    let manifest = prepare_store(&f);
     let mut seen = Vec::new();
-    for (run, route, low_water) in [
-        (0u8, "install", LOW),
-        (1, "existing", LOW),
-        (2, "existing", 0),
-    ] {
+    for (run, route, low_water) in [(1u8, "existing", LOW), (2, "existing", 0)] {
         let log = f.directory.join(format!("stderr-{run}.log"));
         let local = f.directory.join(format!("overlay-{run}"));
         fs::create_dir(&local).unwrap();
@@ -371,9 +375,7 @@ fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes()
                 existing_store: manifest.clone(),
             },
         );
-        assert_eq!(manifest.is_some(), route == "existing");
         assert!(served.daemon_sqlite.is_some());
-        manifest = Some(served);
         let mounted = layerfs_sandbox::internal::workspace(&mut control)
             .mount(
                 WorkspaceId::from_authority([140 + run; 32]).unwrap(),
@@ -434,7 +436,6 @@ fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes()
     assert_eq!(
         seen,
         [
-            ("install", LOW, vec![1, 1, 2, 2]),
             ("existing", LOW, vec![1, 1, 2, 2]),
             ("existing", 0, vec![1, 1, 1, 1]),
         ]
@@ -451,6 +452,7 @@ fn startup_refuses_a_serial_low_water_at_or_above_the_refill_window() {
     support::shared_control();
     let f = support::Fixture::new("observed-low-water-refused", None);
     let overlay = f.directory.join("overlay/overlay.sqlite");
+    let manifest = prepare_store(&f);
     for refused in [
         layerfs_vfs::SERIAL_REFILL,
         layerfs_vfs::SERIAL_REFILL + 1,
@@ -462,7 +464,7 @@ fn startup_refuses_a_serial_low_water_at_or_above_the_refill_window() {
                 overlay: overlay.clone(),
                 mounts: f.directory.join("mounts"),
                 serial_low_water: refused,
-                existing_store: None,
+                existing_store: manifest.clone(),
             },
         );
         let log = f.directory.join("refused.log");
@@ -535,7 +537,7 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
             overlay: f.directory.join("overlay/overlay.sqlite"),
             mounts: mounts.clone(),
             serial_low_water: 0,
-            existing_store: None,
+            existing_store: prepare_store(&f),
         },
     );
     let mounted = layerfs_sandbox::internal::workspace(&mut control)

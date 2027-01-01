@@ -5,12 +5,11 @@ use super::{
 };
 use crate::application::{Application, ApplicationError, ConnectionFailure};
 use layerfs_protocol::{
-    daemon::{Call, DaemonPhase, Reply, Request},
+    daemon::{Call, Reply, Request},
     duplex::{
         self as transport,
         admission::{self as admission_notice, AdmissionNotice, AdmissionReason},
     },
-    initial_record::InitialRecord,
 };
 use std::{
     io::{Read, Write},
@@ -87,7 +86,6 @@ impl SlotGuard {
         {
             let mut state = self.application.state.lock();
             state.slots.finish(self.ticket);
-            self.application.changed.notify_all();
         }
     }
 }
@@ -108,7 +106,7 @@ impl Drop for SlotGuard {
 }
 
 impl Application {
-    /// Admits ordinary controls and one installer or recovery connection. An `accept` failure that leaves the
+    /// Admits ordinary controls and one recovery connection. An `accept` failure that leaves the
     /// listener usable is logged and passed over; only a fatal one returns.
     pub fn serve(self: &Arc<Self>, listener: TcpListener) -> Result<(), ApplicationError> {
         let mut limited = Limited::new();
@@ -138,13 +136,8 @@ impl Application {
                     Some(ticket) => ticket,
                     None => {
                         let counts = state.slots.counts();
-                        let reason = if state.startup.phase != DaemonPhase::ControlReady {
-                            AdmissionReason::starting()
-                        } else {
-                            AdmissionReason::no_pool_slot()
-                        };
                         let notice = AdmissionNotice::new(
-                            reason,
+                            AdmissionReason::no_pool_slot(),
                             0,
                             saturating(counts.limit.saturating_sub(counts.open)),
                             0,
@@ -211,8 +204,7 @@ impl Application {
         };
         // One absolute fence also bounds trickling reads and repeated Hello.
         // Closing the socket never releases a still-executing worker's slot.
-        // A handshake can straddle the transition to ControlReady.
-        let mut fence = if reserved {
+        let _fence = if reserved {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let socket = stream.try_clone().map_err(socket_failure)?;
             Some(transport::fence::Fence::on(socket, deadline).map_err(socket_failure)?)
@@ -236,7 +228,7 @@ impl Application {
             )?;
         let mut first = true;
         loop {
-            let request = {
+            let call = {
                 let bytes = match connection.receive.receive() {
                     Ok(bytes) => bytes,
                     Err(cause) => {
@@ -250,8 +242,8 @@ impl Application {
                         })
                     }
                 };
-                match InitialRecord::decode(bytes) {
-                    Ok(request) => request,
+                match Call::decode(bytes) {
+                    Ok(call) => call,
                     Err(cause) => {
                         let received = Some(bytes.to_vec());
                         // A client of another build is told so before the
@@ -279,125 +271,101 @@ impl Application {
                     .and_then(|()| settings.set_write_timeout(None))
                 {
                     let mut failure = socket_failure(cause);
-                    failure.original = Some(request);
+                    failure.original = Some(call);
                     return Err(failure);
                 }
             }
-            match request {
-                InitialRecord::Install(manifest) => {
-                    let original = manifest.clone();
-                    if !self
-                        .install(&mut connection, manifest, slot, fence.take())
-                        .map_err(|mut failure| {
-                            failure.original = Some(InitialRecord::Install(original));
-                            failure
-                        })?
-                        || reserved
-                    {
-                        return Ok(());
+            let (outcome, diagnostic_error, telemetry) =
+                if matches!(call.request, Request::Observed { .. }) {
+                    self.observed_control(&call, slot, reserved)
+                } else {
+                    (self.control(&call, reserved), None, None)
+                };
+            let session_end = matches!(call.request, Request::EndSession) && outcome.is_ok();
+            // A successful first Hello may be followed by one request.
+            // Refusals, repeated Hello and observed calls also close.
+            let done = reserved
+                && !(initial && matches!(call.request, Request::Hello(_)) && outcome.is_ok());
+            let ready = reported_ready(&outcome);
+            let committed = committed_token(&call.request);
+            let frees = frees_memory(&call.request);
+            let served =
+                match crate::workspace::answer_call(&mut connection, call, outcome, telemetry) {
+                    Ok(served) if ready => {
+                        self.reader_after_ready();
+                        served
                     }
-                }
-                InitialRecord::Control(call) => {
-                    let (outcome, diagnostic_error, telemetry) =
-                        if matches!(call.request, Request::Observed { .. }) {
-                            self.observed_control(&call, slot, reserved)
-                        } else {
-                            (self.control(&call, reserved), None, None)
-                        };
-                    let session_end =
-                        matches!(call.request, Request::EndSession) && outcome.is_ok();
-                    // A successful first Hello may be followed by one request.
-                    // Refusals, repeated Hello and observed calls also close.
-                    let done = reserved
-                        && !(initial
-                            && matches!(call.request, Request::Hello(_))
-                            && outcome.is_ok());
-                    let ready = reported_ready(&outcome);
-                    let committed = committed_token(&call.request);
-                    let frees = frees_memory(&call.request);
-                    let served = match crate::workspace::answer_call(
-                        &mut connection,
-                        call,
-                        outcome,
-                        telemetry,
-                    ) {
-                        Ok(served) if ready => {
-                            self.reader_after_ready();
-                            served
+                    Ok(served) => served,
+                    Err(cause) => {
+                        if let Some(token) = committed {
+                            self.reclaim_after_commit(token);
                         }
-                        Ok(served) => served,
-                        Err(cause) => {
-                            if let Some(token) = committed {
-                                self.reclaim_after_commit(token);
-                            }
-                            if frees {
-                                self.quiet.note();
-                            }
-                            return Err(ConnectionFailure {
-                                slot,
-                                received: None,
-                                original: None,
-                                cause: ApplicationError::Control(cause),
-                                fence_error: None,
-                                diagnostic_error,
-                            });
+                        if frees {
+                            self.quiet.note();
                         }
-                    };
-                    if let Some(token) = committed {
-                        self.reclaim_after_commit(token);
-                    }
-                    if frees {
-                        self.quiet.note();
-                    }
-                    if let Some(error) = diagnostic_error {
                         return Err(ConnectionFailure {
                             slot,
                             received: None,
                             original: None,
-                            cause: ApplicationError::RetainedControl(Box::new(served)),
-                            fence_error: connection.send.close().err(),
-                            diagnostic_error: Some(error),
+                            cause: ApplicationError::Control(cause),
+                            fence_error: None,
+                            diagnostic_error,
                         });
                     }
-                    // A failed operation with unresolved custody is closed and
-                    // logged rather than left open for further calls.
-                    if let Err(cause) = &served.outcome {
-                        if cause.uncertain() {
-                            return Err(ConnectionFailure {
-                                slot,
-                                received: None,
-                                original: None,
-                                cause: ApplicationError::RetainedControl(Box::new(served)),
-                                fence_error: connection.send.close().err(),
-                                diagnostic_error: None,
-                            });
-                        }
-                    }
-                    if session_end {
-                        connection
-                            .receive
-                            .wait_peer_end()
-                            .map_err(|ending| ConnectionFailure {
-                                slot,
-                                received: ending.received.map(|byte| vec![byte]),
-                                original: None,
-                                cause: ApplicationError::SessionEnd {
-                                    served: Box::new(served),
-                                    ending,
-                                },
-                                fence_error: None,
-                                diagnostic_error: None,
-                            })?;
-                        return Ok(());
-                    }
-                    drop(served);
-                    if done {
-                        // The peer takes the close for a free slot: an
-                        // unmount revokes, then dials again to detach.
-                        guard.finish(Ok(()));
-                        return Ok(());
-                    }
+                };
+            if let Some(token) = committed {
+                self.reclaim_after_commit(token);
+            }
+            if frees {
+                self.quiet.note();
+            }
+            if let Some(error) = diagnostic_error {
+                return Err(ConnectionFailure {
+                    slot,
+                    received: None,
+                    original: None,
+                    cause: ApplicationError::RetainedControl(Box::new(served)),
+                    fence_error: connection.send.close().err(),
+                    diagnostic_error: Some(error),
+                });
+            }
+            // A failed operation with unresolved custody is closed and
+            // logged rather than left open for further calls.
+            if let Err(cause) = &served.outcome {
+                if cause.uncertain() {
+                    return Err(ConnectionFailure {
+                        slot,
+                        received: None,
+                        original: None,
+                        cause: ApplicationError::RetainedControl(Box::new(served)),
+                        fence_error: connection.send.close().err(),
+                        diagnostic_error: None,
+                    });
                 }
+            }
+            if session_end {
+                connection
+                    .receive
+                    .wait_peer_end()
+                    .map_err(|ending| ConnectionFailure {
+                        slot,
+                        received: ending.received.map(|byte| vec![byte]),
+                        original: None,
+                        cause: ApplicationError::SessionEnd {
+                            served: Box::new(served),
+                            ending,
+                        },
+                        fence_error: None,
+                        diagnostic_error: None,
+                    })?;
+                return Ok(());
+            }
+            drop(served);
+            if done {
+                // The peer takes the close for a free slot: an
+                // unmount revokes, then dials again to detach.
+                guard.finish(Ok(()));
+                return Ok(());
             }
         }
     }
@@ -453,7 +421,7 @@ impl Application {
         reserved: bool,
     ) -> Result<crate::workspace::Success, crate::workspace::Failure> {
         use crate::workspace::{Failure, Success};
-        use layerfs_protocol::daemon::{ControlCode, DaemonPhase};
+        use layerfs_protocol::daemon::ControlCode;
         if matches!(request, Request::EndSession) {
             return Ok(Success::reply(Reply::SessionEnded));
         }
@@ -462,19 +430,8 @@ impl Application {
                 .hello(*request, reserved)
                 .map(|status| Success::reply(Reply::Hello(status)));
         }
-        let state = self.state.lock();
-        if reserved && state.startup.phase != DaemonPhase::ControlReady {
-            return Err(Failure::Rejected(
-                ControlCode::Capacity,
-                "reserved installer slot",
-            ));
-        }
-        let service = state.startup.service.clone();
-        let phase = state.startup.phase;
-        drop(state);
-        // The recovery-class reserved slot (ControlReady) serves only the
-        // recovery operation set; anything else is refused Capacity and the
-        // connection is closed (#547 slice 3).
+        // The recovery-class reserved slot serves only the recovery operation
+        // set; anything else is refused Capacity and the connection is closed.
         if reserved && !recovery_request(request) {
             return Err(Failure::Rejected(
                 ControlCode::Capacity,
@@ -488,16 +445,13 @@ impl Application {
                     .map(|value| Success::reply(Reply::Sdk(value)));
             }
         }
+        let service = self.state.lock().startup.service.clone();
         match service {
             Some(service) => {
                 let outcome = service.execute_control(request);
                 self.session.note(&outcome);
                 outcome
             }
-            None if phase == DaemonPhase::Retained => Err(Failure::Rejected(
-                ControlCode::Unknown,
-                "original Store startup custody retained",
-            )),
             None => Err(Failure::Rejected(
                 ControlCode::Busy,
                 "Store control Service not ready",

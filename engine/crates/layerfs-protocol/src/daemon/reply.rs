@@ -8,8 +8,8 @@ use crate::{
     daemon::{
         Activity, Answer, ControlCode, ControlRefusal, LocalObservation, Reply, WorkspaceStatus,
     },
-    provision::install::ControlError,
     wire::{Reader, Writer},
+    ControlError,
 };
 const MAGIC: &[u8] = b"LFSA\x05";
 impl Answer {

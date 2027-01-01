@@ -10,7 +10,6 @@ fn version_refusal_answers_other_versions_with_readable_hello_version_refusal() 
         id: 42,
         request: Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }),
     }
     .encode()
@@ -49,7 +48,6 @@ fn version_refusal_ignores_current_protocol_and_non_control_frames() {
         id: 7,
         request: Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }),
     }
     .encode()

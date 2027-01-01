@@ -11,8 +11,8 @@ use crate::{
         boolean, description, head, node, put_description, put_head, put_node, put_token, token,
     },
     daemon::WorkspaceToken,
-    provision::install::ControlError,
     wire::{Reader, Writer, LIMIT},
+    ControlError,
 };
 use layerfs_content::merge::{Conflict, ConflictKind, Hunk, LwwDecision};
 pub use layerfs_history::MAXIMUM_CALLER_BYTES;

@@ -21,8 +21,6 @@
 //!   daemon answers than the one its Sandbox started. A connect, handshake
 //!   or Hello that does not complete is `not_checked` (`timeout` or `lost`):
 //!   a full admission queue and a lost transport look the same here.
-//! - `daemon.phase`: a warning while its Store is not installed yet or
-//!   being installed; an error when its startup failed and is retained.
 //! - `daemon.store_session` (error): its Store session is `Quarantined`,
 //!   `Uncertain` or `Stale`. `Unknown` (an older daemon), `NotOpen` and
 //!   `Open` are not findings by themselves.
@@ -60,8 +58,6 @@ use std::time::Instant;
 pub const ENDED: &str = "daemon.ended";
 /// `daemon.answer`.
 pub const ANSWER: &str = "daemon.answer";
-/// `daemon.phase`.
-pub const PHASE: &str = "daemon.phase";
 /// `daemon.store_session`.
 pub const SESSION: &str = "daemon.store_session";
 
@@ -167,31 +163,6 @@ pub fn judge(store: &str, status: &DaemonStatus) -> Verdict {
             ),
         ])
     };
-    match status.phase {
-        DaemonPhase::ControlReady | DaemonPhase::Recovery => {}
-        DaemonPhase::Retained => {
-            return Verdict::found(
-                Status::Error,
-                PHASE,
-                "its daemon's startup failed and is kept as it ended",
-            )
-            .evidence(facts())
-            .no_fix(NO_FIX)
-        }
-        DaemonPhase::InstallPending | DaemonPhase::Installing => {
-            let step = match status.phase {
-                DaemonPhase::Installing => "its Store is being installed",
-                _ => "its Store is not installed yet",
-            };
-            return Verdict::found(
-                Status::Warning,
-                PHASE,
-                format!("its daemon is still starting ({step})"),
-            )
-            .evidence(facts())
-            .no_fix("it finishes starting by itself; the doctor neither starts nor waits for it");
-        }
-    }
     let why = match status.store_session {
         StoreSession::Quarantined => {
             "its Store session is quarantined after an outcome it could not settle"
@@ -239,9 +210,6 @@ fn started_before(home: &Path, id: &crate::node::kind::Id) -> Option<Verdict> {
 /// The word of a daemon phase.
 pub fn phase_word(phase: DaemonPhase) -> &'static str {
     match phase {
-        DaemonPhase::InstallPending => "not_installed",
-        DaemonPhase::Installing => "installing",
-        DaemonPhase::Retained => "retained",
         DaemonPhase::ControlReady | DaemonPhase::Recovery => "ready",
     }
 }
@@ -421,7 +389,6 @@ pub(crate) fn open(
     // wait or lifecycle action is asked for
     let status = match control.call(Request::Hello(HelloRequest {
         expected_instance: None,
-        wait_for_store: false,
     })) {
         Ok(Reply::Hello(status)) => status,
         Ok(Reply::Refused(_)) => return Err(Box::new(lost("its daemon refused to answer Hello"))),

@@ -625,13 +625,13 @@ fn remote_answer_gives_the_sandbox_subtree() {
             node("sandbox:sc", &["machine:docker"]),
         )
         .add(Some("sandbox:sc"), node("daemon:sc/lab", &["sandbox:sc"]));
-    let phase = Verdict::found(Status::Warning, "daemon.phase", "starting");
+    let login = Verdict::found(Status::Warning, "daemon.login", "outdated login");
     let activity = Verdict::found(Status::Error, "workspace.activity", "uncertain outcome");
     fake.remote.insert(
         id("sandbox:sb"),
         Ok(vec![
             (node("sandbox:sb", &[]), Verdict::ok()),
-            (node("daemon:sb/lab", &[]), phase.clone()),
+            (node("daemon:sb/lab", &[]), login.clone()),
             (node("workspace:sb:w1", &[]), activity.clone()),
             (
                 node("workspace:sb:unrecorded", &["daemon:sb/lab"]),
@@ -646,7 +646,7 @@ fn remote_answer_gives_the_sandbox_subtree() {
     let asked = fake.asked.lock().unwrap().clone();
     assert_eq!(asked, [id("sandbox:sb"), id("sandbox:sc")]);
     assert_eq!(find(&report.root, "sandbox:sb").verdict, Verdict::ok());
-    assert_eq!(find(&report.root, "daemon:sb/lab").verdict, phase);
+    assert_eq!(find(&report.root, "daemon:sb/lab").verdict, login);
     assert_eq!(find(&report.root, "workspace:sb:w1").verdict, activity);
     assert_eq!(
         find(&report.root, "workspace:sb:unrecorded").verdict.check,

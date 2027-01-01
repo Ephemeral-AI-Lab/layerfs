@@ -3,7 +3,7 @@ use crate::Runtime;
 use crate::{internal::Control, OperationFailure};
 use layerfs_protocol::daemon::{DaemonStatus, HelloRequest, Reply, Request};
 use layerfs_protocol::duplex::ChannelError;
-use layerfs_protocol::provision::install::ControlError;
+use layerfs_protocol::ControlError;
 use std::{fmt, io, sync::Arc};
 
 /// Concrete boundary reached by one original lifecycle operation.
@@ -31,8 +31,6 @@ pub enum SandboxPhase {
     Policy,
     /// One correlated Hello through the retained Control owner.
     Hello,
-    /// One original sealed Project installation.
-    Install,
     /// One explicit whole-Sandbox stop attempt.
     Stop,
     /// One delete attempt after acknowledged stop.
@@ -54,8 +52,6 @@ pub enum SandboxCause {
     Channel(ChannelError),
     /// Original correlated daemon control exchange/refusal.
     Control(Box<OperationFailure>),
-    /// Original streaming installation failure and exact publication knowledge.
-    Install(Box<layerfs_project::store::InstallFailure>),
 }
 
 impl SandboxPhase {
@@ -73,7 +69,6 @@ impl SandboxPhase {
             Self::Authenticate => "while its daemon's identity was checked",
             Self::Policy => "after its daemon's identity was checked",
             Self::Hello => "at its daemon's first answer",
-            Self::Install => "while the Store was installed into it",
             Self::Stop => "while it was stopped",
             Self::Delete => "while it was deleted",
         }
@@ -84,7 +79,6 @@ impl SandboxPhase {
 impl fmt::Display for SandboxCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use crate::RuntimeError;
-        use layerfs_project::store::InstallError;
         match self {
             Self::Io(error) => write!(f, "{error}"),
             Self::Setup(error) => write!(f, "{error}"),
@@ -98,12 +92,6 @@ impl fmt::Display for SandboxCause {
             },
             Self::Channel(error) => write!(f, "{error}"),
             Self::Control(failure) => write!(f, "{failure}"),
-            Self::Install(failure) => match &failure.error {
-                InstallError::Io(error) => write!(f, "the Store's file: {error}"),
-                InstallError::Channel(error) => write!(f, "{error}"),
-                InstallError::Protocol(error) => write!(f, "{error}"),
-                InstallError::Remote(_) => f.write_str("its daemon refused the Store"),
-            },
         }
     }
 }

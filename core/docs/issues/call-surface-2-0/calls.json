@@ -206,7 +206,6 @@
    "sandbox.network",
    "daemon.ended",
    "daemon.answer",
-   "daemon.phase",
    "daemon.store_session",
    "daemon.login",
    "workspace.listed",

@@ -105,9 +105,21 @@ fn connect(address: SocketAddr) -> duplex::Connection {
     .unwrap()
 }
 /// Starts the actual executable with its private configuration record and
-/// returns it with the address it reported.
-fn start(f: &support::Fixture, mounts: &Path) -> (Process, SocketAddr) {
+/// returns it with the address it reported and the installed manifest.
+fn start(
+    f: &support::Fixture,
+    mounts: &Path,
+) -> (
+    Process,
+    SocketAddr,
+    layerfs_protocol::provision::manifest::StoreManifest,
+) {
     fs::set_permissions(&f.directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let store_path = PathBuf::from(&f.project.manifest.locator);
+    fs::copy(&f.project.store.path, &store_path).unwrap();
+    fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut manifest = f.project.manifest.clone();
+    manifest.daemon_sqlite = Some("3.50.4".to_owned());
     let setup = DaemonSetup {
         listen: "127.0.0.1:0".into(),
         private_key: support::SERVER_PRIVATE,
@@ -131,8 +143,8 @@ fn start(f: &support::Fixture, mounts: &Path) -> (Process, SocketAddr) {
             serial_low_water: 0,
         },
         store: DaemonStore::Sqlite {
-            locator: f.project.manifest.locator.clone(),
-            install: None,
+            locator: manifest.locator.clone(),
+            install: manifest.clone(),
         },
         idle_exit: None,
     };
@@ -173,7 +185,7 @@ fn start(f: &support::Fixture, mounts: &Path) -> (Process, SocketAddr) {
         .trim()
         .parse()
         .unwrap();
-    (process, address)
+    (process, address, manifest)
 }
 /// The fixture's base tree again, as a plain kernel directory of the command
 /// identity. `support::Fixture::new` builds exactly these five names.
@@ -268,17 +280,12 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
         std::env::temp_dir().join(format!("layerfs-r5-1-binary-{what}-{}", std::process::id()))
     };
     let (mounts, replayed) = (beside("mounts"), beside("replay"));
-    let (process, address) = start(&f, &mounts);
+    let (process, address, manifest) = start(&f, &mounts);
 
-    // Direct Store installation into the running executable, then readiness.
-    let mut channel = connect(address);
-    let installed = layerfs_sandbox::internal::install(&f.project, &mut channel).unwrap();
-    assert!(installed.manifest.daemon_sqlite.is_some());
-    let mut control = Control::new(channel);
+    let mut control = Control::new(connect(address));
     let hello = match control
         .call(Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: true,
         }))
         .unwrap()
     {
@@ -378,7 +385,7 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
         ),
         (Activity::Idle, record.root, Some(record.id))
     );
-    assert_eq!(history(&installed.manifest, branch), [record.clone()]);
+    assert_eq!(history(&manifest, branch), [record.clone()]);
     same(
         &expected,
         &tree(mount),
@@ -427,7 +434,7 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
         layerfs_sandbox::internal::workspace(&mut control).commit(fresh.token).unwrap(),
         CommitOutcome::UpToDate { head, root } if head == Some(record.id) && root == record.root
     ));
-    assert_eq!(history(&installed.manifest, branch), [record.clone()]);
+    assert_eq!(history(&manifest, branch), [record.clone()]);
     unmount(&mut control, &again);
     drop(guard);
     assert_eq!(

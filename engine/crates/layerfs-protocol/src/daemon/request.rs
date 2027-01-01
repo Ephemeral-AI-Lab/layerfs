@@ -1,8 +1,8 @@
 //! One correlated bounded control request, never an immutable-content upload.
 use crate::{
     daemon::history::*,
-    provision::install::ControlError,
     wire::{Reader, Writer},
+    ControlError,
 };
 use layerfs_history::{BranchId, WorkspaceId};
 pub(crate) const MAGIC: &[u8] = b"LFSC\x04";
@@ -426,18 +426,16 @@ pub enum BindTarget {
 impl Request {
     /// Returns the original operation after validating at most one observation
     /// layer. This validation never allocates, traverses or executes a request.
-    pub fn without_observation(&self) -> Result<&Self, crate::provision::install::ControlError> {
+    pub fn without_observation(&self) -> Result<&Self, ControlError> {
         match self {
             Self::Observed { scope, request, .. } => {
                 if *scope == [0; 32] {
-                    return Err(crate::provision::install::ControlError(
-                        "zero observation scope",
-                    ));
+                    return Err(ControlError("zero observation scope"));
                 }
                 match request.as_ref() {
-                    Self::Observed { .. } | Self::Hello(_) | Self::EndSession => Err(
-                        crate::provision::install::ControlError("invalid observed operation"),
-                    ),
+                    Self::Observed { .. } | Self::Hello(_) | Self::EndSession => {
+                        Err(ControlError("invalid observed operation"))
+                    }
                     operation => Ok(operation),
                 }
             }

@@ -231,7 +231,6 @@ impl Dial {
         let hello = control
             .call(Request::Hello(HelloRequest {
                 expected_instance: Some(self.instance),
-                wait_for_store: false,
             }))
             .map_err(hello_failed)?;
         match hello {
@@ -301,7 +300,6 @@ impl Dial {
         match control
             .call(Request::Hello(HelloRequest {
                 expected_instance: Some(self.instance),
-                wait_for_store: false,
             }))
             .map_err(hello_failed)?
         {

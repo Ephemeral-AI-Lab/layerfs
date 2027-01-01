@@ -1,5 +1,5 @@
 //! Checked fields for a single bounded control record.
-use crate::provision::install::ControlError;
+use crate::ControlError;
 /// One control record fills at most one Noise transport message's plaintext
 /// (`u16::MAX - 16`). Larger results are windowed or reported truncated.
 pub(crate) const LIMIT: usize = u16::MAX as usize - 16;

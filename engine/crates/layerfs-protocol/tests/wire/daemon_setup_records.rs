@@ -60,11 +60,7 @@ fn each_store_and_route_round_trips() {
         for store in [
             DaemonStore::Sqlite {
                 locator: "/layerfs-store/global/store.sqlite".into(),
-                install: None,
-            },
-            DaemonStore::Sqlite {
-                locator: "/layerfs-store/global/store.sqlite".into(),
-                install: Some(manifest()),
+                install: manifest(),
             },
             postgres(),
         ] {
@@ -81,7 +77,6 @@ fn each_store_and_route_round_trips() {
 fn a_postgresql_setup_never_prints_its_url_or_cursor_key() {
     let value = setup(postgres(), KernelRoute::Nfs);
     let printed = format!("{value:?}");
-    assert!(value.opens_existing());
     assert!(!printed.contains("secret-pw"), "{printed}");
     assert!(printed.contains("lfc_team"));
 }
@@ -93,14 +88,14 @@ fn an_install_manifest_must_match_the_locator_and_be_disposable() {
     for store in [
         DaemonStore::Sqlite {
             locator: "/layerfs-store/global/store.sqlite".into(),
-            install: Some(m),
+            install: m,
         },
         {
             let mut m = manifest();
             m.profile = StoreProfile::Durable;
             DaemonStore::Sqlite {
                 locator: "/layerfs-store/global/store.sqlite".into(),
-                install: Some(m),
+                install: m,
             }
         },
     ] {
@@ -110,10 +105,12 @@ fn an_install_manifest_must_match_the_locator_and_be_disposable() {
 
 #[test]
 fn unknown_route_or_store_bytes_and_the_old_magic_are_refused() {
+    let mut m = manifest();
+    m.locator = "/x/store.sqlite".into();
     let value = setup(
         DaemonStore::Sqlite {
             locator: "/x/store.sqlite".into(),
-            install: None,
+            install: m,
         },
         KernelRoute::Fuse,
     );
@@ -124,11 +121,17 @@ fn unknown_route_or_store_bytes_and_the_old_magic_are_refused() {
         .position(|w| w == b"/x/store.sql")
         .unwrap();
     let mut bad_route = bytes.clone();
-    bad_route[store_field - 1] = 9;
+    bad_route[store_field - 4] = 9;
     assert!(DaemonSetup::decode(&bad_route).is_err());
     let mut bad_kind = bytes.clone();
-    bad_kind[store_field - 1 + 1] = 9;
+    bad_kind[store_field - 3] = 9;
     assert!(DaemonSetup::decode(&bad_kind).is_err());
+    // Presence byte 0 (absent manifest) is refused while keeping the legacy wire slot.
+    let presence = store_field + "/x/store.sqlite".len();
+    assert_eq!(bytes[presence], 1);
+    let mut absent_manifest = bytes[..=presence].to_vec();
+    absent_manifest[presence] = 0;
+    assert!(DaemonSetup::decode(&absent_manifest).is_err());
     let mut old = bytes;
     old[4] = 9;
     assert!(DaemonSetup::decode(&old).is_err());
@@ -139,13 +142,24 @@ fn unknown_route_or_store_bytes_and_the_old_magic_are_refused() {
 /// period, a relative guard and an unknown section tag are refused.
 #[test]
 fn the_idle_exit_section_is_optional_and_checked() {
-    let store = || DaemonStore::Sqlite {
-        locator: "/x/store.sqlite".into(),
-        install: None,
-    };
-    let plain = setup(store(), KernelRoute::Nfs);
+    let mut m = manifest();
+    m.locator = "/x/store.sqlite".into();
+    let encoded_manifest = m.encode().unwrap();
+    let plain = setup(
+        DaemonStore::Sqlite {
+            locator: "/x/store.sqlite".into(),
+            install: m,
+        },
+        KernelRoute::Nfs,
+    );
     let without = plain.encode().unwrap();
-    assert!(without.ends_with(b"/x/store.sqlite\x00"));
+    let mut expected_tail =
+        Vec::with_capacity(b"/x/store.sqlite".len() + 1 + 2 + encoded_manifest.len());
+    expected_tail.extend_from_slice(b"/x/store.sqlite");
+    expected_tail.push(1);
+    expected_tail.extend_from_slice(&(encoded_manifest.len() as u16).to_be_bytes());
+    expected_tail.extend_from_slice(&encoded_manifest);
+    assert!(without.ends_with(&expected_tail));
     let mut idle = plain.clone();
     idle.idle_exit = Some(IdleExit {
         after_ms: 60_000,

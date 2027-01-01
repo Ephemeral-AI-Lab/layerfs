@@ -258,7 +258,7 @@ pub fn start_daemon(
                 Some((project, installed, locator.clone())),
                 DaemonStore::Sqlite {
                     locator,
-                    install: Some(existing),
+                    install: existing,
                 },
                 Some(machine_store),
             )

@@ -8,7 +8,7 @@ The Workspace daemon process: it opens the global Store, owns every mounted Work
 | --- | --- |
 | Layer | [Engine](../README.md) |
 | Crates | `layerfs-daemon` |
-| Source | [`application/`](../../../../engine/crates/layerfs-daemon/src/application), [`bin/`](../../../../engine/crates/layerfs-daemon/src/bin), [`workspace/`](../../../../engine/crates/layerfs-daemon/src/workspace), [`operator/`](../../../../engine/crates/layerfs-daemon/src/operator), [`src/`](../../../../engine/crates/layerfs-daemon/src), [`receive.rs`](../../../../engine/crates/layerfs-daemon/src/install/receive.rs), [`telemetry.rs`](../../../../engine/crates/layerfs-daemon/src/telemetry.rs) |
+| Source | [`application/`](../../../../engine/crates/layerfs-daemon/src/application), [`bin/`](../../../../engine/crates/layerfs-daemon/src/bin), [`workspace/`](../../../../engine/crates/layerfs-daemon/src/workspace), [`operator/`](../../../../engine/crates/layerfs-daemon/src/operator), [`src/`](../../../../engine/crates/layerfs-daemon/src), [`telemetry.rs`](../../../../engine/crates/layerfs-daemon/src/telemetry.rs) |
 | Uses | [Bridge](../bridge/README.md), [Store](../store/README.md), [Store calls](../store-calls/README.md), [Overlay](../overlay/README.md), [Workspace](../workspace/README.md), [Commit](../commit/README.md), [Kernel routes](../kernel-routes/README.md), [Core: Telemetry](../../core/telemetry/README.md) |
 | Used by | [Control: Sandboxes](../../control/sandboxes/README.md) (launches it, holds the controller key), [Control: Doctor](../../control/doctor/README.md) |
 | Flows | [A Workspace session](../../flows/workspace.md), [A Commit](../../flows/commit.md), [Project Init](../../flows/init.md) |
@@ -23,9 +23,9 @@ The Workspace daemon process: it opens the global Store, owns every mounted Work
  | listener -> slots[connections] + 1 reserved -> one worker thread each |
  |   full? AdmissionNotice | recovery                                    |
  |   accept fails (EMFILE ...): one line, 50 ms, then accept again       |
- |   first record: Install(StoreManifest) | Control(Call)               |
+ |   record: Call                                                        |
  |                                                                       |
- | Application: DaemonPhase, Store open or one-time install,             |
+ | Application: DaemonPhase, direct Store open,                          |
  |              retained connection failures                             |
  |      |                                                                |
  |      v                                                                |
@@ -65,7 +65,7 @@ layerfs-daemon --flush-volume <dir>     flush one volume and end (below)
 | Chooses the route | `fuse`, `fuse-user` (an ordinary user's FUSE mounts through `fusermount3`, host mode) or `nfs`; macOS accepts only `nfs` | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
 | Starts the overlay owner | Creates and closes the overlay template (`pager_kib`, `namespaces`); every later start failure is `AfterOverlay`, keeping the owner | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs), [Overlay](../overlay/README.md) |
 | Takes a fresh incarnation | `generate_keypair()`; the public half is `DaemonStatus.instance` | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
-| Opens the Store | An installed SQLite file with the `Normal` profile, or PostgreSQL; `Sqlite { install: None }` waits for an install | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs), [`Cargo.toml`](../../../../engine/crates/layerfs-daemon/Cargo.toml) |
+| Opens the Store | After binding and creating the listening socket, opens the existing SQLite file (with the `Normal` profile and its manifest) or PostgreSQL Store directly at startup; open failure exits without publishing `LAYERFS_DAEMON_LISTEN` or calling `accept` | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs), [`Cargo.toml`](../../../../engine/crates/layerfs-daemon/Cargo.toml) |
 | Starts FUSE serving (Linux) | `/dev/fuse` to `0600` (not on `fuse-user`, which never opens it), checks the mount home (traversable by others only when commands run as another identity), mounts a private `fusectl` tree for abort controls at `fusectl/` beside the overlay's folder (a Sandbox's `/layerfs/daemon/fusectl`); if that fails, writes `LAYERFS_DAEMON_ABORT_UNBOUND` and starts with the shared control path. Each Attach must bind its own control before Ready | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
 | Starts NFS serving | `ExportServing`; deletes its own leftover `appledouble` folder in the daemon's directory (beside `overlay/`), the AppleDouble companions' disposable scratch area (directories `0700`, files `0600`, no fsync, no space reserved ahead), in one `LAYERFS_NFS_RECLAIM` line. It touches nothing under the mount home, which several daemons may share (D5): client mounts and folders of a daemon that ended are cleared by its launcher, which recorded them; helper overrides `LAYERFS_NFS_MOUNT` (it must mount `127.0.0.1:{export}`, [the export's own path](../kernel-routes/nfs.md#who-can-reach-an-export)), `_UNMOUNT`, `_FORCE`, `_FLUSH` | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
 
@@ -132,29 +132,18 @@ layerfs-trim (one thread, started by the daemon process where TRIMS)
 
 ### Phases and Hello
 
-```text
-   start with Store                        start without Store
-          |                                        |
-          v                                        v
-    ControlReady <-- Installed reply ------- InstallPending
-          ^                                        | Install record
-          +-- failure after final ack -------- Installing
-                                                   | other failure
-                                                   v
-                                                Retained
-```
+The daemon binds and creates its listening socket first, then opens its Store,
+and publishes `LAYERFS_DAEMON_LISTEN` and enters `accept` only after Store open
+succeeds (an open failure exits without publishing the address or accepting
+connections), so every accepted connection reaches a ready daemon.
 
-| `DaemonPhase` | Ordinary control | Source |
-| --- | --- | --- |
-| `InstallPending`, `Installing` | `Busy` "Store control Service not ready"; a second installer is `Refused(Request, Exists)` | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [`startup/install.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/install.rs) |
-| `Retained` | `Unknown` "original Store startup custody retained" | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
-| `ControlReady` | `Service::execute_control` | same |
-| `Recovery` | A single recovery operation on the reserved socket | same |
+| `DaemonPhase` | Wire value | Control | Source |
+| --- | --- | --- | --- |
+| `ControlReady` | `4` | `Service::execute_control` on an ordinary slot | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
+| `Recovery` | `5` | A single recovery operation on the reserved socket | same |
 
 `Hello` returns `DaemonStatus`; `expected_instance` refuses another
-incarnation; `wait_for_store` blocks on a condition variable until the phase
-leaves `InstallPending`/`Installing` (a readiness wait, not a retry). Hello
-never claims a kernel mount; that is `Attach`
+incarnation. Hello never claims a kernel mount; that is `Attach`
 ([`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs)).
 
 `DaemonStatus.store_session` (layerfs-project#227 D11) says whether the daemon
@@ -169,12 +158,11 @@ The first row that holds decides:
 
 | `StoreSession` (wire byte) | When | Read from |
 | --- | --- | --- |
-| `NotOpen` (1) | `InstallPending` or `Installing`; `Retained` after a definite install failure | the phase |
-| `Uncertain` (4) | `Retained` after an install whose outcome is unknown (`RefusalKind::Unknown`) | `InstallFailure::refusal` |
-| `Stale` (5) | `ControlReady`, and a control operation of this daemon met `StaleStore` (including nested Workspace and owner errors, a failed observation retained with a successful reply, or an SDK refusal coded `StaleStore`). Kept until the daemon ends: its session never moves to the Store's new generation | `SessionFacts::note` in `control_operation` |
-| `Quarantined` (3) | `ControlReady`, and a Store read session holds the cause of an outcome it could not settle, or the read set is poisoned (`Store::read_work`: `quarantined`, `poisoned`) | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
-| `Uncertain` (4) | `ControlReady`, and a bound Workspace is `Uncertain` outside `Attaching` with no Workspace failure (a Commit or close whose Store outcome is unknown keeps custody), or the registry is poisoned | `Service::store_custody_uncertain` ([`status/doctor.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/doctor.rs)) |
-| `Open` (2) | `ControlReady` otherwise | |
+| `NotOpen` (1) | service already closed for idle exit | `startup.service` |
+| `Stale` (5) | a control operation of this daemon met `StaleStore` (including nested Workspace and owner errors, a failed observation retained with a successful reply, or an SDK refusal coded `StaleStore`). Kept until the daemon ends: its session never moves to the Store's new generation | `SessionFacts::note` in `control_operation` |
+| `Quarantined` (3) | a Store read session holds the cause of an outcome it could not settle, or the read set is poisoned (`Store::read_work`: `quarantined`, `poisoned`) | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
+| `Uncertain` (4) | a bound Workspace is `Uncertain` outside `Attaching` with no Workspace failure (a Commit or close whose Store outcome is unknown keeps custody), or the registry is poisoned | `Service::store_custody_uncertain` ([`status/doctor.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/doctor.rs)) |
+| `Open` (2) | otherwise | |
 | `Unknown` (0) | never sent by this daemon; what a host reads from an older daemon | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
 
 Not observed: the PostgreSQL writer session's own quarantine. It reopens at
@@ -197,8 +185,8 @@ wire compatibility decision.
 | Behaviour | Detail | Source |
 | --- | --- | --- |
 | Slots | Each daemon has 32 ordinary connections by default and one extra socket. Every worker owns its slot until it finishes, even if the client timed out | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs), [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
-| Reserved slot | The installer can use this socket during startup. A ready daemon reports `Recovery` here and allows one request after Hello. The allowed operations are `RevokeForUnmount`, `DetachRevoked`, `ResumeRelease`, `Status`, `Drain` and `backend.daemon.connection_failures`. An ordinary call gets `Capacity`. The daemon closes the socket after the reply or at five seconds, whichever comes first. After the reply to that request it frees the slot before it closes, so a caller that saw the close can dial again at once, as an unmount does. After an outcome that stays unknown, a diagnostic that failed or an installation, it closes first | [`connection/slots.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/slots.rs) (`recovery_request`) |
-| Pool full | Try the extra socket. If both are full, send one `AdmissionNotice` (`Starting` before ready, otherwise `NoPoolSlot`) and close | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [Bridge](../bridge/README.md) |
+| Reserved slot | Reports `Recovery` (`5`) and allows one request after Hello. The allowed operations are `RevokeForUnmount`, `DetachRevoked`, `ResumeRelease`, `Status`, `Drain` and `backend.daemon.connection_failures`. An ordinary call gets `Capacity`. The daemon closes the socket after the reply or at five seconds, whichever comes first. After the reply to that request it frees the slot before it closes, so a caller that saw the close can dial again at once, as an unmount does. After an outcome that stays unknown or a diagnostic that failed, it closes first | [`connection/slots.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/slots.rs) (`recovery_request`) |
+| Pool full | Try the extra socket. If both are full, send one `AdmissionNotice` (`NoPoolSlot`) and close | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [Bridge](../bridge/README.md) |
 | Accept failure | `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, `ECONNABORTED` and `EINTR` say nothing about the listener: one stderr line `layerfs-daemon: accept failed (<kind>: <error>); still serving`, a 50 ms pause, the next `accept`. At most one line of a kind in 10 s, and the next line of it says how many went unlogged. Nothing was received, so nothing is retried. Any other error (`EBADF`, `EINVAL`, `ENOTSOCK`: the listener is not one) is logged as `layerfs-daemon: accept failed (<error>); the listener is unusable, the daemon stops` and ends `serve`, so the daemon exits | [`connection/accept.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/accept.rs), [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
 | First record | Socket timeouts are `handshake_ms` until the first record arrives, then cleared | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
 | Observed calls | Section 0 records the request code. Every `Mount` records 1 and every `Attach` 9 (#469); the retired 16 to 19 and 21 named their earlier forms (older producers used 18 for both `MountNamedPlaced` and `AttachNamed`). Records carry no producer version, so the decoder keeps their names, marks the 18 ambiguity and preserves retired codes 4, 5, 6, 10, 11, 13, 14 and 27. A Commit reports 2, and release operations use 29–32. The product sends one: the traced Commit of `workspace commit --detail`. Run once; numeric records (at most 64 of 4 096 bytes) go to stderr; a traced call also returns `Reply::Observed` with timing, SQL, delta, FUSE opcode and Commit telemetry. A Commit's records are section 15 (`commit_namespace`, ending in the whole-file chunk wall `file_chunk_ns`), section 16 (`commit_storage`) and section 40 (`commit_save`: the nine Save stages' calls and walls, the four hand-off walls, the selection profile and the Store calls the Save thread waited on), named by `tools/decode_observations.py`; its traced reply carries the same as `construction`, `storage` and `save`. Off-thread and producer walls overlap the Save thread's stages and never add to them | [`observed/records.rs`](../../../../engine/crates/layerfs-daemon/src/application/observed/records.rs), [`observed/schema.rs`](../../../../engine/crates/layerfs-daemon/src/application/observed/schema.rs), [`telemetry.rs`](../../../../engine/crates/layerfs-daemon/src/telemetry.rs), [`decode_observations.py`](../../../../tools/decode_observations.py) |
@@ -250,26 +238,6 @@ its one `BEGIN` reserved nothing and is not asked again. Source:
 [`src/ports.rs`](../../../../engine/crates/layerfs-daemon/src/ports.rs);
 the port contract is in [Kernel routes](../kernel-routes/README.md).
 
-### Installs
-
-| Phase | Daemon step | On failure | Source |
-| --- | --- | --- | --- |
-| Admission | Only in `InstallPending`; phase becomes `Installing` | Second installer `Refused(Request, Exists)` | [`startup/install.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/install.rs) |
-| `Request` | Manifest is `Normal`, names the configured Store path, carries no `daemon_sqlite` | Protocol refusal | [`receive.rs`](../../../../engine/crates/layerfs-daemon/src/install/receive.rs) |
-| `Claim` | `create_new` of the temporary name; target absent; send `Ready` | Claim name recorded before the attempt | [`receive.rs`](../../../../engine/crates/layerfs-daemon/src/install/receive.rs), [`file.rs`](../../../../engine/crates/layerfs-daemon/src/install/file.rs) |
-| `Transfer` | Write each record until `bytes`; then `INSTALL_FINISH` | Partial file kept | [`receive.rs`](../../../../engine/crates/layerfs-daemon/src/install/receive.rs) |
-| `Publish` | One `rename` to the Store path, no sync | — | same |
-| `Open` | Open with the `Normal` profile; check the initial Branch and root | Opened Store kept in `InstallFailure` | same |
-| `Reply` | `Installed(manifest + daemon_sqlite)`; build `Service`, phase `ControlReady` | Published and checked: still `ControlReady`; otherwise `Retained` | [`startup/install.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/install.rs) |
-
-Every failure sends one `Refused(InstallRefusal)` unless the channel itself
-failed; files are never removed automatically. `InstallWork` counts records,
-writes, bytes, sync calls and the largest record
-([`outcome.rs`](../../../../engine/crates/layerfs-daemon/src/install/outcome.rs)).
-Durable execution is `NOT_RUN — disabled by owner until explicit
-reauthorization`: the `Request` check refuses any non-`Normal` manifest
-before the Durable sync branches in `install.rs` can run.
-
 ## Invariants
 
 | Rule | Enforced by |
@@ -277,7 +245,7 @@ before the Durable sync branches in `install.rs` can run.
 | The daemon launches and supervises no command; Sandbox or an external executor owns launch, streams, exit status and cancellation | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs), [`lib.rs`](../../../../engine/crates/layerfs-daemon/src/lib.rs) |
 | The daemon serves no Store calls: no request asks for one; off-table SDK methods are `UnknownMethod` | [`route/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`operator/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/operator/dispatch.rs) |
 | Commands run as a distinct non-root identity; daemon backing files stay outside the mount home | [`startup/config.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/config.rs), [`daemon_setup.rs`](../../../../engine/crates/layerfs-protocol/src/provision/daemon_setup.rs) |
-| A Store install must be `Normal` | [`receive.rs`](../../../../engine/crates/layerfs-daemon/src/install/receive.rs) |
+| A SQLite Store opened by the daemon must be `Normal` | [`store.rs`](../../../../engine/crates/layerfs-protocol/src/provision/store.rs) |
 | Each worker returns its own slot once when it finishes | [`connection/slots.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/slots.rs) (`Slots::finish`) |
 | An `accept` failure that leaves the listener usable ends neither the accept loop nor a connection, and no request is retried for it | [`connection/accept.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/accept.rs) (`passing`), [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`serve`) |
 | The accept loop joins only a worker that released its own slot | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`serve`) |
@@ -290,7 +258,7 @@ before the Durable sync branches in `install.rs` can run.
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
 | Config record | 8 192 bytes | [`startup/config.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/config.rs) |
-| Control connections | 32 ordinary connections and one reserved for installation or recovery. Capacity reports ordinary connections only | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
+| Control connections | 32 ordinary connections and one reserved for recovery. Capacity reports ordinary connections only | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
 | An `accept` failure passed over | 50 ms pause (`PAUSE`); one stderr line of a kind per 10 s (`LOG_EVERY`) | [`connection/accept.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/accept.rs) |
 | Workspaces | `namespaces`; one more Mount is `Capacity` | [`route/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | Mount admission and the registry | Mount takes the registry lock to check existing entries and capacity, then inserts `Entry::Binding`; the doctor's registry page answers `Busy` meanwhile | [`route/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`status/doctor.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/doctor.rs) |
@@ -310,7 +278,6 @@ Per-call failures (refusal codes, phases, forced facts) are in [Control calls](c
 | [`idle_ending.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/idle_ending.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace idle_ending` | macOS, Linux | Both orders of a bind racing the idle decision: bind first keeps the Service open; decision first refuses later binds `Busy` `mount:ending` with no file made |
 | [`accept_failures.rs`](../../../../engine/crates/layerfs-daemon/tests/application/accept_failures.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application accept_failures` | macOS, Linux | The real daemon binary under `RLIMIT_NOFILE` 97, else 98: its `accept` fails `EMFILE` while a Workspace is bound, one line is logged, the daemon stays up and answers control calls once descriptors are free; on macOS, where the daemon mounts the Workspace over NFS, the mount's committed and uncommitted content is whole |
 | [`slot_state.rs`](../../../../engine/crates/layerfs-daemon/tests/application/slot_state.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application slot_state` | macOS, Linux | `Slots` admits up to `limit` ordinary workers and one recovery worker, reports `{ open, limit }`, and a panicking holder leaves the state table whole for the next one |
-| [`host_install.rs`](../../../../engine/crates/layerfs-daemon/tests/install/host_install.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test install host_install` | macOS, Linux (loopback TCP) | One-time install of a sealed Init Store, then a full-root read; an existing Store is refused before upload; a partial transfer blocks another installer |
 | [`doctor_registry.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/doctor_registry.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace doctor_registry` | macOS, Linux | The registry page reads no Store SQL or overlay job |
 | [`owner_jobs.rs`](../../../../engine/crates/layerfs-store-service/tests/commit/owner_jobs.rs) | `cargo +1.85.1 test --locked -p layerfs-store-service --test commit owner_jobs` | any | A capture asleep behind an owed reply is woken by it; each job is counted once and a receipt holds that job alone, a failed one's too; only a job that waits for the lock reports a wait |
 | [`port_call.rs`](../../../../engine/crates/layerfs-daemon/tests/store/port_call.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test store port_call` | macOS, Linux | A kernel request's owner job runs in the port's call; a stopped mount runs none |

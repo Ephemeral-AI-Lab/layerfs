@@ -6,8 +6,8 @@
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{Call, ControlCode, ControlRefusal, Reply, Request, WorkspaceToken};
 use layerfs_protocol::duplex::ChannelError;
-use layerfs_protocol::provision::install::ControlError;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::ControlError;
 use layerfs_sandbox::internal::{ControlCause, ControlFailure, ControlPhase};
 use layerfs_sandbox::route::daemon::refusal::{failure, sdk_error, wire, ATTEMPTED};
 use layerfs_sandbox::{ContainerId, RuntimeError, WireFailure, OUTCOME_UNKNOWN};

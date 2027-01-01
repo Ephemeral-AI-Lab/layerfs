@@ -56,7 +56,6 @@ fn daemon_sends_hello_version_refusal_before_closing_on_mismatched_version() {
             id,
             request: Request::Hello(HelloRequest {
                 expected_instance: None,
-                wait_for_store: false,
             }),
         }
         .encode()
@@ -95,7 +94,6 @@ fn daemon_sends_hello_version_refusal_before_closing_on_mismatched_version() {
         id: 99,
         request: Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }),
     };
     healthy.send.send(&hello.encode().unwrap()).unwrap();

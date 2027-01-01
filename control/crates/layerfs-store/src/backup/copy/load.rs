@@ -179,7 +179,7 @@ pub(crate) fn fetch(
     let result = (|| -> Result<_, Cause> {
         let text = |error: io::Error| error.to_string();
         let object = store_object(name)?;
-        // as install_local: the Store's own directory (`0700` when absent),
+        // the Store's own directory (`0700` when absent),
         // the Store file guarded; a refusal reclaims only an empty directory
         // this call made
         prepare(destination)?;

@@ -15,16 +15,15 @@ mod serve;
 mod support;
 use by_id::ById as _;
 use layerfs_daemon::{
-    install::{
-        outcome::{InstalledStore, StoreSettings},
-        receive_install,
-    },
+    bootstrap::{open_store_observed, OpenedStore},
     workspace::{Failure, Success},
 };
 use layerfs_history::{BranchId, WorkspaceId};
+use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
 use layerfs_protocol::daemon::{Call, ControlCode, ReadyMount, Reply, Request, WorkspaceToken};
 use layerfs_sandbox::internal::Control;
 use layerfs_sandbox::OperationCause;
+use layerfs_storage::ReservationBlocks;
 use mounted::{until, Harness};
 use nix::fcntl::OFlag;
 use std::{
@@ -33,23 +32,29 @@ use std::{
     fs::{self, OpenOptions},
     os::unix::{
         ffi::OsStringExt,
-        fs::{FileExt, MetadataExt, OpenOptionsExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
 };
 
 const BYTES: usize = support::FILE_BYTES;
-fn installed(label: &str) -> (support::Fixture, InstalledStore, Harness) {
+fn installed(label: &str) -> (support::Fixture, OpenedStore, Harness) {
     let kernel = support::Fixture::new(label, None);
     let target = PathBuf::from(&kernel.project.manifest.locator);
-    let (mut client, worker) = support::pair(move |connection| {
-        receive_install(connection, &target, StoreSettings::default())
-    });
-    layerfs_sandbox::internal::install(&kernel.project, &mut client).unwrap();
-    let installed = worker.join().unwrap();
-    let branch = BranchId::from_bytes(installed.manifest.branch).unwrap();
-    let harness = Harness::new(installed.opened.store.clone(), &kernel.directory, branch);
-    (kernel, installed, harness)
+    fs::copy(&kernel.project.store.path, &target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let opened = open_store_observed(
+        PersistenceConfig::sqlite(&target).with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        &kernel.project.manifest.binding,
+        kernel.project.manifest.cursor_key,
+        16,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let branch = BranchId::from_bytes(kernel.project.manifest.branch).unwrap();
+    let harness = Harness::new(opened.store.clone(), &kernel.directory, branch);
+    (kernel, opened, harness)
 }
 fn pattern(range: std::ops::Range<usize>) -> Vec<u8> {
     range.map(|n| (n % 251) as u8).collect()

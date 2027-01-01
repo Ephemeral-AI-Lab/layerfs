@@ -1,11 +1,10 @@
-//! One startup lifecycle owner, Store transfer and bounded connection admission.
+//! One startup lifecycle owner and bounded connection admission.
 use super::super::connection::slots::{SlotCounts, Slots};
 use super::super::table::Table;
 use super::super::ApplicationError;
 use super::session::SessionRead;
 use crate::{
     bootstrap::{open_store_observed, OpenedStore},
-    install::outcome::{InstallFailure, InstalledStore},
     workspace::Service,
     Owner, OwnerConfig,
 };
@@ -18,17 +17,11 @@ use layerfs_protocol::daemon::{
 };
 use layerfs_protocol::{duplex as transport, provision::daemon_setup::DaemonSetup};
 use layerfs_storage::ReservationBlocks;
-use std::{
-    sync::{Arc, Condvar},
-    thread::JoinHandle,
-};
+use std::{sync::Arc, thread::JoinHandle};
 
 pub(crate) struct Startup {
-    pub phase: DaemonPhase,
     pub service: Option<Arc<Service>>,
-    pub installed: Option<InstalledStore>,
     pub existing: Option<OpenedStore>,
-    pub install_failure: Option<Box<InstallFailure>>,
 }
 pub(crate) struct State {
     pub startup: Startup,
@@ -44,13 +37,7 @@ pub struct Application {
     /// The build its Hello names ([`own_build`]).
     pub(crate) build: DaemonBuild,
     pub(crate) owner: Owner,
-    /// Kernel serving, assembled before control readiness; the NFS route
-    /// has none.
-    pub(super) kernel: Option<Arc<crate::workspace::KernelServing>>,
-    /// NFS serving of the native route, when selected.
-    pub(super) export: Option<Arc<crate::workspace::ExportServing>>,
     pub(crate) state: Table<State>,
-    pub(crate) changed: Condvar,
     /// What served control outcomes said about the Store session (D11).
     pub(crate) session: super::session::SessionFacts,
     /// Commits answered and unmounts, after which the daemon process gives
@@ -148,73 +135,64 @@ impl Application {
                 })
             }
         };
-        let selected = match &setup.store {
-            layerfs_protocol::DaemonStore::Sqlite {
-                install: Some(m),
-                locator,
-            } => Some((
+        let (selection, binding, cursor_key) = match &setup.store {
+            layerfs_protocol::DaemonStore::Sqlite { install, locator } => (
                 layerfs_persistence::StoreSelection::Sqlite(
                     PersistenceConfig::sqlite(locator)
                         .with_sqlite_profile(SqlitePersistenceProfile::Normal),
                 ),
-                m.binding.as_slice(),
-                m.cursor_key,
-            )),
+                install.binding.as_slice(),
+                install.cursor_key,
+            ),
             layerfs_protocol::DaemonStore::Postgres {
                 url,
                 schema,
                 synchronous_commit,
                 authority,
-            } => Some((
+            } => (
                 layerfs_persistence::StoreSelection::Postgres(
                     postgres(url, schema, synchronous_commit).with_mounts(),
                 ),
                 authority.binding.as_slice(),
                 authority.cursor_key,
-            )),
-            layerfs_protocol::DaemonStore::Sqlite { install: None, .. } => None,
+            ),
         };
-        let existing = match selected {
-            Some((selection, binding, cursor_key)) => match open_store_observed(
-                selection,
-                binding,
-                cursor_key,
-                l.namespaces as usize,
-                cache_bytes,
-                ReservationBlocks::default(),
-            ) {
-                Ok(mut opened) => {
-                    // #768: the daemon mounts, so the statements of its
-                    // mounts and Commits are prepared now.
-                    if let Err(cause) = opened.prepare_mounts() {
-                        return Err(ApplicationError::AfterOverlay {
-                            owner: Box::new(owner),
-                            cause: Box::new(store_failure(&setup.store, cause)),
-                        });
-                    }
-                    if matches!(setup.store, layerfs_protocol::DaemonStore::Postgres { .. }) {
-                        // the status carries one printable word: `postgresql/17.6`
-                        opened.sqlite_version = opened
-                            .sqlite_version
-                            .split_whitespace()
-                            .take(2)
-                            .collect::<Vec<_>>()
-                            .join("/")
-                            .chars()
-                            .take(64)
-                            .collect();
-                    }
-                    Some(opened)
-                }
-                Err(cause) => {
-                    return Err(ApplicationError::AfterOverlay {
-                        owner: Box::new(owner),
-                        cause: Box::new(store_failure(&setup.store, cause)),
-                    });
-                }
-            },
-            None => None,
+        let mut opened = match open_store_observed(
+            selection,
+            binding,
+            cursor_key,
+            l.namespaces as usize,
+            cache_bytes,
+            ReservationBlocks::default(),
+        ) {
+            Ok(opened) => opened,
+            Err(cause) => {
+                return Err(ApplicationError::AfterOverlay {
+                    owner: Box::new(owner),
+                    cause: Box::new(store_failure(&setup.store, cause)),
+                });
+            }
         };
+        // #768: the daemon mounts, so the statements of its mounts and Commits
+        // are prepared now.
+        if let Err(cause) = opened.prepare_mounts() {
+            return Err(ApplicationError::AfterOverlay {
+                owner: Box::new(owner),
+                cause: Box::new(store_failure(&setup.store, cause)),
+            });
+        }
+        if matches!(setup.store, layerfs_protocol::DaemonStore::Postgres { .. }) {
+            // the status carries one printable word: `postgresql/17.6`
+            opened.sqlite_version = opened
+                .sqlite_version
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("/")
+                .chars()
+                .take(64)
+                .collect();
+        }
         let kernel = match super::serving::assemble(&setup) {
             Ok(kernel) => kernel,
             Err(cause) => {
@@ -234,42 +212,29 @@ impl Application {
             }
         };
         let quiet = Arc::default();
-        let service = existing.as_ref().map(|opened| {
-            super::serving::service(
-                opened.store.clone(),
-                &owner,
-                kernel.as_ref(),
-                export.as_ref(),
-                l.serial_low_water,
-                &setup.overlay,
-                &quiet,
-            )
-        });
-        let phase = if service.is_some() {
-            DaemonPhase::ControlReady
-        } else {
-            DaemonPhase::InstallPending
-        };
+        let service = Some(super::serving::service(
+            opened.store.clone(),
+            &owner,
+            kernel.as_ref(),
+            export.as_ref(),
+            l.serial_low_water,
+            &setup.overlay,
+            &quiet,
+        ));
         let count = usize::from(l.connections);
         Ok(Arc::new(Self {
             setup,
             instance,
             build,
             owner,
-            kernel,
-            export,
             state: Table::new(State {
                 startup: Startup {
-                    phase,
                     service,
-                    installed: None,
-                    existing,
-                    install_failure: None,
+                    existing: Some(opened),
                 },
                 slots: Slots::new(count),
                 workers: (0..=count).map(|_| None).collect(),
             }),
-            changed: Condvar::new(),
             session: super::session::SessionFacts::default(),
             quiet,
         }))
@@ -287,7 +252,7 @@ impl Application {
     pub(super) fn observation(&self, state: &State) -> (DaemonStatus, SessionRead) {
         let status = DaemonStatus {
             instance: self.instance,
-            phase: state.startup.phase,
+            phase: DaemonPhase::ControlReady,
             store_session: StoreSession::Unknown,
             build: self.build.clone(),
         };
@@ -300,18 +265,6 @@ impl Application {
     ) -> Result<DaemonStatus, crate::workspace::Failure> {
         use crate::workspace::Failure;
         use layerfs_protocol::daemon::ControlCode;
-        let mut state = self.state.lock();
-        if reserved
-            && matches!(
-                state.startup.phase,
-                DaemonPhase::InstallPending | DaemonPhase::Installing
-            )
-        {
-            return Err(Failure::Rejected(
-                ControlCode::Capacity,
-                "startup control cannot occupy reserved installer slot",
-            ));
-        }
         if request
             .expected_instance
             .is_some_and(|i| i != self.instance)
@@ -321,23 +274,13 @@ impl Application {
                 "stale daemon incarnation",
             ));
         }
-        while request.wait_for_store
-            && matches!(
-                state.startup.phase,
-                DaemonPhase::InstallPending | DaemonPhase::Installing
-            )
-        {
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
+        let state = self.state.lock();
         let (mut status, session) = self.observation(&state);
         drop(state);
         // The reserved slot closes after one request, so the caller is told
         // now: what it would send after that could not be told from a
         // request that was lost.
-        if reserved && status.phase == DaemonPhase::ControlReady {
+        if reserved {
             status.phase = DaemonPhase::Recovery;
         }
         Ok(finished(status, session))

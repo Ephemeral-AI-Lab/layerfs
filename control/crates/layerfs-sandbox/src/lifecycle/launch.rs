@@ -1,6 +1,5 @@
 //! One Store's daemon start in a running environment (records layout 4):
-//! one launch, one authenticated connection and the Store's installation,
-//! the same for every backend.
+//! one launch and one authenticated connection, the same for every backend.
 use super::{connection::Startup, SandboxApi, SandboxCause, SandboxPhase};
 use crate::internal::Control;
 use crate::spawn::TEMPLATE;
@@ -8,7 +7,8 @@ use crate::{CommandIdentity, Daemon, LaunchRequest, ProviderLaunchOptions, Runti
 use layerfs_protocol::daemon::DaemonStatus;
 use layerfs_protocol::{
     duplex::{public_key, ChannelWork},
-    provision::{daemon_setup::DaemonSetup, install::ControlError, manifest::StoreManifest},
+    provision::{daemon_setup::DaemonSetup, manifest::StoreManifest},
+    ControlError,
 };
 use std::{
     fmt,
@@ -59,8 +59,6 @@ pub struct ProviderFailure {
     pub handshake: ChannelWork,
     /// Last correlated startup observation.
     pub observed: Option<DaemonStatus>,
-    /// Installation acknowledgement even when the following Hello fails.
-    pub installed: Option<layerfs_project::store::Installed>,
     /// Original deciding cause.
     pub cause: SandboxCause,
 }
@@ -89,8 +87,6 @@ pub struct ProviderSandbox {
     pub startup: DaemonStatus,
     /// Actual handshake work.
     pub handshake: ChannelWork,
-    /// Store installation acknowledgement, if installed by this create.
-    pub installed: Option<layerfs_project::store::Installed>,
     pub control: Control,
     /// Command identity admitted for this Sandbox deployment.
     pub command_identity: CommandIdentity,
@@ -101,10 +97,7 @@ impl SandboxApi {
         Self { runtime }
     }
     /// Starts one Store's daemon once in running environment `env`,
-    /// authenticates to it, and for a sqlite Store that is not yet in it
-    /// (`file`: the sealed Store and its manifest) installs it; then
-    /// observes it ready. A PostgreSQL Store's daemon (#506) installs
-    /// nothing: it dials the server its setup names.
+    /// authenticates to it and observes it ready.
     pub fn start_daemon(
         &self,
         env: &Sandbox,
@@ -113,7 +106,6 @@ impl SandboxApi {
     ) -> Result<ProviderSandbox, Box<ProviderFailure>> {
         let mut progress = Startup::new();
         let mut launched: Option<Box<Daemon>> = None;
-        let mut installed = None;
         let result = (|| {
             checked(&request, file.map(|(_, manifest)| manifest))?;
             let mut launch = request.launch.clone();
@@ -146,35 +138,18 @@ impl SandboxApi {
                 .expect("launched")
                 .endpoint()
                 .map_err(SandboxCause::Runtime)?;
-            let mut status = progress.connect(
+            progress.connect(
                 endpoint,
                 request.launch.startup_timeout,
                 &request.controller_private,
                 request.daemon_peer,
-                request.setup.opens_existing(),
-            )?;
-            if let (Some((store, manifest)), false) = (file, request.setup.opens_existing()) {
-                let mut phase = SandboxPhase::Install;
-                let result = super::connection::install(
-                    progress.control.as_mut().expect("authenticated"),
-                    &mut status,
-                    &mut installed,
-                    &mut phase,
-                    store,
-                    manifest,
-                );
-                progress.phase = phase;
-                progress.observed = Some(status.clone());
-                result?;
-            }
-            Ok(status)
+            )
         })();
         match result {
             Ok(startup) => Ok(ProviderSandbox {
                 request: request.clone(),
                 runtime: launched.expect("launched"),
                 startup,
-                installed,
                 handshake: progress.handshake,
                 control: progress.control.expect("authenticated"),
                 command_identity: CommandIdentity {
@@ -189,7 +164,6 @@ impl SandboxApi {
                 control: progress.control,
                 handshake: progress.handshake,
                 observed: progress.observed,
-                installed,
                 cause,
             })),
         }
@@ -227,8 +201,7 @@ fn checked(request: &ProviderCreate, manifest: Option<&StoreManifest>) -> Result
     match (&request.setup.store, manifest) {
         (
             layerfs_protocol::DaemonStore::Sqlite {
-                install: Some(selected),
-                ..
+                install: selected, ..
             },
             Some(manifest),
         ) => {
@@ -242,7 +215,6 @@ fn checked(request: &ProviderCreate, manifest: Option<&StoreManifest>) -> Result
             Ok(())
         }
         (layerfs_protocol::DaemonStore::Postgres { .. }, None) => Ok(()),
-        (layerfs_protocol::DaemonStore::Sqlite { .. }, Some(_)) => Ok(()),
         _ => Err(SandboxCause::Setup(ControlError(
             "a Store file with no volume, or a PostgreSQL Store with one",
         ))),

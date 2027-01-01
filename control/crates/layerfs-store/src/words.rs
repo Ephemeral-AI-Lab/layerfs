@@ -1,7 +1,7 @@
 //! Engine failures in plain words, for the message of a public refusal.
 //! The engine's own `Display` of some of them prints Rust `Debug` text
 //! (`PersistenceError`, `InitFailure`, `ProjectError`, `AcquisitionError`,
-//! `AddFailure`, `InstallFailure`), which no answer of the call surface
+//! `AddFailure`), which no answer of the call surface
 //! carries; these say the same in words, keeping every inner cause that has
 //! words of its own.
 use layerfs_history::HistoryError;

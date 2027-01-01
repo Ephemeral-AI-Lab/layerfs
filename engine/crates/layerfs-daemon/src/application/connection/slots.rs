@@ -37,7 +37,7 @@ impl Slots {
         Some(SlotTicket { index })
     }
 
-    /// Claim the single extra socket. It serves installation before readiness.
+    /// Claim the single extra socket reserved for recovery.
     pub fn reserve(&mut self) -> Option<SlotTicket> {
         if self.reserved {
             return None;

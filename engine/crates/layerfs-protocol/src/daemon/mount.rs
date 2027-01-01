@@ -4,8 +4,8 @@ use crate::{
     daemon::WorkspaceToken,
     provision::daemon_setup::KernelRoute,
     provision::daemon_setup::{put_route, route},
-    provision::install::ControlError,
     wire::{Reader, Writer},
+    ControlError,
 };
 /// Longest mount directory a Ready or status record carries.
 pub const MOUNT_DIRECTORY_LIMIT: usize = 1024;

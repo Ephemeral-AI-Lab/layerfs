@@ -5,7 +5,7 @@
 //! failure go through.
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{Call, ControlCode, ControlRefusal, Request, WorkspaceToken};
-use layerfs_protocol::provision::install::ControlError;
+use layerfs_protocol::ControlError;
 use layerfs_sandbox::internal::{ControlCause, ControlFailure, ControlPhase};
 use layerfs_sandbox::{LaunchFailure, LaunchPhase, RuntimeError, WireFailure};
 use layerfs_sandbox::{OperationCause, OperationFailure, SandboxCause};

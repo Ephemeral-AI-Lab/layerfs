@@ -7,8 +7,7 @@
 use super::lifecycle::{Application, State};
 use crate::workspace::{Failure, Service, Success};
 use layerfs_history::HistoryError;
-use layerfs_protocol::daemon::{DaemonPhase, Reply, StoreSession};
-use layerfs_protocol::provision::install::RefusalKind;
+use layerfs_protocol::daemon::{Reply, StoreSession};
 use layerfs_store_service::store::{BindError, CommitError, PortError};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,27 +56,7 @@ impl Application {
     /// `Stale`, then `Quarantined`, `Uncertain`, `Open`. Under the state
     /// lock; [`SessionRead::finish`] completes it after the lock.
     pub(super) fn store_session(&self, state: &State) -> SessionRead {
-        let startup = &state.startup;
-        match startup.phase {
-            DaemonPhase::InstallPending | DaemonPhase::Installing => {
-                return SessionRead::Known(StoreSession::NotOpen)
-            }
-            // No Store serves; an install whose outcome is unknown keeps
-            // its custody, anything else failed definitely before a session.
-            DaemonPhase::Retained => {
-                let unknown = startup
-                    .install_failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.refusal().kind == RefusalKind::Unknown);
-                return SessionRead::Known(if unknown {
-                    StoreSession::Uncertain
-                } else {
-                    StoreSession::NotOpen
-                });
-            }
-            DaemonPhase::ControlReady | DaemonPhase::Recovery => {}
-        }
-        let Some(service) = startup.service.as_ref() else {
+        let Some(service) = state.startup.service.as_ref() else {
             return SessionRead::Known(StoreSession::NotOpen);
         };
         if self.session.stale.load(Ordering::Relaxed) {

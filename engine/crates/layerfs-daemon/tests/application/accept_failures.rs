@@ -102,7 +102,6 @@ fn idle(address: SocketAddr) -> Result<Connection, ChannelError> {
         &mut connection,
         Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }),
     )? {
         Reply::Hello(status) => assert_eq!(status.phase, DaemonPhase::ControlReady),

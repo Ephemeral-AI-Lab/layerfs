@@ -30,7 +30,6 @@ use crate::mounted;
 #[path = "../support/mutating.rs"]
 mod mutating;
 use crate::rig;
-use crate::support;
 use hold_dirty::hold_dirty_pages;
 use layerfs_fuse::request::Opcode;
 use layerfs_protocol::daemon::{Activity, WorkspaceToken};

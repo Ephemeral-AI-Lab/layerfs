@@ -8,15 +8,15 @@ use layerfs_content::{
     ConstructionPolicy,
 };
 use layerfs_daemon::{
-    install::outcome::{InstalledStore, StoreSettings},
-    install::receive_install,
+    bootstrap::{open_store_observed, OpenedStore},
     store::CommitError,
     workspace::Service,
     Owner, OwnerConfig,
 };
 use layerfs_history::BranchSnapshot;
-use layerfs_protocol::daemon::WorkspaceToken;
-use layerfs_storage::Save;
+use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
+use layerfs_protocol::{daemon::WorkspaceToken, provision::manifest::StoreManifest};
+use layerfs_storage::{ReservationBlocks, Save};
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::{
@@ -26,6 +26,10 @@ use std::{
         Arc,
     },
 };
+pub struct InstalledStore {
+    pub manifest: StoreManifest,
+    pub opened: OpenedStore,
+}
 pub struct Fixture {
     pub host: support::Fixture,
     pub installed: InstalledStore,
@@ -36,11 +40,25 @@ impl Fixture {
     pub fn new(label: &str) -> Self {
         let host = support::Fixture::new(label, None);
         let target = PathBuf::from(&host.project.manifest.locator);
-        let (mut client, worker) = support::pair(move |connection| {
-            receive_install(connection, &target, StoreSettings::default())
-        });
-        layerfs_project::store::install(&host.project, &mut client).unwrap();
-        let installed = worker.join().unwrap();
+        std::fs::copy(&host.project.store.path, &target).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let opened = open_store_observed(
+            PersistenceConfig::sqlite(&target)
+                .with_sqlite_profile(SqlitePersistenceProfile::Normal),
+            &host.project.manifest.binding,
+            host.project.manifest.cursor_key,
+            16,
+            64 * 1024 * 1024,
+            ReservationBlocks::default(),
+        )
+        .unwrap();
+        let mut manifest = host.project.manifest.clone();
+        manifest.daemon_sqlite = Some(opened.sqlite_version.clone());
+        let installed = InstalledStore { manifest, opened };
         let owner = Owner::start(
             &host.directory.join("overlay.sqlite"),
             layerfs_overlay::ProfileConfig::default(),

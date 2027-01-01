@@ -13,7 +13,7 @@ mod operator;
 mod ports;
 pub use ports::{request as mount_request, Mounted};
 pub mod telemetry;
-pub use layerfs_store_service::store::{self, install as shared_install, open as bootstrap};
+pub use layerfs_store_service::store::{self, open as bootstrap};
 
 pub use layerfs_store_service::{
     JobWork, OriginalInput, Owner, OwnerClient, OwnerConfig, OwnerError, OwnerStart, OwnerWork,
@@ -23,4 +23,3 @@ pub use layerfs_store_service::{
 pub mod workspace;
 
 pub mod application;
-pub mod install;

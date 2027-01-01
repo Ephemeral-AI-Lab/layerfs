@@ -4,7 +4,7 @@ use super::super::{Failure, Success};
 use layerfs_protocol::{
     daemon::{Answer, Call, Reply},
     duplex::{ChannelError, Connection},
-    provision::install::ControlError,
+    ControlError,
 };
 use std::fmt;
 /// Original product operation, even when response encoding/delivery fails later.

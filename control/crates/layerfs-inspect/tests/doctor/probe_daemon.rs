@@ -1,5 +1,5 @@
 //! The daemon probe: every check code (`daemon.ended`, `daemon.answer`,
-//! `daemon.phase`, `daemon.store_session` for each `StoreSession` value),
+//! `daemon.store_session` for each `StoreSession` value),
 //! and a session that does not complete is `not_checked`, never `ok`. A fake daemon
 //! answers Hello and `sandbox.doctor_workspaces` on a loopback port; the
 //! Workspace and Sandbox probe tests share it ([`fake`]).
@@ -7,7 +7,7 @@ use fake::{home, probe_of, serve, Fake};
 use layerfs_inspect::doctor::probe::daemon;
 use layerfs_inspect::doctor::verdict::{Reason, Status, Verdict};
 use layerfs_inspect::node::kind::Kind;
-use layerfs_protocol::daemon::{DaemonPhase, StoreSession};
+use layerfs_protocol::daemon::StoreSession;
 use layerfs_protocol::sdk::SdkValue;
 use std::time::Duration;
 
@@ -446,32 +446,6 @@ fn a_quarantined_uncertain_or_stale_session_is_daemon_store_session() {
             verdict.no_fix_reason.as_deref().unwrap().contains("#748"),
             "{verdict:?}"
         );
-        server.join().unwrap();
-    }
-}
-
-#[test]
-fn a_starting_daemon_is_a_warning_and_a_retained_startup_an_error() {
-    for (phase, status, word) in [
-        (
-            DaemonPhase::InstallPending,
-            Status::Warning,
-            "not_installed",
-        ),
-        (DaemonPhase::Installing, Status::Warning, "installing"),
-        (DaemonPhase::Retained, Status::Error, "retained"),
-    ] {
-        let home = home();
-        // the phase is the first finding, before a failed session
-        let fake = Fake {
-            phase,
-            session: StoreSession::Quarantined,
-            ..Fake::default()
-        };
-        let (_, server) = serve(&home, fake);
-        let verdict = daemon_probe(&home);
-        finding(&verdict, status, "daemon.phase");
-        assert_eq!(evidence(&verdict, "phase"), SdkValue::text(word));
         server.join().unwrap();
     }
 }

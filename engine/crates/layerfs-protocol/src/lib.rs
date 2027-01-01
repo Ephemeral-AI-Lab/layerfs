@@ -5,12 +5,13 @@
 #![deny(missing_docs)]
 #[cfg(feature = "duplex")]
 pub mod duplex;
+mod error;
 mod wire;
 
 pub mod sdk;
 
+pub use error::ControlError;
 pub use provision::daemon_setup::{KernelRoute, StoreKind};
 pub use provision::store::{DaemonStore, StoreAuthority};
 pub mod daemon;
-pub mod initial_record;
 pub mod provision;

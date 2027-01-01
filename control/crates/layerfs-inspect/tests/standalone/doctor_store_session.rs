@@ -188,7 +188,6 @@ fn control(address: SocketAddr) -> (Connection, [u8; 32]) {
     let mut connection = duplex::initiate(stream, &CLIENT_PRIVATE, server).unwrap();
     let hello = Request::Hello(HelloRequest {
         expected_instance: None,
-        wait_for_store: true,
     });
     match exchange(&mut connection, 1, hello) {
         Reply::Hello(status) if status.phase == DaemonPhase::ControlReady => {
@@ -303,7 +302,7 @@ fn a_store_replaced_under_its_daemon_is_a_stale_session() {
     let branch = BranchId::from_bytes(manifest.branch).unwrap();
     let store = DaemonStore::Sqlite {
         locator: manifest.locator.clone(),
-        install: Some(manifest),
+        install: manifest,
     };
     let launched = launch(&exe, &directory, &setup(&directory, store));
     let (mut connection, instance) = control(launched.address);
@@ -492,7 +491,6 @@ fn postgresql_reopens_after_idle_connections_end() {
         3,
         Request::Hello(HelloRequest {
             expected_instance: Some(instance),
-            wait_for_store: false,
         }),
     );
     assert!(
