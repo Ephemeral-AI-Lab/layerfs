@@ -336,9 +336,10 @@ folder beside it, tracked under `store/<store>/export-staging/<id>.json` with
 an exclusive `flock`, owner identity and `(dev, ino)` (created and locked under
 the `export-staging` folder's own lock, which a sweep takes first; that folder
 is never removed, so concurrent exports never lose it), then renamed onto it once
-complete; any cooperative failure removes this call's staging folder, and a
-killed export's verified staging folder is swept on the next `project.export`
-or Store maintenance call without touching concurrent or unrelated folders
+complete; any cooperative failure removes this call's staging folder, and the
+verified staging folder of a killed export, or of one that could not remove
+it, is swept on the next `project.export` or Store maintenance call without
+touching concurrent or unrelated folders
 ([`project/export/`](../../../../control/crates/layerfs-store/src/data/project/export/mod.rs)).
 Progress events are `{phase, done, total}`: `prepare`, `export` and
 `finalize`, `done` the bytes written so far and `total` the pinned node's

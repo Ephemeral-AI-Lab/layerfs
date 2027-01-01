@@ -6,6 +6,7 @@ use crate::Result;
 use layerfs_home::disk::{self, paths};
 use layerfs_home::json;
 use layerfs_home::lock::flock;
+use layerfs_home::record::file::write_record;
 use layerfs_home::record::process;
 use layerfs_home::reply::outcome::{exists, failed, invalid_input, not_found, refused};
 use layerfs_protocol::sdk::{hex, SdkValue};
@@ -157,6 +158,8 @@ pub(super) struct StagingGuard {
     staging: PathBuf,
     record_path: Option<PathBuf>,
     lock_file: Option<fs::File>,
+    /// What the tracking file says.
+    left: SdkValue,
     committed: bool,
 }
 
@@ -215,7 +218,7 @@ impl StagingGuard {
                 invalid_input("staging path is not valid UTF-8")
             })?
             .to_owned();
-        let mut entry = staging_record(owner.store, owner.binding, &staging_text, None);
+        let entry = staging_record(owner.store, owner.binding, &staging_text, None);
         if let Err(e) = write_tracking(&lock_file, &entry)
             .and_then(|()| fs::rename(&tmp_path, &record_path).map_err(failed))
         {
@@ -236,14 +239,15 @@ impl StagingGuard {
             return Err(refused(code, format!("{}: {e}", staging.display())));
         }
 
-        let guard = Self {
+        let mut guard = Self {
             staging,
             record_path: Some(record_path),
             lock_file: Some(lock_file),
+            left: entry,
             committed: false,
         };
         let meta = fs::symlink_metadata(&guard.staging).map_err(failed)?;
-        entry = staging_record(
+        guard.left = staging_record(
             owner.store,
             owner.binding,
             &staging_text,
@@ -251,7 +255,7 @@ impl StagingGuard {
         );
         // Safe: `guard` holds `lock_file` exclusively and `Drop` cleans up on error.
         if let Some(file) = guard.lock_file.as_ref() {
-            write_tracking(file, &entry)?;
+            write_tracking(file, &guard.left)?;
         }
         Ok(guard)
     }
@@ -288,7 +292,7 @@ impl StagingGuard {
             refused(code, format!("{}: {e}", dest.display()))
         })?;
         self.committed = true;
-        self.release_tracking();
+        self.release_tracking(true);
         if lend {
             fs::set_permissions(dest, fs::Permissions::from_mode(mode)).map_err(|e| {
                 failed(format_args!(
@@ -315,14 +319,22 @@ impl StagingGuard {
             refused(code, format!("{}: {e}", dest.display()))
         })?;
         self.committed = true;
-        let _ = staged::remove(&self.staging);
-        self.release_tracking();
+        let gone = staged::remove(&self.staging).is_ok();
+        self.release_tracking(gone);
         Ok(())
     }
 
-    fn release_tracking(&mut self) {
+    /// Gives the tracking record up, and removes it once the staging folder
+    /// is `gone`. What is left stays named, with no owner, so that the next
+    /// sweep takes it, also one of this process.
+    fn release_tracking(&mut self, gone: bool) {
         if let Some(path) = self.record_path.take() {
-            let _ = fs::remove_file(&path);
+            if gone {
+                let _ = fs::remove_file(&path);
+            } else if let SdkValue::Map(fields) = &mut self.left {
+                fields.retain(|(name, _)| name != "owner");
+                let _ = write_record(&path, &self.left);
+            }
         }
         if let Some(lock) = self.lock_file.take() {
             flock::unlock(&lock);
@@ -332,10 +344,8 @@ impl StagingGuard {
 
 impl Drop for StagingGuard {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = staged::remove(&self.staging);
-        }
-        self.release_tracking();
+        let gone = self.committed || staged::remove(&self.staging).is_ok();
+        self.release_tracking(gone);
     }
 }
 

@@ -28,13 +28,13 @@ use nix::errno::Errno;
 use nix::fcntl::{openat, AtFlags, OFlag};
 use nix::sys::stat::{fchmodat, fstatat, mkdirat, utimensat, FchmodatFlags, Mode, UtimensatFlags};
 use nix::sys::time::TimeSpec;
-use nix::unistd::symlinkat;
+use nix::unistd::{symlinkat, unlinkat, UnlinkatFlags};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Where copy `id` is staged under the worker's `root`.
@@ -280,10 +280,7 @@ impl Writer {
         if too_long {
             return Err(io_refusal(&at, Errno::ENAMETOOLONG.into()));
         }
-        let (folder, name) = match path.iter().rposition(|&b| b == b'/') {
-            Some(slash) => (&path[..slash], &path[slash + 1..]),
-            None => (&[][..], path),
-        };
+        let (folder, name) = split(path);
         self.enter(folder)?;
         Ok((at, name))
     }
@@ -360,34 +357,68 @@ fn io_refusal(at: &Path, error: std::io::Error) -> SdkRefusal {
     refused(code, format!("{}: {error}", at.display()))
 }
 
-/// Removes staging folder `dir` and all it holds, first letting this
-/// process into each directory a copied mode closed. Absent is done.
+/// Removes staging folder `dir` and all it holds, letting this process into
+/// each folder a copied mode closed. Absent is done. However deep it is, a
+/// few folders are open at once, and each entry is removed from its own
+/// folder as a [`Writer`] opens it, so never through a link.
 pub fn remove(dir: &Path) -> Result<()> {
-    let mut pending = vec![dir.to_owned()];
-    while let Some(at) = pending.pop() {
-        let meta = match fs::symlink_metadata(&at) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(failed(format_args!("{}: {e}", at.display()))),
-        };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            continue;
+    let root = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        root => root.map_err(|e| io_refusal(dir, e))?,
+    };
+    if root.is_dir() && root.mode() & 0o700 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| io_refusal(dir, e))?;
+    }
+    let mut tree = Writer::open(dir, true)?;
+    // each folder's path below `dir`, and whether it was emptied
+    let mut pending = vec![(Vec::new(), false)];
+    while let Some((path, emptied)) = pending.pop() {
+        let at = dir.join(OsStr::from_bytes(&path));
+        let refusal = |e: Errno| io_refusal(&at, e.into());
+        let (folder, name) = split(&path);
+        if !path.is_empty() {
+            tree.enter(folder)?;
+            if emptied {
+                unlinkat(tree.folder(), name, UnlinkatFlags::RemoveDir).map_err(refusal)?;
+                continue;
+            }
+            let mode = fstatat(tree.folder(), name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                .map_err(refusal)?
+                .st_mode;
+            if mode & libc::S_IFMT == libc::S_IFDIR && mode & 0o700 != 0o700 {
+                fchmodat(
+                    tree.folder(),
+                    name,
+                    Mode::S_IRWXU,
+                    FchmodatFlags::NoFollowSymlink,
+                )
+                .map_err(refusal)?;
+            }
+        } else if emptied {
+            break;
         }
-        if meta.permissions().mode() & 0o700 != 0o700 {
-            fs::set_permissions(&at, fs::Permissions::from_mode(0o700))
-                .map_err(|e| failed(format_args!("{}: {e}", at.display())))?;
-        }
-        for entry in fs::read_dir(&at).map_err(|e| failed(format_args!("{}: {e}", at.display())))? {
-            let entry = entry.map_err(failed)?;
-            if entry.file_type().map_err(failed)?.is_dir() {
-                pending.push(entry.path());
+        tree.enter(&path)?;
+        pending.push((path.clone(), true));
+        for entry in fs::read_dir(&at).map_err(|e| io_refusal(&at, e))? {
+            let entry = entry.map_err(|e| io_refusal(&at, e))?;
+            let name = entry.file_name();
+            if entry.file_type().map_err(|e| io_refusal(&at, e))?.is_dir() {
+                let slash: &[u8] = if path.is_empty() { b"" } else { b"/" };
+                pending.push(([&path, slash, name.as_bytes()].concat(), false));
+            } else {
+                unlinkat(tree.folder(), name.as_os_str(), UnlinkatFlags::NoRemoveDir)
+                    .map_err(|e| io_refusal(&entry.path(), e.into()))?;
             }
         }
     }
-    match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(failed(format_args!("{}: {e}", dir.display())))
-        }
-        _ => Ok(()),
+    fs::remove_dir(dir).map_err(|e| io_refusal(dir, e))
+}
+
+/// The folder an entry's path is in, and its name there.
+fn split(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) => (&path[..slash], &path[slash + 1..]),
+        None => (&[], path),
     }
 }

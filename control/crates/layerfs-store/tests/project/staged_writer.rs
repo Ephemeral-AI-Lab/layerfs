@@ -253,3 +253,42 @@ fn what_was_written_below_a_link_can_be_removed() {
         assert!(!dir.exists());
     }
 }
+
+/// A removal takes closed folders and every kind of entry with it, and
+/// nothing that a link in the folder leads to.
+#[test]
+fn a_removal_takes_closed_folders_and_goes_through_no_link() {
+    let temp = TempDir::new("staged-remove");
+    let (dir, kept) = (temp.path().join("copy"), temp.path().join("kept"));
+    fs::create_dir_all(kept.join("sub")).unwrap();
+    fs::write(kept.join("sub/f"), b"kept").unwrap();
+    fs::create_dir(&dir).unwrap();
+    let deep = vec!["d"; 30].join("/");
+    fs::create_dir_all(dir.join(&deep)).unwrap();
+    for at in ["", "d", "d/d/d", deep.as_str()] {
+        let at = dir.join(at);
+        fs::write(at.join("f"), b"x").unwrap();
+        symlink(&kept, at.join("folder")).unwrap();
+        symlink(kept.join("sub/f"), at.join("file")).unwrap();
+        for wide in 0..20 {
+            fs::create_dir(at.join(format!("w{wide}"))).unwrap();
+        }
+    }
+    for (at, mode) in [
+        (deep.as_str(), 0o000),
+        ("d/d/d", 0o500),
+        ("d/w3", 0o300),
+        ("", 0o100),
+    ] {
+        fs::set_permissions(dir.join(at), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    staged::remove(&dir).unwrap();
+    assert!(fs::symlink_metadata(&dir).is_err());
+    assert_eq!(fs::read(kept.join("sub/f")).unwrap(), b"kept");
+    // absent is done
+    staged::remove(&dir).unwrap();
+    // a link in the place of the folder is refused, and nothing is removed
+    symlink(&kept, &dir).unwrap();
+    assert!(staged::remove(&dir).is_err());
+    assert_eq!(fs::read(kept.join("sub/f")).unwrap(), b"kept");
+}
