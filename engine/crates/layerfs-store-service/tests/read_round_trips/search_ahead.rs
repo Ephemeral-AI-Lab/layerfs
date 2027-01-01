@@ -4,7 +4,10 @@
 //! folder that cannot be read refuses the pages that need it and no other. On
 //! SQLite, and on PostgreSQL (NOT_RUN without `LAYERFS_TEST_POSTGRES_URL`),
 //! where a search that ends in the first folder it comes to makes no round
-//! trip for the others.
+//! trip for the others. Opens with `rt::open` (64 KiB `rt::CACHE_BYTES`,
+//! not the SDK's 16 MiB `SDK_CACHE_BYTES`); `file.glob` and `file.grep` read
+//! through `Cached` / `ReadCache` / `KeptReads` rather than `CanonicalCache`
+//! (correctness check only, not a round-trip pin).
 use crate::level_refusals::{content, content_root, remove_location};
 use crate::rt;
 

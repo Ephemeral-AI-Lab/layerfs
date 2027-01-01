@@ -1,15 +1,16 @@
 //! #818 read pins (lane RH owns this file): the counted SQL work of the SDK
 //! read calls `file.stat`, `file.read`, `file.list`, `file.glob`, `file.grep`
-//! and `project.stats`, through the method table on the Store as the SDK
-//! opens it, on SQLite and on PostgreSQL.
+//! and `project.stats`, through the method table on SQLite and on PostgreSQL
+//! (with the harness's 64 KiB worst-case `CanonicalCache`; see below).
 //!
 //! Setup (not counted): the #818 probe's Store (`fs_call_round_trips.rs`):
 //! Init of 10 × 100 files, a depth-7 file and a 2,000-line file, Branch
 //! `work`, 100 `file.write` Commits. Then each case runs on a **new Store
 //! open** (`.cold`: every session connects and prepares at first use, no
 //! object cached), and the same call once more on that open (`.warm`: what a
-//! repeated call costs with this harness's 64 KiB object cache — production
-//! `StoreService` uses `SDK_CACHE_BYTES` = 16 MiB — and the sessions'
+//! repeated call costs with this harness's 64 KiB worst-case object cache —
+//! production `StoreService` uses `SDK_CACHE_BYTES` = 16 MiB, measured
+//! identical on all 30 cases here — and the sessions'
 //! prepared statements). Last, one `project.hide_path` puts a marker on
 //! the project, and four `hidden.*` cases run cold with markers present,
 //! so a skipped walk cannot hide a regression.

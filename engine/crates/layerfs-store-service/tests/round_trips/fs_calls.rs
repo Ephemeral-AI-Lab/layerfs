@@ -1,7 +1,8 @@
 //! #818 probe: time, client round trips and statements of every `file.*`
 //! Store call and of Namespace Init, through the SDK's own call route
-//! (`open_store_observed` with the SDK's reader capacity and cache, then
-//! `methods::call`), in the arm `FS818_ARM` names:
+//! (`open_store_observed` with the SDK's reader capacity and the harness's
+//! 64 KiB worst-case object cache — production `StoreService` uses 16 MiB
+//! `SDK_CACHE_BYTES` — then `methods::call`), in the arm `FS818_ARM` names:
 //!
 //! - `sqlite`: a sealed SQLite Store (Normal profile) in a temporary dir;
 //! - `pg`: PostgreSQL at `LAYERFS_TEST_POSTGRES_URL`;

@@ -45,10 +45,19 @@ const NONE: Counts = [0, 0, 0, 0];
 /// - #412: a read finds the caches the last call left: statements
 ///   `glob.large.warm` 22 → 15.
 const SQLITE: &[Pin] = &[
+    // 64 KiB worst-case small cache (`rt::CACHE_BYTES`)
     pin("grep.large.cold", NONE, [0, 0, 226, 5], NONE),
     pin("grep.large.warm", NONE, [0, 0, 186, 5], NONE),
     pin("glob.large.cold", NONE, [0, 0, 40, 5], NONE),
     pin("glob.large.warm", NONE, [0, 0, 15, 5], NONE),
+    // 16 MiB SDK cache (`layerfs_store_service::SDK_CACHE_BYTES`): matches
+    // the 64 KiB cache because `file.grep` and `file.glob` read through
+    // `Cached` / `ReadCache` / `KeptReads` (`LEFT_BYTES` = 1 MiB) and do not
+    // use `store.cache` (`CanonicalCache`, sized by `cache_bytes`).
+    pin("grep.large.sdk.cold", NONE, [0, 0, 226, 5], NONE),
+    pin("grep.large.sdk.warm", NONE, [0, 0, 186, 5], NONE),
+    pin("glob.large.sdk.cold", NONE, [0, 0, 40, 5], NONE),
+    pin("glob.large.sdk.warm", NONE, [0, 0, 15, 5], NONE),
 ];
 
 /// - #412: a read finds the caches the last call left: round trips
@@ -58,10 +67,17 @@ const SQLITE: &[Pin] = &[
 /// - #412: a search counts the names of the folders it reads together before
 ///   it lists them: round trips `grep.large.cold` 193 → 191.
 const POSTGRESQL: &[Pin] = &[
+    // 64 KiB worst-case small cache (`rt::CACHE_BYTES`)
     pin("grep.large.cold", NONE, [1, 191, 185, 0], NONE),
     pin("grep.large.warm", NONE, [0, 170, 170, 0], NONE),
     pin("glob.large.cold", NONE, [1, 21, 15, 0], NONE),
     pin("glob.large.warm", NONE, [0, 1, 1, 0], NONE),
+    // 16 MiB SDK cache (`layerfs_store_service::SDK_CACHE_BYTES`): matches
+    // the 64 KiB cache (see SQLITE note above).
+    pin("grep.large.sdk.cold", NONE, [1, 191, 185, 0], NONE),
+    pin("grep.large.sdk.warm", NONE, [0, 170, 170, 0], NONE),
+    pin("glob.large.sdk.cold", NONE, [1, 21, 15, 0], NONE),
+    pin("glob.large.sdk.warm", NONE, [0, 1, 1, 0], NONE),
 ];
 
 /// The run-to-run spread allowed on `grep.large`'s round trips and
@@ -191,6 +207,28 @@ fn scenarios(store: &mut Store) -> Option<Vec<Measured>> {
     );
     case(
         "glob.large",
+        "file.glob",
+        vec![branch(), path("/big"), ("pattern", t("*"))],
+    );
+    let mut sdk_case = |name: &str, method: &str, fields: Vec<(&'static str, SdkValue)>| {
+        rt::cold_warm_sized(
+            store,
+            &mut out,
+            name,
+            layerfs_store_service::SDK_CACHE_BYTES,
+            method,
+            "ok",
+            fields.clone(),
+            Some(fields),
+        );
+    };
+    sdk_case(
+        "grep.large.sdk",
+        "file.grep",
+        vec![branch(), path("/"), ("pattern", t("needle"))],
+    );
+    sdk_case(
+        "glob.large.sdk",
         "file.glob",
         vec![branch(), path("/big"), ("pattern", t("*"))],
     );

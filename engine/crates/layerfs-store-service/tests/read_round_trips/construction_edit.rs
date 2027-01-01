@@ -7,7 +7,9 @@
 //! Commit, as a mounted editor's partial write is. An SDK edit reads the
 //! whole file before it builds the Commit; the mounted write reads none of
 //! it, so construction reads the base's retained ranges itself. Ignored: run by hand,
-//! one cold sample per case (a new Store open per case):
+//! one cold sample per case (a new Store open per case); the two `file.edit`
+//! cases run under both 64 KiB (`small64k`) and 16 MiB (`sdk16m`) on identical
+//! forked Branches, and `mounted.write_mid` opens with `Store::open_sdk`:
 //!
 //! ```text
 //! cargo test -p layerfs-store-service --test read_round_trips construction_edit -- --ignored --nocapture
@@ -120,32 +122,49 @@ fn scenarios(store: &mut Store) {
             true,
         ),
     ];
-    for (case, old, new, all) in cases {
-        let opened = store.open(case);
-        let mut fields = vec![
-            branch(),
-            path("/big.txt"),
-            ("oldText", t(old)),
-            ("newText", t(new)),
-        ];
-        if all {
-            fields.push(("replaceAll", SdkValue::Bool(true)));
+    for (cache_label, cache_bytes) in [
+        ("small64k", rt::CACHE_BYTES),
+        ("sdk16m", layerfs_store_service::SDK_CACHE_BYTES),
+    ] {
+        // Fork a fresh Branch per cache arm from the initial Commit so both
+        // arms edit the exact same base bytes and CDC chunk layout.
+        let arm_branch = format!("work-{cache_label}");
+        let setup = store.open(&format!("fork-{cache_label}"));
+        setup
+            .call(
+                "branch.fork",
+                vec![("name", t(&arm_branch)), ("from", t(rt::BRANCH))],
+            )
+            .unwrap();
+        setup.stop();
+        for (case, old, new, all) in cases {
+            let label = format!("{case}.{cache_label}");
+            let opened = store.open_sized(&label, cache_bytes);
+            let mut fields = vec![
+                ("branch", t(&arm_branch)),
+                path("/big.txt"),
+                ("oldText", t(old)),
+                ("newText", t(new)),
+            ];
+            if all {
+                fields.push(("replaceAll", SdkValue::Bool(true)));
+            }
+            let before = opened.service.store.work();
+            let (m, reply) = rt::measure_call(store, &opened, &label, "file.edit", fields);
+            reply.unwrap();
+            let after = opened.service.store.work();
+            let lookups = [
+                after.object_batches - before.object_batches,
+                after.object_ids - before.object_ids,
+                after.length_batches - before.length_batches,
+                after.length_ids - before.length_ids,
+            ];
+            print(store, &label, &m, lookups);
+            opened.stop();
         }
-        let before = opened.service.store.work();
-        let (m, reply) = rt::measure_call(store, &opened, case, "file.edit", fields);
-        reply.unwrap();
-        let after = opened.service.store.work();
-        let lookups = [
-            after.object_batches - before.object_batches,
-            after.object_ids - before.object_ids,
-            after.length_batches - before.length_batches,
-            after.length_ids - before.length_ids,
-        ];
-        print(store, case, &m, lookups);
-        opened.stop();
     }
     let case = "mounted.write_mid";
-    let opened = store.open(case);
+    let opened = store.open_sdk(case);
     let before = (opened.work(), opened.service.store.work(), store.snapshot());
     let started = Instant::now();
     mounted_write(&opened, "/big.txt", 8 << 20, &[b'#'; 4096]);

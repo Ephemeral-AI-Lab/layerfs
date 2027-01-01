@@ -1,7 +1,18 @@
 //! #818 write pins (lane W owns this file): the counted SQL work of the SDK
 //! write calls `file.write`, `file.edit`, `file.mkdir`, `file.cp`, `file.mv`, `file.rm`
-//! and `file.apply`, through the method table on the Store as the SDK opens
-//! it, on SQLite and on PostgreSQL. Each call binds a private Workspace,
+//! and `file.apply`, through the method table on SQLite and on PostgreSQL.
+//!
+//! `sqlite_write_counts` / `postgresql_write_counts` use the harness's 64 KiB
+//! worst-case object cache (`rt::CACHE_BYTES`), while `sqlite_write_sdk_counts`
+//! / `postgresql_write_sdk_counts` use production `StoreService`'s 16 MiB cache
+//! (`layerfs_store_service::SDK_CACHE_BYTES`). With 64 KiB, directory-mutating
+//! writes miss the staged constructed cache (`store.cache.constructed()`) and
+//! take the non-fused Commit path (extra PG writer connection on cold calls:
+//! writer +28/+18 PG RT cold/warm for non-rm writes, +24/+15 for `rm.*`;
+//! SQLite writer +10/+4 statements/tx for non-rm, +8/+3 for `rm.*`; Workspace
+//! readers also add 0–4/0–6 PG RT and 0–4/1–13 SQLite statements cold/warm).
+//! `write.overwrite` and `edit.2000_lines` are unchanged across all roles.
+//! Each call binds a private Workspace,
 //! commits once (the fused one-message Commit) and closes it.
 //!
 //! Setup (not counted): the #818 probe's Store (`fs_call_round_trips.rs`):
@@ -357,10 +368,180 @@ const fn pin(case: &'static str, writer: Counts, control: Counts, workspace: Cou
     }
 }
 
+/// SQLite counts with production `StoreService`'s 16 MiB object cache
+/// (`layerfs_store_service::SDK_CACHE_BYTES`).
+const SQLITE_SDK: &[Pin] = &[
+    pin(
+        "write.new_file.cold",
+        [0, 0, 58, 8],
+        [0, 0, 0, 0],
+        [0, 0, 58, 4],
+    ),
+    pin(
+        "write.new_file.warm",
+        [0, 0, 23, 3],
+        [0, 0, 0, 0],
+        [0, 0, 6, 2],
+    ),
+    pin(
+        "write.overwrite.cold",
+        [0, 0, 53, 7],
+        [0, 0, 0, 0],
+        [0, 0, 74, 4],
+    ),
+    pin(
+        "write.overwrite.warm",
+        [0, 0, 22, 3],
+        [0, 0, 0, 0],
+        [0, 0, 8, 2],
+    ),
+    pin(
+        "edit.2000_lines.cold",
+        [0, 0, 57, 6],
+        [0, 0, 0, 0],
+        [0, 0, 69, 4],
+    ),
+    pin(
+        "edit.2000_lines.warm",
+        [0, 0, 22, 3],
+        [0, 0, 0, 0],
+        [0, 0, 8, 2],
+    ),
+    pin("mkdir.cold", [0, 0, 61, 7], [0, 0, 0, 0], [0, 0, 60, 4]),
+    pin("mkdir.warm", [0, 0, 23, 3], [0, 0, 0, 0], [0, 0, 6, 2]),
+    pin("cp.file.cold", [0, 0, 57, 7], [0, 0, 0, 0], [0, 0, 87, 4]),
+    pin("cp.file.warm", [0, 0, 22, 3], [0, 0, 0, 0], [0, 0, 6, 2]),
+    pin("mv.file.cold", [0, 0, 59, 6], [0, 0, 0, 0], [0, 0, 80, 4]),
+    pin("mv.file.warm", [0, 0, 22, 3], [0, 0, 0, 0], [0, 0, 6, 2]),
+    pin("rm.file.cold", [0, 0, 65, 6], [0, 0, 0, 0], [0, 0, 86, 4]),
+    pin("rm.file.warm", [0, 0, 23, 3], [0, 0, 0, 0], [0, 0, 6, 2]),
+    pin(
+        "apply.10_writes.cold",
+        [0, 0, 71, 8],
+        [0, 0, 0, 0],
+        [0, 0, 68, 4],
+    ),
+    pin(
+        "apply.10_writes.warm",
+        [0, 0, 25, 3],
+        [0, 0, 0, 0],
+        [0, 0, 6, 2],
+    ),
+    pin(
+        "rm.dir_100_recursive.cold",
+        [0, 0, 54, 6],
+        [0, 0, 0, 0],
+        [0, 0, 61, 4],
+    ),
+    pin(
+        "rm.dir_100_recursive.warm",
+        [0, 0, 25, 3],
+        [0, 0, 0, 0],
+        [0, 0, 10, 2],
+    ),
+    pin(
+        "apply.10_dirs.cold",
+        [0, 0, 68, 8],
+        [0, 0, 0, 0],
+        [0, 0, 89, 4],
+    ),
+    pin(
+        "apply.10_dirs.warm",
+        [0, 0, 24, 3],
+        [0, 0, 0, 0],
+        [0, 0, 6, 2],
+    ),
+];
+
+/// PostgreSQL counts with production `StoreService`'s 16 MiB object cache
+/// (`layerfs_store_service::SDK_CACHE_BYTES`).
+const POSTGRESQL_SDK: &[Pin] = &[
+    pin(
+        "write.new_file.cold",
+        [1, 23, 46, 6],
+        [0, 0, 0, 0],
+        [1, 12, 12, 1],
+    ),
+    pin(
+        "write.new_file.warm",
+        [0, 5, 22, 3],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+    ),
+    pin(
+        "write.overwrite.cold",
+        [1, 19, 38, 5],
+        [0, 0, 0, 0],
+        [1, 20, 20, 1],
+    ),
+    pin(
+        "write.overwrite.warm",
+        [0, 6, 22, 3],
+        [0, 0, 0, 0],
+        [0, 2, 2, 0],
+    ),
+    pin(
+        "edit.2000_lines.cold",
+        [1, 19, 38, 5],
+        [0, 0, 0, 0],
+        [1, 13, 13, 1],
+    ),
+    pin(
+        "edit.2000_lines.warm",
+        [0, 6, 22, 3],
+        [0, 0, 0, 0],
+        [0, 2, 2, 0],
+    ),
+    pin("mkdir.cold", [1, 27, 50, 6], [0, 0, 0, 0], [1, 12, 12, 1]),
+    pin("mkdir.warm", [0, 5, 22, 3], [0, 0, 0, 0], [0, 0, 0, 0]),
+    pin("cp.file.cold", [1, 24, 47, 6], [0, 0, 0, 0], [1, 27, 27, 1]),
+    pin("cp.file.warm", [0, 5, 22, 3], [0, 0, 0, 0], [0, 0, 0, 0]),
+    pin("mv.file.cold", [1, 23, 43, 5], [0, 0, 0, 0], [1, 17, 17, 1]),
+    pin("mv.file.warm", [0, 5, 22, 3], [0, 0, 0, 0], [0, 0, 0, 0]),
+    pin("rm.file.cold", [1, 24, 43, 5], [0, 0, 0, 0], [1, 17, 17, 1]),
+    pin("rm.file.warm", [0, 6, 22, 3], [0, 0, 0, 0], [0, 0, 0, 0]),
+    pin(
+        "apply.10_writes.cold",
+        [1, 27, 50, 6],
+        [0, 0, 0, 0],
+        [1, 14, 14, 1],
+    ),
+    pin(
+        "apply.10_writes.warm",
+        [0, 5, 22, 3],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+    ),
+    pin(
+        "rm.dir_100_recursive.cold",
+        [1, 27, 45, 5],
+        [0, 0, 0, 0],
+        [1, 14, 14, 1],
+    ),
+    pin(
+        "rm.dir_100_recursive.warm",
+        [0, 8, 24, 3],
+        [0, 0, 0, 0],
+        [0, 4, 4, 0],
+    ),
+    pin(
+        "apply.10_dirs.cold",
+        [1, 26, 48, 6],
+        [0, 0, 0, 0],
+        [1, 22, 22, 1],
+    ),
+    pin(
+        "apply.10_dirs.warm",
+        [0, 5, 22, 3],
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+    ),
+];
+
 #[test]
 fn sqlite_write_counts() {
     let mut store = Store::sqlite("writes-sqlite");
-    let measured = scenarios(&mut store);
+    let measured = scenarios(&mut store, rt::CACHE_BYTES);
     rt::check("sdk_write_round_trips", Backend::Sqlite, &measured, SQLITE);
 }
 
@@ -370,12 +551,39 @@ fn postgresql_write_counts() {
     let Some(mut store) = Store::postgresql("writes") else {
         return;
     };
-    let measured = scenarios(&mut store);
+    let measured = scenarios(&mut store, rt::CACHE_BYTES);
     rt::check(
         "sdk_write_round_trips",
         Backend::Postgresql,
         &measured,
         POSTGRESQL,
+    );
+}
+
+#[test]
+fn sqlite_write_sdk_counts() {
+    let mut store = Store::sqlite("writes-sdk-sqlite");
+    let measured = scenarios(&mut store, layerfs_store_service::SDK_CACHE_BYTES);
+    rt::check(
+        "sdk_write_round_trips_sdk16m",
+        Backend::Sqlite,
+        &measured,
+        SQLITE_SDK,
+    );
+}
+
+#[test]
+fn postgresql_write_sdk_counts() {
+    let _turn = rt::postgresql_turn();
+    let Some(mut store) = Store::postgresql("writes_sdk") else {
+        return;
+    };
+    let measured = scenarios(&mut store, layerfs_store_service::SDK_CACHE_BYTES);
+    rt::check(
+        "sdk_write_round_trips_sdk16m",
+        Backend::Postgresql,
+        &measured,
+        POSTGRESQL_SDK,
     );
 }
 
@@ -427,11 +635,20 @@ fn apply_dirs(name: &str) -> Vec<(&'static str, SdkValue)> {
     vec![branch(), ("changes", SdkValue::List(changes))]
 }
 
-fn scenarios(store: &mut Store) -> Vec<Measured> {
+fn scenarios(store: &mut Store, cache_bytes: usize) -> Vec<Measured> {
     rt::probe_store(store);
     let mut out = Vec::new();
     let mut case = |name: &str, method: &str, cold, warm| {
-        rt::cold_warm(store, &mut out, name, method, "Committed", cold, Some(warm));
+        rt::cold_warm_sized(
+            store,
+            &mut out,
+            name,
+            cache_bytes,
+            method,
+            "Committed",
+            cold,
+            Some(warm),
+        );
     };
     case(
         "write.new_file",
