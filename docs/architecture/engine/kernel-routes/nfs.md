@@ -423,9 +423,9 @@ or container, where the environment is passed differently.
                on macOS, sync(2) elsewhere), close_files, Commit
  Drain:        on an idle Workspace the same flush alone, on macOS ended after 60 s
                (a status sends it first)
- Unmount:      revoke admission, attempt forced client unmount
-               (umount -f, or umount -f -l on Linux), verify the mount table
-               and settle commands of the revoked generation. Stop the server
+ Unmount:      revoke admission, settle commands of the revoked generation,
+               attempt forced client unmount (umount -f, or umount -f -l on
+               Linux) and verify the mount table. Stop the server
                (inline waits up to drain_wait, otherwise retirement waits),
                revoke the export and close when safe. Not detached: the entry
                keeps its Exported, revoked; unmount:still_mounted.
