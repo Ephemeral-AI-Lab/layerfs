@@ -42,13 +42,33 @@ impl Overlay {
         }
         let parent = integer(parent)?;
         let state = self.live()?;
-        let mut names = self.changed(
+        let other = sealed(&state);
+        self.changed(
             &state,
             rows,
             |generation, rows| {
+                // While a sealed generation is retained, ask the opposite live
+                // generation for any bound inode whose kind is absent beside
+                // the entry row.
+                let fallback = other.map(|sealed| {
+                    if generation == state.active {
+                        sealed.0
+                    } else {
+                        state.active.0
+                    }
+                });
+                let fallback_id = fallback.unwrap_or(generation.0);
+                let all_params: [&dyn rusqlite::ToSql; 4] =
+                    [&generation.0, &parent, &name, &fallback_id];
+                let (statement, parameters): (&str, &[&dyn rusqlite::ToSql]) = if fallback.is_none()
+                {
+                    (sql::CHANGED_NAMES, &all_params[..3])
+                } else {
+                    (sql::CHANGED_NAMES_OTHER, &all_params[..])
+                };
                 self.query_rows(
-                    (StatementKind::Capture, sql::CHANGED_NAMES),
-                    &[&generation.0, &parent, &name],
+                    (StatementKind::Capture, statement),
+                    parameters,
                     24 + name.len() as u64,
                     rows,
                     |row| {
@@ -66,18 +86,7 @@ impl Overlay {
                 let inherited = lower.inherited;
                 (DirectoryEntry { inherited, ..upper }, kind, had)
             },
-        )?;
-        // The statement looks for the inode's row beside the name's own. The
-        // other generation may hold it.
-        if sealed(&state).is_some() {
-            for (name, kind, _) in &mut names {
-                if let (Some(serial), None) = (name.serial, &kind) {
-                    let rows = self.layers(integer(serial)?, state.active.0, state.installed)?;
-                    *kind = rows.first().map(|row| row.kind);
-                }
-            }
-        }
-        Ok(names)
+        )
     }
     /// The first changed inodes after `after`, in the windows of
     /// [`Self::changed_names`], each with the mode it has in the installed base.

@@ -1,0 +1,359 @@
+{
+  "cases": {
+    "overlay_changed_names_fallback": {
+      "no_mount": {
+        "goal": "time_ms",
+        "env": {
+          "os": "Linux-6.12.122+deb13-cloud-amd64-x86_64-with-glibc2.41",
+          "cpu": "x86_64, 30 cores",
+          "store": "overlay sqlite (MEMORY/OFF/EXCLUSIVE; Store SQLite Normal unused)",
+          "cache_state": "fresh overlay DB per run; 50 full changed_names scans measured per arm",
+          "warnings": [
+            "the machine was busy"
+          ]
+        },
+        "small": {
+          "names": 512,
+          "time_ms": [
+            81.1,
+            49.3
+          ],
+          "cpu_ms": [
+            89.7,
+            58.6
+          ],
+          "peak_memory_mb": [
+            5.5,
+            5.4
+          ],
+          "idle_memory_mb": [
+            0.0,
+            0.0
+          ],
+          "disk_kb": [
+            0.0,
+            0.0
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                81.1,
+                82.2
+              ],
+              [
+                89.1,
+                49.3
+              ],
+              [
+                68.2,
+                33.2
+              ]
+            ],
+            "cpu_ms": [
+              [
+                89.7,
+                102.9
+              ],
+              [
+                98.3,
+                58.6
+              ],
+              [
+                76.3,
+                39.4
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                5.5,
+                5.4
+              ],
+              [
+                5.5,
+                5.3
+              ],
+              [
+                5.5,
+                5.4
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ],
+            "disk_kb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ]
+          },
+          "counts": {
+            "overlay_sqlite_statements": [
+              518,
+              6
+            ],
+            "overlay_capture_statements": [
+              6,
+              6
+            ],
+            "overlay_inode_statements": [
+              512,
+              0
+            ],
+            "overlay_full_scan_steps": [
+              0,
+              0
+            ]
+          }
+        },
+        "large": {
+          "names": 5120,
+          "time_ms": [
+            660.6,
+            357.6
+          ],
+          "cpu_ms": [
+            719.8,
+            405.1
+          ],
+          "peak_memory_mb": [
+            5.8,
+            5.7
+          ],
+          "idle_memory_mb": [
+            0.0,
+            0.0
+          ],
+          "disk_kb": [
+            0.0,
+            0.0
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                658.8,
+                356.3
+              ],
+              [
+                702.5,
+                357.6
+              ],
+              [
+                660.6,
+                363.7
+              ]
+            ],
+            "cpu_ms": [
+              [
+                719.8,
+                403.9
+              ],
+              [
+                750.3,
+                405.1
+              ],
+              [
+                708.0,
+                475.9
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                5.9,
+                5.8
+              ],
+              [
+                5.8,
+                5.7
+              ],
+              [
+                5.8,
+                5.7
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ],
+            "disk_kb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ]
+          },
+          "counts": {
+            "overlay_sqlite_statements": [
+              5162,
+              42
+            ],
+            "overlay_capture_statements": [
+              42,
+              42
+            ],
+            "overlay_inode_statements": [
+              5120,
+              0
+            ],
+            "overlay_full_scan_steps": [
+              0,
+              0
+            ]
+          }
+        },
+        "opposite": {
+          "names": 1,
+          "time_ms": [
+            0.2,
+            0.6
+          ],
+          "cpu_ms": [
+            2.3,
+            7.3
+          ],
+          "peak_memory_mb": [
+            5.2,
+            5.2
+          ],
+          "idle_memory_mb": [
+            0.0,
+            0.0
+          ],
+          "disk_kb": [
+            0.0,
+            0.0
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                0.6,
+                0.6
+              ],
+              [
+                0.2,
+                0.2
+              ],
+              [
+                0.2,
+                0.6
+              ]
+            ],
+            "cpu_ms": [
+              [
+                7.5,
+                7.3
+              ],
+              [
+                2.3,
+                2.4
+              ],
+              [
+                2.3,
+                7.3
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                5.1,
+                5.2
+              ],
+              [
+                5.2,
+                4.5
+              ],
+              [
+                5.3,
+                5.2
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ],
+            "disk_kb": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0
+              ]
+            ]
+          },
+          "counts": {
+            "overlay_sqlite_statements": [
+              2,
+              2
+            ],
+            "overlay_capture_statements": [
+              2,
+              2
+            ],
+            "overlay_inode_statements": [
+              0,
+              0
+            ],
+            "overlay_full_scan_steps": [
+              0,
+              0
+            ]
+          }
+        }
+      }
+    }
+  },
+  "main": "12f72b9ca0e40cf6602f15372f3324a79a9810c0acb88fb95f7b8d4431931420fb",
+  "change": "1235512cc3e8e490166ff80045e691c6cda84075c27c50196011ebbaee1266adfc"
+}
