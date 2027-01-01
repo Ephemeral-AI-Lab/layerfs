@@ -212,6 +212,85 @@ fn check(history: &dyn HistoryCatalog, shapes: &Shapes) {
     absent[0] = 0x12;
     let absent = CommitId::from_bytes(absent).expect("a Commit id");
     assert!(history.first_parent_window(absent, 16).unwrap().is_empty());
+    use layerfs_history::error::{HistoryError, Missing};
+    let first = shapes.commits[0];
+    assert_eq!(
+        history.branch_window(first, 10, NodeId::Commit(absent)),
+        Err(HistoryError::Missing(Missing::Commit))
+    );
+    // Publication heights are comparable only within a single project.
+    let (stack_a, a, _) = support::pg::project(history, 2);
+    let (stack_b, b, _) = support::pg::project(history, 3);
+    let left = support::pg::commit(history, a, 91).id;
+    // An unreadable row behind an inherited row is never visited, even
+    // when probing its lineage would fail too.
+    let second = support::pg::commit(history, a, 93).id;
+    let mut rows = history.first_parent_window(second, 2).unwrap();
+    rows[1] = Err(HistoryError::Integrity("Commit row"));
+    let inherited = support::pg::publish(history, stack_a, a);
+    let trimmed = layerfs_history::catalog::listing::BranchWindow::trim(
+        rows,
+        second,
+        NodeId::Layer(inherited.id),
+        |id| {
+            if id == left {
+                return Err(HistoryError::Missing(Missing::Commit));
+            }
+            history.is_ancestor(NodeId::Commit(id), NodeId::Layer(inherited.id))
+        },
+    )
+    .unwrap();
+    assert!(trimmed.rows.is_empty() && trimmed.reached_fork);
+    let right = support::pg::commit(history, b, 92).id;
+    let other = support::pg::publish(history, stack_b, b);
+    for fork in [NodeId::Layer(other.id), NodeId::Commit(right)] {
+        let window = history.branch_window(left, 16, fork).unwrap();
+        assert!(!window.reached_fork);
+        assert_eq!(window.rows, history.first_parent_window(left, 16).unwrap());
+    }
+    for (head, target) in [(first, absent), (absent, first), (absent, absent)] {
+        assert_eq!(
+            history.on_first_parent_chain(head, target),
+            Err(HistoryError::Missing(Missing::Commit))
+        );
+    }
+
+    // Compare run jumps and the inherited suffix with independent, serial
+    // walks. The random histories contain both merged and published sides.
+    let stack = history.commit(first).unwrap().unwrap().stack;
+    let layer = history.layer_stack(stack).unwrap().unwrap().head_layer;
+    for &head in shapes.commits.iter().rev().step_by(9) {
+        let chain = first_parent_window_serial(history, head, shapes.commits.len()).unwrap();
+        let ids: Vec<_> = chain
+            .iter()
+            .map(|row| row.as_ref().unwrap().record.id)
+            .collect();
+        for &target in shapes.commits.iter().step_by(11).chain([&head]) {
+            assert_eq!(
+                history.on_first_parent_chain(head, target).unwrap(),
+                ids.contains(&target)
+            );
+        }
+        let forks = shapes
+            .commits
+            .iter()
+            .step_by(13)
+            .copied()
+            .map(NodeId::Commit)
+            .chain([NodeId::Layer(layer), NodeId::Commit(head)]);
+        for fork in forks {
+            let held = ids
+                .iter()
+                .position(|&id| history.is_ancestor(NodeId::Commit(id), fork).unwrap());
+            let window = history.branch_window(head, 128, fork).unwrap();
+            assert_eq!(window.reached_fork, held.is_some_and(|n| n < 128));
+            assert_eq!(
+                window.rows,
+                chain[..held.unwrap_or(chain.len()).min(128)],
+                "{head} fork {fork:?}"
+            );
+        }
+    }
 }
 
 #[test]

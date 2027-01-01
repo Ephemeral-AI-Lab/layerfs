@@ -140,11 +140,6 @@ const READS: &[Read] = &[
         pg_only: false,
     },
     Read {
-        called: "recent",
-        keys: &["hint_blocks_recent"],
-        pg_only: false,
-    },
-    Read {
         called: "commit_roots",
         keys: &["commit_roots_by_ids"],
         pg_only: false,
@@ -157,6 +152,11 @@ const READS: &[Read] = &[
     Read {
         called: "read_context",
         keys: &["read_context_named", "read_context_node"],
+        pg_only: false,
+    },
+    Read {
+        called: "chain_contains",
+        keys: &["lineage_chain_contains"],
         pg_only: false,
     },
     // First-parent windows (#818 H4); `first_parent_window` runs it on a

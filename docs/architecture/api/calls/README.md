@@ -125,7 +125,7 @@ anywhere in the mounted tree.
 
 Calls through the shared dispatcher (`call_from`) end
 with one line in `<home>/trace/calls.jsonl`, except a call whose entry is
-`quiet` (`home.get`, `home.log`, `home.clear_log`, `sandbox.files`,
+`quiet` (`home.get`, `home.log`, `home.clear_log`, `home.move`, `sandbox.files`,
 `sandbox.log`, `machine.stats`, `machine.files`, `machine.log`: a client
 polls them, and a line per poll would bury the calls that changed something) and with `LAYERFS_LOGS=0`
 ([`call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs),
@@ -162,7 +162,7 @@ changes it. Reading and clearing it are `home.log` and `home.clear_log`
 
 The call surface 2.0 ([specification](../../../../core/docs/issues/call-surface-2-0/README.md))
 gives every call one form of answer, declared on its entry as a `Form`. All
-85 entries declare one. `home.log`'s entry, from
+92 entries declare one. `home.log`'s entry, from
 [`home/log.rs`](../../../../api/crates/layerfs-api/src/families/home/log.rs):
 
 ```rust

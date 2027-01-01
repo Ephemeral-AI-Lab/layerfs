@@ -25,8 +25,10 @@ use crate::{ExecRequest, RuntimeError, WireFailure};
 use std::{
     ffi::OsStr,
     io::{self, Read, Write},
+    net::Shutdown,
     os::fd::AsFd,
     os::unix::fs::OpenOptionsExt,
+    os::unix::net::UnixStream,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
 };
@@ -62,10 +64,10 @@ impl Sandbox {
     /// sink's error. With a `slot`, the command is created in a group of its
     /// own (`ws-<workspace>/exec-<exec>`, its stop handle), which holds
     /// nothing else: a cancel ends only the command, and the init stage says
-    /// how it ended. The slot is told the stop handle only once the command
-    /// runs in its group; a slot that refuses it (a cancel came first) has
-    /// the command ended at once. No process or thread of this side is
-    /// started for it.
+    /// how it ended. The slot is told the stop handle once the command's
+    /// process is in its group and before it is told what to run; a slot
+    /// that refuses it (a cancel came first) has the process ended at once.
+    /// No process or thread of this side is started for it.
     pub fn run_in(
         &self,
         request: &ExecRequest,
@@ -106,7 +108,7 @@ impl Sandbox {
     }
 
     /// The group of the command `slot` names, made new. The slot is told
-    /// it only once the command runs in it ([`Sandbox::start_in`]).
+    /// it only once the command's process is in it ([`Sandbox::start_in`]).
     fn exec_group(&self, slot: &ExecSlot<'_>) -> Result<PathBuf, Box<WireFailure>> {
         if !stop::component(slot.workspace) || !stop::component(slot.exec) {
             return Err(self.failure(RuntimeError::Protocol("exec group names")));
@@ -117,7 +119,7 @@ impl Sandbox {
     }
 
     /// Has the init stage start `request` in group `group` and waits for its
-    /// end; `slot` is told the group once the command runs in it. This
+    /// end; `slot` is told the group before the command runs in it. This
     /// side's ends of the streams are ready before it is asked, so nothing
     /// is left to fail between the command's start and its wait.
     fn start_in(
@@ -148,6 +150,14 @@ impl Sandbox {
                 io::ErrorKind::ConnectionRefused => self.invalid(NO_STATUS),
                 _ => self.io(error),
             })?;
+        // it is in its group and waits for what to run: told before that, the
+        // slot's record can stop it, and one whose asker dies here ends itself
+        let refused = match slot {
+            Some(slot) if held.created(group).map_err(|error| self.io(error))? => {
+                told(group, slot, &held.setup)
+            }
+            _ => None,
+        };
         let why = held.run(&program);
         trace::mark("exec.start");
         let Held {
@@ -164,7 +174,6 @@ impl Sandbox {
             let why = format!("namespaces exec: the command did not start: {why}");
             return Err(self.io(io::Error::other(why)));
         }
-        let refused = slot.and_then(|slot| told(group, slot));
         let driven = streams::drive(
             end,
             (Some(out), Some(err)),
@@ -250,11 +259,13 @@ impl Sandbox {
     }
 }
 
-/// Tells `slot` the stop handle of its command, which runs in group `path`.
-/// A slot that refuses it as interrupted (a cancel came first) has the
-/// command ended at once with the kill and runs on to its exit, which then
-/// reports the signal; any other refusal ends it too and is returned.
-fn told(path: &Path, slot: ExecSlot<'_>) -> Option<io::Error> {
+/// Tells `slot` the stop handle of its command, whose process waits in group
+/// `path`. A slot that refuses it as interrupted (a cancel came first) has
+/// the process ended at once with the kill and runs on to its exit, which
+/// then reports the signal; any other refusal ends it too and is returned.
+/// Either way nothing is sent on `setup` any more: one the kill did not reach
+/// ends with it and never runs.
+fn told(path: &Path, slot: ExecSlot<'_>, setup: &UnixStream) -> Option<io::Error> {
     let handle = Stop::Cgroup {
         path: path.to_path_buf(),
     };
@@ -262,5 +273,6 @@ fn told(path: &Path, slot: ExecSlot<'_>) -> Option<io::Error> {
     // the cancel was answered as SIGKILL: no SIGTERM first, which a
     // default disposition makes fatal at once and reports as 143
     let _ = stop::kill(&handle);
+    let _ = setup.shutdown(Shutdown::Write);
     (error.kind() != io::ErrorKind::Interrupted).then_some(error)
 }

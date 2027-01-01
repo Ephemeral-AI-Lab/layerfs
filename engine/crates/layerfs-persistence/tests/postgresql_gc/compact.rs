@@ -1059,7 +1059,7 @@ fn a_rebuild_keeps_the_owner_and_every_acl_level() {
 }
 
 /// The advisory key the Store's exclusive intent uses (spec 5.2).
-fn store_advisory_key(binding: &[u8]) -> i64 {
+pub(crate) fn store_advisory_key(binding: &[u8]) -> i64 {
     let catalog = layerfs_history::CatalogId::derive(binding).unwrap();
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"layerfs/advisory/v1\0");
@@ -2922,7 +2922,7 @@ fn init_root_of(position: u64) -> ObjectId {
 /// Starts an Init in the port's session and commits its root and `files`
 /// regular files, as a live Init's walk does before the compaction reaches
 /// Phase C.
-fn begin_init(port: &dyn Acquisition, files: u64) -> Owner {
+pub(crate) fn begin_init(port: &dyn Acquisition, files: u64) -> Owner {
     let owner = port
         .begin(&Begin {
             source_device: 1,
@@ -3352,7 +3352,7 @@ fn admission_peer_follows_incarnation_after_compaction() {
 }
 
 #[test]
-fn abandoned_init_rows_discarded_and_live_init_refuses_working_rows() {
+fn abandoned_init_rows_discarded_and_live_init_refuses() {
     let Some(url) = url() else { return };
     let schema = Schema::new(&url, "init_working_rows");
     schema.drop_scratch();
@@ -3363,7 +3363,7 @@ fn abandoned_init_rows_discarded_and_live_init_refuses_working_rows() {
     assert_eq!(schema.count("init_operation"), 1);
     drop(stale_owner);
 
-    // Fresh handle has a new epoch and no live advisory holder: compaction clears abandoned init_* rows.
+    // No session holds the Store key: compaction clears the abandoned init_* rows.
     let live = schema.open();
     let receipt = live.compact(&request(10)).unwrap();
     assert_eq!(receipt.path, CompactPath::None, "{receipt:?}");
@@ -3371,8 +3371,15 @@ fn abandoned_init_rows_discarded_and_live_init_refuses_working_rows() {
     assert_eq!(schema.count("init_entry"), 0);
     assert_eq!(schema.count("init_host_file"), 0);
 
-    // Active acquisition in `live` (`owner_epoch == active_epoch`) refuses with BusyWorkingRows.
-    use layerfs_storage::port::acquisition::{Acquisition as _, Begin};
+    // An Init of the compaction's own session refuses it, and its rows stay.
+    live.history
+        .gc_register(&GcIntent::shared(
+            [12; 16],
+            GcIntentKind::Init,
+            GcScopeKind::Project,
+            LayerStackId::from_authority([0x44; 16]).as_slice(),
+        ))
+        .unwrap();
     live.acquisition
         .begin(&Begin {
             source_device: 1,
@@ -3383,10 +3390,10 @@ fn abandoned_init_rows_discarded_and_live_init_refuses_working_rows() {
         .unwrap();
     let err = live.compact(&request(11)).unwrap_err();
     assert!(
-        matches!(err, layerfs_history::HistoryError::BusyWorkingRows(_)),
-        "expected BusyWorkingRows for active init, got {err:?}"
+        matches!(&err, layerfs_history::HistoryError::BusyOp(state) if state.kind == GcIntentKind::Init),
+        "expected BusyOp for active init, got {err:?}"
     );
-    assert!(err.to_string().contains("working rows"), "{err}");
+    assert_eq!(schema.count("init_operation"), 1);
     let mut out = Vec::new();
     live.diagnose(
         layerfs_persistence::diagnostic::Options::default(),

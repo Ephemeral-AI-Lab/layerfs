@@ -12,21 +12,20 @@ use std::time::Duration;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// `workspace.cancel(ws, { exec })` on the side that runs the Workspace at
-/// `path`: the command `exec_id` names, or with none every command recorded for the
+/// `workspace.cancel(ws, { exec })` on the side that runs the Workspace of
+/// `record`: the command `exec_id` names, or with none every command recorded for the
 /// Workspace, is cancelled, and the answer is `{ commands: [{ exec,
 /// outcome, signal }] }`. A Workspace that is not mounted is refused
 /// `NotMounted`.
 pub fn call(
     host: &layerfs_sandbox::route::machine::Host,
-    path: Option<&str>,
+    record: &layerfs_sandbox::record::WorkspaceRecord,
     (exec_id, grace_ms): (Option<&str>, Option<i64>),
 ) -> layerfs_home::reply::outcome::Outcome {
     let id = exec_id.map(ExecId::parse).transpose()?;
     grace(grace_ms)?;
     let state = layerfs_sandbox::lifecycle::registry::sandbox(host)?;
-    let path = layerfs_home::reply::values::required(path, "path")?;
-    let token = state.token(path)?;
+    let token = state.token_of(record)?;
     let workspace = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
     let commands = every(&state.directory, &state.id, &workspace, id.as_ref())?;
     Ok(listed_answer(&commands))

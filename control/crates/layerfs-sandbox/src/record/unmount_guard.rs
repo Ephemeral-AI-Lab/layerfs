@@ -70,16 +70,14 @@ pub(crate) fn preflight(directory: &Path) -> Result<(), SdkRefusal> {
 }
 
 pub fn check(state: &SandboxState, path: &str) -> Result<(), SdkRefusal> {
-    let cached = layerfs_home::lock::mutex::lock(&state.mounts)?
-        .get(path)
-        .map(|mount| mount.workspace.bound.token);
-    let token = match cached {
-        Some(token) if discovery::workspace_file(state, token).exists() => token,
-        _ => match discovery::workspace_token(state, path)? {
-            Some(token) => token,
-            None => return Ok(()),
-        },
+    let Some(token) = discovery::workspace_token(state, path)? else {
+        return Ok(());
     };
+    check_token(state, token)
+}
+
+/// [`check`] when the caller already holds the Workspace's token (no directory scan).
+pub fn check_token(state: &SandboxState, token: WorkspaceToken) -> Result<(), SdkRefusal> {
     let json = discovery::workspace_file(state, token);
     in_flight(&json)?;
     if json
@@ -164,12 +162,9 @@ pub fn retain(
     layerfs_home::disk::write_record(&json.with_extension("release"), &proof)
 }
 
-fn forget_legacy(json: &Path) -> Result<(), SdkRefusal> {
+pub(crate) fn forget_legacy(json: &Path) -> Result<(), SdkRefusal> {
     for ext in ["unmount", "unmount-lock"] {
-        match std::fs::remove_file(json.with_extension(ext)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
-            _ => {}
-        }
+        discovery::gone_file(std::fs::remove_file(json.with_extension(ext)))?;
     }
     Ok(())
 }
@@ -181,23 +176,13 @@ pub fn cleanup(
 ) -> Result<(), SdkRefusal> {
     let json = &discovery::workspace_file(state, token);
     let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    let wsid = wsid.as_str();
-    discovery::cleanup_commands(state.runtime().ok(), wsid)?;
+    discovery::cleanup_commands(state.runtime().ok(), &wsid)?;
     let _sandbox = crate::record::lock_within(
         &state.directory,
         &state.id,
         deadline.saturating_duration_since(std::time::Instant::now()),
     )?;
-    let folder = crate::record::exec::workspace_dir(&state.directory, wsid);
-    match std::fs::remove_dir_all(folder) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(failed(error)),
-        _ => {}
-    }
-    layerfs_home::lock::mutex::lock(&state.mounts)?.retain(|_, mount| {
-        layerfs_protocol::sdk::hex(&mount.workspace.bound.token.workspace.to_bytes()) != wsid
-    });
-    forget_legacy(json)?;
-    discovery::unlink_workspace(json)
+    discovery::forget_binding(json)
 }
 
 pub fn cleanup_failure(mut outcome: Outcome, error: SdkRefusal) -> Outcome {

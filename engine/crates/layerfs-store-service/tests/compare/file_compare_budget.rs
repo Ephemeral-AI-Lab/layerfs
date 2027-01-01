@@ -29,7 +29,6 @@ fn a_history_page_refuses_large_different_root_payload() {
             vec![
                 ("branch", SdkValue::text("work")),
                 ("path", SdkValue::text("/large")),
-                ("page", SdkValue::Int(1)),
                 ("pageSize", SdkValue::Int(1)),
             ],
         )

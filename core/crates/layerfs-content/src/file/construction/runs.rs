@@ -91,12 +91,7 @@ pub fn construct_runs_with_predecessor(
     policy.validated()?;
     let offered = base;
     scope.run(|active| {
-        let mut hints = Hints {
-            base,
-            aligner: None,
-            state: None,
-            active,
-        };
+        let mut hints = Hints::new(base, active);
         let cutoff = policy.small_file_threshold_bytes() as usize;
         let mut prefix = Vec::with_capacity(cutoff);
         let mut input = [0; MAXIMUM_CHUNK_BYTES];
@@ -271,13 +266,25 @@ pub fn construct_next_whole(
 }
 
 /// The base a run construction offers its chunks, opened at the first chunk.
-struct Hints<'b, 's, 'r> {
+pub(super) struct Hints<'b, 's, 'r> {
     base: Option<PredecessorBase<'b>>,
     aligner: Option<Aligner>,
     state: Option<crate::file::mapping::FileState>,
     active: &'s TimingScope<'r, Active>,
 }
-impl Hints<'_, '_, '_> {
+impl<'b, 's, 'r> Hints<'b, 's, 'r> {
+    pub(super) fn new(
+        base: Option<PredecessorBase<'b>>,
+        active: &'s TimingScope<'r, Active>,
+    ) -> Self {
+        Self {
+            base,
+            aligner: None,
+            state: None,
+            active,
+        }
+    }
+
     fn offer(&mut self, start: u64, len: u64, id: ObjectId) -> ContentResult<Option<ObjectId>> {
         if !self.open()? {
             return Ok(None);
@@ -320,7 +327,7 @@ impl Hints<'_, '_, '_> {
 
     /// The chunked base's branch levels for positional page hints (#92), or
     /// `None` for no base or a whole-file one.
-    fn page_hints(&mut self) -> ContentResult<Option<crate::file::mapping::PageHints>> {
+    pub(super) fn page_hints(&mut self) -> ContentResult<Option<crate::file::mapping::PageHints>> {
         if !self.open()? {
             return Ok(None);
         }

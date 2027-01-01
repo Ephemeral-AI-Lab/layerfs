@@ -35,7 +35,7 @@ fn work(f: &fixture::Fixture) -> (LayerStackId, BranchId) {
 /// Executes one mount request and returns the bound token.
 fn bound(f: &fixture::Fixture, request: Request) -> WorkspaceToken {
     match f.service.execute_control(&request).unwrap().reply {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("{other:?}"),
     }
 }
@@ -51,6 +51,7 @@ fn bind_named_placed(f: &fixture::Fixture, tag: u8, place: MountPlace) -> Worksp
                 branch: "work".to_owned(),
             },
             place,
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     )
 }
@@ -66,16 +67,13 @@ fn bind_named(f: &fixture::Fixture, tag: u8) -> WorkspaceToken {
                 branch: "work".to_owned(),
             },
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     )
 }
 
 fn unmount(f: &fixture::Fixture, token: WorkspaceToken) {
-    let reply = f
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap()
-        .reply;
+    let reply = f.service.unmount(token).unwrap().reply;
     assert_eq!(
         reply,
         Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)

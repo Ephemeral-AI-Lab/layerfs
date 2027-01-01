@@ -212,10 +212,11 @@ impl Rig {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
                 target: layerfs_protocol::daemon::BindTarget::Id(self.harness.branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
         let token = match &bound.reply {
-            Reply::Bound { token, binding } => {
+            Reply::Mounted { token, binding, .. } => {
                 assert_eq!(
                     binding.effective_root, root,
                     "a fresh bind selects the published root"
@@ -230,10 +231,10 @@ impl Rig {
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
         let closed = self.harness.release(token).unwrap();
-        assert_eq!(
+        assert!(matches!(
             closed.reply,
-            Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-        );
+            Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+        ));
         flat
     }
     /// The newest `HISTORY` records of the Branch's Commit ancestry, head

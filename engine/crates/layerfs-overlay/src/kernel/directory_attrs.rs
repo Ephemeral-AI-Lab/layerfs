@@ -23,18 +23,6 @@ const BINDINGS: &str = "SELECT requested.key,e.generation,e.inode
         WHERE j.parent=?2 AND j.name=unhex(requested.value)
         AND j.generation>?3 AND j.generation<=?4)";
 
-fn serials_json(serials: &[u64]) -> OverlayResult<String> {
-    let mut out = String::from("[");
-    for (index, &serial) in serials.iter().enumerate() {
-        if index != 0 {
-            out.push(',');
-        }
-        out.push_str(&integer(serial)?.to_string());
-    }
-    out.push(']');
-    Ok(out)
-}
-
 fn names_json(entries: &[KernelDirectoryAttributeCandidate]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = entries
@@ -71,7 +59,7 @@ impl Overlay {
         if serials.len() > PAGE_ROWS || !serials.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(OverlayError::Invalid("directory inode batch"));
         }
-        let requested = serials_json(serials)?;
+        let requested = inode::serials_json(serials)?;
         let mut rows = self.query(
             StatementKind::Inode,
             INODES,

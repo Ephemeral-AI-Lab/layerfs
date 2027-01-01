@@ -66,7 +66,7 @@ fn an_empty_list_and_a_missing_patch_say_why() {
         ok(call(&home, &["commit", "list", "s/p", "dev"])),
         format!(
             "(none: no Commits since the Branch was forked at {head}. \
-             `commit list <project> main` lists the history before it)\n"
+             `commit list <project> <source-branch>` lists the source history)\n"
         )
     );
     // main lists its publications and names no fork

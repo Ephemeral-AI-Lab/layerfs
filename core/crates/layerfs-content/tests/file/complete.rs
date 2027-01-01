@@ -216,3 +216,97 @@ fn unsupported_policy_values_are_rejected_before_work() {
     );
     assert!(policy().validated().is_ok());
 }
+
+#[test]
+fn encode_whole_file_matches_independent_bytes_oracle_and_preserves_refusals() {
+    use layerfs_content::file::{encode_whole_file, encode_whole_file_payload};
+    use layerfs_content::object::encode_bytes_object;
+    use layerfs_content::policy::WHOLE_FILE_CANONICAL_OVERHEAD;
+
+    let independent_oracle = |bytes: &[u8]| -> Vec<u8> {
+        let mut value = Vec::with_capacity(10 + bytes.len());
+        value.extend_from_slice(b"LFS5SML\0");
+        value.extend_from_slice(&1u16.to_be_bytes());
+        value.extend_from_slice(bytes);
+        encode_bytes_object(&value).expect("oracle encode_bytes_object succeeds")
+    };
+
+    let default_caps = policy().capacities();
+    let max_policy = ConstructionPolicy::new(1_048_576, 8, 4);
+    let max_caps = max_policy.capacities();
+
+    // Byte-for-byte parity against both the independent encode_bytes_object oracle
+    // and encode_whole_file_payload across boundary lengths (1, cutoff - 1, 1 MiB - 1).
+    for (caps, len) in [
+        (&default_caps, 1usize),
+        (&default_caps, CUTOFF - 1),
+        (&max_caps, 1_048_575usize),
+    ] {
+        let bytes = noise(len);
+        let canonical = encode_whole_file(caps, &bytes).expect("encode_whole_file succeeds");
+        assert!(canonical.capacity() >= canonical.len());
+        assert_eq!(canonical, independent_oracle(&bytes), "oracle len={len}");
+        assert_eq!(
+            canonical,
+            encode_whole_file_payload(&bytes).unwrap(),
+            "payload helper len={len}"
+        );
+        assert_eq!(
+            layerfs_content::file::classify(&canonical).unwrap(),
+            FileContent::WholeFile {
+                logical_len: len as u64
+            }
+        );
+    }
+
+    // Empty input and raw/canonical capacity refusals preserve exact error fields,
+    // including the exact off-by-one canonical_limit boundary.
+    assert_eq!(
+        encode_whole_file(&default_caps, &[]),
+        Err(ContentError::BoundedCapacityExceeded {
+            what: "construction.whole_file",
+            limit: default_caps.whole_file_raw_limit as u64,
+            actual: 0,
+        })
+    );
+    let over_raw = vec![0u8; default_caps.whole_file_raw_limit + 1];
+    assert_eq!(
+        encode_whole_file(&default_caps, &over_raw),
+        Err(ContentError::BoundedCapacityExceeded {
+            what: "construction.whole_file",
+            limit: default_caps.whole_file_raw_limit as u64,
+            actual: (default_caps.whole_file_raw_limit + 1) as u64,
+        })
+    );
+    let mut exact_canonical = default_caps;
+    exact_canonical.whole_file_canonical_limit = 32 + WHOLE_FILE_CANONICAL_OVERHEAD;
+    assert!(encode_whole_file(&exact_canonical, &[0x5au8; 32]).is_ok());
+    exact_canonical.whole_file_canonical_limit = 32 + WHOLE_FILE_CANONICAL_OVERHEAD - 1;
+    assert_eq!(
+        encode_whole_file(&exact_canonical, &[0x5au8; 32]),
+        Err(ContentError::BoundedCapacityExceeded {
+            what: "construction.whole_file_canonical",
+            limit: (32 + WHOLE_FILE_CANONICAL_OVERHEAD - 1) as u64,
+            actual: (32 + WHOLE_FILE_CANONICAL_OVERHEAD) as u64,
+        })
+    );
+
+    // Randomized payloads across the default whole-file range match the independent
+    // oracle and round-trip through construct_bytes cleanly.
+    let mut seed = 0x1955_2027_u64;
+    for _ in 0..32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let len = (seed as usize % (CUTOFF - 1)) + 1;
+        let bytes = patterned(len);
+        let canonical = encode_whole_file(&default_caps, &bytes).unwrap();
+        assert_eq!(canonical, independent_oracle(&bytes));
+        let (store, constructed) = build(&bytes);
+        assert_eq!(
+            store.canonical(constructed.root).unwrap(),
+            canonical.as_slice()
+        );
+        assert_eq!(read_back(&store, constructed.root).unwrap(), bytes);
+    }
+}

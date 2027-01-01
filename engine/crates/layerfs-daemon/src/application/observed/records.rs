@@ -375,19 +375,18 @@ impl Application {
         Some(read(opened))
     }
 }
-/// Retired codes include Locate (10) and older Mount and Attach forms (16–19, 21).
+/// Retired codes include 1 (bind-only Mount), 9 (Attach), Locate (10),
+/// older Mount/Attach forms (16–19, 21) and 31 (ReleaseUnattached).
 fn operation_code(operation: &Request) -> u64 {
     match operation {
-        Request::Mount { .. } => 1,
+        Request::Mount { .. } => 33,
         Request::Commit(_, _) => 2,
         Request::Status(_) => 3,
         Request::Hello(_) => 7,
         Request::EndSession => 8,
-        Request::Attach { .. } => 9,
         Request::DetachRevoked(_, _) => 29,
         Request::RevokeForUnmount(_) => 30,
         Request::ResumeRelease(_) => 32,
-        Request::ReleaseUnattached(_) => 31,
         Request::Observed { .. } => 12,
         Request::Sdk(_) => 15,
         Request::Drain(_) => 20,

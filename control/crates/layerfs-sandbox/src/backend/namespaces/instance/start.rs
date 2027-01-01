@@ -16,7 +16,9 @@
 //! pipe ([`crate::spawn::Ended`]), from the stage, which reaps it.
 use crate::CommandIdentity;
 use nix::{
+    errno::Errno,
     fcntl::OFlag,
+    poll::{poll, PollFd, PollFlags, PollTimeout},
     sched::{sched_getaffinity, sched_setaffinity, CpuSet},
     sys::{
         resource::{getrlimit, setrlimit, Resource},
@@ -30,7 +32,7 @@ use rustix::net::{
 };
 use std::{
     fs::{self, File},
-    io::{self, IoSlice, IoSliceMut, Read, Write},
+    io::{self, IoSlice, IoSliceMut, Read, Seek, Write},
     mem::MaybeUninit,
     net::Shutdown,
     os::{
@@ -452,6 +454,31 @@ fn within(sandbox: &File) -> String {
 }
 
 impl Held {
+    /// Waits until the command's process is in `group`, where it waits for
+    /// its program; false when none came, and `setup` has the reason. The
+    /// kernel wakes a poll of `cgroup.events` when the group gets its first
+    /// process.
+    pub(crate) fn created(&self, group: &Path) -> io::Result<bool> {
+        let mut events = File::open(group.join("cgroup.events"))?;
+        loop {
+            let mut text = String::new();
+            events.rewind()?;
+            events.read_to_string(&mut text)?;
+            if text.lines().any(|line| line == "populated 1") {
+                return Ok(true);
+            }
+            let mut ready = [
+                PollFd::new(events.as_fd(), PollFlags::POLLPRI),
+                PollFd::new(self.setup.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut ready, PollTimeout::NONE) {
+                Ok(_) if ready[1].any() == Some(true) => return Ok(false),
+                Ok(_) | Err(Errno::EINTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     /// Sends `program` to the command's process and waits until it runs, or
     /// answers why it does not. A process that ended before it read all of
     /// it (a cancel came first) says nothing here: its end does.

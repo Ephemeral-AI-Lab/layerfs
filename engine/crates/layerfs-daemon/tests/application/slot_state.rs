@@ -88,7 +88,8 @@ fn recovery_request_admits_only_the_recovery_set() {
             project: "project".to_owned(),
             branch: "branch".to_owned()
         },
-        place: layerfs_protocol::daemon::MountPlace::default()
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     }));
     assert!(!recovery_request(&Request::Commit(
         layerfs_protocol::daemon::CommitControl {

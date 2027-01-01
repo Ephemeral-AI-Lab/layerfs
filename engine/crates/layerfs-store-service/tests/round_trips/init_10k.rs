@@ -155,7 +155,6 @@ fn init_fixed(store: &mut Store, case: &'static str, build: &dyn Fn(&Path)) -> I
         .dir
         .join(format!("{name}{}", "_".repeat(SOURCE_BYTES - short)));
     build(&source);
-    rt::freeze_times(&source);
     let outcome = store.init(&source, &mut |_, _| {});
     InitMeasured { case, outcome }
 }

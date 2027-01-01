@@ -26,9 +26,10 @@ fn mounted(service: &Service, id: u8) -> WorkspaceToken {
                 &HistoryName::new(LANE).unwrap(),
             )),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
-    let Reply::Bound { token, .. } = bound.reply else {
+    let Reply::Mounted { token, .. } = bound.reply else {
         panic!("binding: {:?}", bound.reply);
     };
     let operation = service.operation(token).unwrap();
@@ -121,9 +122,7 @@ fn conflicted_commit(label: &str, id: u8, count: usize) -> (Vec<String>, bool) {
         (before.mtime_seconds, before.mtime_nanoseconds),
         (after.mtime_seconds, after.mtime_nanoseconds),
     );
-    service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    service.unmount(token).unwrap();
     let Reply::Conflict(report) = reply else {
         panic!("expected a conflict: {reply:?}");
     };

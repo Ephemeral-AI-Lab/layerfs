@@ -83,7 +83,7 @@ pub fn since_fork(value: &SdkValue) -> String {
     let fork = value.get_text("forked_from").unwrap_or_default();
     format!(
         "(none: no Commits since the Branch was forked at {fork}. \
-         `commit list <project> main` lists the history before it)\n"
+         `commit list <project> <source-branch>` lists the source history)\n"
     )
 }
 

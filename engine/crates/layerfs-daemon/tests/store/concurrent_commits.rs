@@ -49,6 +49,7 @@ fn mount(id: u8) -> Request {
             &HistoryName::new(LANE).unwrap(),
         )),
         place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     }
 }
 
@@ -61,7 +62,7 @@ fn mounted_write(
     bytes: &[u8],
 ) -> layerfs_protocol::daemon::WorkspaceToken {
     let bound = fixture.service.execute_control(&mount(id)).unwrap();
-    let Reply::Bound { token, .. } = bound.reply else {
+    let Reply::Mounted { token, .. } = bound.reply else {
         panic!("binding: {:?}", bound.reply);
     };
     let operation = fixture.service.operation(token).unwrap();
@@ -141,10 +142,7 @@ fn commit_together(
             .collect::<Vec<_>>()
     });
     for token in tokens {
-        fixture
-            .service
-            .execute_control(&Request::ReleaseUnattached(*token))
-            .unwrap();
+        fixture.service.unmount(*token).unwrap();
     }
     replies
         .into_iter()
@@ -368,7 +366,7 @@ fn unmount_during_capture_retires_on_return_and_unwind() {
                         .execute_control(&mount(id.try_into().unwrap()))
                         .unwrap()
                         .reply;
-                    let Reply::Bound { token, .. } = reply else {
+                    let Reply::Mounted { token, .. } = reply else {
                         panic!("bind: {reply:?}")
                     };
                     fillers.push(token);
@@ -385,14 +383,12 @@ fn unmount_during_capture_retires_on_return_and_unwind() {
             assert_eq!(worker.join().is_err(), unwind);
             if !unwind {
                 let reply = service.execute_control(&mount(100)).unwrap().reply;
-                let Reply::Bound { token, .. } = reply else {
+                let Reply::Mounted { token, .. } = reply else {
                     panic!("bind after retirement: {reply:?}")
                 };
                 fillers.push(token);
                 for filler in fillers {
-                    service
-                        .execute_control(&Request::ReleaseUnattached(filler))
-                        .unwrap();
+                    service.unmount(filler).unwrap();
                 }
             }
             assert_eq!(service.workspaces(), Some(0));
@@ -541,9 +537,7 @@ fn supplied_attempt_is_never_republished() {
         assert_eq!(get().unwrap().id, record.id);
         assert_eq!(read(&f, "/original"), "first");
         for token in [first, next] {
-            f.service
-                .execute_control(&Request::ReleaseUnattached(token))
-                .unwrap();
+            f.service.unmount(token).unwrap();
         }
         f.cleanup();
     }

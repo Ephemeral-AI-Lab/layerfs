@@ -136,6 +136,8 @@ pub struct Changes {
     /// never merged, and a row that already exists fails the whole job.
     pub created: Option<u64>,
     pub inodes: Vec<Inode>,
+    /// The mode the one changed inode had before, in a job that sets modes.
+    pub mode_before: Option<u16>,
     pub directory_entries: Vec<DirectoryEntryChange>,
     /// One payload cell of a changed inode, published in the same transaction.
     pub cell: Option<(u64, Cell)>,

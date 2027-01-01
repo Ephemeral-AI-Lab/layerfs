@@ -19,9 +19,9 @@ use support::{write, Fixture};
 const STACK: [u8; 16] = [23; 16];
 
 /// A small deterministic generator (no test dependency).
-struct Lcg(u64);
+pub(super) struct Lcg(pub(super) u64);
 impl Lcg {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 = self
             .0
             .wrapping_mul(6364136223846793005)

@@ -93,7 +93,7 @@ impl Named {
     }
 }
 
-fn no_commit(text: &str) -> SdkRefusal {
+pub(super) fn no_commit(text: &str) -> SdkRefusal {
     refuse(
         "NoSuchCommit",
         format!("no Commit {text} in this project"),
@@ -134,11 +134,13 @@ pub fn attempt(store: &Arc<Store>, stack: &LayerStackRecord, key: &str) -> Resul
     Ok(Saved::Commit(Box::new(record)))
 }
 
-/// The value of one hex digit.
+/// The value of one hex digit, of either case: an id or a prefix is read
+/// the way `unhex` reads it.
 fn digit(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     }
 }
@@ -171,13 +173,23 @@ pub fn not_an_id(text: &str) -> SdkRefusal {
 /// with it (the detail's `matches` is how many); `NoSuchCommit` when none
 /// does.
 pub fn commit(store: &Arc<Store>, stack: &LayerStackRecord, text: &str) -> Result<Saved> {
+    saved(store, stack, commit_id(store, stack, text)?)
+}
+
+/// Resolve the index only. A list reads both records together, after
+/// resolving any short prefixes.
+pub(super) fn commit_id(
+    store: &Arc<Store>,
+    stack: &LayerStackRecord,
+    text: &str,
+) -> Result<NodeId> {
     let hex_text = text.bytes().all(|c| digit(c).is_some());
     if !hex_text || !(PREFIX..=FULL).contains(&text.len()) {
         return Err(not_an_id(text));
     }
     if text.len() == FULL {
         return match args::node(text) {
-            Ok(id) => saved(store, stack, id),
+            Ok(id) => Ok(id),
             Err(_) => Err(no_commit(text)),
         };
     }
@@ -189,7 +201,7 @@ pub fn commit(store: &Arc<Store>, stack: &LayerStackRecord, text: &str) -> Resul
         .published(|history| history.nodes_between(stack.id, &low, &high))
         .map_err(args::published)?;
     match (first, matches) {
-        (Some(id), 1) => saved(store, stack, id),
+        (Some(id), 1) => Ok(id),
         (Some(_), matches) => Err(refuse(
             "InvalidInput",
             format!("{matches} Commits start with {text}: give more of its characters"),

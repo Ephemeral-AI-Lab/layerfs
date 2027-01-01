@@ -53,9 +53,9 @@ impl Stop {
 
 /// What one command's spawn names: the Workspace and exec ids its own
 /// cgroup is named by (`namespaces`), and `spawned`, told the command's
-/// stop handle before it can be waited for. A `spawned` that fails ends
-/// the command at once (or never starts it), and the run answers that
-/// failure.
+/// stop handle while its process waits to become the command. A `spawned`
+/// that fails ends that process, the command never runs, and the run
+/// answers that failure.
 pub struct ExecSlot<'a> {
     /// The Workspace's id (64 hex digits).
     pub workspace: &'a str,

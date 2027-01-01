@@ -379,7 +379,16 @@ fn an_install_over_many_directories_names_all_it_made_stale() {
         .stale_after_install(shown, installed, |stale| {
             match stale {
                 Stale::Inode(serial) => inodes.push(serial),
-                Stale::Entry { parent, name } => {
+                Stale::Entry {
+                    parent,
+                    name,
+                    before,
+                    after,
+                } => {
+                    assert_eq!(
+                        (before.is_some(), after.is_some()),
+                        (name == "old", name == "new")
+                    );
                     assert!(inodes.contains(&parent), "{name} before its directory");
                     entries.push((parent, name.to_owned()));
                 }

@@ -72,18 +72,17 @@ impl Served {
         config.mount_table = Some(table);
         change(&base, &mut config);
         let service = rig.service(Arc::new(ExportServing::start(config)));
-        let bound = service.execute_control(&Request::Mount {
+        let mounted = service.execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([71; 32]).unwrap(),
             target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         });
-        let Reply::Bound { token, .. } = bound.unwrap().reply else {
-            panic!("no binding");
-        };
-        let Reply::Ready(ready) = service
-            .execute_control(&Request::attach(token))
-            .unwrap()
-            .reply
+        let Reply::Mounted {
+            token,
+            ready: Some(ready),
+            ..
+        } = mounted.unwrap().reply
         else {
             panic!("not ready");
         };

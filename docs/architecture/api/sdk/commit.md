@@ -79,8 +79,7 @@ it was forked: its last page answers `forked_from`, the node it was forked
 at (a publication of `main`, else the Commit given to `fork --at`). A fresh
 fork lists no Commit while `branch get` names that node as its head; the
 text output then says `(none: no Commits since the Branch was forked at
-<forked_from>. `commit list <project> main` lists the history
-before it)`. The fork remains the same even if the Branch fast-forwards
+<forked_from>. `commit list <project> <source-branch>` lists the source history)`. The fork remains the same even if the Branch fast-forwards
 to a newer publication without gaining a Commit. On `main` the rows are its publications, each with the
 `source_branch` it came from and the `message` of the Commit it published
 (a publication records no message or caller of its own; `branch publish

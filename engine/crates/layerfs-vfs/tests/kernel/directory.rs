@@ -312,7 +312,9 @@ fn opened_directory_retains_parent_and_metadata_after_forget_and_rmdir() {
     let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     assert_eq!(decide(&b, mount, 0, 0), None);
     let directory = open(&b, mount, 2, serial);
-    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, serial, 1, None)
+        .unwrap();
     b.applied(rmdir(1, "empty"), T2);
     // The removed directory is still listed through its descriptor: its
     // parent as it was, and no name. The job decides that alone.
@@ -340,7 +342,9 @@ fn next_directory_read_observes_parent_moved_by_the_atomic_namespace_job() {
     let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     assert_eq!(decide(&b, mount, 0, 1), None);
     let directory = open(&b, mount, 2, serial);
-    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, serial, 1, None)
+        .unwrap();
     let before = visit(&b, directory, 0, None).unwrap();
     assert_eq!(before.page.parent(), Some(1));
     b.applied(

@@ -210,7 +210,9 @@ pub fn decode(output: &Output) -> SdkValue {
         &output.stdout
     };
     let text = std::str::from_utf8(bytes).unwrap();
-    layerfs_home::json::parse(text).unwrap_or_else(|error| panic!("{error:?}: {text}"))
+    // the last line: a call planned for removal says so before a refusal
+    let last = text.lines().last().unwrap_or_default();
+    layerfs_home::json::parse(last).unwrap_or_else(|error| panic!("{error:?}: {text}"))
 }
 
 /// The answer of `layerfs <words>`, or its refusal code.

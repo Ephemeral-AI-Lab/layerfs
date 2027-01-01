@@ -75,7 +75,8 @@ lands after the merge in its own pull request, but only when it does not
    merge refuses: stop and ask rather than fetching more.
 
 4. **Fix with `file` calls** on `pr-<pr>`, then run the final checks on it
-   in a Sandbox, under the tag (develop-in-layerfs
+   in a Sandbox. Use the [check tag](../contribute-to-layerfs/contribute/pull-request.md)
+   for each final `workspace exec` and the base tag for other calls (develop-in-layerfs
    [work](../develop-in-layerfs/references/work.md)).
 5. **Make the evidence** for the contributor's change and the fix together,
    on a host mount of `pr-<pr>`:

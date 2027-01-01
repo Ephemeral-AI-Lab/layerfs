@@ -52,27 +52,38 @@ fn a_folder_that_was_made_again_lists_what_is_missing_in_it() {
     mounted.end();
 }
 
-/// Another folder of the base is moved to where the removed one was: its names
-/// have no changed row, and they exist all the same.
+/// Another folder of the base is moved to where the removed one was. Which names
+/// of the old one it has as well only the base knows, as none has a changed row:
+/// no such name is called removed, and the list says that it lacks some.
 #[test]
 fn a_folder_that_was_moved_there_lists_what_it_has_not() {
     let mounted = Mounted::new("again-moved", docs);
     fs::remove_dir_all(mounted.path("docs")).unwrap();
     fs::rename(mounted.path("other"), mounted.path("docs")).unwrap();
-    let moved = [
-        ("/docs", "modified", FOLDER),
-        ("/docs/a/deep", "removed", FOLDER),
-        ("/docs/a/deep/two", "removed", FILE),
-        ("/docs/b", "removed", FOLDER),
-        ("/docs/b/three", "removed", FILE),
-        ("/other", "removed", FOLDER),
-    ];
-    mounted.lists(&moved);
+    let entry = |path: &str, change: &str, kind: &str| {
+        (path.to_owned(), change.to_owned(), kind.to_owned())
+    };
+    let docs = entry("/docs", "modified", FOLDER);
+    let other = entry("/other", "removed", FOLDER);
+    let moved = (vec![docs.clone(), other.clone()], true);
     // One of its own names goes as well.
-    fs::remove_file(mounted.path("docs/README")).unwrap();
-    let mut without = moved.to_vec();
-    without.push(("/docs/README", "removed", FILE));
-    mounted.lists(&without);
+    let gone = entry("/docs/README", "removed", FILE);
+    let without = (vec![docs, gone, other], true);
+    for (expected, remove) in [(moved, false), (without, true)] {
+        if remove {
+            fs::remove_file(mounted.path("docs/README")).unwrap();
+        }
+        for forgotten in [false, true] {
+            if forgotten {
+                mounted.forget();
+            }
+            let (entries, partial, _) = mounted.answer(None, None);
+            assert_eq!((entries, partial), expected);
+            for limit in [1, 2, 5] {
+                assert_eq!(mounted.paged(limit), expected, "in pages of {limit}");
+            }
+        }
+    }
     mounted.commit();
     mounted.end();
 }

@@ -19,8 +19,6 @@ pub enum SdkError {
     Refused(SdkRefusal),
     /// The exchange or the daemon's control layer failed.
     Operation(Box<OperationFailure>),
-    /// A mount stopped at bind or attach, with what it acknowledged.
-    Mount(Box<crate::MountFailure>),
 }
 
 /// The answer of one SDK call.
@@ -54,7 +52,6 @@ impl fmt::Display for SdkError {
         match self {
             Self::Refused(refusal) => write!(f, "{}: {}", refusal.code, refusal.message),
             Self::Operation(failure) => failure.fmt(f),
-            Self::Mount(failure) => failure.failure.fmt(f),
         }
     }
 }

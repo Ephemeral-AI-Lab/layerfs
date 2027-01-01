@@ -247,7 +247,7 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
         stamp_tree(source);
     });
     let client = rig.harness.owner.client();
-    let helper = rig.harness.bind(1);
+    let helper = rig.harness.mount(1).token;
     let empty = owners(&rig, helper);
     let ready = rig.mount(2);
     let guard = Mounted(ready.directory.clone());
@@ -385,10 +385,10 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
     assert_eq!(last, empty);
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(
+    assert!(matches!(
         closed.reply,
-        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(closed);
     rig.finish();
 }

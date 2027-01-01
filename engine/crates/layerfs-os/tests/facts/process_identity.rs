@@ -7,7 +7,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_os::process::{self, LocalProcess};
 use nix::sys::signal::Signal;
-#[cfg(target_os = "linux")]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -95,7 +94,6 @@ fn a_process_is_gone_only_on_proof() {
 
 /// Whether `process` was `alive` or `gone` each time until `removed`, and is
 /// gone then.
-#[cfg(target_os = "linux")]
 fn told_until(process: LocalProcess, removed: &AtomicBool) -> bool {
     loop {
         let last = removed.load(Ordering::SeqCst);
@@ -108,9 +106,9 @@ fn told_until(process: LocalProcess, removed: &AtomicBool) -> bool {
     }
 }
 
-/// Linux takes a process away in steps, and what `/proc` says of it changes
-/// with each: whoever asks meanwhile hears `alive` or `gone`, never neither.
-#[cfg(target_os = "linux")]
+/// A kernel takes a process away in steps, and what it says of the process
+/// changes with each: whoever asks meanwhile hears `alive` or `gone`, never
+/// neither.
 #[test]
 fn a_process_that_ended_is_gone_while_the_kernel_removes_it() {
     for round in 0..300 {

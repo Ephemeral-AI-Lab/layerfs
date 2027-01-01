@@ -192,3 +192,126 @@ fn a_call_on_branches_or_commits_finds_its_project_read() {
     drop(service);
     opened.stop();
 }
+
+/// A continuation on a moved Branch, and a side whose first parent is
+/// already inherited but is not the fork itself. A full window must not
+/// turn finding that boundary into a series of ancestry reads.
+#[test]
+fn commit_pages_at_a_commit_fork() {
+    let _turn = rt::postgresql_turn();
+    let Some(mut store) = Store::postgresql("commit_pages") else {
+        return;
+    };
+    let source = store.dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("base"), b"initial\n").unwrap();
+    store.init(&source, &mut |_, _| {});
+    let setup = store.open("setup");
+    rt::fork_work(&setup);
+    let write = |branch: &str, path: &str, n: usize| {
+        let fields = vec![
+            ("branch", t(branch)),
+            ("path", t(path)),
+            ("content", t(&format!("{n}\n"))),
+        ];
+        rt::commit_id(&setup.call("file.write", fields).unwrap())
+    };
+    let fork = |name| {
+        let fields = vec![("name", t(name)), ("from", t(rt::BRANCH))];
+        setup.call("branch.fork", fields).unwrap();
+    };
+    // A window from side contains one own row and 127 inherited ones.
+    for n in 1..126 {
+        write(rt::BRANCH, "/base", n);
+    }
+    let older = write(rt::BRANCH, "/base", 126);
+    let position = write(rt::BRANCH, "/base", 127);
+    fork("side");
+    let side = write("side", "/side", 1);
+    let latest = write(rt::BRANCH, "/base", 128);
+    // The side continued the old run. A cursor on the base Branch can
+    // still cross from its new run back to the previous one.
+    let resumed = setup
+        .call(
+            "commit.list",
+            vec![
+                ("branch", t(rt::BRANCH)),
+                ("at", t(&latest)),
+                ("after", t(&position)),
+                ("limit", SdkValue::Int(1)),
+            ],
+        )
+        .unwrap();
+    let Some(SdkValue::List(rows)) = resumed.get("items") else {
+        panic!("{resumed:?}");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get_text("commit"), Some(older.as_str()));
+    fork("tip");
+    let own: Vec<_> = (1..=5).map(|n| write("tip", "/tip", n)).collect();
+    let fields = vec![("branch", t("tip")), ("with", t("side"))];
+    let merge = setup.call("branch.merge", fields).unwrap();
+    let head = merge.get_text("commit").unwrap();
+    assert!(!merge.get_bool("fastForward"));
+    // The new same-run shortcut must reject a newer row. A different
+    // run still needs the first-parent query, even on a reachable side.
+    for (pin, after) in [(own[2].as_str(), &own[3]), (head, &side)] {
+        let refusal = setup
+            .call(
+                "commit.list",
+                vec![("branch", t("tip")), ("at", t(pin)), ("after", t(after))],
+            )
+            .unwrap_err();
+        assert!(refusal.starts_with("NotInHistory:"), "{refusal}");
+    }
+    setup.stop();
+
+    let mut counts = Vec::new();
+    let mut page = |case: &str, limit, at: Option<&str>, after: Option<&str>| {
+        let mut fields = vec![("branch", t("tip")), ("limit", SdkValue::Int(limit))];
+        fields.extend(at.map(|id| ("at", t(id))));
+        fields.extend(after.map(|id| ("after", t(id))));
+        let opened = store.open_sdk(case);
+        let mut read = |phase: &str| {
+            let tag = format!("{case}.{phase}");
+            let (m, reply) =
+                rt::measure_call(&mut store, &opened, &tag, "commit.list", fields.clone());
+            let trips: u64 = m.roles.iter().map(|role| role[1]).sum();
+            let server = m.server.as_ref().map(|s| s.json(4));
+            println!(
+                "COMMIT_PAGE {tag} trips={trips} ms={:.3} roles={:?} server={}",
+                m.ms,
+                m.roles,
+                server.as_deref().unwrap_or("null")
+            );
+            counts.push(trips);
+            reply.unwrap()
+        };
+        let reply = read("cold");
+        assert_eq!(reply, read("warm"), "{case}");
+        opened.stop();
+        assert_eq!(reply.get_text("at"), Some(at.unwrap_or(head)), "{case}");
+        let Some(SdkValue::List(rows)) = reply.get("items") else {
+            panic!("{case}: no items");
+        };
+        rows.iter()
+            .map(|row| row.get_text("commit").unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // A Commit fork outside the fetched window. After the merge, resume
+    // from the second row of a page pinned before the merge.
+    let first = page("commit_fork", 2, None, None);
+    let later = page("continuation", 2, Some(&own[4]), Some(&own[3]));
+    let end = page("exact_fork", 4, Some(&own[4]), Some(&own[1]));
+    let short = page("side_short", 2, Some(&side), None);
+    let full = page("side_full", 127, Some(&side), None);
+    assert_eq!(first, [head, own[4].as_str()]);
+    assert_eq!(later, [own[2].as_str(), own[1].as_str()]);
+    assert_eq!(end, [own[0].as_str()]);
+    assert_eq!(short, [side.as_str()]);
+    assert_eq!(full, [side.as_str()]);
+    // First and repeat reads for each case. A full boundary window costs
+    // exactly as many trips as the short one.
+    assert_eq!(counts, [7, 3, 10, 6, 10, 6, 22, 13, 22, 13]);
+}

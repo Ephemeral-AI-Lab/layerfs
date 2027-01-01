@@ -16,7 +16,8 @@
 //! - a refusal is explicit. Contention is [`HistoryError::Busy`], not a
 //!   semantic conflict and not a silent retry.
 
-use super::batch::{RecentBindings, RecordedBindings};
+use super::batch::RecordedBindings;
+use super::listing::{BranchWindow, CommitList, ListPosition};
 use crate::error::HistoryResult;
 use crate::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerId, LayerStackId, NodeId};
 use crate::records::{
@@ -309,13 +310,32 @@ pub trait HistoryCatalog: Send + Sync {
         read_context_serial(self, project, target)
     }
 
+    /// Locate a Commit page, including its Branch, pin and previous row.
+    fn list_position(&self, list: CommitList<'_>) -> HistoryResult<ListPosition> {
+        list.serial(self)
+    }
+
+    /// The first-parent window before the fork's reachable history.
+    fn branch_window(
+        &self,
+        head: CommitId,
+        count: usize,
+        fork: NodeId,
+    ) -> HistoryResult<BranchWindow> {
+        BranchWindow::trim(self.first_parent_window(head, count)?, head, fork, |id| {
+            self.is_ancestor(NodeId::Commit(id), fork)
+        })
+    }
+
     /// Whether walking first parents from `head` visits `target`.
     /// A merge's second parent is not a step.
-    /// The caller supplies existing Commit identities. Providers with a
+    /// A missing endpoint is a missing Commit. Providers with a
     /// lineage index can skip whole runs of Commits.
     fn on_first_parent_chain(&self, head: CommitId, target: CommitId) -> HistoryResult<bool> {
         use crate::error::{HistoryError, Missing};
 
+        self.commit(target)?
+            .ok_or(HistoryError::Missing(Missing::Commit))?;
         let mut next = Some(head);
         while let Some(id) = next {
             if id == target {
@@ -883,16 +903,6 @@ pub trait HistoryCatalog: Send + Sync {
     /// one group-block lookup when the backend supports array queries (#274 WS3C).
     fn bindings_of_many(&self, children: &[u64]) -> HistoryResult<RecordedBindings> {
         super::batch::bindings_one_by_one(self, children)
-    }
-
-    /// The next part of these bindings, the newest first, for an inode set
-    /// that may only shrink from part to part.
-    fn recent_bindings(
-        &self,
-        children: &[u64],
-        read: &mut RecentBindings,
-    ) -> HistoryResult<RecordedBindings> {
-        super::batch::bindings_at_once(self, children, read)
     }
 
     /// Tree roots of `nodes` in one batched lookup per node kind when the

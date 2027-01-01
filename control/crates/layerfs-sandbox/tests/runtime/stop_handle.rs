@@ -85,6 +85,25 @@ fn an_ended_group_is_not_signalled() {
     );
 }
 
+/// macOS takes a moment to end a process with much memory and refuses a
+/// signal to its group meanwhile: nothing of it runs, so the cancel succeeds.
+/// It guards `layerfs_os::process::processes`, which leaves such a process out.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_command_that_is_just_ending_is_not_refused() {
+    for _ in 0..5 {
+        let (mut child, stop) =
+            group("exec perl -e '$|=1; $x = \"a\" x 200000000; print \"set\\n\"; sleep 600'");
+        let mut said = [0; 4];
+        child.stdout.take().unwrap().read_exact(&mut said).unwrap();
+        let id = nix::unistd::Pid::from_raw(child.id() as i32);
+        let waiter = reaped(child);
+        nix::sys::signal::killpg(id, Signal::SIGKILL).unwrap();
+        cancel(&stop, Duration::from_secs(1)).unwrap();
+        waiter.join().unwrap();
+    }
+}
+
 #[test]
 fn a_leader_id_that_names_another_process_is_ended() {
     let (mut child, stop) = group("sleep 600");

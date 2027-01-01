@@ -243,6 +243,7 @@ fn a_commit_page_resumes_only_on_the_pinned_first_parent_chain() {
         vec![("branch", t("fast")), ("after", t(&other))],
     );
     assert_eq!(texts(&page, "branch"), ["other"]);
+    assert_eq!(page.get("at"), Some(&SdkValue::Null));
     f.cleanup();
 }
 
@@ -303,6 +304,16 @@ fn a_commit_is_read_by_its_id_or_a_prefix_without_its_branch() {
         assert_eq!(commit.get_text("commit"), Some(id.as_str()), "{given}");
         assert_eq!(commit.get_text("branch"), Some("feat"));
         assert_eq!(commit.get_text("via"), Some("file"));
+    }
+    // the same id and prefixes in uppercase hex read the same Commit, as
+    // `commit.get --attempt` and the hex decoder already read them
+    for given in [
+        id.to_uppercase(),
+        id[..8].to_uppercase(),
+        id[..20].to_uppercase(),
+    ] {
+        let commit = get(&given).unwrap();
+        assert_eq!(commit.get_text("commit"), Some(id.as_str()), "{given}");
     }
     // too short, not hex, or naming nothing
     for (given, code) in [
@@ -726,4 +737,187 @@ fn a_fork_at_a_commit_follows_the_named_branch_history() {
         "NoSuchBranch"
     );
     fixture.cleanup();
+}
+
+#[test]
+fn a_page_checks_branch_limit_pin_and_after_in_order() {
+    let f = seeded("page-refusals");
+    f.fork("one");
+    f.fork("two");
+    f.apply("one", vec![write("/first", "first")]);
+    let first = head(&f, "one");
+    f.apply("one", vec![write("/second", "second")]);
+    let pin = head(&f, "one");
+    let page = f.call(
+        "commit.list",
+        vec![
+            ("branch", t("one")),
+            ("at", t(&pin[..12])),
+            ("after", t(&pin[..12])),
+        ],
+    );
+    assert_eq!(texts(&page, "commit"), [&first]);
+    let missing = format!("12{}", "00".repeat(32));
+    for (branch, limit, at, expected) in [
+        ("absent", 0, "bad", "NoSuchBranch"),
+        ("one", 0, &missing, "InvalidInput"),
+        ("one", 1, &missing, "NoSuchCommit"),
+        ("two", 1, &pin, "NotInHistory"),
+        ("one", 1, &pin, "InvalidInput"),
+    ] {
+        let err = refused(
+            &f,
+            "commit.list",
+            vec![
+                ("branch", t(branch)),
+                ("limit", SdkValue::Int(limit)),
+                ("at", t(at)),
+                ("after", t("bad")),
+            ],
+        );
+        assert_eq!(err.code, expected, "{err:?}");
+    }
+    f.cleanup();
+}
+
+fn check_commit_pages(f: &Fixture, branch: &str, at: Option<&str>, expected: &[&str]) {
+    for limits in [[100_usize; 3], [1, 3, 2]] {
+        let mut offset = 0;
+        for limit in limits.into_iter().cycle() {
+            let mut fields = vec![
+                ("branch", t(branch)),
+                ("limit", SdkValue::Int(limit as i64)),
+            ];
+            if let Some(pin) = at {
+                fields.push(("at", t(pin)));
+            }
+            if offset > 0 {
+                fields.push(("after", t(expected[offset - 1])));
+            }
+            let page = f.call("commit.list", fields);
+            let end = (offset + limit).min(expected.len());
+            let next = (end < expected.len()).then(|| expected[end - 1]);
+            assert_eq!(
+                texts(&page, "commit"),
+                &expected[offset..end],
+                "{branch} at {at:?} offset {offset} limit {limit}"
+            );
+            assert_eq!(page.get_text("next"), next, "{page:?}");
+            if next.is_none() {
+                break;
+            }
+            offset = end;
+        }
+    }
+}
+
+#[test]
+fn a_fast_forward_to_a_publication_keeps_an_empty_list_unpinned() {
+    let f = seeded("history-commit-empty");
+    f.fork("empty");
+    f.fork("source");
+    f.chmods("source", &[("/a.txt", 0o600)], 77);
+    f.call("branch.publish", vec![("branch", t("source"))]);
+    let updated = merge(&f, vec![("branch", t("empty")), ("with", t("main"))]).unwrap();
+    assert!(updated.get_bool("fastForward"), "{updated:?}");
+    let empty = f.call("commit.list", vec![("branch", t("empty"))]);
+    assert!(items(&empty).is_empty());
+    assert_eq!(empty.get("at"), Some(&SdkValue::Null));
+    f.cleanup();
+}
+
+#[test]
+fn commit_pages_match_a_seeded_dag_at_every_reachable_commit() {
+    use crate::ancestry_oracle::Lcg;
+    use std::collections::HashMap;
+
+    let f = seeded("history-commit-dag");
+    let mut rng = Lcg(1840);
+    let initial = head(&f, "main");
+    for branch in ["source", "fast", "replacement"] {
+        f.fork(branch);
+    }
+    let one = f.chmods("source", &[("/a.txt", 0o600)], 77);
+    let two = f.chmods("source", &[("/dir/b.txt", 0o600)], 78);
+    let fast = merge(&f, vec![("branch", t("fast")), ("with", t("source"))]).unwrap();
+    assert!(fast.get_bool("fastForward"), "{fast:?}");
+    check_commit_pages(&f, "fast", None, &[&two, &one]);
+
+    // Record only first-parent edges created after tip's fork. All older
+    // nodes are inherited, even on sides that never pass through the fork.
+    f.apply("fast", vec![write("/base", "base\n")]);
+    f.call("branch.fork", vec![("name", t("tip")), ("from", t("fast"))]);
+    let mut tip = head(&f, "fast");
+    let mut pins = vec![one, two, tip.clone()];
+    let mut parents = HashMap::new();
+    for round in 0..5 {
+        // A side can start at an inherited Commit, a merge or a past side.
+        let name = format!("side{round}");
+        let mut side = pins[rng.below(pins.len())].clone();
+        f.call(
+            "branch.fork",
+            vec![("name", t(&name)), ("from", t("tip")), ("at", t(&side))],
+        );
+        for i in 0..=rng.below(3) {
+            f.apply(&name, vec![write(&format!("/{name}-{i}"), "side\n")]);
+            let new = head(&f, &name);
+            parents.insert(new.clone(), side);
+            side = new;
+            pins.push(side.clone());
+        }
+        f.apply("tip", vec![write(&format!("/tip-{round}"), "tip\n")]);
+        let left = head(&f, "tip");
+        parents.insert(left.clone(), tip);
+        pins.push(left.clone());
+        let merged = merge(&f, vec![("branch", t("tip")), ("with", t(&name))]).unwrap();
+        assert!(!merged.get_bool("fastForward") && !merged.get_bool("unchanged"));
+        tip = merged.get_text("commit").unwrap().to_owned();
+        parents.insert(tip.clone(), left);
+        pins.push(tip.clone());
+
+        // A second parent is a valid pin, never a continuation of the merge.
+        let bad = refused(
+            &f,
+            "commit.list",
+            vec![("branch", t("tip")), ("at", t(&tip)), ("after", t(&side))],
+        );
+        assert_eq!(bad.code, "NotInHistory", "{bad:?}");
+    }
+    for pin in &pins {
+        let mut expected = Vec::new();
+        let mut node = pin;
+        while let Some(parent) = parents.get(node) {
+            expected.push(node.as_str());
+            node = parent;
+        }
+        check_commit_pages(&f, "tip", Some(pin), &expected);
+        if pin == &tip {
+            check_commit_pages(&f, "tip", None, &expected);
+        }
+    }
+
+    // A forced overwrite changes the tree, but both publications' source
+    // histories are inherited by the next Branch forked from main.
+    f.call("branch.publish", vec![("branch", t("tip"))]);
+    let published = head(&f, "main");
+    f.apply("replacement", vec![write("/replace", "replacement\n")]);
+    let replacement = head(&f, "replacement");
+    let stale = refused(&f, "branch.publish", vec![("branch", t("replacement"))]);
+    assert_eq!(stale.code, "HeadMoved", "{stale:?}");
+    f.call(
+        "branch.publish",
+        vec![
+            ("branch", t("replacement")),
+            ("force", SdkValue::Bool(true)),
+        ],
+    );
+    let latest = head(&f, "main");
+    check_commit_pages(&f, "main", None, &[&latest, &published, &initial]);
+    check_commit_pages(&f, "main", Some(&published), &[&published, &initial]);
+    f.fork("child");
+    pins.push(replacement);
+    for pin in &pins {
+        check_commit_pages(&f, "child", Some(pin), &[]);
+    }
+    f.cleanup();
 }

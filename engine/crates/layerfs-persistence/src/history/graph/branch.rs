@@ -102,6 +102,11 @@ pub(crate) fn taken(
     }
 }
 
+/// The Branch name lookup for a page's batched reads.
+pub(crate) fn ask_branch_named(stack: LayerStackId, name: &HistoryName) -> Asked {
+    (BRANCH_BY_NAME, params![stack.as_slice(), name.as_str()])
+}
+
 /// Reads one Branch by its name in a stack, through the unique name index.
 pub(crate) fn branch_named(
     tx: &Transaction<'_>,

@@ -6,6 +6,7 @@ use super::{
     lineage::ancestry,
     provider::HistoryProvider,
 };
+use layerfs_history::catalog::listing::{BranchWindow, CommitList, ListPosition};
 use layerfs_history::*;
 
 impl HistoryProvider {
@@ -82,15 +83,6 @@ impl HistoryCatalog for HistoryProvider {
             self.read_statement(|tx| hints::of_many(tx, &mut read))?;
         }
         Ok(read.found())
-    }
-    fn recent_bindings(
-        &self,
-        children: &[u64],
-        read: &mut RecentBindings,
-    ) -> HistoryResult<RecordedBindings> {
-        let part = hints::Recent::of(children, read);
-        let rows = self.read_statement(|tx| hints::recent(tx, &part))?;
-        part.take(&rows, read)
     }
     fn node_roots(
         &self,
@@ -566,8 +558,111 @@ impl HistoryCatalog for HistoryProvider {
         }
     }
 
+    fn list_position(&self, list: CommitList<'_>) -> HistoryResult<ListPosition> {
+        use super::lineage::records;
+        if list.at.is_none() && list.after.is_none() {
+            return list.serial(self);
+        }
+        let postgres = matches!(self.engine, crate::backend::Engine::Postgres(_));
+        // A pinned continuation names both ends of the first-parent test.
+        // Learn their lines with the records, then the head and fork lines
+        // together once the Branch is known. Decode only as locate asks.
+        let pins = match (list.branch, list.at, list.after) {
+            (Some(_), Some(NodeId::Commit(a)), Some(NodeId::Commit(b))) if postgres => Some([a, b]),
+            _ => None,
+        };
+        self.read(|tx| {
+            let tx = &tx.remembering();
+            tx.learn(|| {
+                let branch = list
+                    .branch
+                    .map(|name| branch::ask_branch_named(list.stack.id, name));
+                let nodes = list
+                    .at
+                    .into_iter()
+                    .chain(list.after)
+                    .map(|node| match node {
+                        NodeId::Commit(id) => commit::ask_commit(id),
+                        NodeId::Layer(id) => layerstack::ask_layer(id),
+                    });
+                let lines = pins.into_iter().flatten().map(records::ask_commit_line);
+                branch.into_iter().chain(nodes).chain(lines)
+            })?;
+            list.locate(
+                |name| {
+                    let branch = branch::branch_named(tx, list.stack.id, name)?;
+                    if let (Some(_), Some(row)) = (pins, &branch) {
+                        tx.learn(|| {
+                            let fork = match row.forked_from {
+                                Some(NodeId::Commit(id)) => Some(id),
+                                _ => None,
+                            };
+                            row.head_commit
+                                .into_iter()
+                                .chain(fork)
+                                .map(records::ask_commit_line)
+                        })?;
+                    }
+                    Ok(branch)
+                },
+                |id| match id {
+                    NodeId::Commit(id) => Ok(commit::commit(tx, id)?
+                        .map(Box::new)
+                        .map(NodeRecord::Commit)),
+                    NodeId::Layer(id) => Ok(layerstack::layer(tx, id)?.map(NodeRecord::Layer)),
+                },
+                |ancestor, descendant| {
+                    tx.learn(|| {
+                        [ancestor, descendant].into_iter().map(|node| match node {
+                            NodeId::Commit(id) => records::ask_commit_line(id),
+                            NodeId::Layer(id) => records::ask_layer_line(id),
+                        })
+                    })?;
+                    ancestry::is_ancestor(tx, ancestor, descendant)
+                },
+                |head, target| {
+                    if !postgres {
+                        return commit::ancestry_contains(tx, Some(head), target);
+                    }
+                    if pins.is_some() {
+                        let a = records::commit_line(tx, head)?;
+                        let b = records::commit_line(tx, target)?;
+                        if a.run == b.run {
+                            return Ok(a.depth >= b.depth);
+                        }
+                    }
+                    records::chain_contains(tx, head, target)
+                },
+            )
+        })
+    }
+
     fn on_first_parent_chain(&self, head: CommitId, target: CommitId) -> HistoryResult<bool> {
-        self.read(|tx| commit::ancestry_contains(tx, Some(head), target))
+        match &self.engine {
+            crate::backend::Engine::Postgres(_) => self.read_statement_once(|tx| {
+                super::lineage::records::chain_contains(tx, head, target)
+            }),
+            crate::backend::Engine::Sqlite(_) => {
+                self.read(|tx| commit::ancestry_contains(tx, Some(head), target))
+            }
+        }
+    }
+
+    fn branch_window(
+        &self,
+        head: CommitId,
+        count: usize,
+        fork: NodeId,
+    ) -> HistoryResult<BranchWindow> {
+        match &self.engine {
+            crate::backend::Engine::Postgres(_) => self.read_statement(|tx| {
+                super::lineage::records::chain_window(tx, head, count, Some(fork))
+            }),
+            crate::backend::Engine::Sqlite(_) => {
+                let rows = self.first_parent_window(head, count)?;
+                self.read(|tx| ancestry::branch_window(tx, head, fork, rows))
+            }
+        }
     }
 
     fn first_parent_window(
@@ -577,9 +672,9 @@ impl HistoryCatalog for HistoryProvider {
     ) -> HistoryResult<Vec<HistoryResult<ChainRow>>> {
         match &self.engine {
             // One fenced statement (#818 H4).
-            crate::backend::Engine::Postgres(_) => {
-                self.read_statement(|tx| super::lineage::records::chain_window(tx, head, count))
-            }
+            crate::backend::Engine::Postgres(_) => self
+                .read_statement(|tx| super::lineage::records::chain_window(tx, head, count, None))
+                .map(|window| window.rows),
             // Today's statements in today's order: the default's body.
             crate::backend::Engine::Sqlite(_) => {
                 layerfs_history::catalog::first_parent_window_serial(self, head, count)

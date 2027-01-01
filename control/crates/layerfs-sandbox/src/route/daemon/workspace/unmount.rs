@@ -17,18 +17,6 @@ pub enum Unmounted {
 }
 
 impl WorkspaceApi<'_> {
-    /// A failed Attach can only be reported released after a confirmed Close.
-    pub fn release_unattached(
-        &mut self,
-        token: WorkspaceToken,
-    ) -> Result<(), Box<OperationFailure>> {
-        let request = Request::ReleaseUnattached(token);
-        match self.exchange(request.clone())? {
-            Reply::Unmounted(closed, CommitKnowledge::Absent) if closed == token => Ok(()),
-            reply => Err(OperationFailure::unexpected(request, reply)),
-        }
-    }
-
     /// Resume only a definite refusal of the already detached generation.
     pub fn resume_release(
         &mut self,

@@ -384,16 +384,16 @@ impl Kept {
 /// Any stored root, the Branch's current one or not, walked completely
 /// through the client of a short bind that is closed again.
 fn stored(rig: &Rig, tag: u8, root: ObjectId) -> Flat {
-    let token = rig.harness.bind(tag);
+    let token = rig.harness.mount(tag).token;
     let operation = rig.harness.service.operation(token).unwrap();
     let flat = model::canonical(operation.client(), root);
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
     let closed = rig.harness.release(token).unwrap();
-    assert_eq!(
+    assert!(matches!(
         closed.reply,
-        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     flat
 }
 

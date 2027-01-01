@@ -1,8 +1,11 @@
 //! Host full-root acquisition over public constructors and real host storage.
 #![cfg(unix)]
 use crate::support;
+use layerfs_content::filesystem::tree::directory::read::{list_after, DirectoryReadWork};
+use layerfs_content::filesystem::tree::entries::TreeTable;
+use layerfs_content::filesystem::{DirectoryRoot, FilesystemRootId, SymlinkTarget};
 use layerfs_content::object::inode_leaf::InodeKind;
-use layerfs_content::{read_all, FilesystemRead, LogicalPath};
+use layerfs_content::{read_all, AuthenticatedObjects};
 use layerfs_history::HistoryCatalog;
 #[cfg(target_os = "macos")]
 use layerfs_history::HistoryCatalogConfig;
@@ -87,46 +90,47 @@ fn acquire_and_verify(
     // All later reads use the published complete root, with no host fallback.
     fs::remove_dir_all(&fixture.source).unwrap();
     let reader = store.reader().unwrap();
-    let mut view = FilesystemRead::new(
-        &reader,
-        layerfs_content::filesystem::root::FilesystemRootId(initialized.root),
-    )
-    .unwrap();
-    let index = view
-        .resolve(&LogicalPath::new(".git/index").unwrap())
-        .unwrap();
-    let alias = view
-        .resolve(&LogicalPath::new(".cache/index-alias").unwrap())
-        .unwrap();
-    let copied = view
-        .resolve(&LogicalPath::new("output/index-copy").unwrap())
-        .unwrap();
-    assert_eq!(index.serial, alias.serial);
-    assert_ne!(index.serial, copied.serial);
-    assert_eq!(index.value.content_root, copied.value.content_root);
-    assert_eq!(index.value.namespace_ref_count, 2);
-    assert_eq!(copied.value.namespace_ref_count, 1);
+    let tree = TreeTable::open(&reader, FilesystemRootId(initialized.root)).unwrap();
+    let resolve = |path: &str| {
+        let serial = tree.at(&reader, path).unwrap().expect(path);
+        (serial, tree.value(&reader, serial).unwrap().expect(path))
+    };
+    let index = resolve(".git/index");
+    let alias = resolve(".cache/index-alias");
+    let copied = resolve("output/index-copy");
+    assert_eq!(index.0, alias.0);
+    assert_ne!(index.0, copied.0);
+    assert_eq!(index.1.content_root, copied.1.content_root);
+    assert_eq!(index.1.namespace_ref_count, 2);
+    assert_eq!(copied.1.namespace_ref_count, 1);
     let mut pending = vec![String::new()];
     let mut seen_files = BTreeMap::new();
     let mut seen_links = BTreeMap::new();
     let mut seen = 0;
     while let Some(path) = pending.pop() {
         seen += 1;
-        let logical = LogicalPath::new(&path).unwrap();
-        let inode = view.resolve(&logical).unwrap();
+        let (_, inode) = resolve(&path);
         // Project Init writes the inline form: no row names an attribute root.
         assert!(
             matches!(
-                inode.value.metadata_root,
+                inode.metadata_root,
                 layerfs_content::object::inode_leaf::InodeMetadata::Inline(_)
             ),
             "{path}: Init must write the inline metadata form"
         );
-        match inode.value.kind {
+        match inode.kind {
             InodeKind::Directory => {
                 let mut after = None;
                 loop {
-                    let page = view.list(&logical, after.as_ref(), 2, 1024).unwrap();
+                    let page = list_after(
+                        &reader,
+                        DirectoryRoot(inode.content_root),
+                        after.as_ref(),
+                        2,
+                        1024,
+                        &mut DirectoryReadWork::default(),
+                    )
+                    .unwrap();
                     for (name, _) in page.entries {
                         pending.push(if path.is_empty() {
                             name.as_str().to_owned()
@@ -143,12 +147,7 @@ fn acquire_and_verify(
             InodeKind::RegularFile => {
                 let mut body = Vec::new();
                 Timing::disabled("full-root.read", |scope| {
-                    read_all(
-                        &reader,
-                        inode.value.content_root,
-                        &mut body,
-                        scope.child("file"),
-                    )
+                    read_all(&reader, inode.content_root, &mut body, scope.child("file"))
                 })
                 .0
                 .unwrap();
@@ -157,14 +156,16 @@ fn acquire_and_verify(
             InodeKind::Symlink => {
                 let portable = layerfs_content::filesystem::tree::attribute::read::read_portable(
                     &reader,
-                    inode.value.metadata_root,
+                    inode.metadata_root,
                     InodeKind::Symlink,
                     &mut layerfs_content::filesystem::tree::attribute::read::AttributeReadWork::default(
                     ),
                 )
                 .unwrap();
                 assert_eq!(portable.mode, 0o777);
-                seen_links.insert(path, view.readlink(&logical).unwrap().as_bytes().to_vec());
+                let stored = reader.read_canonical(inode.content_root).unwrap();
+                let target = SymlinkTarget::decode(&stored).unwrap();
+                seen_links.insert(path, target.as_bytes().to_vec());
             }
         }
     }
@@ -177,16 +178,8 @@ fn acquire_and_verify(
         links.into_iter().map(|(p, b)| (p.to_owned(), b)).collect()
     );
     assert_eq!(initialized.entries, seen);
-    assert_eq!(
-        view.resolve(&LogicalPath::new("empty").unwrap())
-            .unwrap()
-            .value
-            .kind,
-        InodeKind::Directory
-    );
-    assert!(view
-        .resolve(&LogicalPath::new("external-never-imported").unwrap())
-        .is_err());
+    assert_eq!(resolve("empty").1.kind, InodeKind::Directory);
+    assert_eq!(tree.at(&reader, "external-never-imported").unwrap(), None);
     println!(
         "S9_COMPLETE_ROOT entries={} work={:?}",
         initialized.entries, initialized.namespace_work

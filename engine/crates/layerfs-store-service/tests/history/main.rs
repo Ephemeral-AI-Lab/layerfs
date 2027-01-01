@@ -2,12 +2,12 @@ mod ancestry_oracle;
 mod blame_coarse;
 mod depth;
 mod file_history;
-mod get_history;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
 mod kept_plans;
 mod level_walk;
+mod list_workspaces;
 mod listing;
 mod merge_base_candidates;
 mod page_budget;

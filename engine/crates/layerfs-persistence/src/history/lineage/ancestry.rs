@@ -90,9 +90,12 @@ fn contains_with(
     if commit.newest > d.newest() {
         return Ok(false);
     }
-    // A run is one first-parent path.
-    if matches!(d, Line::Commit(d) if d.run == commit.run && commit.depth <= d.depth) {
-        return Ok(true);
+    // A run is one first-parent path. A deeper Commit on it cannot
+    // also be an ancestor of an earlier one, even through a merge.
+    if let Line::Commit(other) = d {
+        if other.run == commit.run {
+            return Ok(commit.depth <= other.depth);
+        }
     }
     let absorbed = records::absorbed_height(tx, commit)?;
     if absorbed <= d.newest() {
@@ -142,6 +145,37 @@ pub(crate) fn is_ancestor(
         return Ok(false);
     }
     contains(tx, &a, &d)
+}
+
+/// All probes in one window ask about the same fork. Build its local
+/// segments lazily, only if the indexed ancestry shortcuts cannot decide.
+pub(crate) fn branch_window(
+    tx: &Transaction<'_>,
+    head: CommitId,
+    fork: NodeId,
+    rows: Vec<HistoryResult<layerfs_history::ChainRow>>,
+) -> HistoryResult<layerfs_history::catalog::listing::BranchWindow> {
+    let mut local = None;
+    let mut line = None;
+    layerfs_history::catalog::listing::BranchWindow::trim(rows, head, fork, |id| {
+        let fork = match &line {
+            Some(line) => line,
+            None => line.insert(Line::read(tx, fork)?),
+        };
+        let candidate = Line::read(tx, NodeId::Commit(id))?;
+        if candidate.stack() != fork.stack() {
+            return Ok(false);
+        }
+        contains_with(tx, &candidate, fork, |commit, _, _| {
+            if local.is_none() {
+                local = Some(segments(tx, fork, fork.newest() + 1)?);
+            }
+            Ok(local
+                .as_ref()
+                .and_then(|runs| runs.get(&commit.run))
+                .is_some_and(|s| commit.depth <= s.hi))
+        })
+    })
 }
 
 /// How `left` and `right` stand to each other. Whether one holds the other

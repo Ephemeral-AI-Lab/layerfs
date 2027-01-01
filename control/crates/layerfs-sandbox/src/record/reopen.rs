@@ -540,15 +540,16 @@ impl RecordedDaemon {
             start: self.record.start_time,
             boot: self.record.boot,
         };
+        // `alive` first: a process that ends between the two reads is gone
+        if process.boot.is_some() && process.alive() {
+            return Ok(true);
+        }
         if process.boot.is_some() && process.gone() {
             return Ok(false);
         }
-        if process.boot.is_none() || !process.alive() {
-            return Err(refused(
-                "Unavailable",
-                "its recorded process could not be read: it is neither running nor proven gone",
-            ));
-        }
-        Ok(true)
+        Err(refused(
+            "Unavailable",
+            "its recorded process could not be read: it is neither running nor proven gone",
+        ))
     }
 }
