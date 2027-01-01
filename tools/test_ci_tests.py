@@ -72,6 +72,14 @@ class SelectionAgainstTheTree(unittest.TestCase):
         gone = change("engine/crates/layerfs-vfs/tests/file/gone.rs")
         self.assertEqual(list(gone.packages), ["layerfs-vfs"])
 
+    def test_quick_can_build_the_protocol_wire_tests_without_other_crates_tests(self):
+        # Cargo applies --test NAME across the workspace before the runner filters by package.
+        path = "engine/crates/layerfs-protocol/tests/wire/protocol_wire_contract.rs"
+        change = ci_tests.Change([path], self.meta)
+        self.assertEqual(list(change.programs), [("layerfs-protocol", "wire")])
+        owners = [package for package, name, _ in ci_tests.test_targets(self.meta) if name == "wire"]
+        self.assertEqual(owners, ["layerfs-protocol"])
+
     def test_a_file_no_part_owns_brings_in_everything_and_a_document_nothing(self):
         for path in ("Cargo.lock", "Cargo.toml", ".cargo/config.toml", "new-folder/new.file"):
             self.assertEqual(ci_tests.Change([path], self.meta).everything, [path])
