@@ -292,3 +292,44 @@ fn a_removal_takes_closed_folders_and_goes_through_no_link() {
     assert!(staged::remove(&dir).is_err());
     assert_eq!(fs::read(kept.join("sub/f")).unwrap(), b"kept");
 }
+
+/// All that was written can be opened by its whole path once the folder has
+/// its last name, a shorter or a longer one, also below a link, and no path
+/// is refused that the system takes, however the name is written.
+#[test]
+fn no_path_is_too_long_after_the_rename() {
+    let temp = TempDir::new("staged-rename");
+    let far = temp.path().join("l".repeat(60));
+    fs::create_dir(&far).unwrap();
+    symlink(&far, temp.path().join("s")).unwrap();
+    for parent in [temp.path().join("s"), far] {
+        for name in [1, 32, 33, 200] {
+            let (dir, dest) = (parent.join("t".repeat(32)), parent.join("n".repeat(name)));
+            fs::create_dir(&dir).unwrap();
+            let written = format!("{}//{}//", parent.display(), "n".repeat(name));
+            let mut writer = Writer::open(&dir, true)
+                .unwrap()
+                .renamed_to(written.as_ref());
+            let mut at = String::from("d");
+            writer.write(folder(&at)).unwrap();
+            // folders as far as they go, then names of one byte more each
+            let step = "d".repeat(20);
+            while writer.write(folder(&format!("{at}/{step}"))).is_ok() {
+                at = format!("{at}/{step}");
+            }
+            let files: Vec<_> = (1..=step.len())
+                .map(|len| format!("{at}/{}", "f".repeat(len)))
+                .take_while(|file| writer.write(piece(file, 0, b"x")).is_ok())
+                .collect();
+            let longest = if name > 32 { &dest } else { &dir };
+            let refused = longest.join(format!("{at}/{}", "f".repeat(files.len() + 1)));
+            let told = fs::symlink_metadata(refused).unwrap_err();
+            assert_eq!(told.raw_os_error(), Some(libc::ENAMETOOLONG), "{name}");
+            fs::rename(&dir, &dest).unwrap();
+            for file in &files {
+                assert_eq!(fs::read(dest.join(file)).unwrap(), b"x", "{name}");
+            }
+            staged::remove(&dest).unwrap();
+        }
+    }
+}

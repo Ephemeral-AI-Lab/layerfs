@@ -341,6 +341,8 @@ verified staging folder of a killed export, or of one that could not remove
 it, is swept on the next `project.export` or Store maintenance call without
 touching concurrent or unrelated folders
 ([`project/export/`](../../../../control/crates/layerfs-store/src/data/project/export/mod.rs)).
+A project with a path that is too long for the system below the destination
+is refused `Failed`, naming that path, and nothing is put in place.
 Progress events are `{phase, done, total}`: `prepare`, `export` and
 `finalize`, `done` the bytes written so far and `total` the pinned node's
 recorded logical bytes (one record read, no prescan; a worker sends it in

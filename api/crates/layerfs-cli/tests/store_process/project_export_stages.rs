@@ -422,6 +422,32 @@ fn a_refused_export_of_deep_folders_leaves_nothing() {
     let told = text(&out.stderr);
     assert!(told.contains("File name too long"), "{told}");
     assert!(staging_left(&far).is_empty(), "{:?}", staging_left(&far));
+    // one folder up the file's path fits, but not below a name of 200 bytes
+    let near = far.parent().unwrap();
+    let long = near.join("n".repeat(200));
+    let words =
+        |dest: &Path| ["project", "export", "s/p", dest.to_str().unwrap()].map(String::from);
+    let out = run(&mut layerfs(
+        &home,
+        &words(&long).each_ref().map(String::as_str),
+    ));
+    let told = text(&out.stderr);
+    assert!(told.contains("File name too long"), "{told}");
+    assert!(!long.exists() && staging_left(near).is_empty());
+    call(
+        &home,
+        &words(&near.join("out")).each_ref().map(String::as_str),
+    );
+    let file = near.join("out").join(&deep).join(&name);
+    assert_eq!(std::fs::read(file).unwrap(), b"deep\n");
+    // one file is not below the destination: only its own path counts
+    let one = far.join("q".repeat(80));
+    std::fs::create_dir(&one).unwrap();
+    let (one, path) = (one.join("n".repeat(200)), format!("/{deep}/{name}"));
+    let mut words = words(&one).to_vec();
+    words.extend(["--path".into(), path]);
+    call(&home, &words.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(std::fs::read(one).unwrap(), b"deep\n");
     assert!(
         tracking_left(&home).is_empty(),
         "{:?}",
