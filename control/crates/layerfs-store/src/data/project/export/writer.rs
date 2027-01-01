@@ -25,6 +25,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 /// `finalize`.
 pub(super) struct LocalWriter {
     guard: StagingGuard,
+    staged: staged::Writer,
     files: u64,
     directories: u64,
     symlinks: u64,
@@ -53,6 +54,7 @@ impl LocalWriter {
         }
         let guard = StagingGuard::create(owner, dest)?;
         let mut writer = Self {
+            staged: staged::Writer::open(guard.path(), true)?,
             guard,
             files: 0,
             directories: 0,
@@ -102,7 +104,7 @@ impl LocalWriter {
     pub(super) fn write_part(&mut self, context: &mut Events<'_>, part: &[u8]) -> Result<()> {
         let mut reader = Reader::new(part);
         while let Some(record) = reader.next_record()? {
-            staged::write_exported(self.guard.path(), record)?;
+            self.staged.write(record)?;
             match record {
                 Record::Directory { .. } => {
                     self.directories += 1;
