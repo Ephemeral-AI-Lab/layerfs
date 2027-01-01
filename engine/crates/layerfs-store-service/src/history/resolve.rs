@@ -134,11 +134,13 @@ pub fn attempt(store: &Arc<Store>, stack: &LayerStackRecord, key: &str) -> Resul
     Ok(Saved::Commit(Box::new(record)))
 }
 
-/// The value of one hex digit.
+/// The value of one hex digit, of either case: an id or a prefix is read
+/// the way `unhex` reads it.
 fn digit(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     }
 }

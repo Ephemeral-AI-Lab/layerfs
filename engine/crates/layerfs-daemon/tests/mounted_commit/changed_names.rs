@@ -11,7 +11,6 @@ use nix::libc;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// One mounted Workspace over an installed Store.
 pub(crate) struct Mounted {

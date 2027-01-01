@@ -196,6 +196,16 @@ fn a_commit_is_read_by_its_id_or_a_prefix_without_its_branch() {
         assert_eq!(commit.get_text("branch"), Some("feat"));
         assert_eq!(commit.get_text("via"), Some("file"));
     }
+    // the same id and prefixes in uppercase hex read the same Commit, as
+    // `commit.get --attempt` and the hex decoder already read them
+    for given in [
+        id.to_uppercase(),
+        id[..8].to_uppercase(),
+        id[..20].to_uppercase(),
+    ] {
+        let commit = get(&given).unwrap();
+        assert_eq!(commit.get_text("commit"), Some(id.as_str()), "{given}");
+    }
     // too short, not hex, or naming nothing
     for (given, code) in [
         (&id[..7], "InvalidInput"),
