@@ -2,7 +2,9 @@
 use crate::store::{handle::Counts, PortError, ReadAdmissionError};
 use layerfs_content::{ObjectId, VerifiedObject};
 use layerfs_history::{BranchId, BranchSnapshot, HistoryCatalog};
-use layerfs_storage::{read::CapturedLocators, Diagnostics, KeptReads, ReadCache, Storage};
+use layerfs_storage::{
+    read::CapturedLocators, Diagnostics, KeptReads, ReadCache, Storage, StorageResult,
+};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -81,6 +83,15 @@ struct State {
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// Bytes of caches the control reader keeps between two calls at most.
 const LEFT_BYTES: usize = 1024 * 1024;
+
+/// What an object demand counts: itself and the ids it names.
+fn objects(counts: &Counts) -> [&AtomicU64; 2] {
+    [&counts.objects, &counts.object_ids]
+}
+/// What a length demand counts: itself and the ids it names.
+fn lengths(counts: &Counts) -> [&AtomicU64; 2] {
+    [&counts.lengths, &counts.length_ids]
+}
 
 pub(crate) struct ReadSession {
     pub index: usize,
@@ -183,6 +194,20 @@ impl ReadSession {
             }
         })
     }
+    /// One demand of `ids`, counted by `counted` before it is read.
+    fn demand<T>(
+        &self,
+        counted: fn(&Counts) -> [&AtomicU64; 2],
+        ids: &[ObjectId],
+        read: impl FnOnce(&StoreReader, &mut Option<KeptReads>) -> StorageResult<T>,
+    ) -> Result<T, Arc<PortError>> {
+        self.attempt(|handle, cache, counts| {
+            let [demands, named] = counted(counts);
+            demands.fetch_add(1, Ordering::Relaxed);
+            named.fetch_add(ids.len() as u64, Ordering::Relaxed);
+            read(handle, cache).map_err(PortError::Storage)
+        })
+    }
     /// One object demand within `budget` canonical bytes, refused before
     /// any fetch otherwise (#272; `usize::MAX` for the Store's own bound).
     pub fn objects(
@@ -205,11 +230,7 @@ impl ReadSession {
         captured: Option<&Arc<CapturedLocators>>,
         budget: usize,
     ) -> Result<Vec<VerifiedObject>, Arc<PortError>> {
-        self.attempt(|handle, cache, counts| {
-            counts.objects.fetch_add(1, Ordering::Relaxed);
-            counts
-                .object_ids
-                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.demand(objects, ids, |handle, cache| {
             self.cached(cache, |cache| match (cache, captured) {
                 (Some(cache), Some(locators)) => handle
                     .storage
@@ -228,12 +249,8 @@ impl ReadSession {
     pub fn objects_each_verified(
         &self,
         ids: &[ObjectId],
-    ) -> Result<Vec<layerfs_storage::StorageResult<VerifiedObject>>, Arc<PortError>> {
-        self.attempt(|handle, cache, counts| {
-            counts.objects.fetch_add(1, Ordering::Relaxed);
-            counts
-                .object_ids
-                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+    ) -> Result<Vec<StorageResult<VerifiedObject>>, Arc<PortError>> {
+        self.demand(objects, ids, |handle, cache| {
             self.cached(cache, |cache| match cache {
                 Some(cache) => handle.storage.read_each_kept_verified(cache, ids),
                 None => handle.storage.reader()?.read_objects_each_verified(ids),
@@ -248,15 +265,8 @@ impl ReadSession {
         ids: &[ObjectId],
         budget: usize,
     ) -> Result<Vec<Vec<u8>>, Arc<PortError>> {
-        self.attempt(|handle, _, counts| {
-            counts.objects.fetch_add(1, Ordering::Relaxed);
-            counts
-                .object_ids
-                .fetch_add(ids.len() as u64, Ordering::Relaxed);
-            handle
-                .storage
-                .read_with(cache, ids, budget)
-                .map_err(PortError::Storage)
+        self.demand(objects, ids, |handle, _| {
+            handle.storage.read_with(cache, ids, budget)
         })
     }
     /// Canonical lengths of `ids` from one authoritative locate, no body
@@ -278,16 +288,9 @@ impl ReadSession {
         &self,
         cache: &mut ReadCache,
         ids: &[ObjectId],
-    ) -> Result<Vec<layerfs_storage::StorageResult<Vec<u8>>>, Arc<PortError>> {
-        self.attempt(|handle, _, counts| {
-            counts.objects.fetch_add(1, Ordering::Relaxed);
-            counts
-                .object_ids
-                .fetch_add(ids.len() as u64, Ordering::Relaxed);
-            handle
-                .storage
-                .read_each_with(cache, ids)
-                .map_err(PortError::Storage)
+    ) -> Result<Vec<StorageResult<Vec<u8>>>, Arc<PortError>> {
+        self.demand(objects, ids, |handle, _| {
+            handle.storage.read_each_with(cache, ids)
         })
     }
     /// [`Self::lengths_with`] with each file's own result (#818 H6): one
@@ -296,16 +299,9 @@ impl ReadSession {
         &self,
         cache: &mut ReadCache,
         ids: &[ObjectId],
-    ) -> Result<Vec<layerfs_storage::StorageResult<u64>>, Arc<PortError>> {
-        self.attempt(|handle, _, counts| {
-            counts.lengths.fetch_add(1, Ordering::Relaxed);
-            counts
-                .length_ids
-                .fetch_add(ids.len() as u64, Ordering::Relaxed);
-            handle
-                .storage
-                .lengths_each_with(cache, ids)
-                .map_err(PortError::Storage)
+    ) -> Result<Vec<StorageResult<u64>>, Arc<PortError>> {
+        self.demand(lengths, ids, |handle, _| {
+            handle.storage.lengths_each_with(cache, ids)
         })
     }
     /// [`Self::file_lengths`] through a caller's caches (#818 R4); the lock
@@ -315,23 +311,12 @@ impl ReadSession {
         cache: &mut ReadCache,
         ids: &[ObjectId],
     ) -> Result<Vec<u64>, Arc<PortError>> {
-        self.attempt(|handle, _, counts| {
-            counts.lengths.fetch_add(1, Ordering::Relaxed);
-            counts
-                .length_ids
-                .fetch_add(ids.len() as u64, Ordering::Relaxed);
-            handle
-                .storage
-                .lengths_with(cache, ids)
-                .map_err(PortError::Storage)
+        self.demand(lengths, ids, |handle, _| {
+            handle.storage.lengths_with(cache, ids)
         })
     }
     pub fn file_lengths(&self, ids: &[ObjectId]) -> Result<Vec<u64>, Arc<PortError>> {
-        self.attempt(|handle, cache, counts| {
-            counts.lengths.fetch_add(1, Ordering::Relaxed);
-            counts
-                .length_ids
-                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.demand(lengths, ids, |handle, cache| {
             self.cached(cache, |cache| match cache {
                 Some(cache) => handle.storage.lengths_kept(cache, ids),
                 None => handle.storage.reader()?.file_lengths(ids),
@@ -342,12 +327,8 @@ impl ReadSession {
     pub fn sibling_lengths(
         &self,
         ids: &[ObjectId],
-    ) -> Result<Vec<layerfs_storage::StorageResult<u64>>, Arc<PortError>> {
-        self.attempt(|handle, cache, counts| {
-            counts.lengths.fetch_add(1, Ordering::Relaxed);
-            counts
-                .length_ids
-                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+    ) -> Result<Vec<StorageResult<u64>>, Arc<PortError>> {
+        self.demand(lengths, ids, |handle, cache| {
             self.cached(cache, |cache| match cache {
                 Some(cache) => handle.storage.lengths_each_kept(cache, ids),
                 None => handle.storage.reader()?.file_lengths_each(ids),
@@ -370,17 +351,17 @@ impl ReadSession {
     fn cached<T>(
         &self,
         slot: &mut Option<KeptReads>,
-        read: impl FnOnce(Option<&mut KeptReads>) -> layerfs_storage::StorageResult<T>,
-    ) -> Result<T, PortError> {
+        read: impl FnOnce(Option<&mut KeptReads>) -> StorageResult<T>,
+    ) -> StorageResult<T> {
         if self.index == 0 {
-            return read(None).map_err(PortError::Storage);
+            return read(None);
         }
         let cache = slot.get_or_insert_with(KeptReads::new);
         let result = read(Some(&mut *cache));
         if result.is_err() || cache.retained_bytes() > KeptReads::ORDINARY_BYTES {
             *slot = None;
         }
-        result.map_err(PortError::Storage)
+        result
     }
     /// The caches the control reader's last call left, for the call that asks
     /// first; none while another call reads, and that one starts empty.

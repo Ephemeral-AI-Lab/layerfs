@@ -50,7 +50,6 @@ mod rig;
 mod sequential_read;
 mod serial_admission;
 mod sqlite_full;
-mod storage_reads;
 mod store_read;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

@@ -487,6 +487,7 @@ fn postgresql_read_checks_and_all_file_writes_match_allowlist() {
                 ("branch", SdkValue::text("main")),
                 ("path", SdkValue::text("/a.txt")),
                 ("pageSize", SdkValue::Int(20)),
+                ("continuation", SdkValue::text("lfq1:00:00")),
             ]),
         ),
         (

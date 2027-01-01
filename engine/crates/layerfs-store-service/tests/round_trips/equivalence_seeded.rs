@@ -1023,8 +1023,8 @@ fn history(r: &mut Run) {
         };
         extra = vec![int("pageSize", 5), text("continuation", token)];
     }
-    let second = vec![int("page", 2), int("pageSize", 5)];
-    r.on(OK, "file.history", "/hist/a.txt", second);
+    let numbered = vec![int("page", 2), int("pageSize", 5)];
+    r.on(no("InvalidInput"), "file.history", "/hist/a.txt", numbered);
     let branch = vec![text("traversal", "branch")];
     r.on(OK, "file.history", "/hist/b.txt", branch);
     r.on(

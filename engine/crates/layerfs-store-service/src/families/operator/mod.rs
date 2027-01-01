@@ -1,8 +1,4 @@
-//! Operator Store calls: Store and file statistics and the read model.
-mod cursor;
-mod dispatch;
-pub mod files;
+//! Operator reads: the Store's statistics and a daemon's Workspace list.
 pub mod list_workspaces;
 pub mod storage;
-pub use dispatch::dispatch;
-pub use list_workspaces::{snapshot, workspaces_for_stack, WorkspaceView};
+pub use list_workspaces::{workspaces_for_stack, WorkspaceView};
