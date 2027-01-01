@@ -1,7 +1,11 @@
 import contextlib
 import io
 import json
+import os
 import re
+import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -400,6 +404,16 @@ class WholeRun(unittest.TestCase):
                 len(self.main("default", "--fault", "--changed", "-", changed=changed)[1]), builds, changed
             )
 
+    def test_main_uses_ensure_disk_tmpdir_only_when_running_tests(self):
+        with (
+            mock.patch.dict(os.environ, {"TMPDIR": "/custom/tmp"}),
+            mock.patch.object(run_tests, "ensure_disk_tmpdir", wraps=run_tests.ensure_disk_tmpdir) as spy,
+        ):
+            self.assertEqual(self.main("default", "--show")[0], "PASS")
+            spy.assert_not_called()
+            self.assertEqual(self.main("default")[0], "PASS")
+            spy.assert_called_once_with(share_with_other_users=False)
+
 
 class NamedInTheRunner(unittest.TestCase):
     def test_what_changes_the_firewall_runs_alone_and_one_test_mounts_its_own_control_files(self):
@@ -449,6 +463,351 @@ class WhatCargoBuilt(unittest.TestCase):
                     run_tests.build([("a", "store")], {"b/y", "a/x"})
         self.assertIn("a/x,b/y", cargo.call_args[0][0])
         self.assertEqual(cargo.call_args[1]["env"]["CARGO_TARGET_DIR"], "/t/fault")
+
+
+class EnsureDiskTmpdir(unittest.TestCase):
+    def fake_stat(self, mapping):
+        def run(command, **more):
+            if command[:4] != ["stat", "-f", "-c", "%T"]:
+                raise AssertionError(f"unexpected command: {command}")
+            value = mapping[command[4]]
+            if isinstance(value, Exception):
+                raise value
+            code, out = value
+            return subprocess.CompletedProcess(command, code, stdout=out, stderr="")
+
+        return run
+
+    def test_explicit_tmpdir_is_preserved_untouched(self):
+        said = io.StringIO()
+        with (
+            mock.patch.object(run_tests.sys, "platform", "linux"),
+            mock.patch.dict(os.environ, {"TMPDIR": "/custom/tmp"}),
+            mock.patch.object(run_tests.subprocess, "run") as run,
+            contextlib.redirect_stdout(said),
+        ):
+            with run_tests.ensure_disk_tmpdir() as created:
+                self.assertIsNone(created)
+                self.assertEqual(os.environ["TMPDIR"], "/custom/tmp")
+        run.assert_not_called()
+        self.assertEqual(said.getvalue(), "")
+
+    def test_disk_backed_tmp_is_untouched_and_tempdir_cache_is_not_pinned(self):
+        for fs_out in ("ext2/ext3\n", "xfs\n", "btrfs\n"):
+            with self.subTest(fs_out=fs_out.strip()):
+                said = io.StringIO()
+                env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+                with (
+                    mock.patch.object(run_tests.sys, "platform", "linux"),
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(run_tests.tempfile, "tempdir", None),
+                    mock.patch.object(
+                        run_tests.subprocess, "run", side_effect=self.fake_stat({"/tmp": (0, fs_out)})
+                    ) as run,
+                    contextlib.redirect_stdout(said),
+                ):
+                    with run_tests.ensure_disk_tmpdir() as created:
+                        self.assertIsNone(created)
+                        self.assertNotIn("TMPDIR", os.environ)
+                        self.assertIsNone(run_tests.tempfile.tempdir)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(said.getvalue(), "")
+
+    def test_tmpfs_or_overlay_with_disk_home_creates_short_tmpdir_and_cleans_readonly(self):
+        cases = (
+            ("tmpfs\n", "ext2/ext3\n", "tmpfs", "ext4"),
+            ("overlay\n", "xfs\n", "overlay", "xfs"),
+            ("overlayfs\n", "btrfs\n", "overlayfs", "btrfs"),
+        )
+        for tmp_out, home_out, tmp_name, home_name in cases:
+            with self.subTest(tmp=tmp_name, home=home_name):
+                with tempfile.TemporaryDirectory() as outer:
+                    home = Path(outer) / "home"
+                    home.mkdir(mode=0o755)
+                    home_mode = stat.S_IMODE(home.stat().st_mode)
+                    outside = Path(outer) / "outside.txt"
+                    outside.write_text("keep")
+                    outside.chmod(0o444)
+                    self.addCleanup(lambda p=outside: p.exists() and p.chmod(0o644))
+                    said = io.StringIO()
+                    env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+                    env["HOME"] = str(home)
+                    with (
+                        mock.patch.object(run_tests.sys, "platform", "linux"),
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch.object(run_tests.tempfile, "tempdir", None),
+                        mock.patch.object(
+                            run_tests.subprocess,
+                            "run",
+                            side_effect=self.fake_stat({"/tmp": (0, tmp_out), str(home): (0, home_out)}),
+                        ),
+                        contextlib.redirect_stdout(said),
+                    ):
+                        with run_tests.ensure_disk_tmpdir() as created:
+                            self.assertIsNotNone(created)
+                            created_path = Path(created)
+                            self.assertEqual(created_path.parent, home)
+                            self.assertTrue(created_path.name.startswith(".lt-"))
+                            self.assertLess(len(os.fsencode(created)), 108)
+                            self.assertEqual(os.environ["TMPDIR"], created)
+                            self.assertEqual(run_tests.tempfile.tempdir, created)
+                            ro_dir = created_path / "ro"
+                            ro_dir.mkdir()
+                            ro_file = ro_dir / "file"
+                            ro_file.write_text("fixture")
+                            ro_file.chmod(0o444)
+                            (ro_dir / "ext-link").symlink_to(outside)
+                            ro_dir.chmod(0o555)
+                            nonexec = created_path / "nonexec"
+                            sub = nonexec / "sub"
+                            sub.mkdir(parents=True)
+                            (sub / "leaf").write_text("fixture")
+                            (sub / "leaf").chmod(0o444)
+                            sub.chmod(0o444)
+                            nonexec.chmod(0o444)
+                            locked = created_path / "locked"
+                            locked.mkdir()
+                            (locked / "secret").write_text("fixture")
+                            (locked / "secret").chmod(0o444)
+                            locked.chmod(0o000)
+                            created_path.chmod(0o555)
+                        self.assertFalse(created_path.exists())
+                        self.assertNotIn("TMPDIR", os.environ)
+                        self.assertIsNone(run_tests.tempfile.tempdir)
+                    self.assertEqual(stat.S_IMODE(home.stat().st_mode), home_mode)
+                    self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o444)
+                    self.assertEqual(outside.read_text(), "keep")
+                    lines = said.getvalue().splitlines()
+                    self.assertEqual(len(lines), 1)
+                    self.assertIn(created, lines[0])
+                    self.assertIn(home_name, lines[0])
+                    self.assertIn(tmp_name, lines[0])
+
+    def test_long_home_uses_short_symlink_wrapper_and_cleans_both(self):
+        with tempfile.TemporaryDirectory() as outer:
+            long_home = Path(outer) / ("h" * 55)
+            long_home.mkdir()
+            said = io.StringIO()
+            env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+            env["HOME"] = str(long_home)
+            real_tmp = Path(outer) / "st"
+            real_tmp.mkdir()
+            with (
+                mock.patch.object(run_tests.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(run_tests.tempfile, "gettempdir", return_value=str(real_tmp)),
+                mock.patch.object(
+                    run_tests.subprocess,
+                    "run",
+                    side_effect=self.fake_stat({str(real_tmp): (0, "tmpfs\n"), str(long_home): (0, "ext2/ext3\n")}),
+                ),
+                contextlib.redirect_stdout(said),
+            ):
+                with run_tests.ensure_disk_tmpdir() as created:
+                    self.assertIsNotNone(created)
+                    link = Path(created)
+                    self.assertTrue(link.is_symlink())
+                    target = Path(os.readlink(link))
+                    self.assertEqual(target.parent, long_home)
+                    self.assertLess(len(os.fsencode(created)), len(os.fsencode(str(target))))
+                    self.assertLess(len(os.fsencode(created)), run_tests.SUN_PATH_LIMIT)
+                self.assertFalse(link.exists())
+                self.assertFalse(link.parent.exists())
+                self.assertFalse(target.exists())
+
+    def test_share_with_other_users_skips_private_home_and_shares_traversable_home(self):
+        with tempfile.TemporaryDirectory() as outer:
+            private_home = Path(outer) / "private"
+            private_home.mkdir(mode=0o700)
+            env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+            env["HOME"] = str(private_home)
+            with (
+                mock.patch.object(run_tests.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(run_tests.tempfile, "gettempdir", return_value="/tmp"),
+                mock.patch.object(
+                    run_tests.subprocess,
+                    "run",
+                    side_effect=self.fake_stat({"/tmp": (0, "tmpfs\n"), str(private_home): (0, "ext2/ext3\n")}),
+                ),
+            ):
+                with run_tests.ensure_disk_tmpdir(share_with_other_users=True) as created:
+                    self.assertIsNone(created)
+
+            shared_home = Path(outer) / "shared"
+            shared_home.mkdir(mode=0o755)
+            env["HOME"] = str(shared_home)
+            said = io.StringIO()
+            with (
+                mock.patch.object(run_tests.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(run_tests.tempfile, "gettempdir", return_value="/tmp"),
+                mock.patch.object(run_tests, "_is_world_traversable", return_value=True),
+                mock.patch.object(
+                    run_tests.subprocess,
+                    "run",
+                    side_effect=self.fake_stat({"/tmp": (0, "tmpfs\n"), str(shared_home): (0, "ext2/ext3\n")}),
+                ),
+                contextlib.redirect_stdout(said),
+            ):
+                with run_tests.ensure_disk_tmpdir(share_with_other_users=True) as created:
+                    self.assertIsNotNone(created)
+                    self.assertEqual(stat.S_IMODE(Path(created).stat().st_mode), 0o1777)
+
+    def test_empty_tmpdir_relative_home_and_signals_are_restored_even_on_exception(self):
+        with tempfile.TemporaryDirectory() as home:
+            said = io.StringIO()
+            prev_term = signal.getsignal(signal.SIGTERM)
+            with (
+                mock.patch.object(run_tests.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, {"TMPDIR": "", "HOME": os.path.relpath(home)}),
+                mock.patch.object(run_tests.tempfile, "gettempdir", return_value="/tmp"),
+                mock.patch.object(
+                    run_tests.subprocess,
+                    "run",
+                    side_effect=self.fake_stat({"/tmp": (0, "tmpfs\n"), os.path.abspath(home): (0, "ext2/ext3\n")}),
+                ),
+                contextlib.redirect_stdout(said),
+            ):
+                created = None
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    with run_tests.ensure_disk_tmpdir() as path:
+                        created = Path(path)
+                        self.assertTrue(created.is_dir())
+                        self.assertEqual(os.environ["TMPDIR"], path)
+                        self.assertNotEqual(signal.getsignal(signal.SIGTERM), prev_term)
+                        raise RuntimeError("boom")
+                self.assertFalse(created.exists())
+                self.assertEqual(os.environ["TMPDIR"], "")
+                self.assertEqual(signal.getsignal(signal.SIGTERM), prev_term)
+
+    def test_remove_tmpdir_onerror_handles_readonly_symlink_and_open_errors(self):
+        with tempfile.TemporaryDirectory() as home:
+            outside = Path(home) / "outside"
+            outside.write_text("keep")
+            outside.chmod(0o444)
+            self.addCleanup(lambda: outside.exists() and outside.chmod(0o644))
+            tmpdir = Path(home) / ".lt-test"
+            ro_dir = tmpdir / "ro"
+            ro_dir.mkdir(parents=True)
+            ro_file = ro_dir / "file"
+            ro_file.write_text("x")
+            ro_file.chmod(0o444)
+            link = ro_dir / "link"
+            link.symlink_to(outside)
+            ro_dir.chmod(0o555)
+            nonexec = tmpdir / "nonexec"
+            sub = nonexec / "sub"
+            sub.mkdir(parents=True)
+            (sub / "nested").write_text("y")
+            (sub / "nested").chmod(0o444)
+            sub.chmod(0o444)
+            nonexec.chmod(0o444)
+
+            real_rmtree = shutil.rmtree
+            seen = []
+
+            def spy_rmtree(path, onerror=None, **more):
+                seen.append(path)
+                if path == str(tmpdir):
+                    err = (PermissionError, PermissionError(13, "denied"), None)
+                    onerror(os.unlink, str(link), err)
+                    onerror(os.unlink, str(ro_file), err)
+                    onerror(os.open, str(ro_file), err)
+                    onerror(os.lstat, str(nonexec), err)
+                return real_rmtree(path, onerror=onerror, **more)
+
+            with mock.patch.object(run_tests.shutil, "rmtree", side_effect=spy_rmtree):
+                run_tests._remove_tmpdir(str(tmpdir) + os.sep)
+            self.assertFalse(tmpdir.exists())
+            self.assertIn(str(nonexec), seen)
+            self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o444)
+
+    def test_stat_error_non_disk_home_and_mkdtemp_failure_are_noop(self):
+        with tempfile.TemporaryDirectory() as home:
+            reg_file = Path(home) / "not-a-dir"
+            reg_file.write_text("x")
+            cases = (
+                ("stat missing", home, {"/tmp": FileNotFoundError("no stat")}),
+                ("stat timeout", home, {"/tmp": subprocess.TimeoutExpired(["stat"], 5)}),
+                ("stat empty", home, {"/tmp": (0, "\n")}),
+                ("stat nonzero", home, {"/tmp": (1, "")}),
+                ("home stat nonzero", home, {"/tmp": (0, "tmpfs\n"), home: (1, "")}),
+                ("home on tmpfs", home, {"/tmp": (0, "tmpfs\n"), home: (0, "tmpfs\n")}),
+                ("home on overlayfs", home, {"/tmp": (0, "tmpfs\n"), home: (0, "overlayfs\n")}),
+                ("home on zfs", home, {"/tmp": (0, "tmpfs\n"), home: (0, "zfs\n")}),
+                ("home on apfs", home, {"/tmp": (0, "tmpfs\n"), home: (0, "apfs\n")}),
+                ("home absent", None, {"/tmp": (0, "tmpfs\n")}),
+                ("home empty", "", {"/tmp": (0, "tmpfs\n")}),
+                ("home missing", os.path.join(home, "missing"), {"/tmp": (0, "tmpfs\n")}),
+                ("home file", str(reg_file), {"/tmp": (0, "tmpfs\n")}),
+            )
+            for label, home_val, mapping in cases:
+                with self.subTest(label=label):
+                    said = io.StringIO()
+                    env = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "HOME")}
+                    if home_val is not None:
+                        env["HOME"] = home_val
+                    with (
+                        mock.patch.object(run_tests.sys, "platform", "linux"),
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch.object(run_tests.tempfile, "gettempdir", return_value="/tmp"),
+                        mock.patch.object(run_tests.subprocess, "run", side_effect=self.fake_stat(mapping)),
+                        contextlib.redirect_stdout(said),
+                    ):
+                        with run_tests.ensure_disk_tmpdir() as created:
+                            self.assertIsNone(created)
+                            self.assertNotIn("TMPDIR", os.environ)
+                    self.assertEqual(said.getvalue(), "")
+
+            for label, patches in (
+                (
+                    "gettempdir error",
+                    [mock.patch.object(run_tests.tempfile, "gettempdir", side_effect=OSError(2, "missing"))],
+                ),
+                (
+                    "mkdtemp error",
+                    [
+                        mock.patch.object(run_tests.tempfile, "gettempdir", return_value="/tmp"),
+                        mock.patch.object(
+                            run_tests.subprocess,
+                            "run",
+                            side_effect=self.fake_stat({"/tmp": (0, "tmpfs\n"), home: (0, "ext2/ext3\n")}),
+                        ),
+                        mock.patch.object(run_tests.tempfile, "mkdtemp", side_effect=OSError(13, "read-only")),
+                    ],
+                ),
+            ):
+                with self.subTest(label=label):
+                    said = io.StringIO()
+                    env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+                    env["HOME"] = home
+                    with contextlib.ExitStack() as stack, contextlib.redirect_stdout(said):
+                        stack.enter_context(mock.patch.object(run_tests.sys, "platform", "linux"))
+                        stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
+                        for one in patches:
+                            stack.enter_context(one)
+                        with run_tests.ensure_disk_tmpdir() as created:
+                            self.assertIsNone(created)
+                            self.assertNotIn("TMPDIR", os.environ)
+                    self.assertEqual(said.getvalue(), "")
+
+    def test_non_linux_is_noop(self):
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform):
+                said = io.StringIO()
+                env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+                with (
+                    mock.patch.object(run_tests.sys, "platform", platform),
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(run_tests.subprocess, "run") as run,
+                    contextlib.redirect_stdout(said),
+                ):
+                    with run_tests.ensure_disk_tmpdir() as created:
+                        self.assertIsNone(created)
+                        self.assertNotIn("TMPDIR", os.environ)
+                run.assert_not_called()
+                self.assertEqual(said.getvalue(), "")
 
 
 if __name__ == "__main__":

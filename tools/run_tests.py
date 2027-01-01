@@ -56,6 +56,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,186 @@ OWN_MOUNTS = (
 ).format("/sys/fs/fuse/connections")
 
 MOUNTS_IT_ITSELF = "control_root::a_private_control_tree_is_mounted_once_reused_and_never_adopted"
+NON_DISK_TMP_FS = frozenset({"tmpfs", "overlay", "overlayfs"})
+# Match local_disk.rs and tools/ci/test_store_ext4.sh on Linux.
+DISK_FS = frozenset({"ext4", "xfs", "btrfs"})
+# Leave headroom under Linux sun_path (108 bytes) for test subdirs and socket filenames.
+MAX_TMPDIR_BYTES = 48
+SUN_PATH_LIMIT = 108
+
+
+def _fs_type(path):
+    """The filesystem type of `path` via `stat -f -c %T`, or None if unknown."""
+    try:
+        done = subprocess.run(
+            ["stat", "-f", "-c", "%T", str(path)], capture_output=True, text=True, check=False, timeout=5
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    kind = done.stdout.strip().lower()
+    if not kind:
+        return None
+    # GNU coreutils reports ext4 (magic 0xef53) as ext2/ext3; match tools/ci/test_store_ext4.sh.
+    return "ext4" if kind == "ext2/ext3" else kind
+
+
+def _is_world_traversable(path):
+    """True when `path` and every ancestor grant execute permission to other users."""
+    target = Path(path)
+    for part in (target, *target.parents):
+        try:
+            if not (os.stat(part).st_mode & stat.S_IXOTH):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _remove_tmpdir(tmpdir):
+    """Recursively remove `tmpdir`, making read-only entries writable without following symlinks."""
+    tmpdir = os.path.normpath(tmpdir)
+    if not os.path.exists(tmpdir):
+        return
+    retried = set()
+
+    def make_writable(target):
+        try:
+            mode = os.lstat(target).st_mode
+        except OSError:
+            return None
+        if stat.S_ISLNK(mode):
+            return None
+        extra = stat.S_IRWXU if stat.S_ISDIR(mode) else stat.S_IWUSR
+        if mode & extra != extra:
+            with contextlib.suppress(OSError):
+                os.chmod(target, mode | extra)
+        return mode
+
+    def onerror(func, target, _exc_info):
+        if (func, target) in retried:
+            return
+        retried.add((func, target))
+        parent = os.path.dirname(target)
+        with contextlib.suppress(ValueError):
+            if os.path.commonpath([tmpdir, parent]) == tmpdir:
+                make_writable(parent)
+        mode = make_writable(target)
+        if mode is not None and stat.S_ISDIR(mode) and func in (os.open, os.scandir, os.listdir, os.lstat, os.unlink):
+            shutil.rmtree(target, onerror=onerror)
+        elif func is not os.open:
+            with contextlib.suppress(OSError):
+                func(target)
+
+    shutil.rmtree(tmpdir, onerror=onerror)
+
+
+def _short_wrapper(tmpdir, current, share_with_other_users):
+    """Wrap a long disk path through a short symlink under `current`, or return None."""
+    wrapper = None
+    try:
+        wrapper = tempfile.mkdtemp(prefix=".l-", dir=current)
+        if share_with_other_users:
+            os.chmod(wrapper, 0o755)
+        link = os.path.join(wrapper, "t")
+        os.symlink(tmpdir, link)
+        if len(os.fsencode(link)) < len(os.fsencode(tmpdir)) and len(os.fsencode(link)) < SUN_PATH_LIMIT:
+            return wrapper, link
+    except OSError:
+        pass
+    if wrapper is not None:
+        _remove_tmpdir(wrapper)
+    return None
+
+
+@contextlib.contextmanager
+def ensure_disk_tmpdir(share_with_other_users=False):
+    """Point unset/empty TMPDIR at a short disk-backed folder under $HOME when /tmp is tmpfs/overlay."""
+    if sys.platform != "linux" or os.environ.get("TMPDIR"):
+        yield None
+        return
+    old_tempdir = tempfile.tempdir
+    try:
+        current = tempfile.gettempdir()
+    except OSError:
+        yield None
+        return
+    finally:
+        tempfile.tempdir = old_tempdir
+    tmp_fs = _fs_type(current)
+    if tmp_fs not in NON_DISK_TMP_FS:
+        yield None
+        return
+    home = os.environ.get("HOME")
+    if not home:
+        yield None
+        return
+    home = os.path.abspath(home)
+    if not os.path.isdir(home):
+        yield None
+        return
+    if share_with_other_users and not _is_world_traversable(home):
+        yield None
+        return
+    home_fs = _fs_type(home)
+    if home_fs not in DISK_FS:
+        yield None
+        return
+    try:
+        tmpdir = tempfile.mkdtemp(prefix=".lt-", dir=home)
+        if share_with_other_users:
+            os.chmod(tmpdir, 0o1777)
+    except OSError:
+        yield None
+        return
+    wrapper, effective = None, tmpdir
+    if len(os.fsencode(tmpdir)) > MAX_TMPDIR_BYTES:
+        wrapped = _short_wrapper(tmpdir, current, share_with_other_users)
+        if wrapped is not None:
+            wrapper, effective = wrapped
+        elif len(os.fsencode(tmpdir)) >= SUN_PATH_LIMIT:
+            _remove_tmpdir(tmpdir)
+            yield None
+            return
+    had_tmpdir = "TMPDIR" in os.environ
+    old_tmpdir = os.environ.get("TMPDIR")
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    saved_signals = {}
+    if on_main_thread:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            prev = signal.getsignal(sig)
+            if sig == signal.SIGHUP and prev == signal.SIG_IGN:
+                continue
+            saved_signals[sig] = prev
+            signal.signal(sig, lambda signum, _frame: sys.exit(128 + signum))
+    os.environ["TMPDIR"] = effective
+    tempfile.tempdir = effective
+    where = f"{effective} -> {tmpdir}" if wrapper else effective
+    print(f"TMPDIR={where} (on {home_fs}; {current} is {tmp_fs})", flush=True)
+    try:
+        yield effective
+    finally:
+        tempfile.tempdir = old_tempdir
+        if had_tmpdir:
+            os.environ["TMPDIR"] = old_tmpdir
+        else:
+            os.environ.pop("TMPDIR", None)
+        cleanup_saved = {}
+        if on_main_thread:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                cleanup_saved[sig] = signal.getsignal(sig)
+                signal.signal(sig, signal.SIG_IGN)
+        try:
+            if wrapper is not None:
+                _remove_tmpdir(wrapper)
+            _remove_tmpdir(tmpdir)
+        finally:
+            if on_main_thread:
+                for sig, prev in cleanup_saved.items():
+                    signal.signal(sig, prev)
+                for sig, prev in saved_signals.items():
+                    signal.signal(sig, prev)
 
 
 def git(*words):
@@ -431,74 +612,84 @@ def main():
         return PASS
     print(why, flush=True)
 
-    # 2. build it, and ask the programs for their tests
-    began = time.monotonic()
-    programs = build(binaries, set(ci_tests.FAULT_TESTS.values()) if args.fault else ())
-    built = time.monotonic()
-    with ThreadPoolExecutor(args.jobs) as pool:
-        names = dict(zip(programs, pool.map(listed, programs.values())))
-        by_hand = dict(zip(programs, pool.map(lambda program: set(listed(program, "--ignored")), programs.values())))
-    load, slow = set(ci_tests.load_tests(meta)), set(ci_tests.slow_tests(meta))
-    # a basic check or a load test that no program has is a list that lies
-    promised = load if args.tier == "load" else ci_tests.BASIC
-    gone = sorted(key for key in promised if key[:2] in names and key[2] not in names[key[:2]])
-    if gone:
-        raise SystemExit(f"listed tests that do not exist: {gone}")
-    runner = Runner(programs, args.jobs, args.mount, args.tier == "load", fault=args.fault, all_steps=args.all_steps)
-    keys = []
-    for key in ((*binary, test) for binary, tests in names.items() for test in tests):
-        if not wanted(key):
-            if change and key in slow and change.takes(key):
-                runner.not_run["slow tests of what you changed; `default` runs them"] += 1
-        elif args.tier != "load" and key[2] in by_hand[key[:2]]:
-            runner.not_run["that are off by default: load tests or tests run by hand"] += 1
-        elif ci_tests.among(key, mounts) != args.mount and not ci_tests.among(key, both):
-            runner.not_run["that need no mount (without --mount)" if args.mount else "that mount FUSE (--mount)"] += 1
-        else:
-            keys.append(key)
-    expected = {key[:2] for key in ci_tests.test_targets(meta)} if binaries is None else set(binaries)
-    runner.missing += [((*key, "every test"), "the build left this program out") for key in expected - set(programs)]
-    for need, tests in ci_tests.not_compiled(meta, names, args.fault).items():
-        if need is None:
-            runner.missing += [(key, "in the source, and its program does not have it") for key in tests]
-        elif binaries is None or args.fault and not args.mount:
-            runner.not_run[f"that were not compiled here and need {need}"] += len(tests)
-
-    # 3. run it
-    steps = ", every step of the long tests" if args.all_steps else ""
-    print(f"{args.tier}: {len(keys)} tests of {len(programs)} programs, {args.jobs} at once{steps}", flush=True)
-    runner.run(sorted(keys))
-    tools = 0
-    if not args.mount and not args.fault and (args.tier == "default" or change and change.tools):
-        tools = tool_tests(runner)
-    if args.record:
-        Path(args.record).write_text(
-            "".join(
-                f"{chr(9).join(key)}\t{took:.1f}\n"
-                for key, took in sorted(runner.took.items())
-                if took >= ci_tests.SLOW_SECONDS
+    with ensure_disk_tmpdir(share_with_other_users=args.mount and os.geteuid() == 0):
+        # 2. build it, and ask the programs for their tests
+        began = time.monotonic()
+        programs = build(binaries, set(ci_tests.FAULT_TESTS.values()) if args.fault else ())
+        built = time.monotonic()
+        with ThreadPoolExecutor(args.jobs) as pool:
+            names = dict(zip(programs, pool.map(listed, programs.values())))
+            by_hand = dict(
+                zip(programs, pool.map(lambda program: set(listed(program, "--ignored")), programs.values()))
             )
+        load, slow = set(ci_tests.load_tests(meta)), set(ci_tests.slow_tests(meta))
+        # a basic check or a load test that no program has is a list that lies
+        promised = load if args.tier == "load" else ci_tests.BASIC
+        gone = sorted(key for key in promised if key[:2] in names and key[2] not in names[key[:2]])
+        if gone:
+            raise SystemExit(f"listed tests that do not exist: {gone}")
+        runner = Runner(
+            programs, args.jobs, args.mount, args.tier == "load", fault=args.fault, all_steps=args.all_steps
         )
+        keys = []
+        for key in ((*binary, test) for binary, tests in names.items() for test in tests):
+            if not wanted(key):
+                if change and key in slow and change.takes(key):
+                    runner.not_run["slow tests of what you changed; `default` runs them"] += 1
+            elif args.tier != "load" and key[2] in by_hand[key[:2]]:
+                runner.not_run["that are off by default: load tests or tests run by hand"] += 1
+            elif ci_tests.among(key, mounts) != args.mount and not ci_tests.among(key, both):
+                runner.not_run[
+                    "that need no mount (without --mount)" if args.mount else "that mount FUSE (--mount)"
+                ] += 1
+            else:
+                keys.append(key)
+        expected = {key[:2] for key in ci_tests.test_targets(meta)} if binaries is None else set(binaries)
+        runner.missing += [
+            ((*key, "every test"), "the build left this program out") for key in expected - set(programs)
+        ]
+        for need, tests in ci_tests.not_compiled(meta, names, args.fault).items():
+            if need is None:
+                runner.missing += [(key, "in the source, and its program does not have it") for key in tests]
+            elif binaries is None or args.fault and not args.mount:
+                runner.not_run[f"that were not compiled here and need {need}"] += len(tests)
 
-    # 4. say how it ended; what quick runs may mount nothing
-    code = verdict(runner, tools, args.tier == "quick" and args.mount and not keys)
-    name = args.tier + " --all-steps" * args.all_steps + " --fault" * args.fault + " --mount" * args.mount
-    print(f"\n{name}: {VERDICT[code]}")
-    print(
-        f"  {runner.passed} passed, {len(runner.failed)} failed, {len(runner.missing)} required tests not run; ", end=""
-    )
-    print(f"built in {built - began:.0f} s, ran in {time.monotonic() - built:.0f} s")
-    for key in sorted(runner.failed):
-        print("  FAILED", *key)
-    if tools:
-        print("  FAILED the tests of the tools")
-    for key, why in sorted(runner.missing):
-        print("  REQUIRED, not run", *key, f"({why[:160]})")
-    for what, count in runner.not_run.most_common():
-        print(f"  not run: {count} {what}")
-    if args.tier == "quick":
-        print("  not run: the parts that use what you changed; `default` runs them before the merge")
-    return code
+        # 3. run it
+        steps = ", every step of the long tests" if args.all_steps else ""
+        print(f"{args.tier}: {len(keys)} tests of {len(programs)} programs, {args.jobs} at once{steps}", flush=True)
+        runner.run(sorted(keys))
+        tools = 0
+        if not args.mount and not args.fault and (args.tier == "default" or change and change.tools):
+            tools = tool_tests(runner)
+        if args.record:
+            Path(args.record).write_text(
+                "".join(
+                    f"{chr(9).join(key)}\t{took:.1f}\n"
+                    for key, took in sorted(runner.took.items())
+                    if took >= ci_tests.SLOW_SECONDS
+                )
+            )
+
+        # 4. say how it ended; what quick runs may mount nothing
+        code = verdict(runner, tools, args.tier == "quick" and args.mount and not keys)
+        name = args.tier + " --all-steps" * args.all_steps + " --fault" * args.fault + " --mount" * args.mount
+        print(f"\n{name}: {VERDICT[code]}")
+        print(
+            f"  {runner.passed} passed, {len(runner.failed)} failed, {len(runner.missing)} required tests not run; ",
+            end="",
+        )
+        print(f"built in {built - began:.0f} s, ran in {time.monotonic() - built:.0f} s")
+        for key in sorted(runner.failed):
+            print("  FAILED", *key)
+        if tools:
+            print("  FAILED the tests of the tools")
+        for key, why in sorted(runner.missing):
+            print("  REQUIRED, not run", *key, f"({why[:160]})")
+        for what, count in runner.not_run.most_common():
+            print(f"  not run: {count} {what}")
+        if args.tier == "quick":
+            print("  not run: the parts that use what you changed; `default` runs them before the merge")
+        return code
 
 
 if __name__ == "__main__":
