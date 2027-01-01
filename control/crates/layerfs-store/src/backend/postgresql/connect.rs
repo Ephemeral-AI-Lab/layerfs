@@ -418,8 +418,21 @@ pub struct Update {
     dial: String,
     /// A new password, saved with the record.
     new_password: Option<String>,
+    /// The password this home held when the record was read, `None` when
+    /// none was saved: under the locks the saved one must still be it, or
+    /// another connect saved meanwhile ([`Update::save`]).
+    read_password: Option<String>,
     /// Whether the address, user or password changes.
     redials: bool,
+    /// Whether anything that is dialled changes: the address, user,
+    /// password or `synchronous_commit`. A connect of the same values
+    /// changes nothing and is always let in.
+    changes: bool,
+    /// Whether this connect only gives the password a home holds none of,
+    /// its address, user and setting unchanged: let in while the Store is
+    /// used too, since nothing that uses it can dial without it (not even a
+    /// `sandbox remove --force`'s close).
+    fills_in: bool,
     /// This computer's check of the new values ([`check::same_store`]):
     /// `{ at, server_version, latency_ms }`, or its refusal naming its
     /// step.
@@ -456,10 +469,14 @@ fn update(home_dir: &Path, request: &StoreConnect) -> Result<Update> {
     if let Some(sync) = &request.synchronous_commit {
         synchronous_commit(sync)?;
     }
-    let redials = record.text("url") != Some(request.url.as_str())
-        || record.text("user") != Some(user.as_str())
-        || saved.as_ref().map(login::Saved::password) != Some(password.as_str());
+    let addressed = record.text("url") != Some(request.url.as_str())
+        || record.text("user") != Some(user.as_str());
+    let read_password = saved.as_ref().map(|saved| saved.password().to_owned());
+    let redials = addressed || read_password.as_deref() != Some(password.as_str());
     let trial = changed(record.clone(), request, &user);
+    let setting = trial.text("synchronous_commit") != record.text("synchronous_commit");
+    let fills_in = read_password.is_none() && !addressed && !setting;
+    let changes = redials || setting;
     let dial = with_login(&request.url, &user, &password);
     layerfs_home::secret::wipe::text(password);
     let dial = dial?;
@@ -476,7 +493,10 @@ fn update(home_dir: &Path, request: &StoreConnect) -> Result<Update> {
         trial,
         dial,
         new_password: new_password.map(str::to_owned),
+        read_password,
         redials,
+        changes,
+        fills_in,
         here,
     })
 }
@@ -495,7 +515,8 @@ fn changed(record: StoreRecord, request: &StoreConnect, user: &str) -> StoreReco
 impl Drop for Update {
     fn drop(&mut self) {
         layerfs_home::secret::wipe::text(std::mem::take(&mut self.dial));
-        if let Some(password) = self.new_password.take() {
+        let passwords = [self.new_password.take(), self.read_password.take()];
+        for password in passwords.into_iter().flatten() {
             layerfs_home::secret::wipe::text(password);
         }
     }
@@ -520,17 +541,27 @@ impl Update {
 
     /// Saves the checked change `request`, refused as this computer's
     /// check was. The record (and a new password) are written under the
-    /// home lock and the Store's, `Conflict` when it was disconnected or
-    /// connected to another database meanwhile; this process's open
-    /// sessions on it are closed. A running daemon keeps the connection
-    /// it started with until its Store's next mount in its Sandbox replaces
-    /// it (`route::place` of the Sandbox crate). Once saved, the check's
-    /// reach is this computer's (`here`). Then the projects its schema holds that this home has no
-    /// record of are recorded and answered (#1372, [`record_projects`]): a
-    /// schema of an older format that `store upgrade` brings forward records
-    /// none and answers as before; any other failure there is refused, the
-    /// update staying saved.
-    pub fn save(mut self, home_dir: &Path, request: &StoreConnect) -> Outcome {
+    /// home lock and the Store's, `Conflict` when it was disconnected,
+    /// connected to another database, or saved by another connect
+    /// meanwhile (its record or its saved password are no longer what this
+    /// one read). Under the same locks a change of what is dialled (the
+    /// address, user, password or `synchronous_commit`) is refused `InUse`
+    /// while anything uses the Store, as `store disconnect` is
+    /// (`related.store_idle`: another process holding it, a Sandbox that
+    /// records a daemon of it, idle or on a machine that does not answer,
+    /// the host environment's while it runs or a host mount of it is on its
+    /// way), naming them and the safe way through ([`in_use`]; owner
+    /// 2026-12-28, layerfs-project#542). The same values are always let in,
+    /// and so is the first password of a home that holds none, its address,
+    /// user and setting unchanged. A change closes this process's open
+    /// sessions on the Store and gives it a new login revision; the same
+    /// values write nothing. Once saved, the check's reach is this
+    /// computer's (`here`). Then the projects its schema holds that this
+    /// home has no record of are recorded and answered (#1372,
+    /// [`record_projects`]): a schema of an older format that `store
+    /// upgrade` brings forward records none and answers as before; any
+    /// other failure there is refused, the update staying saved.
+    pub fn save(mut self, home_dir: &Path, request: &StoreConnect, related: Related) -> Outcome {
         let name = request.store.as_str();
         let here = std::mem::replace(&mut self.here, Ok(SdkValue::Null));
         let reach = crate::admin::status::observed::Reach::of(&Ok(here?));
@@ -544,11 +575,27 @@ impl Update {
             )));
         };
         current.unblocked()?;
+        // against the record and password as they are now: another connect
+        // may have saved since this one read them (layerfs-project#542)
+        let saved = login::read(home_dir, name)?;
+        let same = |field: &str| current.text(field) == self.record.text(field);
+        let unmoved = ["url", "user", "synchronous_commit"].into_iter().all(same)
+            && saved.as_ref().map(login::Saved::password) == self.read_password.as_deref();
+        drop(saved);
+        if !unmoved {
+            return Err(conflict(format!(
+                "Store {name}'s address, login or setting was changed by another connect while this one was checked; connect it again"
+            )));
+        }
+        if !self.changes {
+            drop((store_lock, home_lock));
+            crate::admin::status::observed::record(home_dir, name, None, &reach);
+            return self.recorded(home_dir, name, &current);
+        }
+        if !self.fills_in {
+            (related.store_idle)(home_dir, name).map_err(|refusal| in_use(name, refusal))?;
+        }
         crate::admin::open::close::close(&current.postgresql_key(home_dir, name))?;
-        // against the record as it is now: another connect may have saved
-        // since this one read it (its password shows in the revision alone)
-        let moved = |field: &str| current.text(field) != self.trial.text(field);
-        let redials = self.redials || moved("url") || moved("user") || moved("dial_revision");
         let current = changed(
             current,
             request,
@@ -557,11 +604,6 @@ impl Update {
         // every saved change is a new login for the host worker (#819 P-B)
         let replaced = current.login_revision().map(str::to_owned);
         let current = current.with_new_login_revision()?;
-        // what running daemons dial changed too (#1277)
-        let current = match redials {
-            true => current.with_new_dial_revision()?,
-            false => current,
-        };
         // the password first: a login revision is never visible without it;
         // a record that cannot be written puts the login it replaced back
         let mut before = None;
@@ -597,8 +639,13 @@ impl Update {
         drop((store_lock, home_lock));
         crate::admin::host_worker::postgresql::retire(home_dir, name, replaced.as_deref());
         crate::admin::status::observed::record(home_dir, name, None, &reach);
-        // projects another home made since this one connected (#1372); a
-        // schema of an older format lists none until `store upgrade`
+        self.recorded(home_dir, name, &current)
+    }
+
+    /// The answer of a saved connect of Store `name`, now `record`, with the
+    /// projects another home made since this one connected (#1372); a
+    /// schema of an older format lists none until `store upgrade`.
+    fn recorded(&self, home_dir: &Path, name: &str, record: &StoreRecord) -> Outcome {
         let recorded = match record_projects(home_dir, name) {
             Ok(recorded) => recorded,
             Err(refusal) if upgradable(&refusal) => Vec::new(),
@@ -612,7 +659,32 @@ impl Update {
             }
         };
         let recorded = (!recorded.is_empty()).then_some(recorded.as_slice());
-        Ok(answer(&current, "updated", recorded))
+        Ok(answer(record, "updated", recorded))
+    }
+}
+
+/// The `InUse` of a connect that would change what Store `store` is dialled
+/// with while `refusal` says what uses it (`store disconnect`'s check, whose
+/// detail and fix it keeps): the users named, then the safe way through,
+/// since a daemon keeps dialling what it was started with.
+fn in_use(store: &str, refusal: SdkRefusal) -> SdkRefusal {
+    if refusal.code != "InUse" {
+        return refusal;
+    }
+    let store_word = shell_word(store);
+    SdkRefusal {
+        message: format!(
+            "Store {store}'s address, user, password or synchronous_commit change only while \
+             nothing uses it, and {}. To change them safely: if the PostgreSQL server already has \
+             the new password, set the old one back first on the server itself (LayerFS cannot \
+             change it there, and its daemons keep dialling the old one), commit the changes of \
+             each Workspace, remove its Sandboxes (`layerfs sandbox remove <sandbox>`) and stop \
+             the processes that hold it, then change the password on the server and run \
+             `layerfs store connect {store_word} <url> --password-stdin` with the new values. \
+             `layerfs sandbox remove --force` loses uncommitted changes.",
+            refusal.message
+        ),
+        ..refusal
     }
 }
 

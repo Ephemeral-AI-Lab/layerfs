@@ -367,27 +367,20 @@ impl SandboxRecord {
     /// limit; only the mount that added an entry drops it on a pre-placement
     /// refusal, and only while that limit is still absent, so it cannot drop
     /// an entry whose daemon another mount has already recorded running.
-    /// `dials` is the
-    /// Store's `dial_revision` this mount carried, when its daemon is known
-    /// to dial that one (the mount succeeded), which the entry then keeps.
+    /// Until that daemon is recorded anew, the host environment still holds
+    /// its Store through the host mount lock ([`super::built_ins::holds`]);
+    /// another Sandbox's entry is all that holds it.
     pub fn after_mount(
         self,
         store: &str,
         workspaces: u32,
         (runs, added): (Option<bool>, bool),
-        dials: Option<&str>,
     ) -> Option<Self> {
         match (runs, self.daemon_of(store)) {
-            (Some(true), Some(entry))
-                if entry.workspaces() != Some(workspaces)
-                    || dials.is_some_and(|now| entry.dials() != Some(now)) =>
-            {
-                Some(self.with_daemon_entry(entry.with_workspaces(workspaces).dialling(dials)))
+            (Some(true), Some(entry)) if entry.workspaces() != Some(workspaces) => {
+                Some(self.with_daemon_entry(entry.with_workspaces(workspaces)))
             }
-            (Some(true), None) => {
-                let entry = DaemonEntry::new(store, workspaces);
-                Some(self.with_daemon_entry(entry.dialling(dials)))
-            }
+            (Some(true), None) => Some(self.with_daemon_entry(DaemonEntry::new(store, workspaces))),
             (Some(false), Some(entry)) if added && entry.workspaces().is_none() => {
                 Some(self.without_daemon(store))
             }

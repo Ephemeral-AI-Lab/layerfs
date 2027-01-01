@@ -55,13 +55,14 @@ pub(super) fn classified_call(
         return outcome;
     }
     // The lease and record are taken under the Store lock. Keep the lease
-    // through the worker reply, or hand it to the local service.
+    // through the worker reply, or hand it to the local service. That record
+    // alone says what is dialled and at which login revision.
     let (lease, record) = lease::claim(home, &target.store)?;
     layerfs_home::log::trace::step("lease");
     args.push(("project".to_owned(), SdkValue::text(&target.project)));
-    let open = if let StoreRef::Postgres { .. } = target.store_ref {
-        let url = crate::admin::record::store::url(&target.record)?;
-        let key = target.record.postgresql_key(home, &target.store);
+    let open = if let StoreRef::Postgres { .. } = record.store_ref()? {
+        let url = crate::admin::record::store::url(&record)?;
+        let key = record.postgresql_key(home, &target.store);
         OpenArgs {
             store: Some(target.store.clone()),
             store_path: Some(key.display().to_string()),

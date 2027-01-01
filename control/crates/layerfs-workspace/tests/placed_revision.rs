@@ -1,13 +1,9 @@
-//! What a mount's answer says of its Store's daemon in the Sandbox
-//! (Ephemeral-AI-Lab/layerfs#1277): the Sandbox's entry of the daemon takes
-//! the address and login the mount carried only from a mount that was placed
-//! on it. A refusal that left a daemon as it was says that one runs and no
-//! more, or `sandbox doctor` would stop warning of a daemon that still dials
-//! the earlier login.
+//! What a mount's answer says of its Store's daemon in the Sandbox: whether
+//! one runs, which the Sandbox's entry of the daemon records (D6). Since
+//! layerfs-project#542 it says nothing of the login the daemon dials.
 use layerfs_home::disk::with_field;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use layerfs_sandbox::route::place::{OTHER_LOGIN, PLACED};
 use layerfs_workspace::route::send::daemon_after;
 
 fn with(code: &str, marks: &[&str]) -> SdkRefusal {
@@ -19,21 +15,22 @@ fn with(code: &str, marks: &[&str]) -> SdkRefusal {
 }
 
 #[test]
-fn only_a_mount_that_was_placed_says_what_the_daemon_dials() {
+fn a_mount_answer_says_whether_its_daemon_runs() {
     let runs = Some(true);
-    assert_eq!(daemon_after(&Ok(SdkValue::Null)), (runs, true));
+    assert_eq!(daemon_after(&Ok(SdkValue::Null)), runs);
     for (code, marks, expected) in [
         // refused by the daemon the mount was placed on, or for its capacity
-        ("NoSuchBranch", vec!["daemon", PLACED], (runs, true)),
+        ("NoSuchBranch", vec!["daemon"], runs),
         // it could not be ended: its process was not read
-        ("Busy", vec!["daemon"], (runs, false)),
-        // it gave no answer; it dials another login; the server is not reached
-        ("Busy", vec!["daemon", "unanswered"], (runs, false)),
-        ("Unavailable", vec!["daemon", OTHER_LOGIN], (runs, false)),
-        ("Unavailable", vec!["daemon"], (runs, false)),
+        ("Busy", vec!["daemon"], runs),
+        // it gave no answer; the server is not reached
+        ("Busy", vec!["daemon", "unanswered"], runs),
+        ("Unavailable", vec!["daemon"], runs),
         // refused before any daemon, and an outcome not known
-        ("NoSuchSandbox", vec![], (Some(false), false)),
-        ("Unknown", vec![], (None, false)),
+        ("NoSuchSandbox", vec![], Some(false)),
+        // the retired `placed` mark of an earlier build says nothing
+        ("NoSuchSandbox", vec!["placed"], Some(false)),
+        ("Unknown", vec![], None),
     ] {
         let refusal = with(code, &marks);
         assert_eq!(daemon_after(&Err(refusal)), expected, "{code} {marks:?}");

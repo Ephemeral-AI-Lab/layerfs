@@ -326,7 +326,7 @@ pub fn connect(
     if !failed.is_empty() {
         return Err(cut_off(name, &failed));
     }
-    update.save(home, request)
+    update.save(home, request, users.related())
 }
 
 /// A dry run's row of a machine not checked: this computer's check failed

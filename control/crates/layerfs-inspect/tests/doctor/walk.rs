@@ -890,11 +890,12 @@ fn thread_limit_machines_no_thread_walks_are_not_checked_busy_and_walked_once_th
     let _ = std::fs::remove_dir_all(&token);
 }
 
-/// Ephemeral-AI-Lab/layerfs#1277: the walk itself adds `daemon.login` to a
-/// daemon that is fine, whether it was probed here or its Sandbox's worker
-/// answered for it: only the home's records tell.
+/// layerfs-project#542: `daemon.login` is retired. A daemon that is fine
+/// stays fine, whether it was probed here or its Sandbox's worker answered
+/// for it, even when the home's records still hold the retired
+/// `dial_revision` of an earlier build.
 #[test]
-fn a_daemon_of_an_earlier_login_is_warned_of_by_the_walk() {
+fn a_daemon_beside_a_retired_dial_revision_is_fine() {
     let t = SdkValue::text;
     let home = std::env::temp_dir().join(format!("doctor-walk-login-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
@@ -943,7 +944,7 @@ fn a_daemon_of_an_earlier_login_is_warned_of_by_the_walk() {
         let report = run_with(&fake, &home, &id("sandbox:sb"), &options, &mut events).unwrap();
         let verdict = &find(&report.root, "daemon:sb/shop").verdict;
         let found = (verdict.status, verdict.check);
-        assert_eq!(found, (Status::Warning, Some("daemon.login")), "{remote}");
+        assert_eq!(found, (Status::Ok, None), "{remote}");
     }
     std::fs::remove_dir_all(home).unwrap();
 }

@@ -1,3 +1,4 @@
+mod connect_in_use;
 mod connect_leftover;
 mod dead_compaction;
 mod held_sessions;

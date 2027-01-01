@@ -9,14 +9,16 @@
 //! control connection returns that ordinary refusal and is never reclaimed;
 //! `force` explicitly ends it with its Workspaces.
 //!
-//! A live daemon is used except a PostgreSQL Store's that was started with
-//! another address or login of the Store than this mount's ([`dials`]: a
-//! `store connect` changed them since, Ephemeral-AI-Lab/layerfs#1277). One
-//! serving none is ended; one serving Workspaces refuses the mount
-//! `Unavailable`, naming them, and `force` ends it with them; none is ended
-//! for that while this side cannot reach the server the mount names
-//! ([`reaches`], which bounds its wait). One of an older build, which does
-//! not serve this build's Mount request, is treated the same way.
+//! A live daemon is used as it is: a PostgreSQL Store's address and login
+//! change only while nothing uses the Store (`store connect`, owner
+//! 2026-12-28, layerfs-project#542), so the daemon that runs dials what the
+//! mount carries. A mount never compares, replaces or refuses a daemon for
+//! its login, and asks the server nothing for it. One of an older build,
+//! which does not serve this build's Mount request, is ended when it serves
+//! none; one serving Workspaces refuses the mount `Unavailable`, naming them,
+//! and `force` ends it with them; none is ended for that while this side
+//! cannot reach the server the mount names ([`reaches`], which bounds its
+//! wait).
 //!
 //! Then that Store's daemon is started once in the Sandbox's environment,
 //! holding at most K Workspaces. Run under the Sandbox folder's guard,
@@ -29,8 +31,8 @@ use std::sync::Arc;
 /// The daemon of the call's Store in the Sandbox it names, started there
 /// holding at most `workspaces` Workspaces when none is recorded; with whether
 /// this placement started it. `force` ends a live daemon whose operation cannot
-/// connect, or one started with another address or login of its Store, closing
-/// its Workspaces (`workspace mount --force`). A
+/// connect, or one of an older build, closing its Workspaces
+/// (`workspace mount --force`). A
 /// Sandbox whose environment is gone is its `NoSuchSandbox`; a daemon that
 /// does not start is its start's refusal.
 pub fn place(
@@ -44,8 +46,8 @@ pub fn place(
     match process {
         None => {}
         Some(ProcessState::Older) => {
-            // as one with another login: ended when it says it serves none,
-            // or by `force`, and never for a server this side cannot reach
+            // ended when it says it serves none, or by `force`, and never
+            // for a server this side cannot reach
             if !force {
                 let state = held.map_or_else(|| registry::daemon_live(host, &host.store), Ok);
                 if !served(&directory, &host.store)?.is_empty()
@@ -62,15 +64,7 @@ pub fn place(
         }
         Some(ProcessState::Live) => {
             match held.map_or_else(|| registry::daemon_live(host, &host.store), Ok) {
-                Ok(state) => {
-                    if dials_this(host, &directory, &state.controls, force)? {
-                        return Ok((state, false));
-                    }
-                    drop(state);
-                    // nothing is ended for a server this side cannot reach
-                    reaches(host)?;
-                    crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
-                }
+                Ok(state) => return Ok((state, false)),
                 // An operation failure never proves death. Only the caller's
                 // explicit force authorizes closing this live process.
                 Err(refusal) if !force => return Err(refusal),
@@ -174,99 +168,6 @@ fn reaches(host: &Host) -> Result<(), SdkRefusal> {
     })
 }
 
-/// What the daemon that answers dials, beside what this mount carries.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Dials {
-    /// This mount's address, login and setting; or a Store file; or what it
-    /// was started with cannot be read, so nothing says otherwise.
-    This,
-    /// Its address and login with another `synchronous_commit`.
-    Setting,
-    /// Another address, user or password.
-    Other,
-}
-
-/// Whether the running daemon of the call's Store in Sandbox folder
-/// `directory`, reached by `controls`, serves this mount: it dials what the
-/// mount carries, or differs only in its `synchronous_commit` and holds
-/// Workspaces, `force` or not. `false` is one to end first: it dials
-/// something else and holds none, or another address or login and `force`.
-/// Dialling another address or login and holding some, it refuses the mount
-/// ([`other_login`]). The caller holds the
-/// folder's guard, as every mount does, so none is gained meanwhile.
-#[doc(hidden)]
-pub fn dials_this(
-    host: &Host,
-    directory: &std::path::Path,
-    controls: &crate::route::daemon::channel::pool::Controls,
-    force: bool,
-) -> Result<bool, SdkRefusal> {
-    let dials = dials(host, directory)?;
-    if dials == Dials::This {
-        return Ok(true);
-    }
-    let serving = served(directory, &host.store)?;
-    let forced = force && dials == Dials::Other;
-    if forced || (serving.is_empty() && holds_none(controls)) {
-        return Ok(false);
-    }
-    match dials {
-        Dials::Setting => Ok(true),
-        _ => Err(other_login(directory, &host.store, &serving)),
-    }
-}
-
-/// What the running daemon of the call's Store in Sandbox folder `directory`
-/// dials: its own private setup file, which holds the URL it was started
-/// with, compared with the mount's. Only whether they are the same leaves
-/// this function: neither URL is shown, recorded or logged, and each copy of
-/// one made here is overwritten.
-fn dials(host: &Host, directory: &std::path::Path) -> Result<Dials, SdkRefusal> {
-    use layerfs_home::secret::wipe;
-    use layerfs_protocol::DaemonStore::Postgres;
-    let mut args = host.open_args();
-    let opened = layerfs_store::backend::postgresql::open::sandbox_store(&args);
-    if let Some(url) = args.postgresql.as_mut().and_then(|p| p.url.take()) {
-        wipe::text(url);
-    }
-    let Some(Postgres {
-        url,
-        synchronous_commit,
-        ..
-    }) = opened?
-    else {
-        return Ok(Dials::This);
-    };
-    let started = crate::record::discovery::daemon_record(directory, &host.store)
-        .ok()
-        .flatten()
-        .and_then(|daemon| daemon.directory().map(std::path::PathBuf::from))
-        .and_then(|folder| std::fs::read(crate::spawn::LocalPaths::at(folder).config).ok())
-        .and_then(|bytes| {
-            let setup = layerfs_protocol::provision::daemon_setup::DaemonSetup::decode(&bytes);
-            wipe::bytes(bytes);
-            setup.ok()
-        });
-    let dials = match started.map(|setup| setup.store) {
-        Some(Postgres {
-            url: theirs,
-            synchronous_commit: setting,
-            ..
-        }) => {
-            let same = (theirs == url, setting == synchronous_commit);
-            wipe::text(theirs);
-            match same {
-                (false, _) => Dials::Other,
-                (true, false) => Dials::Setting,
-                (true, true) => Dials::This,
-            }
-        }
-        _ => Dials::This,
-    };
-    wipe::text(url);
-    Ok(dials)
-}
-
 /// Whether the daemon itself answers that it holds no Workspace: one bound
 /// but never recorded (a mount whose attach failed and could not be
 /// released) is held too. Its registry alone is asked, never its Store,
@@ -277,31 +178,6 @@ fn holds_none(controls: &crate::route::daemon::channel::pool::Controls) -> bool 
         return false;
     };
     call(&mut control, HELD, SdkValue::Null).is_ok_and(|held| held.get_int("total") == Some(0))
-}
-
-/// `Unavailable`: Store `store`'s daemon recorded in Sandbox folder
-/// `directory` was started with another address or login of the Store than
-/// this mount's, and serves `serving` (none recorded: it holds one it did not
-/// finish mounting, or did not say). Ending it would close them, so only
-/// `--force` (or unmounting them) does. The `fix` lists them, as a full
-/// daemon's does: one that unmounts them would end another caller's work.
-/// `detail.other_login` says which refusal it is. Neither address nor login
-/// is named.
-fn other_login(directory: &std::path::Path, store: &str, serving: &[String]) -> SdkRefusal {
-    let held = match serving {
-        [] => "a Workspace that is not recorded, or did not say what it holds".to_owned(),
-        names => names.join(", "),
-    };
-    let why = format!(
-        "was started with another address or login of the Store than this mount's \
-         (`store connect` changed them), and it holds {held}. Mount in another Sandbox or \
-         commit changes before unmounting these Workspaces and mounting again. If the old \
-         login no longer works, restore access first. Unmount loses uncommitted changes, \
-         as does replacing the daemon with `workspace mount --force`."
-    );
-    let listed = serving.iter().map(SdkValue::text).collect();
-    let refusal = kept(directory, store, (OTHER_LOGIN, &why));
-    layerfs_home::reply::outcome::with_next(refusal, "workspaces", SdkValue::List(listed))
 }
 
 /// `Unavailable`: the daemon another build started, which does not serve this
@@ -334,15 +210,6 @@ fn kept(directory: &std::path::Path, store: &str, (case, why): (&str, &str)) -> 
     let detail = layerfs_home::disk::with_field(detail, case, SdkValue::Bool(true));
     SdkRefusal { detail, ..refusal }
 }
-
-/// The detail of a mount refused because the daemon that runs dials another
-/// address or login of its Store than the mount's.
-pub const OTHER_LOGIN: &str = "other_login";
-
-/// The detail of a mount refused after [`place`] answered it a daemon: that
-/// one dials what the mount carried. `daemon: true` alone says only that one
-/// runs, whatever it dials.
-pub const PLACED: &str = "placed";
 
 /// The Workspaces of Store `store` recorded in Sandbox folder `directory`,
 /// as `<sandbox>:<name>` (or `<sandbox>:<id>` for a record with no name):

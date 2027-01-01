@@ -170,7 +170,7 @@ Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, na
 | `name` option | name | the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-` |
 | `writeback` option | bool | mount with the kernel's writeback cache; default off (below) |
 | `allow_other` option | bool | with `host` on Linux only: mount with FUSE `allow_other`, so other identities (WSL's `\\wsl.localhost` server among them) enter it under the files' permissions; default off (below) |
-| `force` option | bool | end the Store's daemon in that Sandbox, closing its Workspaces, when it is busy, is an older one that does not serve this build's Mount request (below), or was started with another address or login of its PostgreSQL Store; default off |
+| `force` option | bool | end the Store's daemon in that Sandbox, closing its Workspaces, when it is busy or is an older one that does not serve this build's Mount request (below); default off. A live daemon is otherwise used as it is: a PostgreSQL Store's address and login change only while nothing uses it (layerfs-project#542) |
 
 | Answer | Keys |
 | --- | --- |
@@ -281,6 +281,11 @@ build's starts; else the mount is refused `Unavailable`
 server of a PostgreSQL Store. A SQLite Store of an older format refuses the
 mount after that, until `layerfs store upgrade`.
 
+A running daemon of this build is used whatever address or login of its
+PostgreSQL Store it was started with: that changes only while nothing uses
+the Store ([a changed
+login](../../control/stores-and-projects/sqlite-and-postgresql.md#changing-the-address-or-login-of-a-used-store)).
+
 Leftovers of earlier layouts (folders in the run root, Sandbox folders with
 no record, Sandbox or Workspace records this build cannot read) are
 skipped: never refused for, never deleted.
@@ -343,7 +348,6 @@ uncommitted changes.
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
 | `Unavailable` | the Store's daemon there is an older one (above) that holds a Workspace or did not say; nothing is sent or ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `older_daemon`) | `fix`: `layerfs workspace list --sandbox <sandbox>`; the message names `--force`, which ends it with them |
 | `Busy` | the Store's daemon in that Sandbox is busy ([daemon liveness](../../control/sandboxes/README.md): no answer in time, or its connection closed before a Hello answered); nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `no_answer`, `detail.unanswered`) | next `workspaces` names the Workspaces it serves; `fix`: the same mount again; the message names `--force`, which ends it and closes them |
-| `Unavailable` | the PostgreSQL Store's daemon in that Sandbox was started with another address or login than this mount's, and holds Workspaces; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `other_login`, `detail.other_login`) | next `workspaces` names them; `fix`: `layerfs workspace list --sandbox <sandbox>`; the message names `--force`, which ends it with them |
 | `Unavailable` | `--host`, and the host machine is stopped, whatever the Store's kind; nothing is recorded ([`lifecycle/host_mount.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/host_mount.rs)) | `fix`: `layerfs machine start <host machine>` |
 | `Unavailable` | that daemon was to be replaced (it holds none, or `--force`), but the side that runs the Sandbox cannot reach the server this mount names; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `reaches`) | the message names the host; correct it with `layerfs store connect` |
 | `Unavailable` | the Store's daemon could make no session to its PostgreSQL server; nothing was mounted ([`mount_failure.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount_failure.rs)) | `fix`: `layerfs store get <store> --with live` |

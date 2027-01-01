@@ -144,9 +144,8 @@ pub fn reached(
 /// Whether the server Sandbox call `host` carries is reached from the side
 /// that runs its Sandbox, and is the Store's: one session of its own reads
 /// the LayerFS schema's binding, which must be the Store record's, and finds
-/// the project there. A mount asks it before it ends a running daemon for
-/// one that dials that server, to say why a daemon did not start on its
-/// Store (`route::place`, both under the Sandbox folder's guard), and when
+/// the project there. A mount asks it to say why a daemon did not start on
+/// its Store (`route::place`, under the Sandbox folder's guard), and when
 /// it waits for that guard longer than a start takes; its own wait is
 /// bounded (`reader::reach_in_time`). A failure names the machine and the
 /// hosts it tried, never the URL, and adds the caller's hint when no
