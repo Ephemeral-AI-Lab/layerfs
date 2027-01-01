@@ -49,7 +49,6 @@ pub const CHECKS: &[Check] = &[
     check("sandbox.network", Kind::Sandbox, &[E], "a namespaces Sandbox's network is not there"),
     check("daemon.ended", Kind::Daemon, &[N], "the daemon is recorded nowhere or, on the host, its endpoint says it is gone: ended: its Workspaces are closed and it is replaced at the next mount"),
     check("daemon.answer", Kind::Daemon, &[E], "the daemon does not connect, authenticate or answer Hello"),
-    check("daemon.phase", Kind::Daemon, &[W, E], "the daemon is installing or starting (warning) or retains a startup failure (error)"),
     check("daemon.store_session", Kind::Daemon, &[E], "the daemon's Store session is quarantined, uncertain or stale"),
     check("daemon.login", Kind::Daemon, &[W], "the daemon was started before `store connect` last changed its Store's address or login"),
     check("workspace.listed", Kind::Workspace, &[E], "a recorded Workspace is not listed by its daemon, or a listed one is not recorded"),

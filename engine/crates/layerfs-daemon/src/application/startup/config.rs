@@ -71,21 +71,19 @@ pub(super) fn read(path: &Path) -> io::Result<DaemonSetup> {
         true,
     )?;
     // a PostgreSQL Store (#506) has no file or volume here
-    let (locator, install) = match &config.store {
+    let (locator, manifest) = match &config.store {
         layerfs_protocol::DaemonStore::Postgres { .. } => return Ok(config),
         layerfs_protocol::DaemonStore::Sqlite { locator, install } => (locator, install),
     };
     let store = Path::new(locator);
     private_directory(
         store.parent().ok_or_else(|| invalid("Store parent"))?,
-        install.is_none(),
+        false,
     )?;
-    if let Some(manifest) = install {
-        if manifest.daemon_sqlite.is_none() {
-            return Err(invalid("existing installation metadata"));
-        }
-        protected_file(store)?;
+    if manifest.daemon_sqlite.is_none() {
+        return Err(invalid("existing installation metadata"));
     }
+    protected_file(store)?;
     Ok(config)
 }
 pub(super) fn protected_file(path: &Path) -> io::Result<()> {

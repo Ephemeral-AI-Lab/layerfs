@@ -2,8 +2,8 @@
 use crate::{
     daemon::history::{outcome, put_outcome, put_token, token},
     daemon::WorkspaceToken,
-    provision::install::ControlError,
     wire::{Reader, Writer},
+    ControlError,
 };
 use layerfs_history::CommitOutcome;
 /// Result of the one abort write on the connection's own control.

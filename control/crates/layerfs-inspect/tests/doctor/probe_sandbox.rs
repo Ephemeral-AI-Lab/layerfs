@@ -312,7 +312,7 @@ fn sample() -> Vec<(Node, Verdict)> {
         ),
         (
             workspace("c"),
-            Verdict::found(Status::Warning, "daemon.phase", "x").no_fix("y"),
+            Verdict::found(Status::Warning, "daemon.login", "x").no_fix("y"),
         ),
     ]
 }

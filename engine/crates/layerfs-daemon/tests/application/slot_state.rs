@@ -75,7 +75,6 @@ fn recovery_request_admits_only_the_recovery_set() {
     assert!(!recovery_request(&Request::Hello(
         layerfs_protocol::daemon::HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }
     )));
     assert!(!recovery_request(&Request::Sdk(SdkCall {

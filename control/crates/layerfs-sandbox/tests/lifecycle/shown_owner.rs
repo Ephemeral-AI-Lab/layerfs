@@ -26,7 +26,7 @@ fn init_writes_the_owner_a_container_s_mounts_show() {
     };
     let store = DaemonStore::Sqlite {
         locator,
-        install: Some(manifest),
+        install: manifest,
     };
     let daemon = setup([1; 32], [2; 32], store, KernelRoute::Fuse);
     let CommandUser { uid, gid } = CommandUser::default();

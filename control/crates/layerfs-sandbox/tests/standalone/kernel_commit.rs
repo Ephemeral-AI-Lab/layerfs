@@ -144,7 +144,7 @@ fn start(
         },
         store: DaemonStore::Sqlite {
             locator: manifest.locator.clone(),
-            install: Some(manifest.clone()),
+            install: manifest.clone(),
         },
         idle_exit: None,
     };
@@ -286,7 +286,6 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
     let hello = match control
         .call(Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }))
         .unwrap()
     {

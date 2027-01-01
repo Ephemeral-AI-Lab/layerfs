@@ -141,7 +141,7 @@ fn prepared(label: &str, command: (u32, u32)) -> (PathBuf, DaemonSetup) {
         },
         store: DaemonStore::Sqlite {
             locator: manifest.locator.clone(),
-            install: Some(manifest),
+            install: manifest,
         },
         idle_exit: None,
     };
@@ -225,7 +225,6 @@ impl Control {
         };
         match control.call(Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         })) {
             Reply::Hello(status) => assert_eq!(status.phase, DaemonPhase::ControlReady),
             other => panic!("{other:?}"),

@@ -1,7 +1,7 @@
 //! Additive Hello fields within the existing Call/Answer control format.
 use crate::{
-    provision::install::ControlError,
     wire::{Reader, Writer},
+    ControlError,
 };
 /// The answer in this build's protocol to a first control record of another
 /// version. The previous client recognizes an unreadable answer as another
@@ -35,7 +35,7 @@ pub(crate) fn put_request(out: &mut Writer, request: &HelloRequest) -> Result<()
     if let Some(instance) = request.expected_instance {
         out.put(&instance)?;
     }
-    out.byte(u8::from(request.wait_for_store))
+    out.byte(0)
 }
 pub(crate) fn request(input: &mut Reader<'_>) -> Result<HelloRequest, ControlError> {
     let expected_instance = if boolean(input.byte()?)? {
@@ -46,10 +46,8 @@ pub(crate) fn request(input: &mut Reader<'_>) -> Result<HelloRequest, ControlErr
     if expected_instance == Some([0; 32]) {
         return Err(ControlError("daemon incarnation"));
     }
-    Ok(HelloRequest {
-        expected_instance,
-        wait_for_store: boolean(input.byte()?)?,
-    })
+    let _ = boolean(input.byte()?)?;
+    Ok(HelloRequest { expected_instance })
 }
 pub(crate) fn put_status(out: &mut Writer, status: &DaemonStatus) -> Result<(), ControlError> {
     check(status)?;
@@ -65,9 +63,6 @@ pub(crate) fn put_status(out: &mut Writer, status: &DaemonStatus) -> Result<(), 
 pub(crate) fn status(input: &mut Reader<'_>) -> Result<DaemonStatus, ControlError> {
     let instance = input.array()?;
     let phase = match input.byte()? {
-        1 => DaemonPhase::InstallPending,
-        2 => DaemonPhase::Installing,
-        3 => DaemonPhase::Retained,
         4 => DaemonPhase::ControlReady,
         5 => DaemonPhase::Recovery,
         _ => return Err(ControlError("daemon phase")),
@@ -114,12 +109,6 @@ fn boolean(value: u8) -> Result<bool, ControlError> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum DaemonPhase {
-    /// Overlay/listener exist; no installed Store or control Service is claimed.
-    InstallPending = 1,
-    /// One original installation conversation is admitted.
-    Installing = 2,
-    /// Original startup failure/custody is retained, without a fallback open.
-    Retained = 3,
     /// Actual direct Store and Overlay-backed control Service are published.
     ControlReady = 4,
     /// `ControlReady`, answered on the reserved slot because every ordinary
@@ -128,13 +117,11 @@ pub enum DaemonPhase {
     /// sends a request.
     Recovery = 5,
 }
-/// One correlated startup observation or explicitly requested startup wait.
+/// One correlated startup observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HelloRequest {
     /// Previously observed incarnation, or None for first authenticated discovery.
     pub expected_instance: Option<[u8; 32]>,
-    /// Wait for the one startup outcome event; no attempted operation is replayed.
-    pub wait_for_store: bool,
 }
 /// Actual daemon lifecycle and provider facts, with no credentials or FUSE claim.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -219,7 +206,7 @@ impl DaemonBuild {
 pub enum StoreSession {
     /// The daemon did not say.
     Unknown = 0,
-    /// No Store session yet: installation is pending or running.
+    /// No open Store session (for example, the service closed for idle exit).
     NotOpen = 1,
     /// The session is open and usable.
     Open = 2,

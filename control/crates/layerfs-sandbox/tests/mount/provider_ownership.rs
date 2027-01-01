@@ -124,7 +124,7 @@ fn native_create(
         command_gid: identity.gid,
         store: DaemonStore::Sqlite {
             locator: manifest.locator.clone(),
-            install: Some(manifest),
+            install: manifest,
         },
         limits: DaemonLimits {
             connections: 2,
@@ -177,7 +177,7 @@ fn native_resource_paths_are_validated_before_launch() {
                 invalid.store_file = Some(inside);
                 invalid.setup.store = DaemonStore::Sqlite {
                     locator: bad.locator.clone(),
-                    install: Some(bad),
+                    install: bad,
                 };
             }
             _ => invalid.setup.listen = "0.0.0.0:30421".into(),
@@ -214,7 +214,7 @@ fn a_mismatched_existing_project_refuses_before_any_launch() {
         "{:?}",
         failure.cause
     );
-    assert!(failure.runtime.is_none() && failure.control.is_none() && failure.installed.is_none());
+    assert!(failure.runtime.is_none() && failure.control.is_none());
     assert!(!paths.directory.exists());
 }
 
@@ -234,7 +234,7 @@ fn the_matching_existing_project_passes_to_the_launch() {
         .unwrap();
     let cause = format!("{:?}", failure.cause);
     assert!(cause.starts_with("Provider(LaunchFailure"), "{cause}");
-    assert!(failure.control.is_none() && failure.installed.is_none());
+    assert!(failure.control.is_none());
     if let Some(mut runtime) = failure.runtime.take() {
         let _ = runtime.stop(1);
         let _ = runtime.delete();

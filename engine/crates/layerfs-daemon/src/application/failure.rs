@@ -1,9 +1,6 @@
 //! Original application operation custody, with credential-free diagnostics.
-use crate::{
-    install::outcome::InstallFailure,
-    workspace::{ServeFailure, Served},
-};
-use layerfs_protocol::{duplex::ChannelError, provision::install::ControlError};
+use crate::workspace::{ServeFailure, Served};
+use layerfs_protocol::{daemon::Call, duplex::ChannelError, ControlError};
 use std::{fmt, io};
 
 /// Exact startup or original connection failure, never followed by a replay.
@@ -30,8 +27,6 @@ pub enum ApplicationError {
     Channel(ChannelError),
     /// Original malformed request, with bounded bytes retained separately.
     Protocol(ControlError),
-    /// Original installation custody, including partial/output/opened owners.
-    Install(Box<InstallFailure>),
     /// Original control outcome and failed delivery/fence.
     Control(Box<ServeFailure>),
     /// Original final session reply send completed; terminal peer observation/fence then failed.
@@ -62,7 +57,6 @@ impl fmt::Display for ApplicationError {
             }
             Self::Channel(e) => write!(f, "kernel channel: {e}"),
             Self::Protocol(e) => write!(f, "kernel request: {e}"),
-            Self::Install(e) => write!(f, "installation: {e}"),
             Self::Control(e) => write!(f, "control: {e}"),
             Self::SessionEnd { ending, .. } => {
                 write!(f, "after original session reply: {}", ending.cause)
@@ -81,7 +75,7 @@ pub struct ConnectionFailure {
     /// Original malformed metadata bytes only; successful requests own decoded fields.
     pub received: Option<Vec<u8>>,
     /// Owned original decoded request when a before-effect application boundary fails.
-    pub original: Option<layerfs_protocol::initial_record::InitialRecord>,
+    pub original: Option<Call>,
     /// Exact original deciding boundary.
     pub cause: ApplicationError,
     /// Original failed socket fence, independent of the cause.
@@ -104,13 +98,7 @@ impl fmt::Debug for ConnectionFailure {
         f.debug_struct("ConnectionFailure")
             .field("slot", &self.slot)
             .field("received_bytes", &self.received.as_ref().map(Vec::len))
-            .field(
-                "original_kind",
-                &self.original.as_ref().map(|request| match request {
-                    layerfs_protocol::initial_record::InitialRecord::Control(_) => "control",
-                    layerfs_protocol::initial_record::InitialRecord::Install(_) => "install",
-                }),
-            )
+            .field("original_kind", &self.original.as_ref().map(|_| "control"))
             .field("cause", &self.cause)
             .field("fence_error", &self.fence_error)
             .field("diagnostic_error", &self.diagnostic_error)

@@ -116,9 +116,8 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
 /// its merge spill folder: the overlay template's folder, on the Sandbox's
 /// own disk (never the Store, never the Sandbox's tmpfs). That folder
 /// outlives the daemon, so the names a killed daemon's spills left there are
-/// swept here, before any merge. Every daemon path (a Store opened at
-/// startup, installed, or kept after a late install failure) builds its
-/// Service here, so none merges without the folder. A pause of the Store's
+/// swept here, before any merge. Every daemon opens its Store at startup and
+/// builds its Service here, so none merges without the folder. A pause of the Store's
 /// read-aheads is noted in `quiet` as a Commit is, so the heap is trimmed.
 pub fn service(
     store: Arc<Store>,

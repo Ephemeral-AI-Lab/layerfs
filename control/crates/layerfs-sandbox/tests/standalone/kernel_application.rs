@@ -75,7 +75,7 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
         },
         store: DaemonStore::Sqlite {
             locator: manifest.locator.clone(),
-            install: Some(manifest.clone()),
+            install: manifest.clone(),
         },
         idle_exit: None,
     };
@@ -118,7 +118,6 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
     let observed = match control
         .call(Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }))
         .unwrap()
     {
@@ -129,7 +128,6 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
     let ready = match control
         .call(Request::Hello(HelloRequest {
             expected_instance: Some(observed.instance),
-            wait_for_store: false,
         }))
         .unwrap()
     {
@@ -138,7 +136,7 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
     };
     assert_eq!(ready.phase, DaemonPhase::ControlReady);
     assert!(
-        matches!(control.call(Request::Hello(HelloRequest {expected_instance:Some([99;32]),wait_for_store:false})).unwrap(), Reply::Refused(v) if v.code == ControlCode::Invalid)
+        matches!(control.call(Request::Hello(HelloRequest {expected_instance:Some([99;32])})).unwrap(), Reply::Refused(v) if v.code == ControlCode::Invalid)
     );
     let bound = layerfs_sandbox::internal::workspace(&mut control)
         .bind(

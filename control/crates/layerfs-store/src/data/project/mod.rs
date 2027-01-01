@@ -16,7 +16,4 @@ pub mod record;
 #[doc(hidden)]
 pub mod status;
 pub mod with_users;
-pub use layerfs_project::store::{
-    InitError, InitFailure, InitRequest, InstallError, InstallFailure, InstallWork, Installed,
-    ProjectApi, SealedProject,
-};
+pub use layerfs_project::store::{InitError, InitFailure, InitRequest, ProjectApi, SealedProject};

@@ -10,7 +10,7 @@
 //! normal stop does, writes `LAYERFS_DAEMON_IDLE_EXIT` and exits 0 still
 //! holding the guard, which the kernel releases with the process.
 use super::super::Application;
-use layerfs_protocol::{daemon::DaemonPhase, provision::daemon_setup::IdleExit};
+use layerfs_protocol::provision::daemon_setup::IdleExit;
 use nix::fcntl::{Flock, FlockArg};
 use std::{
     fs::File,
@@ -81,11 +81,7 @@ fn run(application: &Application, idle: &IdleExit) {
 }
 
 fn ready(application: &Application) -> Option<Arc<crate::workspace::Service>> {
-    let state = application.state.lock();
-    if state.startup.phase != DaemonPhase::ControlReady {
-        return None;
-    }
-    state.startup.service.clone()
+    application.state.lock().startup.service.clone()
 }
 
 /// Under the startup state's lock: still ready, and the Service decides
@@ -97,22 +93,20 @@ fn ready(application: &Application) -> Option<Arc<crate::workspace::Service>> {
 /// [`Service::close_if_idle`]: crate::workspace::Service::close_if_idle
 fn end(application: &Application, seen: u64) -> bool {
     let mut state = application.state.lock();
-    let quiet = state.startup.phase == DaemonPhase::ControlReady
-        && state
-            .startup
-            .service
-            .as_ref()
-            .is_some_and(|service| service.close_if_idle(seen));
+    let quiet = state
+        .startup
+        .service
+        .as_ref()
+        .is_some_and(|service| service.close_if_idle(seen));
     if !quiet {
         return false;
     }
     let service = state.startup.service.take();
     let existing = state.startup.existing.take();
-    let installed = state.startup.installed.take();
     drop(state);
     if let Some(service) = &service {
         service.close_bound();
     }
-    drop((service, existing, installed));
+    drop((service, existing));
     true
 }

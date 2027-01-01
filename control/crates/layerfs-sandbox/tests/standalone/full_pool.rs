@@ -106,7 +106,7 @@ impl Daemon {
             },
             store: DaemonStore::Sqlite {
                 locator: manifest.locator.clone(),
-                install: Some(manifest),
+                install: manifest,
             },
             idle_exit: None,
         };
@@ -151,7 +151,6 @@ impl Daemon {
         let mut control = Control::new(channel);
         let ready = control.call(Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }));
         let Reply::Hello(status) = ready.unwrap() else {
             panic!("no Hello answer");

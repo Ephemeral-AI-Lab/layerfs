@@ -23,7 +23,6 @@ fn control_magic_is_v4_request_and_v5_answer_and_rejects_old_versions() {
         id: 11,
         request: Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }),
     };
     let encoded_call = hello.encode().unwrap();

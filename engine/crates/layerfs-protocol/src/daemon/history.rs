@@ -1,8 +1,8 @@
 //! Reuse the typed History vocabulary for bounded control results.
 use crate::{
     daemon::WorkspaceToken,
-    provision::install::ControlError,
     wire::{Reader, Writer},
+    ControlError,
 };
 use layerfs_content::ObjectId;
 use layerfs_history::{

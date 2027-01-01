@@ -85,11 +85,13 @@ fn a_ready_daemon_says_when_a_connection_is_on_its_reserved_slot() {
     if let Reply::Hello(status) = &mut expected.reply {
         status.phase = DaemonPhase::Recovery;
     }
+    assert_eq!(DaemonPhase::ControlReady as u8, 4);
+    assert_eq!(DaemonPhase::Recovery as u8, 5);
     let mut bytes = before_trailing(5);
     trailing(&mut bytes);
     assert_eq!(expected.encode().unwrap(), bytes);
     assert_eq!(Answer::decode(&bytes).unwrap(), expected);
-    for phase in [0, 6] {
+    for phase in [0, 1, 2, 3, 6] {
         let mut bytes = before_trailing(phase);
         trailing(&mut bytes);
         assert_eq!(
@@ -98,6 +100,62 @@ fn a_ready_daemon_says_when_a_connection_is_on_its_reserved_slot() {
             "{phase}"
         );
     }
+}
+
+/// Wire compatibility with older daemons and older clients:
+/// - a new client decodes a literal legacy daemon Hello reply (phase 4/5,
+///   store_session byte, build blob);
+/// - HelloRequest keeps the trailing wait_for_store wire byte (encoded as 0,
+///   accepting 0 or 1 from older clients and rejecting other values).
+#[test]
+fn hello_wire_stays_compatible_with_older_daemon_replies_and_client_requests() {
+    use layerfs_protocol::daemon::{Call, HelloRequest, Request};
+    let build_text = build().to_text();
+    for (phase_byte, expected_phase) in [
+        (4u8, DaemonPhase::ControlReady),
+        (5u8, DaemonPhase::Recovery),
+    ] {
+        let mut legacy_reply = b"LFSA\x05".to_vec();
+        legacy_reply.extend_from_slice(&1u64.to_be_bytes());
+        legacy_reply.push(8);
+        legacy_reply.extend_from_slice(&[9; 32]);
+        legacy_reply.push(phase_byte);
+        legacy_reply.push(2); // StoreSession::Open
+        legacy_reply.extend_from_slice(&(build_text.len() as u16).to_be_bytes());
+        legacy_reply.extend_from_slice(build_text.as_bytes());
+        let decoded = Answer::decode(&legacy_reply).unwrap();
+        assert_eq!(
+            decoded,
+            Answer {
+                id: 1,
+                reply: Reply::Hello(DaemonStatus {
+                    instance: [9; 32],
+                    phase: expected_phase,
+                    store_session: StoreSession::Open,
+                    build: build(),
+                }),
+            }
+        );
+    }
+
+    let req = Call {
+        id: 1,
+        request: Request::Hello(HelloRequest {
+            expected_instance: Some([7; 32]),
+        }),
+    };
+    let encoded = req.encode().unwrap();
+    // LFSC\x04 (5) + id (8) + tag 7 (1) + has_instance 1 (1) + instance (32) + wait byte 0 (1)
+    assert_eq!(encoded.len(), 5 + 8 + 1 + 1 + 32 + 1);
+    assert_eq!(*encoded.last().unwrap(), 0);
+    assert_eq!(Call::decode(&encoded).unwrap(), req);
+    // An older client sending wait_for_store = 1 decodes cleanly; 2 is refused.
+    let mut legacy_waiting = encoded.clone();
+    *legacy_waiting.last_mut().unwrap() = 1;
+    assert_eq!(Call::decode(&legacy_waiting).unwrap(), req);
+    let mut invalid_waiting = encoded;
+    *invalid_waiting.last_mut().unwrap() = 2;
+    assert!(Call::decode(&invalid_waiting).is_err());
 }
 
 #[test]

@@ -98,7 +98,7 @@ pub(crate) fn ready_setup(directory: &Path, label: &str) -> DaemonSetup {
         },
         store: DaemonStore::Sqlite {
             locator: manifest.locator.clone(),
-            install: Some(manifest),
+            install: manifest,
         },
         idle_exit: None,
     }
@@ -128,7 +128,6 @@ fn control(address: SocketAddr) -> Connection {
     let mut connection = duplex::initiate(stream, &CLIENT_PRIVATE, server).unwrap();
     let hello = Request::Hello(HelloRequest {
         expected_instance: None,
-        wait_for_store: false,
     });
     match exchange(&mut connection, 1, hello) {
         Reply::Hello(status) => {
@@ -143,9 +142,9 @@ fn control(address: SocketAddr) -> Connection {
 pub(crate) fn exchange(connection: &mut Connection, id: u64, request: Request) -> Reply {
     let call = Call { id, request };
     connection.send.send(&call.encode().unwrap()).unwrap();
-    Answer::decode(connection.receive.receive().unwrap())
-        .unwrap()
-        .reply
+    let answer = Answer::decode(connection.receive.receive().unwrap()).unwrap();
+    assert_eq!(answer.id, id);
+    answer.reply
 }
 #[cfg(target_os = "linux")]
 #[test]
@@ -160,7 +159,7 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
         setup.command_gid = 65534;
     }
     let DaemonStore::Sqlite {
-        install: Some(manifest),
+        install: manifest,
         locator,
     } = &setup.store
     else {
@@ -206,7 +205,6 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
         5,
         Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }),
     );
     assert!(matches!(hello, Reply::Hello(status) if status.store_session == StoreSession::Stale));
@@ -311,6 +309,43 @@ pub(crate) fn ended(launched: &mut Launched, limit: Duration) -> Option<std::pro
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn startup_reaches_control_ready_in_one_hello_exchange() {
+    let directory = directory("one-hello");
+    let setup = ready_setup(&directory, "one-hello");
+    let launched = launch(directory, &setup, &[], false, true);
+    let stream =
+        TcpStream::connect_timeout(&launched.address.unwrap(), Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let server = duplex::public_key(&SERVER_PRIVATE).unwrap();
+    let mut connection = duplex::initiate(stream, &CLIENT_PRIVATE, server).unwrap();
+    let reply = exchange(
+        &mut connection,
+        1,
+        Request::Hello(HelloRequest {
+            expected_instance: None,
+        }),
+    );
+    match reply {
+        Reply::Hello(status) => {
+            assert_eq!(status.phase, DaemonPhase::ControlReady);
+            assert_eq!(status.store_session, StoreSession::Open);
+        }
+        other => panic!("unexpected Hello reply: {other:?}"),
+    }
+    assert_eq!(connection.send.work().records, 1);
+    assert_eq!(connection.receive.work().records, 1);
+    let end = exchange(&mut connection, 2, Request::EndSession);
+    assert_eq!(end, Reply::SessionEnded);
+    assert_eq!(connection.send.work().records, 2);
+    assert_eq!(connection.receive.work().records, 2);
 }
 
 #[test]
@@ -542,8 +577,7 @@ fn a_drain_writes_back_in_a_child_of_the_daemon_s_program() {
     let folder = directory("write-back");
     let setup = ready_setup(&folder, "write-back");
     let DaemonStore::Sqlite {
-        install: Some(manifest),
-        ..
+        install: manifest, ..
     } = &setup.store
     else {
         panic!("missing SQLite fixture");

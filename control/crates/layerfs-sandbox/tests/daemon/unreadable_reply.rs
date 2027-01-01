@@ -4,7 +4,7 @@
 //! operation whose effect is then not known.
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{Call, CommitControl, Request, WorkspaceToken};
-use layerfs_protocol::provision::install::ControlError;
+use layerfs_protocol::ControlError;
 use layerfs_sandbox::internal::{ControlCause, ControlFailure, ControlPhase};
 use layerfs_sandbox::route::daemon::refusal::refusal;
 use layerfs_sandbox::{OperationCause, OperationFailure};

@@ -37,7 +37,7 @@ const SERVER_PRIVATE: [u8; 32] = [72; 32];
 const CONNECTIONS: u16 = 32;
 /// Failures past the single limit, verifying failed workers release slots.
 const ROUNDS: usize = CONNECTIONS as usize + 4;
-/// A record that is received but fails `InitialRecord::decode`, so the worker
+/// A record that is received but fails `Call::decode`, so the worker
 /// retains the exact failure. It is not a decoded request: the daemon executes
 /// nothing for it.
 const DIE: &[u8] = b"client-died-before-reading-reply";
@@ -148,7 +148,7 @@ fn start(label: &str, handshake_ms: u32) -> Daemon {
         },
         store: DaemonStore::Sqlite {
             locator: manifest.locator.clone(),
-            install: Some(manifest),
+            install: manifest,
         },
         idle_exit: None,
     };
@@ -241,7 +241,6 @@ fn hello(address: SocketAddr) -> Connection {
         id: 1,
         request: Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }),
     };
     connection.send.send(&call.encode().unwrap()).unwrap();
@@ -461,7 +460,6 @@ fn hello_phase(address: SocketAddr, phase: DaemonPhase) -> Connection {
         id: 1,
         request: Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: false,
         }),
     };
     connection.send.send(&call.encode().unwrap()).unwrap();
@@ -538,7 +536,7 @@ fn start_ready(
         },
         store: DaemonStore::Sqlite {
             locator: manifest.locator.clone(),
-            install: Some(manifest),
+            install: manifest,
         },
         idle_exit: None,
     };
@@ -735,7 +733,6 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
                     id: 1,
                     request: Request::Hello(HelloRequest {
                         expected_instance: None,
-                        wait_for_store: false,
                     }),
                 }
                 .encode()
@@ -787,7 +784,6 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
                     id: 1,
                     request: Request::Hello(HelloRequest {
                         expected_instance: None,
-                        wait_for_store: false,
                     }),
                 }
                 .encode()

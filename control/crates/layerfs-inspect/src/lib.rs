@@ -15,7 +15,7 @@ pub(crate) mod store;
 pub mod tree;
 pub use layerfs_project::store::{
     projects, AddFailure, AddRequest, AddedProject, CreateRequest, InitError, InitFailure,
-    InitRequest, InstallError, InstallFailure, InstallWork, Installed, ProjectApi, SealedProject,
+    InitRequest, ProjectApi, SealedProject,
 };
 pub use layerfs_project::{InitCounters, InitCounts, InitStep, ProjectError, SourceRefusal};
 pub use layerfs_store_service::methods::call;

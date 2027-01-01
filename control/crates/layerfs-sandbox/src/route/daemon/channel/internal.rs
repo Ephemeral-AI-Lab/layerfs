@@ -1,7 +1,6 @@
 //! Hidden original-channel access for recovery, diagnostics and external proofs.
 pub use super::exchange::{Control, ControlCause, ControlFailure, ControlPhase};
 pub use crate::WorkspaceApi as InternalWorkspaceApi;
-pub use layerfs_project::store::install;
 use layerfs_protocol::duplex::Connection;
 
 /// Borrows the original channel without reconnecting or resetting correlation.

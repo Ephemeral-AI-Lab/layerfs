@@ -1,24 +1,13 @@
-//! A sealed Store's one-time installation into a project volume (#373).
+//! Store destination path validation and private directory preparation.
 //!
-//! Every installer claims the destination's exclusive temporary name, writes
-//! the sealed bytes, renames it into place, opens the Store and checks its
-//! initial Branch. The daemon does this for a Store streamed to it; Import
-//! does it in the SDK's process ([`install_local`]), so no Sandbox is started
-//! to install a Store. One attempt: a failure keeps whatever it left, named
-//! in its report, and nothing is deleted or tried again, except that a guard
-//! refusal before any Store file exists reclaims only the empty directory
-//! that call's own `mkdir` made.
-use crate::store::open::{open_store_observed, OpenedStore};
-use crate::store::{checked_base, PortError};
-use layerfs_content::ContentError;
-use layerfs_history::{BranchId, HistoryError, LayerStackId};
-use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
-use layerfs_protocol::provision::manifest::{StoreManifest, StoreProfile};
-use layerfs_storage::ReservationBlocks;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+//! Shared by Store creation (`store.create`) and backup restore
+//! (`backup::fetch`): checks the destination path and prepares its owner-only
+//! (`0700`) parent directory under the kernel guard. One attempt: a guard
+//! refusal before any Store file exists reclaims only the empty directory that
+//! call's own `mkdir` made.
+use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 /// The daemon's user inside its Sandbox (the runtime's `User` is `0:0`). A
 /// daemon opens only a Store file and directory it owns, so an installer
@@ -62,82 +51,6 @@ pub fn absent(destination: &Path) -> io::Result<()> {
     }
 }
 
-/// Creates the temporary file once (owner-only), while the destination is absent.
-pub fn claim(destination: &Path, temporary: &Path) -> io::Result<File> {
-    absent(destination)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(temporary)
-}
-
-/// Why an installed Store's initial Branch is not the sealed one.
-#[derive(Debug)]
-pub enum InitialCheck {
-    History(HistoryError),
-    Mismatch(&'static str),
-    Content {
-        error: ContentError,
-        provider: Option<Arc<PortError>>,
-    },
-}
-
-/// Checks that `opened` holds the manifest's initial Branch: its stack, root
-/// and no Commit, with a readable base.
-pub fn check_initial(opened: &OpenedStore, manifest: &StoreManifest) -> Result<(), InitialCheck> {
-    let branch = BranchId::from_bytes(manifest.branch).map_err(InitialCheck::History)?;
-    let stack = LayerStackId::from_bytes(manifest.stack).map_err(InitialCheck::History)?;
-    let snapshot = opened
-        .store
-        .history()
-        .branch_snapshot(branch)
-        .map_err(InitialCheck::History)?
-        .ok_or(InitialCheck::Mismatch("installed Branch missing"))?;
-    if snapshot.branch.stack != stack
-        || snapshot.effective_root.to_bytes() != manifest.root
-        || snapshot.branch.head_commit.is_some()
-    {
-        return Err(InitialCheck::Mismatch("installed initial Branch"));
-    }
-    let ports = opened.store.ports(snapshot.scope);
-    checked_base(ports.client(), &snapshot).map_err(|error| InitialCheck::Content {
-        error,
-        provider: ports
-            .failure()
-            .unwrap_or_else(|error| Some(Arc::new(error))),
-    })?;
-    Ok(())
-}
-
-/// A failed local install: its cause and what it left.
-#[derive(Debug)]
-pub struct LocalInstallFailure {
-    /// The temporary file this attempt created, if it did.
-    pub temporary: Option<PathBuf>,
-    /// Whether the Store file was renamed into place.
-    pub published: bool,
-    pub cause: String,
-}
-
-impl std::fmt::Display for LocalInstallFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Store install: {}", self.cause)?;
-        if let Some(temporary) = &self.temporary {
-            let state = if self.published {
-                "installed at"
-            } else {
-                "left"
-            };
-            write!(f, " ({state} {})", temporary.display())?;
-        }
-        Ok(())
-    }
-}
-
 /// Whether this call's own `mkdir` made the Store's directory: the only
 /// ownership that lets a caller reclaim that directory when nothing was
 /// published. A directory another caller, or the user, made is never this
@@ -152,7 +65,7 @@ pub enum Made {
 
 /// Makes the Store's directory owner-only (`0700`) when it is absent and says
 /// whether this call's own `mkdir` made it. One ownership rule for the Store's
-/// directory, shared by an install and `store.create` (`make_empty`): a
+/// directory, shared by backup restore and `store.create` (`make_empty`): a
 /// `mkdir` that fails — `AlreadyExists`, when another caller made the
 /// directory first, included — claims nothing.
 pub fn make_private_directory(directory: &Path) -> io::Result<Made> {
@@ -189,63 +102,6 @@ pub fn prepare(destination: &Path) -> Result<(), String> {
             Err(reason.0)
         }
     }
-}
-
-/// Installs the sealed Store `source` (described by `manifest`) at
-/// `destination` in this process: the project volume's
-/// `global/store.sqlite`, its `global/` directory made owner-only (`0700`,
-/// created as such when missing). The destination's directory and filesystem
-/// must pass the kernel guard, as every Store opener must, and this process
-/// must run as the daemons' user. Returns the installed manifest, which
-/// records this process's SQLite version.
-pub fn install_local(
-    source: &Path,
-    manifest: &StoreManifest,
-    destination: &Path,
-) -> Result<StoreManifest, LocalInstallFailure> {
-    let mut left = LocalInstallFailure {
-        temporary: None,
-        published: false,
-        cause: String::new(),
-    };
-    let result = (|| {
-        if manifest.profile != StoreProfile::Normal || manifest.daemon_sqlite.is_some() {
-            return Err("a sealed, not yet installed, Normal Store is required".to_owned());
-        }
-        let text = |error: io::Error| error.to_string();
-        prepare(destination)?;
-        let (target, temporary) = paths(destination).map_err(text)?;
-        let mut file = claim(&target, &temporary).map_err(text)?;
-        left.temporary = Some(temporary.clone());
-        let mut sealed = File::open(source).map_err(text)?;
-        if sealed.metadata().map_err(text)?.len() != manifest.bytes {
-            return Err("the sealed file's length is not the manifest's".to_owned());
-        }
-        let copied = io::copy(&mut (&mut sealed).take(manifest.bytes), &mut file).map_err(text)?;
-        if copied != manifest.bytes || sealed.read(&mut [0]).map_err(text)? != 0 {
-            return Err("the sealed file changed while it was copied".to_owned());
-        }
-        file.flush().map_err(text)?;
-        drop(file);
-        fs::rename(&temporary, &target).map_err(text)?;
-        left.published = true;
-        left.temporary = Some(target.clone());
-        let opened = open_store_observed(
-            PersistenceConfig::sqlite(&target)
-                .with_sqlite_profile(SqlitePersistenceProfile::Normal),
-            &manifest.binding,
-            manifest.cursor_key,
-            1,
-            64 * 1024,
-            ReservationBlocks::default(),
-        )
-        .map_err(|error| format!("open: {error}"))?;
-        check_initial(&opened, manifest).map_err(|check| format!("{check:?}"))?;
-        let mut installed = manifest.clone();
-        installed.daemon_sqlite = Some(opened.sqlite_version.clone());
-        Ok(installed)
-    })();
-    result.map_err(|cause: String| LocalInstallFailure { cause, ..left })
 }
 
 /// macOS has only the native route, whose daemon runs as the user who

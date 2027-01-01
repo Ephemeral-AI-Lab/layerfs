@@ -1,14 +1,15 @@
 //! Bounded private deployment configuration, kept out of container env/argv.
 use crate::{
-    provision::{install::ControlError, store::DaemonStore},
+    provision::store::DaemonStore,
     wire::{Reader, Writer},
+    ControlError,
 };
 use std::fmt;
 const MAGIC: &[u8] = b"LFSD\x0a";
 /// Explicit daemon startup resources; these are windows/admission, not file caps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DaemonLimits {
-    /// Maximum ordinary connections. One extra slot serves installation or recovery.
+    /// Maximum ordinary connections. One extra slot serves recovery.
     pub connections: u16,
     /// Maximum blocking I/O wait during authentication and the first metadata record.
     /// Cleared before product operations; never applies to commands.
@@ -181,11 +182,6 @@ impl DaemonSetup {
             return Err(ControlError("daemon resources"));
         }
         self.store.valid()
-    }
-    /// Whether the daemon opens an existing Store at startup (a file or
-    /// PostgreSQL), so it starts ready with no install.
-    pub fn opens_existing(&self) -> bool {
-        self.store.opens_existing()
     }
 }
 impl fmt::Debug for DaemonSetup {

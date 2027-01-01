@@ -344,34 +344,21 @@ impl Application {
         let state = self.state.lock();
         state
             .startup
-            .installed
+            .existing
             .as_ref()
-            .map(|value| &value.opened)
-            .or(state.startup.existing.as_ref())
             .map_or_else(Vec::new, |opened| opened.reader_indices())
     }
     fn observed_sql(&self, reader: Option<usize>) -> Option<layerfs_persistence::SqlWork> {
         self.observed_store(|opened| opened.session_diagnostics(reader).ok().flatten())
             .flatten()
     }
-    /// `read` over the installed, existing or failed-install opened Store.
+    /// `read` over the opened Store.
     fn observed_store<T>(
         &self,
         read: impl FnOnce(&crate::bootstrap::OpenedStore) -> T,
     ) -> Option<T> {
         let state = self.state.lock();
-        let startup = &state.startup;
-        let opened = startup
-            .installed
-            .as_ref()
-            .map(|installed| &installed.opened)
-            .or(startup.existing.as_ref())
-            .or_else(|| {
-                startup
-                    .install_failure
-                    .as_ref()
-                    .and_then(|failed| failed.opened.as_ref())
-            })?;
+        let opened = state.startup.existing.as_ref()?;
         Some(read(opened))
     }
 }

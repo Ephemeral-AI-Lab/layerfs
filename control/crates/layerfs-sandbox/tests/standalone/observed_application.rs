@@ -126,7 +126,7 @@ fn configure(f: &support::Fixture, deployment: &Deployment) -> PathBuf {
         },
         store: DaemonStore::Sqlite {
             locator: deployment.existing_store.locator.clone(),
-            install: Some(deployment.existing_store.clone()),
+            install: deployment.existing_store.clone(),
         },
         idle_exit: None,
     };
@@ -342,9 +342,10 @@ impl Drop for MountGuard {
 }
 /// Owner ruling P-1 through the actual executable (R8b track P-A): the
 /// serial low-water of the private configuration record reaches the Store
-/// the daemon serves, on both startup routes. With 1,023 configured, the
-/// second create of a mounted Workspace makes one early reservation; with 0
-/// it makes none. Creates are ordinary processes of the command identity.
+/// the daemon serves for an existing Store opened at startup. With 1,023
+/// configured, the second create of a mounted Workspace makes one early
+/// reservation; with 0 it makes none. Creates are ordinary processes of the
+/// command identity.
 #[test]
 fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes() {
     support::shared_control();

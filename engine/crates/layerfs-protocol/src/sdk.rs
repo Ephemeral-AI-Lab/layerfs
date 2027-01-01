@@ -8,8 +8,8 @@
 //! control limit. A refusal carries a stable code (for example `NoSuchPath`),
 //! a message for people and a detail value; the code alone decides.
 use crate::{
-    provision::install::ControlError,
     wire::{Reader, Writer},
+    ControlError,
 };
 
 /// Deepest nesting of lists and maps.

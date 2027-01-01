@@ -4,7 +4,7 @@ use crate::internal::Control;
 use layerfs_protocol::{
     daemon::{DaemonPhase, DaemonStatus, HelloRequest},
     duplex::{initiate_observed, ChannelWork},
-    provision::install::ControlError,
+    ControlError,
 };
 use std::{
     net::{SocketAddr, TcpStream},
@@ -32,7 +32,6 @@ impl Startup {
         wait: Duration,
         secret: &[u8; 32],
         peer: [u8; 32],
-        existing: bool,
     ) -> Result<DaemonStatus, SandboxCause> {
         self.phase = SandboxPhase::Connect;
         let stream = TcpStream::connect_timeout(&endpoint, wait).map_err(SandboxCause::Io)?;
@@ -57,51 +56,13 @@ impl Startup {
             self.control.as_mut().expect("authenticated"),
             HelloRequest {
                 expected_instance: None,
-                wait_for_store: existing,
             },
         )
         .map_err(SandboxCause::Control)?;
         self.observed = Some(status.clone());
-        let expected = if existing {
-            DaemonPhase::ControlReady
-        } else {
-            DaemonPhase::InstallPending
-        };
-        if status.phase != expected {
+        if status.phase != DaemonPhase::ControlReady {
             return Err(SandboxCause::Setup(ControlError("original startup phase")));
         }
         Ok(status)
     }
-}
-/// Installation and its Ready observation are identical for every runtime.
-pub fn install(
-    control: &mut Control,
-    startup: &mut DaemonStatus,
-    installed: &mut Option<layerfs_project::store::Installed>,
-    phase: &mut SandboxPhase,
-    store: &layerfs_persistence::SealedStore,
-    manifest: &layerfs_protocol::provision::manifest::StoreManifest,
-) -> Result<(), SandboxCause> {
-    *phase = SandboxPhase::Install;
-    *installed = Some(
-        control
-            .install_file(store, manifest)
-            .map_err(SandboxCause::Install)?,
-    );
-    *phase = SandboxPhase::Hello;
-    let status = hello(
-        control,
-        HelloRequest {
-            expected_instance: Some(startup.instance),
-            wait_for_store: true,
-        },
-    )
-    .map_err(SandboxCause::Control)?;
-    *startup = status;
-    if startup.phase != DaemonPhase::ControlReady {
-        return Err(SandboxCause::Setup(ControlError(
-            "original installed startup phase",
-        )));
-    }
-    Ok(())
 }

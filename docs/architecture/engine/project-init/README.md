@@ -2,15 +2,15 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-Turning one complete native directory into a project's genesis LayerStack and first Branch: import, construction, then seal and install or a live add.
+Turning one complete native directory into a project's genesis LayerStack and first Branch: import, construction, then seal or a live add.
 
 | | |
 | --- | --- |
 | Layer | [Engine](../README.md) |
 | Crates | `layerfs-project` |
 | Source | [`engine/crates/layerfs-project/src/import`](../../../../engine/crates/layerfs-project/src/import), [`engine/crates/layerfs-project/src/store`](../../../../engine/crates/layerfs-project/src/store) |
-| Uses | [Store](../store/README.md), [Core: Files](../../core/files/README.md), [Core: Filesystem trees](../../core/filesystem-trees/README.md), [Core: Physical storage](../../core/physical-storage/README.md), [Core: History](../../core/history/README.md), [Bridge](../bridge/README.md) (install) |
-| Used by | [Control: Stores and projects](../../control/stores-and-projects/README.md), [Control: Sandboxes](../../control/sandboxes/README.md) (install), [Daemon](../daemon/README.md) (receives install) |
+| Uses | [Store](../store/README.md), [Core: Files](../../core/files/README.md), [Core: Filesystem trees](../../core/filesystem-trees/README.md), [Core: Physical storage](../../core/physical-storage/README.md), [Core: History](../../core/history/README.md), [Bridge](../bridge/README.md) (`StoreManifest`) |
+| Used by | [Control: Stores and projects](../../control/stores-and-projects/README.md) |
 | Flows | [Project Init](../../flows/init.md) |
 
 A project is a named LayerStack in a Store. Init reads the whole source:
@@ -35,7 +35,8 @@ index gets the numbers a mount shows for its files ([Git index](#git-index)).
         |                                        |
         v                                        v
  live add (project.init)                  init / create_store
- close session; Store stays open          seal -> install_file --> daemon
+ close session; Store stays open          seal -> StoreManifest
+                                          (daemon reads setup and opens Store in place)
 ```
 
 ## What it does
@@ -48,7 +49,6 @@ index gets the numbers a mount shows for its files ([Git index](#git-index)).
 | `create_store` | nothing | a new empty SQLite Store with acquisition tables, sealed | `store.create`: [`identity.rs`](../../../../control/crates/layerfs-store/src/admin/record/identity.rs) |
 | `create_postgresql_store` | nothing | a new PostgreSQL schema with acquisition tables, in one transaction | [`init/postgresql.rs`](../../../../control/crates/layerfs-store/src/data/project/init/postgresql.rs) |
 | `init`, `init_observed` | the complete source | a new SQLite Store holding one project and its Init statistics, sealed | tests and examples |
-| `install`, `install_file` | a sealed Store file | the file, streamed to a daemon | [`channel/exchange.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/exchange.rs) |
 | `projects` | the catalog | nothing | [`identity.rs`](../../../../control/crates/layerfs-store/src/admin/record/identity.rs) |
 
 Every route runs the same namespace Init,
@@ -156,28 +156,26 @@ first `git status` in every Workspace reads the whole work tree.
 | The index keeps its modification time, or moves one second behind the newest file it was filled with, never past the start of Init. | git reads again every file that is not older than its index. | same |
 | Not noticed: a file written in place with content of the same length whose old time is then put back. | A mount shows the one stored time as change time too, so nothing that git compares differs. The same holds for every index that a `git status` in a Workspace wrote. | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 
-### Seal and install
+### Seal
 
 ```text
- SqliteHandles::seal                        install_file  -->  daemon
-   sole session (else Busy)                 manifest      Request, Claim
-   take the writer lane (Linux and macOS)   <= 65,519 B   Transfer
-   wal_checkpoint(TRUNCATE) (busy -> Busy)  per record
-   close; no -wal/-shm/-journal remains     "LFSF\x01"    Publish (rename)
-   release the writer lane                  Open, check binding
+ SqliteHandles::seal
+   sole session (else Busy)
+   take the writer lane (Linux and macOS)
+   wal_checkpoint(TRUNCATE) (busy -> Busy)
+   close; no -wal/-shm/-journal remains
+   release the writer lane
    macOS: release unused allocation
-   --> SealedStore{path, profile, ..}       <-- Installed(manifest + daemon
-                                                 SQLite version)
+   --> SealedStore{path, profile, ..}
 ```
 
 | Rule | Source |
 | --- | --- |
 | Seal consumes the sole session after `Save::finish` and publication; it is never called on a live daemon's shared Store. `initialize` then builds a `StoreManifest` and returns a `SealedProject`. The lane is held across the checkpoint, the close and the sidecar check, so an opener waiting for the lane cannot create a `-wal` in the gap and turn a sealed Store into `Refused`. | [`config/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs) |
-| Install checks the Normal profile, file kind and length against the manifest, streams `MAX_PLAINTEXT_BYTES` records from one fixed buffer, then the finish marker; it never opens the file as a database. A reply manifest that differs from the sent one plus the daemon's SQLite version is a protocol mismatch. | [`store/install.rs`](../../../../engine/crates/layerfs-project/src/store/install.rs), [`install.rs`](../../../../engine/crates/layerfs-protocol/src/provision/install.rs) |
-| On a failure after the request was attempted the caller closes its send side (the fence), unless the failure was a channel error. | [`store/install.rs`](../../../../engine/crates/layerfs-project/src/store/install.rs) |
 
-The receiving side is in [Daemon](../daemon/README.md); the wire records are
-in [Bridge](../bridge/README.md).
+The daemon receives the existing Store's description (`StoreManifest`) in its
+setup config and opens the Store file in place; see [Daemon](../daemon/README.md)
+and [Bridge](../bridge/README.md).
 
 ### Live add
 
@@ -205,13 +203,13 @@ PostgreSQL the release of the last operation empties the acquisition tables
 | The source is the complete tree; nothing is filtered. | `InitRequest::source` in [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs); [`complete_root.rs`](../../../../engine/crates/layerfs-project/tests/init/complete_root.rs) |
 | Full-root acquisition is explicit: only a `ProjectApi` call runs it; mount and Commit never do. | No production dependency on `layerfs-project` from Workspace, daemon, Store-call or NFS crates (dev-dependencies only); see each [`Cargo.toml`](../../../../engine/crates/layerfs-store-service/Cargo.toml) |
 | One encoder: objects come from Content and go through the Storage Save. | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs), [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
-| A SQLite Store must be Normal. | `explicit Normal Store profile required` in [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs), [`store/live.rs`](../../../../engine/crates/layerfs-project/src/store/live.rs), [`store/install.rs`](../../../../engine/crates/layerfs-project/src/store/install.rs) |
+| A SQLite Store must be Normal. | `explicit Normal Store profile required` in [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs), [`store/live.rs`](../../../../engine/crates/layerfs-project/src/store/live.rs) |
 | Symbolic links are stored, never followed. | [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
 | Each host file identity is constructed once; hard links share its serial. | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs), [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
 | Working rows are removed before the tree Save finishes and before any history is published. | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs) |
 | Input-sized state lives in the acquisition backing, and git indexes in a file without a name beside it; resident buffers are fixed windows. No total file, entry or byte cap. | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs), [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs); [`namespace_scaling.rs`](../../../../engine/crates/layerfs-project/tests/init/namespace_scaling.rs) |
 | git is told that a file is unchanged only when its content was compared or git in the source takes it for unchanged. | [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs); [`git_index.rs`](../../../../engine/crates/layerfs-project/tests/init/git_index.rs) |
-| Every backing call, Store write and install send is one attempt; an unknown outcome is kept, never replayed or deleted. | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs), [`store/install_outcome.rs`](../../../../engine/crates/layerfs-project/src/store/install_outcome.rs) |
+| Every backing call and Store write is one attempt; an unknown outcome is kept, never replayed or deleted. | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs) |
 
 Init opens the Store with the Normal profile (WAL, `synchronous=NORMAL`). Durable
 execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
@@ -239,7 +237,7 @@ execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
 | Add: name taken, no acquisition tables, another add's rows remain | `Exists`, `NoAcquisition`, `Busy` | [`store/live.rs`](../../../../engine/crates/layerfs-project/src/store/live.rs) |
 | Seal with the session still shared, or checkpoint busy | `Busy` | [`config/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`lifecycle/seal.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/seal.rs) |
 | PostgreSQL schema exists; feature off | `Refused { "schema exists" }`; `BackendUnavailable` | [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs) |
-| Init, add or install failed | `InitFailure`, `AddFailure`, `InstallFailure` (phase, attempted, accepted, acknowledged): the output file and anything acknowledged are kept | [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs), [`store/install_outcome.rs`](../../../../engine/crates/layerfs-project/src/store/install_outcome.rs) |
+| Init or add failed | `InitFailure`, `AddFailure` (phase, attempted, accepted, acknowledged): the output file and anything acknowledged are kept | [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs) |
 
 While retained working rows remain, a later add into that Store is `Busy`.
 The acquisition port offers `abandoned` and `discard_abandoned` for rows of

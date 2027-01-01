@@ -1,6 +1,5 @@
-//! External authenticated endpoints and complete small-root installation oracle.
-use layerfs_daemon::{install::outcome::InstalledStore, store::BindRequest, Owner, OwnerConfig};
-use layerfs_history::{BranchId, HistoryCatalogConfig, HistoryName, LayerStackId, WorkspaceId};
+//! External authenticated endpoints and small-root Store fixture.
+use layerfs_history::{BranchId, HistoryCatalogConfig, HistoryName, LayerStackId};
 use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
 use layerfs_project::store::{InitRequest, ProjectApi, SealedProject};
 use layerfs_protocol::duplex::{self, Connection};
@@ -9,7 +8,7 @@ use layerfs_telemetry::timer::Timing;
 use std::{
     fs,
     net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
+    path::PathBuf,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -163,90 +162,6 @@ pub fn pair<T: Send + 'static>(
     )
     .unwrap();
     (channel, worker)
-}
-pub fn oracle(installed: &InstalledStore, overlay: &Path) {
-    use layerfs_content::{
-        file::FileView,
-        filesystem::{FilesystemRead, FilesystemRootId, LogicalPath},
-    };
-    let owner = Owner::start(
-        overlay,
-        layerfs_overlay::ProfileConfig::default(),
-        OwnerConfig::default(),
-    )
-    .unwrap();
-    let bound = installed
-        .opened
-        .store
-        .bind(
-            owner.client(),
-            BindRequest {
-                branch: BranchId::from_bytes(installed.manifest.branch).unwrap(),
-                workspace: WorkspaceId::from_authority([58; 32]).unwrap(),
-            },
-        )
-        .unwrap();
-    {
-        let operation = bound.workspace.operation().unwrap();
-        let root = bound.workspace.snapshot().unwrap().effective_root;
-        assert_eq!(root.to_bytes(), installed.manifest.root);
-        let mut tree = FilesystemRead::new(operation.client(), FilesystemRootId(root)).unwrap();
-        let root_names = tree.list(&LogicalPath::root(), None, 32, 4096).unwrap();
-        assert_eq!(root_names.entries.len(), 3);
-        let git_names = tree
-            .list(&LogicalPath::new(".git").unwrap(), None, 32, 4096)
-            .unwrap();
-        assert_eq!(git_names.entries.len(), 2);
-        let file = tree.resolve(&LogicalPath::new("file").unwrap()).unwrap();
-        assert_eq!(
-            file,
-            tree.resolve(&LogicalPath::new("alias").unwrap()).unwrap()
-        );
-        for name in ["file", "alias", ".git/index"] {
-            let resolved = tree.resolve(&LogicalPath::new(name).unwrap()).unwrap();
-            Timing::disabled("installed.oracle", |timer| {
-                let view = FileView::open(
-                    operation.client(),
-                    resolved.value.content_root,
-                    timer.child("open"),
-                )?;
-                let expected = if name == ".git/index" { 14 } else { FILE_BYTES };
-                assert_eq!(view.logical_len(), expected as u64);
-                for start in (0..expected).step_by(16 * 1024) {
-                    let end = (start + 16 * 1024).min(expected);
-                    let mut actual = Vec::new();
-                    view.read_range(
-                        operation.client(),
-                        start as u64..end as u64,
-                        &mut actual,
-                        timer,
-                    )?;
-                    if name == ".git/index" {
-                        assert_eq!(actual, b"complete index");
-                    } else {
-                        assert_eq!(
-                            actual,
-                            (start..end).map(|n| (n % 251) as u8).collect::<Vec<_>>()
-                        );
-                    }
-                }
-                Ok::<(), layerfs_content::ContentError>(())
-            })
-            .0
-            .unwrap();
-        }
-        assert_eq!(
-            tree.readlink(&LogicalPath::new(".git/link").unwrap())
-                .unwrap()
-                .as_bytes(),
-            b"../opaque-\xff"
-        );
-        assert!(operation.ports().failure().unwrap().is_none());
-    }
-    bound.workspace.close().unwrap();
-    drop(bound);
-    owner.stop().unwrap();
-    println!("INSTALL_ROOT_ORACLE paths=6 full_regular_bytes={} hardlink=true raw_symlink=true host_sqlite={} daemon_sqlite={} work={:?}",2*FILE_BYTES+14,installed.manifest.host_sqlite,installed.manifest.daemon_sqlite.as_deref().unwrap(),installed.work);
 }
 
 /// The newest Commits of `branch` in an installed Store, read in this

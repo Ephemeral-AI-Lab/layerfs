@@ -195,11 +195,11 @@ fn a_daemon_that_does_not_answer_blocks_the_workspace() {
     assert_eq!(by.by, Id::new(Kind::Daemon, "sb/s"));
     assert_eq!(by.status, Status::Error);
     assert_eq!(verdict.reason, None);
-    // a daemon still starting answers no list: busy
+    // a daemon answering on its reserved recovery slot answers no list: busy
     let home = fake::home();
     recorded(&home, &id(1), "agent");
     let fake = Fake {
-        phase: DaemonPhase::Installing,
+        phase: DaemonPhase::Recovery,
         ..Fake::default()
     };
     let (_, server) = serve(&home, fake);
