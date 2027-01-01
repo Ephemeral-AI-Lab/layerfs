@@ -130,6 +130,14 @@ layerfs-trim (one thread, started by the daemon process where TRIMS)
 | Where | Only in the daemon process (`cli::run`) and a machine's worker ([Workers](../../control/machines/workers-and-reach.md#giving-memory-back)), and only where `layerfs_os::process::TRIMS` (Linux with glibc); an in-process `Application` notes but never trims. Elsewhere `trim()` does nothing. A watcher thread the OS refuses to start is one stderr line (`layerfs-daemon: heap trim watcher not started: <error>`); the daemon serves on and keeps what it freed | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs), [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 | Cost | The trim takes each arena's lock in turn for that arena's walk alone, so a thread allocating meanwhile waits at most for one arena's walk; the whole trim took 11 to 21 ms in ten trims after eight 24 MiB Commits each, as `tests/standalone/idle_memory.rs`, which makes four now, printed on 14 processors with the daemon's allocator settings (#1269). A page given back is a page fault when used again. `malloc_trim` is in every glibc since 2.8; nothing newer is linked | [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 
+The `layerfs` command itself gets the limits, not the trim: it sets them first
+in `main` (`heap::limit`, by `mallopt`). An import into a PostgreSQL Store runs
+in that process on every host, and one into a SQLite Store of this host too.
+The worker of a Linux host is the same command (`layerfs worker --host`), so it
+gets them as well. Where the user set `GLIBC_TUNABLES`, `MALLOC_ARENA_MAX`,
+`MALLOC_MMAP_THRESHOLD_` or `MALLOC_TRIM_THRESHOLD_`, the command changes
+nothing. A program that uses the SDK keeps its own allocator settings.
+
 ### Phases and Hello
 
 ```text

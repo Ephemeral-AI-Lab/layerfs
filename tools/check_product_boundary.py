@@ -113,10 +113,12 @@ AI_AUTHOR = "AI author: a commit's author is a person (owner, 2026-12-06)"
 # (#833 review) and sets the CLI's handler for a signal taken after its
 # wait failed in process/exit_on.rs (layerfs-project#373 review 7) and gives
 # freed heap memory back with glibc's malloc_trim in process/trim.rs
-# (layerfs-project#352, owner approved 2026-12-14); the
-# Sandbox installs the namespaces command filter (two prctl calls, D-8, after
-# emptying the command's signal mask) and forks the helper and its command
-# into their cgroups (one clone3, #113) in backend/namespaces/seccomp.rs.
+# (layerfs-project#352, owner approved 2026-12-14), and limits the heap of the
+# `layerfs` command with its mallopt (layerfs-project#544, owner approved
+# 2027-01-01); the Sandbox installs the namespaces command filter (two prctl
+# calls, D-8, after emptying the command's signal mask) and forks the helper and
+# its command into their cgroups (one clone3, #113) in
+# backend/namespaces/seccomp.rs.
 # Their siblings stay unsafe-free. The comment in a lint name (`unsafe_code`) is not
 # the bare word, so attr lines never trip the scan once comments are stripped.
 UNSAFE_AUDITED_MODULE = {
