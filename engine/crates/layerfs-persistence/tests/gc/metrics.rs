@@ -121,6 +121,7 @@ fn whole_file(handles: &SqliteHandles, bytes: &[u8]) -> ObjectId {
 
 #[test]
 fn a_successful_rebuild_emits_phases_outcome_and_report_gauges() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let _dead = whole_file(&handles, b"a pack no retained root reaches");
     let capture = CompactMetricsCapture::start();
@@ -229,6 +230,7 @@ fn a_successful_rebuild_emits_phases_outcome_and_report_gauges() {
 
 #[test]
 fn the_none_path_emits_only_the_mark_phase_and_keeps_the_generation() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let capture = CompactMetricsCapture::start();
     let receipt = handles.compact(&request(41)).unwrap();
@@ -297,6 +299,7 @@ fn the_none_path_emits_only_the_mark_phase_and_keeps_the_generation() {
 
 #[test]
 fn a_stopped_run_then_the_leftover_settle_emits_failure_retry_and_settle_metrics() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let _dead = whole_file(&handles, b"a pack no retained root reaches");
 
@@ -365,6 +368,7 @@ fn a_stopped_run_then_the_leftover_settle_emits_failure_retry_and_settle_metrics
 /// admission refusal the two backends record.
 #[test]
 fn a_busy_op_records_a_failed_outcome_and_a_busy_refusal() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     write_busy_op_record(&path, generation(&handles));
     let capture = CompactMetricsCapture::start();
@@ -397,6 +401,7 @@ fn a_busy_op_records_a_failed_outcome_and_a_busy_refusal() {
 
 #[test]
 fn a_definite_failure_emits_a_failed_outcome_without_report_gauges() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     // A stray artifact no record names makes settle_leftover refuse, before
     // the mark: a definite failure, not an unknown outcome.

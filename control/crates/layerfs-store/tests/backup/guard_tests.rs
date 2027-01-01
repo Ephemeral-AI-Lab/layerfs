@@ -3,6 +3,7 @@ use std::fs;
 
 #[test]
 fn a_sidecar_without_its_database_blocks_restore() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let path = std::env::temp_dir().join(format!("pull-{}.pulling", std::process::id()));
     for suffix in ["-wal", "-shm", "-journal"] {
         let residue = sidecar(&path, suffix);
@@ -17,6 +18,7 @@ fn a_sidecar_without_its_database_blocks_restore() {
 
 #[test]
 fn a_truncated_download_keeps_its_inode_but_loses_its_verification() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let path = std::env::temp_dir().join(format!("restore-pin-{}", std::process::id()));
     let file = std::fs::File::create_new(&path).unwrap();
     std::fs::remove_file(path).unwrap();

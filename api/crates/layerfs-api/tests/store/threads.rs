@@ -369,7 +369,7 @@ fn thread_limit_a_compaction_whose_stop_watcher_did_not_start_is_refused() {
     parent.deny();
     assert_eq!(
         parent.limited(),
-        "Err(Capacity(\"persistence\")) files=[\"store.sqlite\"]"
+        "Err(Capacity(\"persistence\")) files=[\"store.sqlite\", \"store.sqlite.lock\"]"
     );
     assert_eq!(parent.restored(), "Ok(\"rebuild\")");
     parent.finish();

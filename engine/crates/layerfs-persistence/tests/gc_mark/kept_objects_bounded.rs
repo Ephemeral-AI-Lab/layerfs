@@ -153,10 +153,14 @@ fn a_mark_that_sorts_through_files_keeps_the_same_set() {
         .unwrap();
     assert_eq!(receipt.path, CompactPath::None);
     assert!(receipt.peak_temp_bytes > 0);
+    let lock = temp.join("store.sqlite.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock) {
+        assert!(meta.is_file() && meta.len() == 0, "lock side file is inert");
+    }
     let left: Vec<_> = std::fs::read_dir(temp.join("."))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name != "store.sqlite")
+        .filter(|name| name != "store.sqlite" && name != "store.sqlite.lock")
         .collect();
     assert!(
         left.is_empty(),

@@ -209,8 +209,11 @@ fn create_empty(
         // a daemon opens only a Store file only its user can read
         std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
             .map_err(failed)?;
+        let store_x = crate::backend::drain::store_x_guard(&target)?;
         layerfs_store_service::store::install::absent(&target).map_err(failed)?;
+        crate::backend::drain::remove_lock_sidecar(&temporary).map_err(failed)?;
         std::fs::rename(&temporary, &target).map_err(failed)?;
+        drop(store_x);
         Ok(sealed)
     })();
     if result.is_err() {

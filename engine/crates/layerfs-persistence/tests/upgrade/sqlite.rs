@@ -51,7 +51,9 @@ fn format_read_preserves_upgrade_lock() {
     let temp = Temp::new("format-upgrade-lock");
     let path = old_copy(temp.path());
     let alias = temp.path().join("alias");
-    std::fs::hard_link(&path, &alias).unwrap();
+    // Symlink alias: multi-link (`nlink > 1`) Stores refuse before upgrade by
+    // contract; `Access` still sees the same `(dev, ino)` through a symlink.
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
     let other = Temp::new("independent-format");
     let independent = old_copy(other.path());
     let locked = || {

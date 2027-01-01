@@ -21,6 +21,10 @@ pub enum BackendError {
     Capacity,
     /// The reply or stored layout violated a checked invariant.
     Integrity,
+    /// A physical lock side-file identity fence refused before any SQL.
+    Conflict(&'static str),
+    /// A physical precondition (single-link regular file, writable lock sidecar) is absent.
+    Unsupported(&'static str),
     /// A SQLite Store of schema version 1 (before #91): refused at open by
     /// name, never misread; nothing converts it (#804).
     SchemaVersion1,
@@ -287,6 +291,12 @@ impl From<BackendError> for layerfs_storage::port::PersistenceError {
             BackendError::LostBase => Self::Refused {
                 status: LOST_BASE.to_owned(),
             },
+            BackendError::Unsupported(reason) => Self::Refused {
+                status: format!("Unsupported: {reason}"),
+            },
+            BackendError::Conflict(reason) => Self::Refused {
+                status: format!("Conflict: {reason}"),
+            },
             // §10: the definite out-of-space refusal, named explicitly so a
             // new variant cannot silently inherit a capacity verdict.
             BackendError::Capacity => Self::Refused {
@@ -311,6 +321,8 @@ impl From<BackendError> for layerfs_history::HistoryError {
             BackendError::Stale => Self::StaleStore,
             BackendError::Capacity => Self::Capacity("persistence"),
             BackendError::Integrity => Self::Integrity("persistence"),
+            BackendError::Conflict(reason) => Self::Conflict(reason),
+            BackendError::Unsupported(reason) => Self::Unsupported(reason),
             BackendError::DeepChain => Self::Integrity(DEEP_CHAIN),
             BackendError::BaseElsewhere => Self::Integrity(BASE_ELSEWHERE),
             BackendError::LostBase => Self::Integrity(LOST_BASE),

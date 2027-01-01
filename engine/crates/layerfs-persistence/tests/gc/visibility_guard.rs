@@ -525,6 +525,7 @@ fn string_literals(source: &str) -> Vec<(usize, String)> {
 
 #[test]
 fn every_inline_sql_read_of_branch_or_layer_stack_is_filtered_or_allow_listed() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let statements = inline_sql();
     assert!(
         statements.len() >= 5,
@@ -587,6 +588,7 @@ fn every_inline_sql_read_of_branch_or_layer_stack_is_filtered_or_allow_listed() 
 
 #[test]
 fn every_statement_reading_branch_or_layer_stack_is_filtered_or_allow_listed() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let statements = read_statements();
     assert!(
         statements.len() > 20,
@@ -668,6 +670,7 @@ fn every_statement_reading_branch_or_layer_stack_is_filtered_or_allow_listed() {
 
 #[test]
 fn the_guard_recognizes_a_new_unfiltered_statement() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let unfiltered = "SELECT branch_id FROM branch WHERE branch_id = $1";
     assert!(reads(unfiltered, "branch"));
     assert!(!has_filter(
@@ -699,6 +702,7 @@ fn the_guard_recognizes_a_new_unfiltered_statement() {
 
 #[test]
 fn the_retry_stack_read_is_the_marker_plus_the_filtered_lookup() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     // §4.2 names `layerstack_stack_by_id_retired`; the shipped retry splits
     // that read into the marker statement and the filtered by-id lookup, and
     // #42 A9 records the deviation. Pin both halves so neither drifts.

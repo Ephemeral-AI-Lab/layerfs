@@ -3,6 +3,7 @@ use super::profile;
 use super::query;
 use super::rows;
 use crate::backend::error::BackendError;
+use crate::backend::sqlite::lane::lifetime::Lifetime;
 use crate::backend::sqlite::lane::writer_admission::Writer;
 use crate::backend::sqlite::lifecycle::identity::FileIdentity;
 use crate::SqlitePersistenceProfile;
@@ -10,7 +11,7 @@ use rusqlite::{limits::Limit, Connection, OpenFlags};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 /// The selected SQLite settings and actual runtime capabilities.
 #[derive(Clone, Debug)]
@@ -196,6 +197,10 @@ pub(crate) struct Session {
     /// `None` on a platform without one; the fence then has nothing to compare.
     pub(crate) identity: Option<FileIdentity>,
     pub(crate) path: PathBuf,
+    /// Store S (or borrowed Store X during a consuming handoff) held until
+    /// after `background` (checkpointer) and `state` (connection/Writer)
+    /// have dropped: must stay the last field.
+    pub(crate) lifetime: Arc<Lifetime>,
 }
 /// The path of the Store's SQLite sidecar `suffix` (`-wal`, `-shm`).
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -305,8 +310,9 @@ fn open_read_only(
 }
 
 #[derive(Clone, Copy)]
-enum OpenMode {
+pub(crate) enum OpenMode {
     Ordinary,
+    Seal,
     Diagnostic,
     Verify,
     Pinned(FileIdentity),
@@ -329,6 +335,7 @@ impl Session {
             creation_layout,
             creation_acquisition,
             OpenMode::Ordinary,
+            None,
         )
     }
     pub(crate) fn connect_pinned_writer(
@@ -346,6 +353,7 @@ impl Session {
             layout,
             acquisition,
             OpenMode::Pinned(identity),
+            None,
         )
     }
     pub(crate) fn connect_diagnostic(path: &Path, nowait: bool) -> Result<Self, BackendError> {
@@ -361,9 +369,11 @@ impl Session {
             } else {
                 OpenMode::Diagnostic
             },
+            None,
         )
     }
-    fn connect_mode(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn connect_mode(
         path: &Path,
         writable: bool,
         create: bool,
@@ -371,15 +381,33 @@ impl Session {
         creation_layout: crate::SqlitePackLayout,
         creation_acquisition: crate::SqliteAcquisitionSchema,
         mode: OpenMode,
+        borrowed: Option<Arc<Lifetime>>,
     ) -> Result<Self, BackendError> {
         if !cfg!(any(target_os = "macos", target_os = "linux")) {
             return Err(BackendError::Integrity);
         }
+        let is_borrowed = borrowed.is_some();
         // First WAL access can occur while applying connection settings.
-        // Admit the whole connection setup before attempting any SQLite work.
-        // Ordinary sessions release the lane after setup and identity capture.
+        // Admit the whole connection setup under the directory lane before
+        // attempting any SQLite work, then take Store S nonblockingly inside
+        // that lane (never wait on Store S while holding the lane). Ordinary
+        // sessions release the lane after setup and identity capture; a
+        // session borrowing outer Store X skips both locks' re-acquisition.
         let diagnostic = matches!(mode, OpenMode::Diagnostic | OpenMode::Verify);
-        let (writer, before) = admit_open(path, !diagnostic, !matches!(mode, OpenMode::Verify))?;
+        let (writer, before) = if is_borrowed {
+            let before = FileIdentity::capture(path).map_err(|_| BackendError::Integrity)?;
+            (None, before)
+        } else {
+            admit_open(path, !diagnostic, !matches!(mode, OpenMode::Verify))?
+        };
+        let lifetime = match borrowed {
+            Some(lifetime) => {
+                Lifetime::check_database(path).map_err(BackendError::from)?;
+                lifetime.check_for(path).map_err(BackendError::from)?;
+                lifetime
+            }
+            None => Lifetime::store_shared(path).map_err(BackendError::from)?,
+        };
         if let OpenMode::Pinned(expected) = mode {
             if before != Some(expected) {
                 return Err(BackendError::Stale);
@@ -388,7 +416,7 @@ impl Session {
         // A diagnostic open that found the Store unheld closes its sidecars
         // as a writable session does: read-write, `query_only`, closed under
         // the lane ([`unheld`]).
-        let closes = diagnostic && writer.is_some() && unheld(path);
+        let closes = diagnostic && (writer.is_some() || is_borrowed) && unheld(path);
         let flags = if writable || closes {
             OpenFlags::SQLITE_OPEN_READ_WRITE
         } else {
@@ -513,16 +541,19 @@ impl Session {
             profile::check(&profile)?;
         }
         super::thread_work::add(&work.borrow());
-        let background = match (writable && selected.background_checkpoint())
-            .then(|| super::checkpointer::Checkpointer::start(path, selected.synchronous()))
-            .transpose()?
-        {
-            Some((background, checkpoint_fullfsync)) => {
-                profile.checkpoint_thread_checkpoint_fullfsync = Some(checkpoint_fullfsync);
-                Some(background)
-            }
-            None => None,
-        };
+        // A borrowed seal session checkpoints on its main connection under the
+        // caller's held lane and never spawns an idle checkpointer thread.
+        let background =
+            match (writable && selected.background_checkpoint() && !matches!(mode, OpenMode::Seal))
+                .then(|| super::checkpointer::Checkpointer::start(path, selected.synchronous()))
+                .transpose()?
+            {
+                Some((background, checkpoint_fullfsync)) => {
+                    profile.checkpoint_thread_checkpoint_fullfsync = Some(checkpoint_fullfsync);
+                    Some(background)
+                }
+                None => None,
+            };
         // §10: the record every later transaction is fenced against.
         let identity = FileIdentity::capture(path).map_err(|_| BackendError::Integrity)?;
         if identity != before {
@@ -542,7 +573,7 @@ impl Session {
             path: path.to_path_buf(),
             state: Mutex::new(State {
                 connection: super::close::ConnectionSlot::new(connection),
-                close_lane: (writable || closes).then(|| path.to_path_buf()),
+                close_lane: (!is_borrowed && (writable || closes)).then(|| path.to_path_buf()),
                 quarantined: false,
                 work,
                 writer_hold: None,
@@ -552,6 +583,7 @@ impl Session {
             layout,
             acquisition,
             identity,
+            lifetime,
         })
     }
     /// The session state. A thread that panicked while holding it left the

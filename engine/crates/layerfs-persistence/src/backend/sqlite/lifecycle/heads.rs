@@ -33,6 +33,7 @@
 //! is held is reported, never retried.
 use super::super::lane::writer_admission::Writer;
 use super::super::session::rows;
+use crate::backend::sqlite::lane::lifetime::Lifetime;
 use layerfs_storage::port::PersistenceError;
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
@@ -44,6 +45,12 @@ use layerfs_content::object::hex::hex;
 /// The sorted heads lines of the Store file at `path`, which must exist:
 /// `stack`, `branch` and `visibility` lines.
 pub fn read_heads(path: &Path) -> Result<Vec<String>, PersistenceError> {
+    let guard = Lifetime::side_shared(path).map_err(PersistenceError::from)?;
+    read_heads_under(path, &guard)
+}
+
+/// [`read_heads`] borrowing an already held Store X guard (no second lock).
+pub fn read_heads_under(path: &Path, _guard: &Lifetime) -> Result<Vec<String>, PersistenceError> {
     let failed = |error: rusqlite::Error| PersistenceError::from(rows::error(error));
     // Declared first, so every exit closes the connection before the lane.
     let _lane = Writer::acquire(path).map_err(PersistenceError::from)?;

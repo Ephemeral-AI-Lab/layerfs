@@ -435,6 +435,7 @@ fn random_own_or_malformed_name(
 
 #[test]
 fn randomized_scratch_and_marker_states_match_the_custody_model() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let seed_num = std::env::var("LAYERFS_TEST_SEED")
         .ok()
         .and_then(|text| {

@@ -129,3 +129,19 @@ pub(crate) fn close_under_lane(connection: Connection, path: &Path) {
     drop(connection);
     drop(writer);
 }
+
+impl super::connection::Session {
+    /// Consumes this Session for a consuming compaction handoff: ends the
+    /// checkpointer first, closes the main connection under the already held
+    /// writer lane (placed into `State` so close never re-acquires it), drops
+    /// Store S (`lifetime`), and returns the still-held writer lane.
+    pub(crate) fn close_for_handoff(mut self, writer: Writer) -> Writer {
+        drop(self.background.take());
+        let slot = self.state;
+        let mut state = slot.into_inner().unwrap_or_else(|p| p.into_inner());
+        drop(state.connection.take());
+        drop(state);
+        drop(self.lifetime);
+        writer
+    }
+}

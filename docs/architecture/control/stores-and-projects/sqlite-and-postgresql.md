@@ -22,6 +22,82 @@ chooses by `StoreKind`. Every sqlite Store opens with the Normal profile
 | `store.create <s>` | an empty Store at `store/<s>/store.sqlite` on the machine whose calls run in this process (`layerfs_machine::in_process`, `macos-host` on macOS and `linux-host` on Linux) when no `--machine` is named; under the home lock a `store/<s>/` with no record is first swept as a killed new-Store restore's ([backups](../backups/README.md)) | `Exists` (also while project records no Store record names stay in `store/<s>/project/`: the refusal names what the folder holds, its project records and any Store file, never a cause it did not find, since a Store removed in part leaves the same; `store::unrecorded`); `Unsupported` on a host with no such machine |
 | `store.remove <s>` | settles any dead Store `op` into `last_op` + `leftovers`, deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any leftover copies on other machines (`leftovers`, legacy `incoming_on`/`last_transfer.retired: false`, and older remove arguments). New remove intents keep only the active machine. The Store retains its original move identities until removal finishes. An old machine name alone cannot authorize deletion | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy`; a step lock another call holds past its wait `Busy`, naming the lock; a restore folder the sweep could not remove `Failed`, the records kept |
 
+Final local directory drain (`backend/drain.rs`) and physical lock custody:
+
+- `drain::empty_record_last(dir, record)` and `drain::remove_locks_and_rmdir(dir)` are shared by `sqlite/remove.rs`
+  (`remove_store_dir`), `sqlite/step_run.rs` (`StoreStep::Remove`) and `postgresql/connect.rs` (`store.disconnect`).
+  `StoreStep::Remove` calls `empty_record_last` only in its `store.sqlite`-present arm (after `remove_sidecars`); its
+  recordless real-directory arm removes only `.incoming` (`drain::remove_one(&incoming)`, after `copy::check_delete`
+  proves it) and non-directory `.lock` side files (`drain::remove_locks_and_rmdir`, which skips `.lock`-named
+  subdirectories) before a strict `rmdir`, refusing `Failed` with `ENOTEMPTY` on foreign files or subdirectories
+  (such as `keep.txt` or `project/`) and leaving them in place, as on `main`. When `dir` is not a real directory
+  (for example a symlink), the `else` arm calls `std::fs::remove_dir(&dir)` and never unlinks or follows a symlink.
+  ([`drain.rs`](../../../../control/crates/layerfs-store/src/backend/drain.rs),
+  [`remove.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/remove.rs),
+  [`step_run.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs),
+  [`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs)).
+- Removal lock (`drain::removal_x_guard` -> `Lifetime::removal_exclusive`) locks `<dir>/store.sqlite.lock` in canonical `dir`
+  without statting `store.sqlite` or checking its `nlink`, so hard-linked or partial leftover `store.sqlite` files still drain
+  once `copy::check_delete` allows them. `remove_store_dir` and `Remove` take it only when `dir` is an existing real directory;
+  an absent `dir` (`Remove` still checks `frame.owner()` and answers `removed: false`) takes no lock and creates no side file.
+  Local `store.remove`'s `remove_store_dir` runs `staging::sweep_of` first, then checks `symlink_metadata(dir)` explicitly:
+  `NotFound` means directory already absent (`local_proof`/`absent` still verified, steps and generation finished cleanly),
+  any other error returns failure (never `outcome: removed`; `store.remove` answers outer `Failed` unfinished naming what stays,
+  with `detail.cause { code: "Failed", ... }`), and `Ok` real `dir` takes one `removal_x_guard` held continuously through the
+  final `local_proof` `fingerprint`/`absent` check, `store.sqlite` unlink and `empty_record_last`. A symlink `dir`
+  takes no removal X and skips the `store.sqlite` unlink: where pre-drain `local_proof`/`absent` admits the path
+  (no `store.sqlite` behind the symlink — if a `store.sqlite` is behind it, `fingerprint`/`absent` refuses `Conflict`
+  first as on `main`), `empty_record_last` refuses `expected Store directory`,
+  so local `store.remove` answers outer `Failed` unfinished (`detail.cause.code == "Failed"`, naming what stays),
+  never unlinks the symlink and never answers `outcome: removed` (matching `main`'s `empty_record_last` refusal and `StoreStep::Remove`). A local `Session` holding
+  Store S refuses that X with `Busy` (surfaced as outer `Failed` unfinished with `detail.cause.code == "Busy"`), and a local
+  Store change after the earlier admission proof fails the in-X `fingerprint`/`absent` check (`detail.cause.code == "Conflict"`),
+  both leaving the local Store file and records in place. Worker's `StoreStep::Remove` likewise holds `removal_x_guard` before
+  `copy::check_delete` and propagates `lock_refusal` codes directly (`Busy`, `Conflict`, `Unsupported`, `Failed` on `Io`).
+  On a nameless machine (`forget_on_nameless`) the `StoreCopy` `check_delete` (with the borrowed `steps` lock) or `absent`
+  check likewise runs inside `remove_store_dir` under that held `removal_x_guard` immediately before unlink: a refusal of
+  `check_delete`/`absent` there returns its direct `SdkRefusal` (`Conflict`, as on `main`) rather than the `unfinished`
+  wrapper, while `removal_x_guard`/drain/step-lock failures keep `unfinished` naming what stays.
+  Ordinary open/remove-adjacent steps (`drain::store_x_guard` -> `Lifetime::store_exclusive`) keep `check_database` (`nlink == 1`).
+- Order under covering Store X (`empty_record_last` requires a real directory via no-follow
+  `symlink_metadata(dir)?.is_dir()` as on `main`, returning `expected Store directory` on a symlink or
+  non-directory without unlinking or following it): non-`record` entries other than non-directory `.lock` names first (every real
+  subdirectory via `remove_dir_all` including `.lock`-named subdirectories, other files/symlinks via `remove_file`), then
+  `record` (missing ignored), then non-directory `.lock` entries except `store.sqlite.lock`, then `store.sqlite.lock`, then
+  immediate `rmdir`. After `rmdir` nothing at `dir` is deleted. If another
+  non-cooperating or new entry appears before `rmdir`, `rmdir` fails `ENOTEMPTY` rather than deleting a new Store; on a failure
+  before completion `store.remove` still reports what remains.
+- Pre-drain checks keep their verdicts: `Remove` runs `copy::check_delete` and `copy::remove_sidecars` when `store.sqlite` exists,
+  so an unproven `.incoming` or changed copy is still refused (`Conflict`) and never bypassed by draining; `Remove` removes its
+  step lock through the existing `lock.remove` afterwards, and `.<store>.users.lock` outside `store/<s>/` is never removed.
+- Local physical steps take destination/source Store X (`drain::store_x_guard`) after cache drain and before their last identity,
+  heads, sidecar checkpoint, `absent`, no-replace link/rename or unlink; no flock crosses an RPC and every operation ID,
+  fingerprint and step revalidation stays between steps:
+  - `step_run.rs`: after `_users` lease, `Snapshot`, `Install` (which also runs `reclaim_scoped` under that X) and `Read` with
+    `staged: false` take `store_x_guard`; `Retire` and `PrepareRemove` take it when `dir` is a real directory (skipping when `dir`
+    is already absent so a retry never creates a lock file to fail on); `Remove` takes `removal_x_guard` inside its arm when
+    `dir` is a real directory. `checkpoint_leftover_wal` uses `SqliteHandles::open_borrowed` (`writable=true, diagnostic=false`,
+    `lifetime = store_x.cloned()`) and heads use `read_heads_under` so they borrow the step's X rather than contend on a second
+    Store lock.
+  - `admin/record/identity.rs` (`create_empty` publication) and `backup/copy/load.rs` (pull link): target Store X, re-check
+    target absent (`absent` / `hard_link` no-replace), remove `<temporary>.lock` left by staging verification before
+    `rename` / `hard_link`, and drop X before opening the published Store. `backup/jobs/restore.rs` takes destination Store X
+    (`store_x_guard` -> SDK `Busy` on X contention, `InUse` on `refuse_open` sidecars, `Unsupported`/`Conflict` per `lock_refusal`)
+    on new `hard_link` and replace arms. The replace arm runs pre-X cache close and `related.store_idle` (`replace_precheck`), then
+    takes destination Store X once and inside that same guard compares linked heads with `remote::heads_under`, checks
+    `refuse_open` and `sqlite_copy_identity_under` binding, verifies `staged` and renames — a cooperating `SqliteHandles` writer
+    that commits and closes after pre-X checks is caught by the in-X heads comparison (`Conflict`, new heads never overwritten),
+    and an open `Session` holding Store S refuses X `Busy` before replacement. Its new-Store `hard_link`
+    arm also unlinks `staged` under that Store X right after `record.write` succeeds (before X releases), leaving `nlink == 1`;
+    if that unlink fails after the record is written, the `Failed` refusal message explicitly states the Store is installed and
+    its record is written and names the remaining staging file and I/O error (Store and record stay published, never unmade). `backup/jobs/staging.rs` sweeps an orphan staged link under removal X on its staging path (`removal_x_guard`, valid for a hard-linked `dest`) and finishes with `remove_locks_and_rmdir`. `move_phases.rs` takes source X around its
+    local final fingerprint check. `layerfs-daemon/src/install/receive.rs` and `layerfs-store-service/src/store/install.rs`
+    take Store X on the not-yet-published destination (side file created beside the parent dir) and run `file::absent` /
+    `absent` and `rename` under it before dropping X to open the Store.
+  - The sender-only `layerfs-project/src/store/install.rs` takes no local destination lock. Sibling files that stay outside
+    Store custody include non-cooperating raw SQLite openers (`tools/substitution-proof` consumer support,
+    `api/crates/layerfs-api/tests/store/{doctor_busy,upgrade}.rs`, `layerfs-project/tests/support/old_snapshot.rs`).
+
 ## Transfer (`sqlite/transfer/`)
 
 `store.move <s> <machine>` moves a sqlite Store's file from the machine
@@ -263,7 +339,7 @@ both; no machine has an address or a login of its own.
 | Call | Does | Refusals | Source |
 | --- | --- | --- | --- |
 | `store.connect` | records the database as a Store in the fixed `layerfs` schema: the URL exactly as given (an address alone: no user or password), `user`, schema, `synchronous_commit`, binding, a cursor key of this home's own, no machine; the password goes to the home's secrets as kind `login` under the Store's name. Before it writes a new Store's password and record, under the home lock, a `store/<s>/` with no record is swept and refused as `store.create` does (a killed new-Store restore's leftovers removed, other project records `Exists`), so a connected Store never takes project records over that its schema does not list. A new Store's schema that does not open is not connected, except one of an older format `store upgrade` brings forward (PostgreSQL 6 and 7, #804): it is recorded with its login and no project records, and the open's `OldStore` refusal answered (`Unsupported`, fix `layerfs store upgrade <s>`), so that fix finds the Store; the upgrade then records its projects. On a connected Store it changes the address, user, password or `synchronous_commit`, an omitted user or password keeping the saved one; the result is checked from this process against the same binding, and a new address, user or password then from each attached machine (`check_from`; one that fails refuses `Conflict` with `machines` and a detach `fix`), before the record and password are written, and the Store's open connections in this process are closed; then the projects its schema holds that this home has no record of (made by another home since, #1372) are recorded and answered as `projects`, as a first connect records them, over one read session and with the Store's record re-read under the home lock; a schema of an older format `store upgrade` brings forward records none, and any other failure there refuses the connect with the update saved. `dry_run` makes the checks only and answers `tested` (`here`, `machines`); every refused check names its `step` | `InvalidInput`, `Exists`, `Unavailable`, `Denied`, `Conflict`; `Unsupported` (`OldStore`) for an older schema, recorded when `store upgrade` brings it forward | [`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs), [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `connect` |
-| `store.disconnect` | forgets the Store, its saved password and its attachments; its data stays | `InvalidInput` for sqlite (`store remove`); `InUse` while leased or a Sandbox uses it | same |
+| `store.disconnect` | forgets the Store, its saved password and its attachments; PostgreSQL data stays; for a real local `store/<s>/` residue directory (`real_dir`) drains it through `drain::empty_record_last` under local `drain::removal_x_guard` (`Lifetime::removal_exclusive`, which skips `check_database` so multi-link residue drains), removes child and `store.sqlite.lock` side files before immediate `rmdir`, and leaves `.<s>.users.lock` outside the folder alone; for a non-real `dir` (`!real_dir`: symlink or absent `dir`, taking no local X) it keeps `main`'s `std::fs::remove_dir_all(&dir)` fallback (`remove_dir_all` on a symlink unlinks the symlink itself unfollowed, never touching the link target's database; on an absent `dir` it fails `NotFound` as `Failed`); local Store X is dropped together with `users`, `store`, `lock` before the `postgresql::retire` host-worker RPC so local X is never held across the RPC | `InvalidInput` for sqlite (`store remove`); `InUse` while leased or a Sandbox uses it; `Busy` on local Store X flock contention (`lock_refusal`), `Unsupported`/`Conflict`/`Failed` per `lock_refusal` | same |
 | `store.attach <s> --machine <m>` | checks the Store from the machine with the saved URL and login (in this process on a locally executing machine, else through the worker's `store.reach`): the server answers, its schema holds this Store, and the role has what a Sandbox's reads and writes need (the schema's `USAGE` and `CREATE`, the database's `TEMP`, each table's and sequence's privileges; never what only a compaction needs, which `store compact` checks itself); the machine's platform must run PostgreSQL Sandboxes. Only then is `<m>` added to the record's `attached` list and its reach recorded; an attached machine is checked again (`checked`). `dry_run` checks, takes no lock and records nothing (`tested`); a refused check names its `step` and `machine` | `InvalidInput` (sqlite), `NotFound`, `Unsupported`, `Unavailable`, `Denied`, `Conflict` | [`check.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/check.rs) `attach`, [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `attach` |
 | `store.detach <s> --machine <m>` | removes `<m>` from `attached` and forgets its reach, under the home lock and the Store's, once no Sandbox of the Store's projects is on it | `InUse` (counted and named, with the removals as `fix`), `NotFound` (not attached), `InvalidInput` | [`check.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/check.rs) `detach`, [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle_on` |
 | Store calls | open the schema in this process with the URL resolved now | — | [`open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) |

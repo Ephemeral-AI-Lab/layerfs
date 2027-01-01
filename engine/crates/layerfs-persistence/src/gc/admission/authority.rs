@@ -31,19 +31,25 @@ use crate::backend::postgresql::history::release::release as released;
 /// only when no live row of the op remains at the session's generation.
 ///
 /// On SQLite a release refused `Busy` ran nothing. Its row, which its owner
-/// has given up, is then an orphan this handle's next history write deletes;
-/// a handle closed before one leaves the row to its owner's process end. The
-/// refusal is still the answer, and a release whose outcome is unknown is
-/// never such an orphan. A release PostgreSQL refuses keeps its row and keys.
+/// has given up, is then an orphan this handle's next history write deletes
+/// when the release's token still matches, or when no entry token was held
+/// and `gc_locks` has no entry for `op_id` at queue time (a stale token or a
+/// concurrent guarded entry queues nothing); a handle closed before one
+/// leaves the row to its owner's process end. On `Ok` `sqlite::release` removes
+/// only a matching token's entry (`None` or a stale token removes none, never
+/// stripping a newer generation's guards). The refusal is still the answer,
+/// and a release whose outcome is unknown is never such an orphan. A release
+/// PostgreSQL refuses keeps its row and keys.
 pub(crate) fn release(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryResult<()> {
     match &provider.engine {
-        Engine::Sqlite(_) => provider
-            .write(|tx| release_in(tx, op_id))
-            .inspect_err(|error| {
-                if matches!(error, HistoryError::Busy) {
-                    provider.orphans().push(*op_id);
-                }
-            }),
+        Engine::Sqlite(_) => {
+            let token = super::sqlite::entry_token(provider, op_id);
+            let result = provider.write(|tx| release_in(tx, op_id));
+            if matches!(&result, Err(HistoryError::Busy)) {
+                super::sqlite::mark_orphan_and_push(provider, op_id, token);
+            }
+            result.map(|()| super::sqlite::release(provider, op_id, token))
+        }
         // The op's keys are taken, and kept or dropped, inside the
         // release's own turn (`release.rs`). Mount ops live on the dedicated
         // admission peer (#862 Option C); non-mount ops live on `session`.

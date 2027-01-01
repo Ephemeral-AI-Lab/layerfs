@@ -2,6 +2,7 @@ mod compact_in_process_call;
 mod compact_open_refusal;
 mod compact_report_status;
 mod diagnostic_structure;
+mod status_format_locks;
 
 #[test]
 fn store_admission_depends_on_live_ownership_and_exclusivity() {

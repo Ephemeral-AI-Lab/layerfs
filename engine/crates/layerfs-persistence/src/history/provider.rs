@@ -3,6 +3,10 @@
 use layerfs_history::CatalogId;
 /// History operations retain separate bounded transaction acknowledgement units.
 pub struct HistoryProvider {
+    /// SQLite child-scope physical guards by op id (Store S stays on `Session`).
+    /// Declared first so on last-provider drop child `ScopeGuards` drop strictly
+    /// before `engine`/`sqlite_writer`'s `Session` and its Store S.
+    pub(crate) gc_locks: std::sync::Arc<crate::gc::admission::sqlite::ActiveLocks>,
     pub(crate) engine: crate::backend::Engine,
     pub(crate) sqlite_writer: Option<std::sync::Arc<crate::DeferredSqliteWriter>>,
     pub(crate) catalog_id: CatalogId,
@@ -57,6 +61,7 @@ impl HistoryProvider {
             trace_salt: self.trace_salt,
             orphans: self.orphans.clone(),
             mark_budget: std::sync::atomic::AtomicU64::new(self.mark_budget()),
+            gc_locks: self.gc_locks.clone(),
         }
     }
 

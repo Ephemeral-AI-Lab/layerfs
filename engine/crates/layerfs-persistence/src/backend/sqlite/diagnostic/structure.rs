@@ -1,7 +1,10 @@
 //! Raw engine evidence when schema/authority validation could not open handles.
 use crate::backend::{
     error::BackendError,
-    sqlite::session::{close::close_under_lane, connection::open_diagnostic_read_only, rows},
+    sqlite::{
+        lane::lifetime::Lifetime,
+        session::{close::close_under_lane, connection::open_diagnostic_read_only, rows},
+    },
 };
 use crate::diagnostic::{emit, Observation, Options, Outcome};
 use layerfs_storage::port::PersistenceError;
@@ -12,6 +15,16 @@ use std::path::Path;
 /// stable identity row is needed for placement, including on schemas 1 to 4
 /// that a normal Session cannot open. This does not authorize a data open.
 pub fn sqlite_copy_identity(path: &Path, binding: &[u8]) -> Result<bool, PersistenceError> {
+    let guard = Lifetime::existing_store_shared(path).map_err(PersistenceError::from)?;
+    sqlite_copy_identity_under(path, binding, &guard)
+}
+
+/// [`sqlite_copy_identity`] borrowing an already held Store X guard.
+pub fn sqlite_copy_identity_under(
+    path: &Path,
+    binding: &[u8],
+    _guard: &Lifetime,
+) -> Result<bool, PersistenceError> {
     use crate::backend::sqlite::upgrade::format::{classify, Header};
 
     let catalog =
@@ -72,6 +85,7 @@ pub fn sqlite_structure(
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), PersistenceError> {
     options.check()?;
+    let _guard = Lifetime::existing_store_shared(path).map_err(PersistenceError::from)?;
     // The Store open rule: with no `-shm` (no connection holds the Store),
     // the lane is tried once and held through the first read. A held lane
     // leaves coverage incomplete. A first read on an unheld Store makes the
@@ -90,12 +104,8 @@ pub fn sqlite_structure(
         } else {
             "PRAGMA integrity_check(100)"
         };
-        let mut statement = connection
-            .prepare(sql)
-            .map_err(|error| classify(error, observer))?;
-        let mut result = statement
-            .query([])
-            .map_err(|error| classify(error, observer))?;
+        let mut statement = connection.prepare(sql).map_err(|e| classify(e, observer))?;
+        let mut result = statement.query([]).map_err(|e| classify(e, observer))?;
         let mut failures = 0;
         let mut checked = 0;
         while let Some(row) = result.next().map_err(|error| classify(error, observer))? {

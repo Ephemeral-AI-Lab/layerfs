@@ -639,6 +639,7 @@ macro_rules! crash_at {
     ($name:ident, $failpoint:expr, $phase:literal, $installed:literal, $target:literal, $visited:literal) => {
         #[test]
         fn $name() {
+            let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
             exercise(Case {
                 failpoint: $failpoint,
                 phase: $phase,
@@ -819,6 +820,7 @@ mod real_process {
     /// re-executes this test by name with the fixture variables set.
     #[test]
     fn sigkill_at_failpoint() {
+        let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
         let Some(store) = std::env::var_os(STORE_ENV) else {
             return;
         };
@@ -954,6 +956,7 @@ mod real_process {
         ($name:ident, $failpoint:expr, $phase:literal, $installed:literal, $target:literal, $visited:literal, $live_sidecars:literal) => {
             #[test]
             fn $name() {
+                let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
                 exercise_sigkill(Case {
                     failpoint: $failpoint,
                     phase: $phase,
@@ -1062,6 +1065,7 @@ mod real_process {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn real_process_sigkill_skipped_outside_linux() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     eprintln!(
         "skipped: the real-process SIGKILL compaction test requires Linux, not {}",
         std::env::consts::OS
@@ -1072,6 +1076,7 @@ fn real_process_sigkill_skipped_outside_linux() {
 /// acquisition/merge working rows refuse compaction with an explicit message.
 #[test]
 fn unfinished_init_or_merge_rows_refuse_compaction() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::SqliteAcquisitionSchema;
     use layerfs_storage::port::acquisition::{Acquisition as _, Begin};
     let temp = Temp::new("sqlite-compact-working-rows");

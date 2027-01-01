@@ -211,6 +211,7 @@ fn drop_trigger(path: &std::path::Path) {
 
 #[test]
 fn a_normal_commit_publish_and_merge_leave_the_epoch_alone() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("epoch-fence-normal");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -233,6 +234,7 @@ fn a_normal_commit_publish_and_merge_leave_the_epoch_alone() {
 
 #[test]
 fn a_missing_epoch_row_refuses_every_writer_with_conflict() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("epoch-fence-missing");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -285,6 +287,7 @@ fn a_missing_epoch_row_refuses_every_writer_with_conflict() {
 
 #[test]
 fn a_removal_first_refuses_the_later_commit_and_writes_nothing() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("epoch-fence-removal-first");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -312,6 +315,7 @@ fn a_removal_first_refuses_the_later_commit_and_writes_nothing() {
 
 #[test]
 fn a_concurrent_commit_and_removal_have_one_winner() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("epoch-fence-race");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -356,6 +360,7 @@ fn a_concurrent_commit_and_removal_have_one_winner() {
 
 #[test]
 fn an_epoch_change_during_a_commit_is_detected_and_rolled_back() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("epoch-fence-trigger-commit");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -389,6 +394,7 @@ fn an_epoch_change_during_a_commit_is_detected_and_rolled_back() {
 
 #[test]
 fn an_epoch_change_during_a_publish_is_detected_and_rolled_back() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("epoch-fence-trigger-layer");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -419,6 +425,7 @@ fn an_epoch_change_during_a_publish_is_detected_and_rolled_back() {
 
 #[test]
 fn an_epoch_change_during_a_merge_is_detected_and_rolled_back() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("epoch-fence-trigger-merge");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);

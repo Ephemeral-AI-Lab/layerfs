@@ -127,7 +127,12 @@ fn install_manifest(
         }
         drop(file);
         retained.phase = InstallPhase::Publish;
-        fs::rename(&temporary, &target).map_err(InstallError::Io)?;
+        {
+            let _x = layerfs_persistence::Lifetime::store_exclusive(&target)
+                .map_err(|error| InstallError::History(error.into()))?;
+            file::absent(&target).map_err(InstallError::Io)?;
+            fs::rename(&temporary, &target).map_err(InstallError::Io)?;
+        }
         retained.published = true;
         if manifest.profile == StoreProfile::Durable {
             retained.work.sync_calls += 1;

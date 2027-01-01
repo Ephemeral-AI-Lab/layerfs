@@ -56,16 +56,19 @@ fn check(kind: &str, other: &str) {
 
 #[test]
 fn sqlite_never_imports_postgresql() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     check("sqlite", "postgresql");
 }
 
 #[test]
 fn postgresql_never_imports_sqlite() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     check("postgresql", "sqlite");
 }
 
 #[test]
 fn the_check_sees_an_import() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     assert!(reaches("use crate::postgresql::open;", "postgresql"));
     assert!(reaches("super::super::sqlite::family::run()", "sqlite"));
     assert!(reaches(

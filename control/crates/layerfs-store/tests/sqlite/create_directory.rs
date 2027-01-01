@@ -37,6 +37,7 @@ fn scratch(parent: &Path, label: &str) -> Option<PathBuf> {
 #[cfg(unix)]
 #[test]
 fn a_mkdir_failure_removes_nothing() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let Some(home) = scratch(&std::env::temp_dir(), "taken-name") else {
         return;
     };
@@ -66,6 +67,7 @@ fn a_mkdir_failure_removes_nothing() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_refused_create_removes_only_the_directory_this_call_made() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use std::os::unix::fs::DirBuilderExt;
     // a home on tmpfs: `make_empty`'s own `0700` mkdir succeeds and the kernel
     // guard then refuses the filesystem
@@ -113,6 +115,7 @@ fn a_refused_create_removes_only_the_directory_this_call_made() {
 /// home. Nothing is made or deleted.
 #[test]
 fn a_folder_left_without_its_record_is_named_for_what_it_holds() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let Some(home) = scratch(&std::env::temp_dir(), "left") else {
         return;
     };

@@ -53,6 +53,7 @@ impl Drop for Stop<'_> {
 /// 28 to 1,054 of these 30,000 writes were refused `Busy`.
 #[test]
 fn reads_on_other_connections_refuse_no_write() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("reads-beside-writes");
     let path = temp.join("store.sqlite");
     let handles = create(&path);
@@ -85,6 +86,7 @@ fn reads_on_other_connections_refuse_no_write() {
 /// statement of the same session that meets the lock is refused at once.
 #[test]
 fn a_write_lock_held_past_the_bound_is_still_busy() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("reads-beside-writes-held");
     let path = temp.join("store.sqlite");
     let handles = create(&path);

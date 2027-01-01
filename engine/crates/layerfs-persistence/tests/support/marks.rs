@@ -177,13 +177,21 @@ pub fn leaf(f: &Fixture, files: &[ObjectId]) -> ObjectId {
     .id()
 }
 
-/// What a mark left beside the Store, other than the Store's own files.
+/// What a mark left beside the Store, other than the Store's own files and its
+/// inert lock side file (asserted zero-byte regular here when present).
 pub fn left_beside(f: &Fixture) -> Vec<String> {
+    let lock = f.temp.join("store.sqlite.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock) {
+        assert!(meta.is_file() && meta.len() == 0, "lock side file is inert");
+    }
     std::fs::read_dir(f.temp.join("."))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| {
-            name != "store.sqlite" && name != "store.sqlite-wal" && name != "store.sqlite-shm"
+            name != "store.sqlite"
+                && name != "store.sqlite-wal"
+                && name != "store.sqlite-shm"
+                && name != "store.sqlite.lock"
         })
         .collect()
 }

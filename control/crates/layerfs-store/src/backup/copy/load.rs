@@ -268,9 +268,13 @@ pub(crate) fn fetch(
         if progress::stopped() {
             return Err(Cause::stop("stopped"));
         }
+        let _store_x =
+            crate::backend::drain::store_x_guard(&target).map_err(|r| Cause::from(r.message))?;
         check(verified)?;
         refuse_open(&temporary)?;
         refuse_open(&target)?;
+        crate::backend::drain::remove_lock_sidecar(&temporary)
+            .map_err(|error| Cause::from(error.to_string()))?;
         // a link fails if anything appeared at the target: never replaced
         fs::hard_link(&temporary, &target).map_err(|error| {
             format!(

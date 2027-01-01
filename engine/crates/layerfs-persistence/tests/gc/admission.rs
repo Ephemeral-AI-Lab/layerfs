@@ -125,6 +125,7 @@ fn removal(stack: LayerStackId, body: u8) -> GcIntent {
 
 #[test]
 fn a_swapped_index_cannot_mark_another_live_stack() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("swapped-index");
     let history = catalog(&temp);
     let (id, _) = project(&history);
@@ -163,6 +164,7 @@ fn path_request(stack: LayerStackId) -> PathRemovalRequest {
 
 #[test]
 fn a_mount_blocks_all_three_removals_until_released() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-mount");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -229,6 +231,7 @@ fn a_mount_blocks_all_three_removals_until_released() {
 
 #[test]
 fn init_and_merge_are_project_holders() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-shared");
     let history = catalog(&temp);
     let (project_id, _branch) = project(&history);
@@ -277,6 +280,7 @@ fn init_and_merge_are_project_holders() {
 /// the marker is written, whatever order the heads are named in.
 #[test]
 fn a_path_marker_refuses_a_head_the_caller_did_not_check() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-checked-heads");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -328,6 +332,7 @@ fn a_path_marker_refuses_a_head_the_caller_did_not_check() {
 /// Branch; each publishes under a compare-and-set on its own target.
 #[test]
 fn merges_into_different_branches_share_the_project() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-merges");
     let history = catalog(&temp);
     let (project_id, _branch) = project(&history);
@@ -364,6 +369,7 @@ fn merges_into_different_branches_share_the_project() {
 /// hold GC away; a removal still sees both.
 #[test]
 fn a_mount_shares_the_project_with_live_merges() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-mount-merge");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -418,6 +424,7 @@ fn a_mount_shares_the_project_with_live_merges() {
 
 #[test]
 fn a_live_operation_is_busy_and_an_uncertain_owner_is_unresolved() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-op");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -465,6 +472,7 @@ fn a_live_operation_is_busy_and_an_uncertain_owner_is_unresolved() {
 
 #[test]
 fn a_concurrent_mount_and_branch_remove_have_one_winner() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-race");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -497,6 +505,7 @@ fn a_concurrent_mount_and_branch_remove_have_one_winner() {
 
 #[test]
 fn a_missing_epoch_row_is_conflict_and_release_is_idempotent() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-epoch");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -540,6 +549,7 @@ fn a_missing_epoch_row_is_conflict_and_release_is_idempotent() {
 
 #[test]
 fn an_intent_round_trips_its_place_authority() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-intent-authority");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -623,6 +633,7 @@ fn dead_mount(stack: LayerStackId, branch: BranchId, tag: u8) -> GcIntent {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn refused_sqlite_compaction_releases_only_the_dead_holder() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::CompactRequest;
 
     require_pid_namespace!();
@@ -659,6 +670,7 @@ fn refused_sqlite_compaction_releases_only_the_dead_holder() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_dead_mount_owner_is_settled_and_does_not_hold_the_scope() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("admission-dead-owner");
     let history = catalog(&temp);
@@ -693,6 +705,7 @@ fn a_dead_mount_owner_is_settled_and_does_not_hold_the_scope() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_dead_owner_with_a_current_place_is_still_settled() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("admission-dead-owner-place");
     let history = catalog(&temp);
@@ -789,6 +802,7 @@ fn placed_mount(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_cross_namespace_owner_stays_conservatively_live() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-cross-namespace");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -835,6 +849,7 @@ fn a_cross_namespace_owner_stays_conservatively_live() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_earlier_boot_is_settled_on_a_local_store() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("admission-earlier-boot");
     let history = catalog(&temp);
@@ -864,6 +879,7 @@ fn an_earlier_boot_is_settled_on_a_local_store() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_linux_owner_without_a_namespace_is_not_proof_of_death() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-no-namespace");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -887,6 +903,7 @@ fn a_linux_owner_without_a_namespace_is_not_proof_of_death() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_zero_start_with_a_running_pid_is_not_proof_of_death() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("admission-zero-start");
     let history = catalog(&temp);
@@ -912,6 +929,7 @@ fn a_zero_start_with_a_running_pid_is_not_proof_of_death() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_boot_id_of_the_other_form_is_not_an_earlier_boot() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-boot-form");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -936,6 +954,7 @@ fn a_boot_id_of_the_other_form_is_not_an_earlier_boot() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_unreadable_owner_is_not_proof_of_death() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     if !layerfs_os::process::stat(1)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
@@ -971,6 +990,7 @@ fn an_unreadable_owner_is_not_proof_of_death() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_owner_the_kernel_cannot_answer_for_is_not_proof_of_death() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("admission-unanswered-owner");
     let history = catalog(&temp);
@@ -995,6 +1015,7 @@ fn an_owner_the_kernel_cannot_answer_for_is_not_proof_of_death() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_unread_boot_is_not_an_earlier_boot() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("admission-zero-boot");
     let history = catalog(&temp);
@@ -1024,6 +1045,7 @@ fn an_unread_boot_is_not_an_earlier_boot() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_dead_uncertain_owner_stays_unresolved_until_released() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("admission-dead-uncertain");
     let history = catalog(&temp);
@@ -1068,6 +1090,7 @@ fn a_dead_uncertain_owner_stays_unresolved_until_released() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_retried_live_op_replaces_its_dead_predecessors_evidence() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("admission-retry");
     let path = temp.join("store.sqlite");
@@ -1143,6 +1166,7 @@ fn authority_mount(
 /// place evidence.
 #[test]
 fn a_newer_machine_incarnation_settles_the_older_mount_at_removal() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-machine-incarnation");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -1212,6 +1236,7 @@ fn a_newer_machine_incarnation_settles_the_older_mount_at_removal() {
 /// the Branch.
 #[test]
 fn a_newer_sandbox_generation_settles_the_older_mount_at_removal() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-sandbox-generation");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -1286,6 +1311,7 @@ fn hex16(bytes: &[u8; 16]) -> String {
 /// inside the same transaction.
 #[test]
 fn sqlite_mount_register_fast_path_counts_and_fallbacks() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("sqlite-mount-fast-path");
     let handles = SqliteHandles::create(
         config(&temp.join("store.sqlite")),
@@ -1392,6 +1418,7 @@ fn locked_to_plain(sql: &str) -> String {
 /// text, keeps the locking clauses, and keeps the plain three binds.
 #[test]
 fn text_parity() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     for name in [
         "ops_branch",
         "ops_project",
@@ -1438,6 +1465,7 @@ fn text_parity() {
 /// exists in the tree.
 #[test]
 fn cross_variant() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let rendered = internals::sweep_rendered_texts();
     assert_eq!(rendered.len(), 6);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1508,6 +1536,7 @@ fn cross_variant() {
 #[cfg(target_os = "linux")]
 #[test]
 fn bounded_scan_sqlite() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("sweep-bounded");
     let history = catalog(&temp);
@@ -1578,6 +1607,7 @@ fn debt_samples(metrics: &layerfs_persistence::gc::metrics::CompactMetrics) -> V
 #[cfg(target_os = "linux")]
 #[test]
 fn debt_metric_sqlite() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::gc::metrics::{CompactMetricsCapture, GcDebtReason};
 
     require_pid_namespace!();
@@ -1672,6 +1702,7 @@ fn debt_metric_sqlite() {
 #[cfg(target_os = "linux")]
 #[test]
 fn path_epoch_conflict() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     require_pid_namespace!();
     let temp = Temp::new("sweep-path-epoch");
     let path = temp.join("store.sqlite");
@@ -1721,6 +1752,7 @@ fn path_epoch_conflict() {
 /// deletes it; a write that rolls back leaves it for the one after.
 #[test]
 fn a_release_refused_busy_is_deleted_by_the_next_write() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("admission-orphan");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);

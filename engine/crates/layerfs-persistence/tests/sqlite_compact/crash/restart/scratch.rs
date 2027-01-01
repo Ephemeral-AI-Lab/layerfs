@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 #[test]
 fn future_generation_malformed_and_unrecorded_strays_stay_untouched() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let seed = seed_fixture();
     let scope = artifacts::scope(&seed.path, catalog_id().as_slice());
 
@@ -113,6 +114,7 @@ fn future_generation_malformed_and_unrecorded_strays_stay_untouched() {
 
 #[test]
 fn symlinks_directories_and_collisions_refuse_without_deleting() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use std::os::unix::fs::symlink;
     let seed = seed_fixture();
     let scope = artifacts::scope(&seed.path, catalog_id().as_slice());
@@ -354,6 +356,7 @@ fn symlinks_directories_and_collisions_refuse_without_deleting() {
 
 #[test]
 fn foreign_and_malformed_scratch_names_untouched_while_own_orphans_reclaimed() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let seed = seed_fixture();
     let scope = artifacts::scope(&seed.path, catalog_id().as_slice());
     let first = if scope.starts_with('0') { '1' } else { '0' };
@@ -498,6 +501,7 @@ fn make_parent_unlistable_at_settle(store: &Path) {
 
 #[test]
 fn scratch_enumeration_failure_never_answers_a_clean_settle() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     // Guards the `clear_artifacts` propagation fix: pre-fix `if let Ok(matches)`
     // swallowed `matching_scratch` errors and answered a clean zero-residue
     // receipt (removing the marker) while new scratch survived.

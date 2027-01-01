@@ -5,10 +5,12 @@ use super::step_request::StepFrame;
 use super::step_run::with_suffix;
 use layerfs_home::lock::entity::EntityLock;
 use layerfs_home::reply::outcome::{failed, refused};
+use layerfs_persistence::Lifetime;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -106,18 +108,28 @@ pub(super) fn require(lock: &EntityLock, proof: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn binding(file: &Path, frame: &StepFrame) -> Result<()> {
+pub(super) fn binding(
+    file: &Path,
+    frame: &StepFrame,
+    store_x: Option<&Arc<Lifetime>>,
+) -> Result<()> {
     let Some(SdkValue::Bytes(binding)) = frame.store_record.as_ref().and_then(|r| r.get("binding"))
     else {
         return Err(changed());
     };
-    verify_binding(file, binding)
+    verify_binding_with(file, binding, store_x)
 }
 
 pub(super) fn verify_binding(file: &Path, binding: &[u8]) -> Result<()> {
-    if !layerfs_persistence::diagnostic::sqlite_copy_identity(file, binding)
-        .map_err(super::diagnostic::open_refusal)?
-    {
+    verify_binding_with(file, binding, None)
+}
+
+fn verify_binding_with(file: &Path, binding: &[u8], store_x: Option<&Arc<Lifetime>>) -> Result<()> {
+    let matched = match store_x {
+        Some(x) => layerfs_persistence::diagnostic::sqlite_copy_identity_under(file, binding, x),
+        None => layerfs_persistence::diagnostic::sqlite_copy_identity(file, binding),
+    };
+    if !matched.map_err(super::diagnostic::open_refusal)? {
         return Err(changed());
     }
     Ok(())

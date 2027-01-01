@@ -91,6 +91,7 @@ fn writer(contents: &[Vec<Vec<u8>>], b: bool) -> Vec<FinalizedObject> {
 
 #[test]
 fn two_writers_saving_the_same_new_content_both_complete() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("f036-concurrent-installs");
     let path = temp.join("store.sqlite");
     let first = SqliteHandles::create(config(&path), StoragePolicy::frozen_default(), &authority())

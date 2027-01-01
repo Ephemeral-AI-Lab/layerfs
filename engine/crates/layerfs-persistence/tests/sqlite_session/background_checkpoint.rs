@@ -124,6 +124,7 @@ fn checkpoint_counts(path: &Path) -> (i64, i64, i64) {
 /// `synchronous=1` (NORMAL), and the log is still copied off the commit path.
 #[test]
 fn a_normal_session_copies_its_log_with_normal_synchronization() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     copied(SqlitePersistenceProfile::Normal, 1);
 }
 
@@ -172,6 +173,7 @@ fn copied(profile: SqlitePersistenceProfile, synchronous: i64) {
 
 #[test]
 fn a_small_store_uses_a_sub_four_mib_passive_threshold() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("background-checkpoint-adaptive");
     let path = temp.join("store.sqlite");
     let handles = create(&path, SqlitePersistenceProfile::Normal);
@@ -229,6 +231,7 @@ fn a_small_store_uses_a_sub_four_mib_passive_threshold() {
 
 #[test]
 fn automatic_idle_checkpoints_do_not_disturb_concurrent_saves() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("background-checkpoint-burst");
     let path = temp.join("store.sqlite");
     let handles = create(&path, SqlitePersistenceProfile::Normal);
@@ -281,6 +284,7 @@ fn automatic_idle_checkpoints_do_not_disturb_concurrent_saves() {
 /// the log.
 #[test]
 fn the_quiet_pass_leaves_the_log_to_a_writer_in_the_lane() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("background-checkpoint-laned");
     let path = temp.join("store.sqlite");
     let handles = create(&path, SqlitePersistenceProfile::Normal);
@@ -316,6 +320,7 @@ fn the_quiet_pass_leaves_the_log_to_a_writer_in_the_lane() {
 /// attempt would leave the log, so the reads stay small and 50 ms apart.
 #[test]
 fn polling_reads_do_not_postpone_the_quiet_truncate() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("background-checkpoint-reads");
     let path = temp.join("store.sqlite");
     let handles = create(&path, SqlitePersistenceProfile::Normal);

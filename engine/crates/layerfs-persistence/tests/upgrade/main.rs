@@ -1,6 +1,7 @@
 mod chain;
 mod fused_commit_upgraded;
 mod guards;
+mod lifetime_upgrade;
 mod lineage_backfill;
 mod lineage_backfill_measure;
 mod old_format_columns;

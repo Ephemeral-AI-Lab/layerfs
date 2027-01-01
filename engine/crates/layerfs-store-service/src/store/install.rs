@@ -227,7 +227,12 @@ pub fn install_local(
         }
         file.flush().map_err(text)?;
         drop(file);
-        fs::rename(&temporary, &target).map_err(text)?;
+        {
+            let _x = layerfs_persistence::Lifetime::store_exclusive(&target)
+                .map_err(|error| error.to_string())?;
+            absent(&target).map_err(text)?;
+            fs::rename(&temporary, &target).map_err(text)?;
+        }
         left.published = true;
         left.temporary = Some(target.clone());
         let opened = open_store_observed(

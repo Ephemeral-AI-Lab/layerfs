@@ -73,6 +73,7 @@ fn done_row(path: &std::path::Path, branch: BranchId, body: u8, evidence: &str, 
 
 #[test]
 fn the_done_audit_reads_oldest_first_in_bounded_pages() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-done-audit-page");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -107,6 +108,7 @@ fn the_done_audit_reads_oldest_first_in_bounded_pages() {
 /// invents no second audit row.
 #[test]
 fn release_retains_the_operator_audit_row_and_clears_the_owner() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-done-audit-release");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -172,6 +174,7 @@ fn release_retains_the_operator_audit_row_and_clears_the_owner() {
 
 #[test]
 fn a_done_row_is_never_a_live_holder() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-done-audit-hidden");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -206,6 +209,7 @@ fn a_done_row_is_never_a_live_holder() {
 /// Branch never appears in another Branch's page, even at the same Store.
 #[test]
 fn a_branch_audit_reads_only_its_own_done_rows() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-done-audit-scope");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -265,6 +269,7 @@ fn stored(path: &std::path::Path, body: u8) -> (String, Option<String>) {
 /// revive a retained `done` row.
 #[test]
 fn place_tokens_round_trip_through_evidence_and_live_statements_keep_a_done_row() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-done-place-evidence");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -370,6 +375,7 @@ fn place_tokens_round_trip_through_evidence_and_live_statements_keep_a_done_row(
 /// the Branch's own live and uncertain intents are untouched.
 #[test]
 fn a_release_keeps_at_most_the_newest_done_rows_of_its_branch() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     const RETAINED: usize = 100;
     let temp = Temp::new("gc-done-audit-cap");
     let history = catalog(&temp);
@@ -473,6 +479,7 @@ fn audit_page(
 /// row read, so no row is skipped or repeated, and the new rows come last.
 #[test]
 fn a_release_between_audit_pages_neither_skips_nor_repeats_a_row() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-done-audit-keyset");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -520,6 +527,7 @@ fn a_release_between_audit_pages_neither_skips_nor_repeats_a_row() {
 /// last.
 #[test]
 fn a_release_stamped_behind_the_newest_row_is_kept_and_listed_last() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-done-audit-clock");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -555,6 +563,7 @@ fn a_release_stamped_behind_the_newest_row_is_kept_and_listed_last() {
 /// the new row: the documented limit of the audit's guarantee.
 #[test]
 fn a_recreated_branch_is_paged_by_its_own_stamps() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-done-audit-recreated");
     let history = catalog(&temp);
     let (_, branch) = project(&history);

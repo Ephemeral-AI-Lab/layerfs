@@ -254,8 +254,13 @@ pub(crate) fn register_separately(
 ) -> HistoryResult<()> {
     match &provider.engine {
         Engine::Sqlite(_) => {
+            let mut lock = super::sqlite::register_guard(provider, intent)?;
             let mut admit_ran = false;
             let result = provider.write(|tx| register_in(tx, intent, false, &mut admit_ran));
+            match (&result, lock.take()) {
+                (Ok(()), Some(held)) => held.keep(),
+                (_, remaining) => drop(remaining),
+            }
             if result.is_err() && admit_ran {
                 let (key, params) = conflict_pair(intent);
                 super::sweep::sweep(provider, intent, key, params, true);

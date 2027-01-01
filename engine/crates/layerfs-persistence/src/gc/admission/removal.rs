@@ -107,6 +107,11 @@ pub(crate) fn remove_branch(
     removed_ms: i64,
     intent: &GcIntent,
 ) -> HistoryResult<()> {
+    let _physical = super::sqlite::removal_guard(
+        provider,
+        &super::sqlite::ScopeDesc::branch_removal(branch.as_slice(), intent.project_id.as_deref()),
+        &intent.op_id,
+    )?;
     marker(provider, intent, |tx, scan| {
         let record = live_branch(tx, branch)?;
         admit(
@@ -129,6 +134,11 @@ pub(crate) fn delete_stack(
     deleted_ms: i64,
     intent: &GcIntent,
 ) -> HistoryResult<GcDeletion> {
+    let _physical = super::sqlite::removal_guard(
+        provider,
+        &super::sqlite::ScopeDesc::project_removal(stack.as_slice()),
+        &intent.op_id,
+    )?;
     marker(provider, intent, |tx, scan| {
         if let Some(recorded) = layerstack::stack_deleted_ms(tx, stack)? {
             return Ok(GcDeletion::Retired {
@@ -177,6 +187,11 @@ pub(crate) fn remove_path(
     intent: &GcIntent,
 ) -> HistoryResult<PathRemovalOutcome> {
     let postgres = postgres(provider);
+    let _physical = super::sqlite::removal_guard(
+        provider,
+        &super::sqlite::ScopeDesc::project_removal(request.stack.as_slice()),
+        &intent.op_id,
+    )?;
     marker(provider, intent, |tx, scan| {
         if layerstack::layer_stack(tx, request.stack)?.is_none() {
             return Err(HistoryError::Missing(Missing::LayerStack));

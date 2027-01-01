@@ -24,7 +24,7 @@ use support::Temp;
 
 const BINDING: &[u8] = b"sqlite-compact-test-binding";
 
-fn create_store() -> (Temp, SqliteHandles, PathBuf) {
+pub(super) fn create_store() -> (Temp, SqliteHandles, PathBuf) {
     let temp = Temp::new("sqlite-compact");
     let path = temp.join("store.sqlite");
     let handles = SqliteHandles::create(
@@ -41,7 +41,7 @@ fn create_store() -> (Temp, SqliteHandles, PathBuf) {
     (temp, handles, path)
 }
 
-fn reopen(path: &Path) -> SqliteHandles {
+pub(super) fn reopen(path: &Path) -> SqliteHandles {
     SqliteHandles::open_writable(
         PersistenceConfig::sqlite(path.to_path_buf())
             .with_sqlite_profile(SqlitePersistenceProfile::Normal),
@@ -58,7 +58,7 @@ fn beside(store: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn request(op: u8) -> CompactRequest {
+pub(super) fn request(op: u8) -> CompactRequest {
     CompactRequest {
         op_id: [op; 16],
         ..CompactRequest::default()
@@ -79,7 +79,7 @@ fn compact_path(store: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn op_path(store: &Path) -> PathBuf {
+pub(super) fn op_path(store: &Path) -> PathBuf {
     let mut name = store.as_os_str().to_os_string();
     name.push(".compact-op");
     PathBuf::from(name)
@@ -91,7 +91,7 @@ fn visited_path(store: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn whole_file(handles: &SqliteHandles, bytes: &[u8]) -> ObjectId {
+pub(super) fn whole_file(handles: &SqliteHandles, bytes: &[u8]) -> ObjectId {
     let object = FinalizedObject::new(
         ObjectRole::WholeFile,
         encode_whole_file_payload(bytes).unwrap(),
@@ -112,7 +112,7 @@ fn save_objects(handles: &SqliteHandles, objects: &[FinalizedObject]) -> ObjectI
     last.expect("at least one object")
 }
 
-fn filesystem_root(handles: &SqliteHandles, seed: u8) -> ObjectId {
+pub(super) fn filesystem_root(handles: &SqliteHandles, seed: u8) -> ObjectId {
     use layerfs_content::{
         filesystem::{
             root::profile_id,
@@ -241,7 +241,7 @@ fn file_root(handles: &SqliteHandles, bytes: &[u8]) -> (ObjectId, ObjectId) {
     )
 }
 
-fn initialize(handles: &SqliteHandles, tag: u8, genesis: ObjectId) -> LayerStackRecord {
+pub(super) fn initialize(handles: &SqliteHandles, tag: u8, genesis: ObjectId) -> LayerStackRecord {
     handles
         .history
         .initialize_layerstack(&StackInitialization {
@@ -322,11 +322,11 @@ fn publish(handles: &SqliteHandles, stack: LayerStackId, branch: BranchId) {
     }
 }
 
-fn generation(handles: &SqliteHandles) -> u64 {
+pub(super) fn generation(handles: &SqliteHandles) -> u64 {
     handles.history.incarnation()
 }
 
-fn located(handles: &SqliteHandles, id: ObjectId) -> bool {
+pub(super) fn located(handles: &SqliteHandles, id: ObjectId) -> bool {
     let mut found = Vec::new();
     handles.storage.locate(&[id], &mut found).unwrap();
     !found.is_empty()
@@ -352,6 +352,7 @@ fn clean(handles: &SqliteHandles) {
 
 #[test]
 fn an_empty_store_takes_the_none_path() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let before = generation(&handles);
     let receipt = handles.compact(&request(1)).unwrap();
@@ -373,6 +374,7 @@ fn an_empty_store_takes_the_none_path() {
 
 #[test]
 fn a_long_store_basename_leaves_space_for_sqlite_scratch() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -394,6 +396,7 @@ fn a_long_store_basename_leaves_space_for_sqlite_scratch() {
 /// before build reserved its target. Abort must remove only files it owns.
 #[test]
 fn a_collision_before_target_reservation_keeps_the_existing_file() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -424,6 +427,7 @@ fn a_collision_before_target_reservation_keeps_the_existing_file() {
 
 #[test]
 fn replacing_the_verified_target_cannot_install_or_delete_the_substitute() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     fn substitute(path: &Path) {
         let staged = artifacts::staged_target(path);
         std::fs::remove_file(&staged).unwrap();
@@ -459,6 +463,7 @@ const FOREIGN_READY: &str = "LAYERFS_COMPACTION_FOREIGN_READY";
 /// opens the Store, announces readiness and holds it until killed.
 #[test]
 fn foreign_client_child() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let Some(store) = std::env::var_os(FOREIGN_STORE) else {
         return;
     };
@@ -493,6 +498,7 @@ impl Drop for Foreign {
 #[cfg(target_os = "linux")]
 #[test]
 fn another_client_holding_the_store_is_busy_at_admission() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     let (temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -552,6 +558,7 @@ fn another_client_holding_the_store_is_busy_at_admission() {
 
 #[test]
 fn a_store_without_wholly_dead_packs_takes_the_none_path() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -571,6 +578,7 @@ fn a_store_without_wholly_dead_packs_takes_the_none_path() {
 
 #[test]
 fn a_wholly_dead_pack_is_rebuilt_away() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -636,6 +644,7 @@ fn cut_windows(
 /// are two windows, and both arrive in the rebuilt Store.
 #[test]
 fn retained_packs_on_both_sides_of_a_long_dead_run_are_all_copied() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::internals::GAP_BYTES;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -741,6 +750,7 @@ fn retained_packs_on_both_sides_of_a_long_dead_run_are_all_copied() {
 /// the run installs, and the installed totals are the sums over its packs.
 #[test]
 fn a_rebuild_keeping_more_than_one_window_is_verified_window_by_window() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::internals::WINDOW_BYTES;
     use std::collections::BTreeMap;
 
@@ -830,6 +840,7 @@ fn a_rebuild_keeping_more_than_one_window_is_verified_window_by_window() {
 
 #[test]
 fn retained_history_and_its_objects_survive_a_rebuild() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let genesis = filesystem_root(&handles, 1);
     let committed = filesystem_root(&handles, 2);
@@ -875,6 +886,7 @@ fn history_rows(path: &Path) -> (i64, i64, [i64; 4]) {
 
 #[test]
 fn a_rebuild_collects_a_deleted_project_whole_and_keeps_clean_totals() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let mut stacks = Vec::new();
     for n in [1, 2] {
@@ -919,6 +931,7 @@ fn a_rebuild_collects_a_deleted_project_whole_and_keeps_clean_totals() {
 
 #[test]
 fn history_written_after_a_mark_is_not_collected() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let genesis = filesystem_root(&handles, 1);
     let committed = filesystem_root(&handles, 2);
@@ -944,6 +957,7 @@ fn history_written_after_a_mark_is_not_collected() {
 
 #[test]
 fn a_stray_staged_name_is_refused_and_not_deleted() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -960,6 +974,7 @@ fn a_stray_staged_name_is_refused_and_not_deleted() {
 
 #[test]
 fn a_build_failpoint_leaves_a_restartable_artifact() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1006,6 +1021,7 @@ fn a_build_failpoint_leaves_a_restartable_artifact() {
 
 #[test]
 fn an_installed_but_unsettled_run_is_judged_at_g_plus_one() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1062,6 +1078,7 @@ fn an_installed_but_unsettled_run_is_judged_at_g_plus_one() {
 /// agree on the report items (§9, §11, §12).
 #[test]
 fn an_installed_leftover_reports_the_same_rebuild_as_a_completed_run() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     // The completed control run.
     let (_control_temp, control, control_path) = create_store();
     let control_live = filesystem_root(&control, 1);
@@ -1127,6 +1144,7 @@ fn stage_stuck_artifact(store: &Path) {
 /// and leaves no residue.
 #[test]
 fn a_settle_residue_keeps_the_op_record_recoverable() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1205,6 +1223,7 @@ fn a_settle_residue_keeps_the_op_record_recoverable() {
 /// Store: once the artifact is gone the next run recovers from `G`.
 #[test]
 fn an_unrecorded_non_removable_artifact_does_not_strand_the_store() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1248,6 +1267,7 @@ fn an_unrecorded_non_removable_artifact_does_not_strand_the_store() {
 
 #[test]
 fn the_receipt_carries_every_section_11_field() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, _path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1273,6 +1293,7 @@ fn the_receipt_carries_every_section_11_field() {
 /// names `store.status` shows; a run with nothing to rebuild stops at `mark`.
 #[test]
 fn an_observed_run_is_told_each_phase_once_in_order() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, _path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1297,6 +1318,7 @@ fn an_observed_run_is_told_each_phase_once_in_order() {
 /// when the worker remains alive and can run another compaction.
 #[test]
 fn a_panic_releases_the_record_without_rewriting_it() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let request = CompactRequest {
         op_id: [36; 16],
@@ -1327,6 +1349,7 @@ fn a_panic_releases_the_record_without_rewriting_it() {
 
 #[test]
 fn the_empty_store_report_explains_its_zeros() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let receipt = handles.compact(&request(31)).unwrap();
     let report = &receipt;
@@ -1349,6 +1372,7 @@ fn the_empty_store_report_explains_its_zeros() {
 
 #[test]
 fn a_leftover_op_reports_its_phase_and_state() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1428,6 +1452,7 @@ fn a_leftover_op_reports_its_phase_and_state() {
 
 #[test]
 fn generation_increases_once_per_installed_rebuild() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let first = filesystem_root(&handles, 1);
     initialize(&handles, 1, first);
@@ -1537,6 +1562,7 @@ fn ratio_store(live: usize, dead: usize) -> (Temp, SqliteHandles, PathBuf) {
 
 #[test]
 fn nine_percent_wholly_dead_bytes_take_the_none_path() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = ratio_store(91, 9);
     let before = generation(&handles);
     let receipt = handles.compact(&request(20)).unwrap();
@@ -1557,6 +1583,7 @@ fn nine_percent_wholly_dead_bytes_take_the_none_path() {
 
 #[test]
 fn ten_percent_wholly_dead_bytes_rebuild_at_the_threshold() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = ratio_store(90, 10);
     let before = generation(&handles);
     let receipt = handles.compact(&request(21)).unwrap();
@@ -1580,6 +1607,7 @@ fn ten_percent_wholly_dead_bytes_rebuild_at_the_threshold() {
 
 #[test]
 fn thirty_percent_wholly_dead_bytes_rebuild_above_the_threshold() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = ratio_store(70, 30);
     let before = generation(&handles);
     let receipt = handles.compact(&request(22)).unwrap();
@@ -1595,6 +1623,7 @@ fn thirty_percent_wholly_dead_bytes_rebuild_above_the_threshold() {
 
 #[test]
 fn a_store_replaced_between_seal_and_install_is_conflict() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1630,6 +1659,7 @@ fn a_store_replaced_between_seal_and_install_is_conflict() {
 
 #[test]
 fn a_store_replaced_under_an_open_handle_is_stale_at_the_next_transaction() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1645,6 +1675,7 @@ fn a_store_replaced_under_an_open_handle_is_stale_at_the_next_transaction() {
 
 #[test]
 fn a_capacity_failure_leaves_the_store_unchanged() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1851,6 +1882,7 @@ fn refuse_live_owner(store: &Path) {
 /// its record); the first run then settles and leaves the Store clean.
 #[test]
 fn a_live_owners_settle_window_refuses_a_second_compaction() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1920,6 +1952,7 @@ fn hold_the_lane_past_the_settle(store: &Path) {
 /// that writer `Busy` (seen as a Commit that failed right after a rebuild).
 #[test]
 fn the_settle_waits_for_a_writer_that_holds_the_lane() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -1971,6 +2004,7 @@ fn the_settle_waits_for_a_writer_that_holds_the_lane() {
 /// `a_live_owners_settle_window_refuses_a_second_compaction`.
 #[test]
 fn a_returned_unknown_outcome_is_judged_by_the_next_run() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -2034,6 +2068,7 @@ fn a_returned_unknown_outcome_is_judged_by_the_next_run() {
 /// adopts it instead of refusing `Busy` while the owner pid lives.
 #[test]
 fn a_returned_residue_is_judged_by_the_next_run() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -2114,6 +2149,7 @@ fn a_returned_residue_is_judged_by_the_next_run() {
 /// reports `peakTempBytes` 0 with the `none-path` reason.
 #[test]
 fn a_none_path_leaves_no_mark_state() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -2167,6 +2203,7 @@ fn a_none_path_leaves_no_mark_state() {
 /// rebuilds as if none had run.
 #[test]
 fn a_stop_before_the_seal_answers_stopped_and_leaves_nothing() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -2207,6 +2244,7 @@ fn a_stop_before_the_seal_answers_stopped_and_leaves_nothing() {
 /// failure keeps its own class.
 #[test]
 fn an_interrupted_statement_is_stopped_and_nothing_else_is() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -2248,6 +2286,7 @@ fn an_interrupted_statement_is_stopped_and_nothing_else_is() {
 /// set, not an unrecorded staged name: the next run removes it and proceeds.
 #[test]
 fn an_incomplete_op_record_is_removed_rather_than_refused() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -2267,6 +2306,7 @@ fn an_incomplete_op_record_is_removed_rather_than_refused() {
 /// created together, and the next run removes all of them and recovers.
 #[test]
 fn the_whole_artifact_set_is_removed_by_the_next_run() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -2322,6 +2362,7 @@ fn the_whole_artifact_set_is_removed_by_the_next_run() {
 /// nothing it names is deleted.
 #[test]
 fn a_leftover_record_for_another_generation_is_refused() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -2374,16 +2415,19 @@ fn layout_round_trip(layout: SqlitePackLayout) {
 
 #[test]
 fn group_rows_layout_opens_compacts_and_takes_none() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     layout_round_trip(SqlitePackLayout::GroupRows);
 }
 
 #[test]
 fn group_rows_indexed_layout_opens_compacts_and_takes_none() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     layout_round_trip(SqlitePackLayout::GroupRowsIndexed);
 }
 
 #[test]
 fn acquisition_layout_opens_compacts_and_clears_working_rows() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) =
         create_with(SqlitePackLayout::GroupRows, SqliteAcquisitionSchema::Tables);
     assert_eq!(
@@ -2481,6 +2525,7 @@ fn acquisition_layout_opens_compacts_and_clears_working_rows() {
 /// packs.
 #[test]
 fn the_mark_writes_its_visited_set_into_the_scratch_table() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
@@ -2571,16 +2616,22 @@ AND l.record_number=v.record_number",
 
 /// #776 S2: a seal refused because another connection keeps the sidecars is a
 /// definite failure, and its cleanup (the intent and `kept_node` delete, the
-/// op record) is a write to the live Store. The seal now hands the writer
-/// lane back, so the cleanup runs under it: a writer waiting on the lane gets
-/// it only once the cleanup is done. Before the fix the lane was let go
-/// inside the seal; that writer took it and held a write transaction, the
-/// lane-less cleanup met it and gave up, and the intent and op record stayed.
+/// op record) is a write to the live Store. The run holds Store X and its
+/// writer lane through seal and cleanup, so a writer queued on the directory
+/// lane gets it only once that cleanup has committed. The competitor starts
+/// before `compact` (startup rendezvous), yields while polling directory
+/// `LockExclusiveNonblock` (bounded iterations, no sleep and no clock
+/// deadline) until `compact` holds the lane, then blocks in `LockExclusive`
+/// on the directory flock itself. The instant that blocking flock returns
+/// it takes SQLite `BEGIN IMMEDIATE` with `Duration::ZERO` and checks
+/// `intents`, `kept_node` and the op record while still holding the lane;
+/// if lane release preceded cleanup, either its `BEGIN IMMEDIATE` meets
+/// cleanup's write lock or cleanup's meets ours and cannot delete the rows.
 #[test]
 fn a_refused_seal_cleans_up_under_the_writer_lane() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use nix::fcntl::{Flock, FlockArg};
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
 
     let (_temp, handles, path) = create_store();
     let live = filesystem_root(&handles, 1);
@@ -2594,48 +2645,71 @@ fn a_refused_seal_cleans_up_under_the_writer_lane() {
 
     let directory = path.parent().unwrap().to_path_buf();
     let store = path.clone();
-    let (stop, stopped) = mpsc::channel::<()>();
-    let (acquired, acquisition) = mpsc::channel::<Instant>();
-    let competitor = std::thread::spawn(move || {
-        // Wait for the compaction's lane, then queue behind it.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let probe = std::fs::File::open(&directory).unwrap();
-            match Flock::lock(probe, FlockArg::LockExclusiveNonblock) {
-                Ok(free) => drop(free),
-                Err(_) => break,
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let competitor = std::thread::spawn(move || -> Result<(i64, i64, bool), String> {
+        let queued = std::fs::File::open(&directory).unwrap();
+        started_tx.send(()).unwrap();
+        let mut saw_lane_held = false;
+        for _ in 0..2_000_000 {
+            match Flock::lock(
+                std::fs::File::open(&directory).unwrap(),
+                FlockArg::LockExclusiveNonblock,
+            ) {
+                Ok(free) => {
+                    drop(free);
+                    std::thread::yield_now();
+                }
+                Err(_) => {
+                    saw_lane_held = true;
+                    break;
+                }
             }
-            assert!(
-                Instant::now() < deadline,
-                "the compaction never took the lane"
-            );
-            std::thread::sleep(Duration::from_micros(200));
         }
-        let lane = Flock::lock(
-            std::fs::File::open(&directory).unwrap(),
-            FlockArg::LockExclusive,
-        )
-        .map_err(|(_, errno)| errno)
-        .unwrap();
-        acquired.send(Instant::now()).unwrap();
-        // An admitted writer: one write transaction, held a while.
-        let writer = rusqlite::Connection::open(&store).unwrap();
-        writer.busy_timeout(Duration::ZERO).unwrap();
-        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let _ = stopped.recv_timeout(Duration::from_secs(8));
-        writer.execute_batch("COMMIT").unwrap();
-        drop(writer);
+        if !saw_lane_held {
+            return Err(
+                "directory lane was never observed held before compact finished".to_owned(),
+            );
+        }
+        let lane =
+            Flock::lock(queued, FlockArg::LockExclusive).map_err(|(_, errno)| errno.to_string())?;
+        let conn = rusqlite::Connection::open(&store).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("lane granted before cleanup released SQLite write lock: {e}"))?;
+        let read = (|| -> rusqlite::Result<(i64, i64, bool)> {
+            let intents: i64 = conn.query_row(
+                "SELECT count(*) FROM gc_intent WHERE op_id = ?1",
+                [[48u8; 16].to_vec()],
+                |row| row.get(0),
+            )?;
+            let kept: i64 =
+                conn.query_row("SELECT count(*) FROM kept_node", [], |row| row.get(0))?;
+            Ok((intents, kept, op_path(&store).exists()))
+        })();
+        let _ = conn.execute_batch("ROLLBACK");
+        drop(conn);
         drop(lane);
+        read.map_err(|e| e.to_string())
     });
+    started_rx.recv().expect("competitor thread started");
 
     let error = handles.compact(&request(48)).unwrap_err();
-    let returned = Instant::now();
     assert!(
         matches!(
             error,
             HistoryError::Conflict("Store sidecar remains after seal")
         ),
         "{error:?}"
+    );
+    let (next_writer_intents, next_writer_kept, next_writer_op_left) = competitor
+        .join()
+        .expect("next writer thread did not panic")
+        .expect("next writer inspected cleanup under the acquired lane");
+    assert_eq!(
+        (next_writer_intents, next_writer_kept, next_writer_op_left),
+        (0, 0, false),
+        "next writer acquiring the lane found cleanup already complete"
     );
     let intents: i64 = held
         .query_row(
@@ -2646,16 +2720,12 @@ fn a_refused_seal_cleans_up_under_the_writer_lane() {
         .unwrap();
     assert_eq!(intents, 0, "the definite failure released its intent");
     assert!(!op_path(&path).exists(), "and removed its op record");
-    stop.send(()).unwrap();
-    let got = acquisition
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the waiting writer got the lane");
-    assert!(
-        got >= returned - Duration::from_millis(50),
-        "the waiting writer got the lane before the cleanup finished"
-    );
-    competitor.join().unwrap();
+    let kept: i64 = held
+        .query_row("SELECT count(*) FROM kept_node", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, 0, "the definite failure cleared its kept_node rows");
     drop(held);
+    drop(reopen(&path));
 }
 
 fn compact_object_bytes(handles: &SqliteHandles, id: ObjectId) -> Vec<u8> {
@@ -2676,6 +2746,7 @@ fn compact_object_bytes(handles: &SqliteHandles, id: ObjectId) -> Vec<u8> {
 /// heads, totals and abandoned working rows; deleting it unblocks compaction.
 #[test]
 fn a_legacy_gc_op_row_refuses_compact_and_survives_open_and_upgrade() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::upgrade::{upgrade_sqlite, UpgradeOutcome, UpgradeRequest};
     use std::sync::atomic::AtomicBool;
 

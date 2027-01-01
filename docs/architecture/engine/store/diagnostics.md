@@ -71,6 +71,21 @@ live mount holders, `state <> 'done'`) and `diagnostic_done_audit` (one
 page of the retained operator-audit rows, oldest first). Neither changes an
 intent; a failed read is `Unknown`, never a release.
 
+Doctor format evidence (`formats::sqlite_evidence` -> `backend/sqlite/diagnostic.rs` `format_evidence` / `upgrade::sqlite_format_evidence`)
+enters non-exclusive `Access` first (same-process exclusive `Access` holder refuses `UpgradeError::Busy`, which `format_evidence`
+renders as `{ error }` rather than `raw`/`variant`), then lock-free `read_header` (an absent Store file fails `read_header` before
+`recorded_variant` and likewise renders `{ error }`), and calls `recorded_variant` only for a recognized schema header.
+`recorded_variant` then holds Store S (`existing_store_shared`, `LOCK_SH|LOCK_NB` — ordinary Store S holders coexist, so S
+contention alone does not refuse it) around its SQLite read. Only when that Store S attempt refuses (Store X contention from
+`upgrade` or `compact` rebuild holding X), side-file check fails (multi-link `nlink != 1` `Unsupported` or `Conflict`/`Io`), or its
+`wal_committed`/SQLite open/recognize read fails, `variant` is `null` inside `{ version, latest, status, raw, variant: null }` with
+no `error` key, while `read_header` fields stay lock-free. By contrast `store get --with format` and each `store list --with format`
+item (`formats.rs` `of` -> `section` / `unknown`) carry only `{ version, latest, status, fix }`, or `{ version: null, latest,
+status: "unknown", fix: null }` when format reading fails (including `Access` `Busy` or an absent file); they never carry `raw`,
+`variant` or `error`, and `recorded_variant` `None` does not make them `unknown`
+([`upgrade/run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/upgrade/run.rs),
+[`formats.rs`](../../../../control/crates/layerfs-store/src/admin/status/formats.rs)).
+
 ## Structural fallback
 
 If the Store cannot open for verification, `sqlite_structure`
@@ -91,6 +106,10 @@ watcher is admitted before the check's SQL: one the OS refuses is
 finding. A clean result says nothing about schema,
 authority, objects or history
 ([`structure.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/diagnostic/structure.rs)).
+Both `sqlite_structure` and `sqlite_copy_identity` hold a standalone Store S (`Lifetime::store_shared`) until their raw
+connection and directory lane are released; `sqlite_copy_identity_under` borrows an already held Store X instead of opening a
+second lock description (used by restore while it holds destination X). Structure failure classification is unchanged: failing
+to take Store S is an open refusal, never `SQLITE_CORRUPT`/`SQLITE_NOTADB` proof.
 
 ## PostgreSQL audit
 

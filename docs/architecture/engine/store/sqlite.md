@@ -65,6 +65,12 @@ UPDATE and DELETE on `pack` and `pack_unit`. Open checks `application_id`,
 | `wal_autocheckpoint` | 0: the session's checkpoint thread copies the log | same |
 | shared | `foreign_keys=1`, `checkpoint_fullfsync=1`, `journal_size_limit=4194304`, `cache_size=-2048`, `mmap_size=0`, `temp_store=2`, `page_size=4096`, `busy_timeout=0` (1 s for a write's `BEGIN IMMEDIATE` alone) | same |
 
+Durable execution is `NOT_RUN — disabled by owner until explicit reauthorization`. Normal / WAL / synchronous=NORMAL is the only profile product paths open.
+
+Every `Session` also holds an `Arc<Lifetime>` in its last field (`lifetime`), so field drop order ends the checkpointer thread (`background`), then the main connection and any held writer lock (`state`), and closes the Store side-file lock description last ([`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs), [`lifetime.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/lifetime.rs)). An ordinary open takes Store S (`LOCK_SH|LOCK_NB` on `<db>.lock`) on a fresh description after directory lane admission (`admit_open`) and before SQLite touches the file; the directory lane is released after setup while Store S stays held until the physical `Session` drops. Store S custody therefore outlives admission turns, lease or intent release, `gc_abandon`, object-save pauses and individual handle drops, and ends only when the last owner of that `Session` (and any `Arc` share of its `Lifetime`) closes. A session borrowing outer Store X (`borrowed` in `connect_mode`) skips lane and S acquisition, checks `Lifetime::check_database` and `check_for`, and has no close lane of its own so its close never re-acquires the caller's held lane. The compact consuming handoff (`close_for_handoff`) ends the checkpointer, closes the main connection under the already held writer lane and drops `lifetime` before attempting Store X, returning the still-held `Writer` ([`close.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/close.rs)).
+
+Guard drop is close-only: `Lifetime` owns its `std::fs::File` and never calls `LOCK_UN`, unlinks a side file, runs SQL or invokes a callback. Cloning `Arc<Lifetime>` shares one open file description inside one logical owner; every independent acquisition opens a fresh description. A `dup` or a descriptor inherited by a forked child before `execve` still refers to the same open file description, so the OS releases its `flock` only when the last such descriptor closes; `O_CLOEXEC` closes it at `execve`.
+
 | Call | Transaction | Writer lock | Source |
 | --- | --- | --- | --- |
 | `run(false, ..)` | `BEGIN` .. `COMMIT` | no | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/transaction.rs) |
@@ -158,6 +164,32 @@ that holds the Store open is not seen: the compaction holds the lane for
 its whole mark and then fails `Store sidecar remains after seal`. The
 sidecar fence and the re-check before the rename stay the guard; nothing
 is installed over a held Store.
+
+### Physical lock sidecars
+
+Beside `<db>` (a SQLite Store main file, or the prospective `<db>` path before `create`), cooperative SQLite callers lock zero-payload
+side files on the canonical path namespace (`base_path`: `canonicalize` of `db`, which resolves a live final symlink to its target and
+falls back on `NotFound` — absent `db` or dangling symlink — to `parent_base`, canonicalized parent plus file name; non-`NotFound`
+`canonicalize` errors return `Io`. Suffixes are appended to the whole file name, never `with_extension`, so symlinked directory and `db`
+aliases share one side file; `side_shared` and `removal_exclusive` use this same `base_path` as `store_shared`/`store_exclusive`). Side files are inert OS lock
+names, not a Store schema or format change and not evidence of liveness; header-only `read_header` never touches them.
+
+| Scope | Side file beside `<db>` | Held by | Source |
+| --- | --- | --- | --- |
+| Store S or X | `<db>.lock` | `Session.lifetime` for S (every ordinary Session, read-only included); `Lifetime::store_exclusive` for X (`compact` rebuild handoff, `upgrade`, covering control steps/install/remove/drain) | [`lifetime.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/lifetime.rs) |
+| Project S or X | `<db>.project-<34 lowercase hex starting with `31`>.lock` | Scoped `gc_intent` operation guards (`ScopeGuards`) while the operation holds its admission, or removal's temporary guard | [`gc/admission/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/sqlite.rs) |
+| Branch S or X | `<db>.branch-<34 lowercase hex starting with `11`>.lock` | Same scoped admission/removal guards (a Branch mount takes its Project S and Branch S; a Branch removal takes Project S and Branch X) | [`lifetime.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/lifetime.rs) |
+
+| Rule | Contract | Source |
+| --- | --- | --- |
+| Open and flags | One nonblocking syscall path, no stat-then-open choice: `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_CREAT` with mode `0600`, never `O_TRUNC`. `EROFS` (missing `.lock` on read-only media) maps to `Unsupported` before SQLite opens; `ELOOP` (a symlink at the side name) maps to `Conflict`. Existing `.lock` on read-only media opens S without writing it | [`lifetime.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/lifetime.rs) |
+| Lock attempt and release | One `flock(2)` `LOCK_SH | LOCK_NB` or `LOCK_EX | LOCK_NB` attempt through `nix::fcntl::flock` (never `nix::fcntl::Flock`, whose Drop unlocks); `EWOULDBLOCK` is `Busy`. Never waits, retries, sleeps or converts S to X on one description. Because every side-file flock is nonblocking, these flocks never sit in a blocking wait cycle with the directory lane or SQLite locks | same |
+| Identity fences | Before locking, an existing `db` must pass `check_database` (`is_file()` and `nlink() == 1`): hard-linked or non-regular `db` refuses `Unsupported` before SQL, while `FileIdentity` itself stays `(dev, ino)`. After flock and at `check_current`/`check_for`, `fstat` on the held file must equal a no-follow `symlink_metadata` of `lock_path` in `is_file` and `(dev, ino)`; a missing, replaced, unlinked or non-regular side file, or a `lock_path` that does not name `db`'s canonical `.lock`, refuses `Conflict` before SQL. `project`/`branch` also require a 17-byte id with tag `0x31` / `0x11` before building a name. Raw `read_heads` (standalone `side_shared`, or `read_heads_under` borrowing Store X) locks the canonical side file S for its raw connection without `check_database` link-count refusal, so linked Store copies still report heads; `store_shared` itself keeps `check_database`. Read/diagnostic probes never create a stray `<db>.lock` on an unresolvable path: `side_shared` checks `std::fs::metadata(db)` first (so a linked `nlink > 1` regular file still reads heads cleanly, while an absent path or dangling final symlink fails `metadata` `NotFound` before `open_lock`), and `existing_store_shared` (used by `sqlite_copy_identity`, `sqlite_structure` and `recorded_variant`, keeping `check_database` when `db` exists) checks `symlink_metadata` before `open_lock` (`check_database` also refuses a dangling symlink through `metadata` before locking). `Lifetime` owns its `std::fs::File` directly (`file: File`, no `Mutex<Option<File>>`, no `release_file` or `try_clone_file`): a live `Lifetime` always holds its lock description until `File` close on drop | [`lifetime.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/lifetime.rs), [`lifecycle/identity.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/identity.rs) |
+| Lock order and guard drop | Store S (or covering Store X) before Project S/X before Branch S/X; never Branch/Project X under only Project/Branch X alone for unlink. `ScopeGuards` declares `_branch` before `_project` so child flock close order is Branch then Project, and Store custody lives on `Session` outside table entries. `HistoryProvider` declares `gc_locks` before `engine`/`sqlite_writer` so on last-provider drop child `ScopeGuards` close strictly before `Session` and its Store S | [`lifetime.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/lifetime.rs), [`gc/admission/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/sqlite.rs) |
+| Scoped reclamation under Store X | `Lifetime::reclaim_scoped` unlinks only regular non-symlink entries whose name after canonical `<db>.project-` / `<db>.branch-` and before `.lock` is 34 lowercase hex digits starting with `31` / `11`, and returns the count. Symlinks, wrong tag or width, non-hex or uppercase hex, `.lock.bak`, `<db>.lock` itself and unrelated files are left untouched. Under covering Store X no cooperating child locker can hold a child lock while X is granted, and `reclaim_scoped` resets child side-file residue to zero; a child acquisition after X releases creates a fresh name only after verifying it still holds that inode | [`lifetime.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/lifetime.rs) |
+| Removal-namespace X (`Lifetime::removal_exclusive`) | Locks `db`'s `base_path` side file S-exclusively without `check_database`: a live symlink `db` resolves to its target so removal X locks the exact `<target>.lock` held by a `Session` opened through either alias or target (refusing `Busy` while that `Session` is open), while an absent `db` or dangling symlink falls back to canonical parent + name (`base_path` `NotFound` fallback) and never redirects outside `dir`. A hard-linked (`nlink > 1`) or non-SQLite `store.sqlite` leftover still drains without link-count refusal. Used by final removal drain (`control` `drain::removal_x_guard`) only when `dir` is an existing real directory; an absent `dir` takes no lock and creates no side file. `check_database` (`nlink == 1`) still applies to every open and to `store_exclusive` X outside removal drain. Control `restore` new-Store install (arm `(None, None)`) links `staged` to `destination`, writes project records and the Store record, and unlinks `staged` under the still-held destination Store X before releasing X, so a newly restored Store is already `nlink == 1` and opens cleanly in a `Session`; if that unlink fails after the record is written the refusal says the Store is installed and recorded and names the remaining staging file | [`lifetime.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/lifetime.rs) |
+| Split-namespace fence (`flock`/`unlink`) | A cooperating opener cannot hold a lock on an unlinked old side inode and proceed: it cannot acquire S while covering X is held (`LOCK_SH|NB` fails `Busy`), any S granted before X kept X from being granted until released, and any old description opened before unlink that grants S after X releases fails the post-grant `fstat` vs `lstat` check if X unlinked or replaced the path before the check. Store X side name `<db>.lock` is unlinked only inside final Store directory drain immediately before `rmdir` | [`lifetime.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/lifetime.rs), [`backend/drain.rs`](../../../../control/crates/layerfs-store/src/backend/drain.rs) |
+| Non-cooperating openers | Openers that never call `Lifetime` are outside the side-file lock contract: raw `rusqlite` connections outside `SqliteHandles`/`Session` (for example consumer/substitution harnesses, raw `doctor_busy`/`upgrade` API tests, old-snapshot test support), lock-free `read_header`, and `ATTACH ... immutable=1`. They remain governed by the directory writer lane, SQLite's own locks and compact's `held_by_other_process` check (`lane/exclusion.rs`, kept); compact's `build.rs` `immutable=1` source attach runs only under compact's outer Store X and held writer lane | [`lane/exclusion.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/exclusion.rs), [`compact/run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/run.rs), [`compact/build.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/build.rs) |
 
 ### Quarantine
 
@@ -260,16 +292,42 @@ wait for (#776 S4).
 | --- | --- | --- |
 | `seal` | Consumes the sole session; never runs on a live shared Store (a daemon keeps its Store open across Saves and Commits). It holds the writer lane from its checkpoint to its sidecar check; a refused seal closes its connection under that same hold and then frees the lane. A compaction seals through the same steps under the lane it already holds (`seal_holding`); a refused compaction seal hands the lane back with its error instead of freeing it, so the run's cleanup writes under it, including the macOS refusal of a Store path that is a symbolic link or has a second hard link, but without the extent release below: its rename replaces the sealed file | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`lifecycle/seal.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/seal.rs) |
 | macOS extent release | Only in `seal`, never in a compaction. Unused extents past logical EOF move to a same-volume scratch (`F_TRANSFEREXTENTS`), which is removed; no logical byte is copied or truncated. APFS refuses the move with `ENOENT` for a file that was ever one side of a clone (`cp -c`, `clonefile`, `std::fs::copy`, a Finder duplicate; the origin as well as the copy, also after the other side is deleted or every byte is rewritten) and has blocks past its end. Measured on macOS 26.4.1 the refusal moves nothing, and the release checks that (same length and block count, empty scratch) before it removes the scratch and reports nothing released: the seal succeeds and the file keeps its allocation. Any other unknown result, or a refusal after which a block count changed, is `Uncertain` and keeps the scratch. The one module allowed `unsafe` | [`seal_allocation.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/seal_allocation.rs), [`file_control.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/file_control.rs) |
-| `snapshot` | One read transaction; the copy is written with the Store's own `synchronous` (NORMAL), never OFF; page size, `auto_vacuum`, `user_version` and `application_id` carry over; destination must not exist; a busy source is `Busy`, never retried; the copy's thread is admitted before the copy starts, so one the OS refuses is `Refused { status: "Capacity" }` with no file written, where a copy thread that panicked is `Uncertain`; a failed copy may leave a file for the caller to remove | [`snapshot.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/snapshot.rs) |
+| `snapshot` | One read transaction (the session's Store S `Arc` is also held across the snapshot call); the copy is written with the Store's own `synchronous` (NORMAL), never OFF; page size, `auto_vacuum`, `user_version` and `application_id` carry over; destination must not exist; a busy source is `Busy`, never retried; the copy's thread is admitted before the copy starts, so one the OS refuses is `Refused { status: "Capacity" }` with no file written, where a copy thread that panicked is `Uncertain`; a failed copy may leave a file for the caller to remove | [`snapshot.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/snapshot.rs) |
 | Free-space guard | A pack batch must leave 64 MiB after counting its bytes twice (WAL, then file); metadata-only batches are not guarded | [`headroom.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/headroom.rs) |
 | `reclaim_space(pages)` | `1..=RECLAMATION_PAGE_LIMIT` (512) pages by `incremental_vacuum`, stepped in one short write until the free list is empty or the page budget is spent (SQLite 3.40 removes one page per statement, not `N`); only Stores created with `auto_vacuum=2` | [`reclamation.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/reclamation.rs) |
 
 ## Compaction rebuild
 
-`SqliteHandles::compact` marks under the writer lane, seals the file, builds
-`.lfs-rebuild-<scope>-<op>-<nonce>.db` beside it from the retained rows, checks it through an
-`immutable=1` reader and renames it into place. The build's cost is the copy
-of the retained packs, so its steps are shaped around that copy.
+`SqliteHandles::compact` runs its admission, working-row, mount and mark phases under Store S and the writer lane. A `none`
+decision returns after releasing that lane without ever taking Store X, so `none` beside idle open handles and every legacy
+`gc_intent` verdict (`BusyWorkingRows`, `MountsActive`, `BusyOp`, `Unresolved`, `Busy`) keep their engine semantics. Those
+phases — `held_by_other_process`, `prepare_working_rows`, lane acquisition, the mark and `checkpoint_holding` — all run with
+this session's Store S still held on `session.lifetime`; Store S is not released early.
+
+A `rebuild` alone performs the consuming S-to-X handoff: stop hooks and the generation checks finish under the lane, `binding` and
+`catalog_id` are read (a definite `binding` read failure after the committed mark runs `abort_run` cleanup via `.inspect_err` before
+returning), `history` and `storage` handles drop, the lane becomes a held `Writer`, `Arc::try_unwrap(session)` refuses a
+shared session `Busy` (releasing the writer before dropping this caller's clone while the surviving `Session` still holds its own
+Store S for its remaining owners), `close_for_handoff` drops the checkpointer, connection
+and Store S while returning the held `Writer` — Store S's sole drop point on unique handoff — and a fresh `Lifetime::store_exclusive`
+takes Store X in one nonblocking attempt.
+Holding that Store X continuously with the writer lane, the run reclaims child side files (`reclaim_scoped`), opens a borrowed-X
+seal `Session` (`connect_mode` with `OpenMode::Seal` and `borrowed` Store X: no lane or S re-entry, no
+background checkpointer thread — `seal_holding` checkpoints on the main connection under the held
+writer lane — and `close_lane` unset), checks binding, generation identity,
+layout, acquisition schema and profile, seals with `seal_holding(writer)`, builds, verifies, writes the install marker, runs
+`install_fence` and `before_install_hook`, renames and syncs the directory, and drops Store X and the writer lane right after
+`drop(reserved)` before `before_settle_hook` and `settle`. On every pre-seal failure (`reclaim_scoped`, `connect_mode`, or
+identity/layout/acquisition/profile mismatch, where the closure's borrowed `seal_session` drops first while Store X and the
+writer lane are both still held) and on every `install()` failure (`install` binds `result` without `?`, `abort_sealed` runs
+preserving unknown-outcome replay semantics, `reserved` drops, then `store_x` drops, then `writer.release()` runs, and `result`
+returns its original error), connections close before X and X closes before the writer lane. Until Store X is granted, any other
+open `Session` (a retained handle or
+a paused publisher that saved an object and released its intent, or a cached session close) refuses the rebuild `Busy` before seal
+rather than letting seal fail `Conflict`; once X is ours no new cooperating `Session` can open until X and the lane release after
+rename. `build.rs` opens its source `ATTACH` with `immutable=1` (which bypasses SQLite file locks) under this outer Store X and
+held directory writer lane, and `verify` reads the staged fresh file by its own reserved scratch paths
+([`compact/run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/run.rs)).
 
 The engine creates both scratch files exclusively with mode `0600`. The
 scope is the first 16 bytes of BLAKE3 over the catalog id followed by the
@@ -305,7 +363,7 @@ The current engine can settle it immediately once the lock is free.
 | Inode value blocks (accepted by the owner, [decision D7](https://github.com/Ephemeral-AI-Lab/layerfs-project/blob/fafdcc917d8069f6506472ba0f2931d058dfed9d/issues/layerfs-project/41/gc-42-decisions.md)) | The mark notes every ordinal its walk asks the Store for, which is every ordinal a read of a kept inode leaf can ask for. The mark keeps them as runs of consecutive ordinals in a list of bounded memory (8 bytes a run, sorted and joined when read). The build writes those runs to `live_ordinal` in the visited scratch and copies an `inode_value_block` row only when it holds one of them, whole and unchanged; `next_ordinal` does not move. The report's `inode_blocks_bytes` is then the bytes of the blocks the rebuilt Store holds | [`values.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/values.rs), [`lists.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/lists.rs) |
 | Verification | One `immutable=1` reader of the fresh file. Its passes over the objects and the packs read their tables forward and need no cache; it has the build's 64 MiB cache (`CACHE_KIB`, which the build's connection has given back) for the foreign keys of the history tables, which are still SQLite's check, one lookup per key at random over those tables (a Store of 426 thousand Commits read 453 thousand pages for it through the default 2 MiB cache and 65 thousand through this one). The passes: the schema check, the pass by pack, one statement for the history row count, the logical sum and the foreign keys of every table but `object_location`, the inode value blocks, the live-heads digest and the tuple. The pass by pack is what checks that every locator's pack is in the file (`object_location` has that one foreign key, and the verification refuses a schema that gives it another). One plain scan of `object_location` counts the objects, sums their canonical lengths and puts every locator into a sorter of bounded memory (8 MiB held, 16 bytes an object in an unnamed file beside the Store past 524,288 objects, counted in `peakTempBytes`); read back they are in pack, group and record order. The `pack` rows are then read in pack order and each takes its locators off that stream: a locator whose pack the file does not hold is the foreign-key failure. SQLite's own check looks the pack row of every object up in object identity order, at random over the pack table's pages: with the earlier 64 MiB cache that was 224,418 page reads and 3.2 s on a 4.9 GB Store of 38,666 packs, and 2.4 million page reads and 4.9 s on a Store of 3.0 million packs, where the merge reads 53,584 and 108,582 pages for the whole verification (0.8 s and 1.0 s, against 4.3 s and 5.4 s). The same pass counts the packs and sums their stored and metadata bytes, and checks each pack the build wrote again: its stored bytes are read whole and hashed against its row and the build's digest, and its locators, which arrive in group and record order, must be exactly the records its own directories state. The `pack` rows are read one window at a time, by the same cut over the retained packs alone (the fresh file holds them in the order they were written), made again from the stream of pack lengths and not held: before a window's rows are read the file is asked for the window's range in one sequential request, when the window's packs average under 512 KiB. A pack's row is one page beside its payload, so read in one pass the rows of a file the kernel no longer holds cost one device round trip per pack (23,330 page reads on a 4.9 GB Store of 38,666 packs: 2.3 s with the file out of memory and 3.9 s as the build left it, against 0.7 s and 0.6 s window by window). The windows only place the read-ahead; the ranges read are consecutive and cover every pack identity, so the pass is one scan of the table. One ordered pass over the block keys requires every ordinal the mark read to be inside a staged block. The sealed file's tuple and digest are read back through one reader as well | [`verify.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/verify.rs), [`staged.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/staged.rs), [`values.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/values.rs) |
 | Synchronization | The op record is synchronized at each write, the fresh file before the rename and the directory after it | [`op.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/op.rs), [`install.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/install.rs) |
-| Settle | The run lets go of the writer lane after the rename, removes its artifacts, then takes the lane again for the one transaction that clears its admission intent and the `kept_node` rows in the installed Store. A writer waits at most 1 s for the write lock when it begins, so a settle that wrote beside one could still leave it `Busy`; the settle waits its turn instead. The op record is removed last. A definite failure before the rename clears the intent the same way under the run's own lane, and a stop asked before the seal takes that same path as a failure there does (D5): a refused seal hands it back, and a session another holder still shares is `Busy`, its lane released before that clone is dropped (the clone's close may be the last and waits for the lane). `clear_installed_mark` sets no busy handler | [`install.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/install.rs) |
+| Settle | After the rename and directory sync (and `install_fence` and `before_install_hook` under Store X and the writer lane), the run drops Store X and lets go of the writer lane together, removes its artifacts under the locked `.compact-op` marker, then takes the lane again for the one transaction that clears its admission intent and the `kept_node` rows in the installed Store. A writer waits at most 1 s for the write lock when it begins, so a settle that wrote beside one could still leave it `Busy`; the settle waits its turn instead. The op record is removed last. A definite failure before the rename clears the intent the same way under the run's own lane, and a stop asked before the seal takes that same path as a failure there does (D5): a refused seal hands it back, and a session another holder still shares is `Busy`, its lane released before that clone is dropped (the clone's close may be the last and waits for the lane). `clear_installed_mark` sets no busy handler | [`install.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/install.rs) |
 
 ### The mark's reads
 
@@ -733,11 +791,11 @@ The upgrade opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 
 | Phase | What runs | Refusal |
 | --- | --- | --- |
-| (before) | the first read takes the exclusive file lock: every open WAL connection holds a SHARED lock, so any other opener refuses it; then `Writer::try_acquire`; then the cancel watcher thread is admitted, before the transaction it guards | `InUse`; `Busy`; a watcher thread the OS refused: `Failed` naming it, the Store not changed |
+| (before) | after the pre-check stop test, `Lifetime::store_exclusive` takes Store X on `<db>.lock` (one `LOCK_EX|LOCK_NB` attempt) and `reclaim_scoped` unlinks exact child side files; Store X is held until the function returns, including `current`, refusals and post-COMMIT confirmation; then `Access::enter(path, true)` (unchanged raw evidence registry, refusing overlap with raw format probes); then the first read takes SQLite's exclusive file lock, `Writer::try_acquire`, and the cancel watcher thread admitted before the transaction | Store X contention `Busy` maps to `InUse`, `Unsupported` to `Unsupported`, side-name `Conflict` to `Busy`, side-file I/O error to `Failed`; registry conflict `Busy` (`UpgradeError::Busy` via `Access` as before); `InUse`; a watcher thread the OS refused: `Failed` naming it, the Store not changed |
 | `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (a format with a step is upgraded, 5 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); every provably dead `gc_intent` row settled with the GC admission's judgment (another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing; an uncertain row, or one this build cannot decode, is never settled and refuses `Busy` by its op), rolled back with a refusal (#300); the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
 | `convert` | the chain: each step recognizes the Store exactly (the recorded source and definition, and each live row) and applies its statements | `Unsupported`, `Failed` |
 | `verify` | §7 on the same transaction: before values unchanged; the live rows equal the rows the chain says its steps leave; the open-time checks (`schema::check`, the `history_meta` and `store_policy` comparison against this build's source); `quick_check` of `sqlite_schema`, `history_meta` and `store_policy`; no page freed | `Failed` naming the check |
-| `commit` | the cancel watcher stops (the commit path sets its stop flag under the lock the watcher holds around each `interrupt()`, and SQLite clears an earlier interrupt when the next statement starts, so `COMMIT` cannot be interrupted); `COMMIT` (refused with the transaction still open: rolled back, `Failed`; otherwise uncertain: `Unknown`); `wal_checkpoint(TRUNCATE)`; close; release the lane; a `-wal` left, or a `-shm` that was not there before the run (the exclusive connection keeps its WAL index in heap memory and never opens one, so a `-shm` a read-only session left is not the run's); `open_read_only` and `open_diagnostic` with this build | after COMMIT only warnings |
+| `commit` | the cancel watcher stops (the commit path sets its stop flag under the lock the watcher holds around each `interrupt()`, and SQLite clears an earlier interrupt when the next statement starts, so `COMMIT` cannot be interrupted); `COMMIT` (refused with the transaction still open: rolled back, `Failed`; otherwise uncertain: `Unknown`); `wal_checkpoint(TRUNCATE)`; close; release the lane; a `-wal` left, or a `-shm` that was not there before the run (the exclusive connection keeps its WAL index in heap memory and never opens one, so a `-shm` a read-only session left is not the run's); `open_borrowed` read-only and diagnostic opens borrowing `Some(store_x.clone())` (`writable=false`, `diagnostic=false/true`; `open_borrowed` takes `Option<Arc<Lifetime>>` so one opener serves optional-X callers too) with this build, before `store_x` drops | after COMMIT only warnings |
 
 Any failure or panic before COMMIT stops and joins the cancel watcher (via `Drop` guard inside the scope), rolls back, closes the connection (never reused after a `writable_schema` change) and releases the Writer lane in that order (`Cleanup` guard). A cancel flag set before `commit` interrupts the running statement through the connection's interrupt handle and answers `Cancelled`; from `commit` on it is not read.
 A test-only failpoint (`UpgradeRequest::failpoint`, statement `n` counted
@@ -752,9 +810,31 @@ last stop check before `commit`, and `AfterCommit`;
 cases that parked `layerfs store upgrade` there needed a Store to convert and
 went with the last SQLite step; the next step brings them back.
 
-The doctor's evidence (`sqlite_format_evidence`) names the same variant:
-it reads the main file on an immutable connection when the WAL holds no
-committed frame, and otherwise on a read-only connection that sees the WAL.
+Format probes have two distinct answer shapes:
+- **Doctor's format evidence** (`formats::sqlite_evidence`, re-exported as `sqlite_format` by
+  `layerfs-inspect/src/doctor/probe/store/schema.rs` and fed to `with_format`; backed by
+  `diagnostic::format_evidence` / `upgrade::sqlite_format_evidence` -> `evidence`): on `Ok(evidence)`
+  after non-exclusive `Access` and `read_header` succeed it emits
+  `{ version, latest, status, raw, variant }` (`raw` is `user_version`); `variant` names the variant
+  read on an immutable connection when the WAL holds no committed frame, else on a read-only
+  connection that sees the WAL. On `Err` (for example `Access` refused `UpgradeError::Busy` under a
+  same-process exclusive `Access` holder, or `read_header` failed on an absent/unreadable file) it
+  emits only `{ error }` (`raw`/`variant` absent). `recorded_variant` runs only for a recognized
+  schema header and wraps only its SQLite connection in Store S (`Lifetime::existing_store_shared`,
+  `LOCK_SH|LOCK_NB` on a fresh description, released after the connection closes — ordinary Store S
+  holders coexist). Failure to take that S (contention against Store X during `upgrade` or `compact`
+  rebuild, side-file refusal, or `nlink != 1` multi-link `check_database` refusal) or failure of its
+  `wal_committed`/SQLite open/recognize read returns `None`, so `variant` is `null` inside an `Ok`
+  evidence map with no `error` field, while `raw` and header fields stay reported unchanged.
+- **`store get --with format` / `store list --with format`** (`formats.rs` `of` -> `sqlite_file` ->
+  `sqlite_format(path)`, which keeps only `evidence.format`): answers `section` as
+  `{ version, latest, status, fix }` on `Ok(format)` — it never emits `raw`, `variant` or `error` — and
+  `unknown(latest)` as `{ version: null, latest, status: "unknown", fix: null }` on `Err(_)` (including
+  `Access` `Busy` or a missing Store file) or an unreadable worker. `recorded_variant` returning `None`
+  still yields `Ok(format)` and does not turn this section into `unknown`.
+([`upgrade/run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/upgrade/run.rs),
+[`formats.rs`](../../../../control/crates/layerfs-store/src/admin/status/formats.rs),
+[`diagnostic.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/diagnostic.rs)).
 
 ## Mount admission counts (#862)
 
@@ -776,3 +856,50 @@ admission, a separate bounded sweep re-reads the conflicts and can commit
 proven-dead intent deletions. This applies to a refused compaction mark, too.
 A successful `none` compaction still rolls back its mark without running the
 sweep. See [sweep.rs](../../../../engine/crates/layerfs-persistence/src/gc/admission/sweep.rs).
+
+On SQLite, mount and removal admission also coordinate cooperating processes through Project/Branch side-file
+`flock`s in `gc/admission/sqlite.rs` ([`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/sqlite.rs),
+[`mount.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/mount.rs),
+[`removal.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/removal.rs),
+[`authority.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/authority.rs)):
+- `ScopeDesc::of_intent` mirrors the shared/exclusive mode of `advisory_keys` (Branch mount: Project S + Branch S; Branch removal:
+  Project S + Branch X; Project scope: Project S or Project X by intent kind; Store scope: no child lock). `project` or `branch`
+  ids that fail tag/width validation produce no child guard rather than a SQL verdict change.
+- `register_guard` acquires child flocks outside the table mutex and before the SQL write (sibling Branch S holders coexist;
+  sibling Branch S and unrelated scopes never self-block across OFDs), then under the `gc_locks` mutex inspects `map` by
+  `op_id`: an active entry (`!e.orphaned`) is skipped (`Ok(None)`), while an absent key or an `orphaned` entry is replaced by a
+  fresh `Entry` with a fresh monotonic `token`, `orphaned: false` and `replaced: Option<Box<Entry>>` storing the replaced
+  `orphaned` entry inside `LockTable` (`None` when no entry was replaced). It returns `Registration { locks, op_id, token, keep }`
+  before `provider.write`. On child `LifetimeError::Busy` (or a non-SQLite provider or an active entry) it returns `Ok(None)` so
+  the call runs the unchanged legacy `provider.write` admission SQL and its legacy sweep, keeping `MountsActive`, `Busy`,
+  `Unresolved` and `BusyOp` verdicts and holder details byte-identical.
+- `removal_guard` borrows the active entry for `op_id` when `op_id` is present in `gc_locks` and its `ScopeDesc` matches
+  `expected`; when `op_id` is present with a mismatched `ScopeDesc`, it returns `Ok(None)` (taking no temporary guard, so
+  legacy SQL admission runs without a new guard). Only when `op_id` is absent from `gc_locks` does it attempt a fresh
+  temporary guard for the marker transaction (`Ok(None)` on `Busy`); `_physical` stays in scope across the removal
+  transaction. `authority::release` passes its captured `token` to `sqlite::release` after `provider.write(release_in)`
+  returns `Ok`: `sqlite::release` returns immediately on `token == None` and, on `Some(token)`, removes only a matching
+  `map` entry (or a matching `replaced` entry via `take_if`, dropped outside the mutex), so `token == None` or a stale
+  token never strips a newer generation's guards;
+  `release_done` and `reconcile_machine` are unchanged. Store S custody is never placed in these
+  table entries: it lives on each `Session` (`Session.lifetime`) until physical close, so a row's intent release or abandonment
+  never drops Store S while a handle remains open.
+- A release refused `Busy` (`authority::release`) captures the existing entry's token before `provider.write(release_in)` and,
+  on `HistoryError::Busy`, calls `mark_orphan_and_push(provider, op_id, token)`, which under one `gc_locks` hold both sets
+  `entry.orphaned = true` on a matching `token` and pushes `op_id` to `HistoryProvider::orphans` (strict lock order
+  `gc_locks -> orphans`; `orphans` is never held while acquiring `gc_locks`). If `map` no longer holds that `token`
+  (retired or replaced by a newer registration), `mark_orphan_and_push` neither marks nor pushes, so a stale `Busy`
+  release never queues a newer generation's `op_id`; with `token == None` (no entry held when read) `mark_orphan_and_push`
+  queues `op_id` only when `gc_locks` has no entry for `op_id` (`!table.map.contains_key(op_id)`), protecting any
+  concurrent guarded generation while preserving legacy SQL-only fallback when `gc_locks` has no entry. Two SQL-only
+  generations with no child locks share `main`'s pre-existing SQL delete-by-`op_id` behavior (zero child locks to
+  strand; product `op_id()` is unique per registration). A writer that sees `op_id` in `HistoryProvider::orphans` therefore also sees that generation's `orphaned`
+  flag. The next history write (`HistoryProvider::write`) deletes the listed `gc_intent` rows inside its
+  transaction and only after COMMIT (never on rollback or failure) calls `gc::admission::sqlite::release_orphan` for each
+  retired `op_id`. `release_orphan` removes an entry still marked `orphaned` from `map`, or else takes `e.replaced.take()` from
+  a live non-`orphaned` replacement, and drops what it took outside the mutex without removing the live replacement.
+  `Registration::keep` (after COMMIT) clears `e.replaced.take()` on matching `token` and drops it outside the mutex; rollback
+  `Registration::drop` (`!keep`, matching `token` only) removes its own `map` entry and re-inserts `entry.replaced.take()` only
+  when still `Some`, never resurrecting an old orphan already consumed and cleared by another committed write's
+  `release_orphan`. Repeated Busy-orphan cleanup cycles therefore do not accumulate child flock fds for the lifetime of a
+  `HistoryProvider`, and on last-provider drop `gc_locks` drops first.

@@ -790,10 +790,12 @@ fn arm_commit_during_rebuild() {
     clean(&reopened);
 }
 
-/// Even after the mount record disappears, an open SQLite publisher
-/// prevents the swap. A later rebuild must mark its late Commit as live.
+/// Even after the mount record disappears, an open SQLite publisher's
+/// Store S lock prevents the rebuild (`Busy` before seal). A later rebuild
+/// after close must mark its late Commit as live.
 #[test]
 fn sqlite_retains_a_late_publication_after_holder_release() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, old, path, stack, branch) = mounted_store();
     let mount = mount_intent(stack, branch, 51, [51; 32], "s", "m");
     old.history.gc_register(&mount).unwrap();
@@ -819,13 +821,10 @@ fn sqlite_retains_a_late_publication_after_holder_release() {
     };
     old.history.gc_release(&mount.op_id).unwrap();
     let error = reopen(&path).compact(&request(53)).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            HistoryError::Conflict("Store sidecar remains after seal")
-        ),
-        "{error:?}"
-    );
+    // Physical Store flock custody refuses the rebuild with `Busy` before
+    // seal while the publisher's Session still holds Store S, even though its
+    // mount intent row is gone; the publisher's Store is never touched.
+    assert!(matches!(error, HistoryError::Busy), "{error:?}");
     assert!(located(&old, candidate));
     assert_eq!(old.history.commit_by_attempt(attempt).unwrap(), None);
     let CommitOutcome::Committed { record, .. } = old.history.commit_branch(&publish).unwrap()
@@ -2400,6 +2399,7 @@ fn validate_registry(executed: &BTreeSet<String>) {
 
 #[test]
 fn the_sqlite_half_of_the_acceptance_matrix_is_executed_and_reported() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     let mut executed = BTreeSet::new();
     for (name, arm) in ARMS {
         arm();
@@ -2444,6 +2444,7 @@ fn the_sqlite_half_of_the_acceptance_matrix_is_executed_and_reported() {
 /// record. (Lease expiry is deferred, #775.)
 #[test]
 fn a_live_or_uncertain_authority_keeps_the_compact_barrier() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path, stack, branch) = mounted_store();
     let live = mount_intent(
         stack,
@@ -2492,6 +2493,7 @@ fn a_live_or_uncertain_authority_keeps_the_compact_barrier() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_dead_owner_is_adopted_before_the_compaction_runs() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path, stack, branch) = mounted_store();
     let dead_owner = |body: u8, sandbox: &str| {
         mount_intent(stack, branch, body, [body; 32], sandbox, "machine-dead")

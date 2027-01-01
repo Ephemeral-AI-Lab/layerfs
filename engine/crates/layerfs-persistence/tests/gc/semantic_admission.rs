@@ -59,6 +59,7 @@ fn accept(storage: &Storage, save: &Save<'_>, role: ObjectRole, canonical: Vec<u
 
 #[test]
 fn admitted_complete_root_closes_and_reconstructs_through_the_real_store() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("semantic-root");
     let handles = handles(&temp);
     let storage = Storage::new(handles.storage).unwrap();
@@ -178,6 +179,7 @@ fn admitted_complete_root_closes_and_reconstructs_through_the_real_store() {
 
 #[test]
 fn omitted_wire_references_cannot_hide_an_inode_dependency_from_save() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("semantic-missing");
     let handles = handles(&temp);
     let storage = Storage::new(handles.storage).unwrap();

@@ -116,6 +116,7 @@ fn fix(refusal: &layerfs_protocol::sdk::SdkRefusal) -> Option<String> {
 }
 #[test]
 fn a_restored_project_reads_as_a_sandbox_reads_it() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = home("reads");
     let restored = restore(&home, SQLITE);
     let written = records(&home, STORE, &restored, &listed())
@@ -155,6 +156,7 @@ fn a_restored_project_reads_as_a_sandbox_reads_it() {
 
 #[test]
 fn a_complete_record_is_left_as_it_is() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = home("kept");
     let restored = restore(&home, SQLITE);
     let (manifest, installed) = sqlite::manifest(
@@ -199,6 +201,7 @@ fn a_complete_record_is_left_as_it_is() {
 
 #[test]
 fn an_incomplete_record_is_completed_and_keeps_its_own_fields() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = home("incomplete");
     ProjectRecord::from_record(
         STORE,
@@ -227,6 +230,7 @@ fn an_incomplete_record_is_completed_and_keeps_its_own_fields() {
 
 #[test]
 fn a_manifest_that_does_not_encode_refuses_the_restore() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     // a backup's SQLite version is not checked when its metadata is read:
     // one a manifest cannot hold refuses, naming the project and the field,
     // rather than leaving the project without its manifest
@@ -257,6 +261,7 @@ fn a_manifest_that_does_not_encode_refuses_the_restore() {
 
 #[test]
 fn a_project_without_a_main_branch_keeps_the_listing_record() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = home("no-main");
     let restored = restore(&home, SQLITE);
     let found = [Found {
@@ -283,6 +288,7 @@ fn a_project_without_a_main_branch_keeps_the_listing_record() {
 
 #[test]
 fn an_entry_of_a_project_the_store_lacks_is_removed() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = home("stale");
     private_dir(&paths::project_dir(&home, STORE, "gone")).expect("a stale entry");
     let restored = restore(&home, SQLITE);
@@ -295,6 +301,7 @@ fn an_entry_of_a_project_the_store_lacks_is_removed() {
 
 #[test]
 fn repair_project_completes_an_incomplete_record_from_sqlite_store() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = home("repair");
     let store_record = match layerfs_store::backend::sqlite::create::create(&home, STORE, None) {
         Ok(_) => layerfs_store::admin::record::store::StoreRecord::read(&home, STORE)
@@ -387,6 +394,7 @@ fn repair_project_completes_an_incomplete_record_from_sqlite_store() {
 
 #[test]
 fn a_local_sqlite_record_needs_its_manifests_to_be_usable() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = home("complete");
     let store = store_record(layerfs_home::names::HOST_MACHINE);
     let bare = project(vec![]);
@@ -433,6 +441,7 @@ fn a_local_sqlite_record_needs_its_manifests_to_be_usable() {
 
 #[test]
 fn a_corrupt_manifest_is_named_with_its_field_and_decode_error() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = home("corrupt");
     let store = store_record(layerfs_home::names::HOST_MACHINE);
     let record = project(vec![("manifest", SdkValue::Bytes(vec![0; 8]))]);
@@ -490,6 +499,7 @@ fn a_corrupt_manifest_is_named_with_its_field_and_decode_error() {
 
 #[test]
 fn a_postgresql_and_a_worker_placed_record_stay_complete() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = home("elsewhere");
     let postgres = StoreRecord::from_record(
         STORE,
