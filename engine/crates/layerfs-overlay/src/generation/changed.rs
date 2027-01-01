@@ -72,13 +72,26 @@ impl Overlay {
         }
         let parent = integer(parent)?;
         let state = self.live()?;
-        let mut names = self.changed(
+        let names = self.changed(
             &state,
             rows,
             |generation, rows| {
+                let other = if generation == state.active {
+                    sealed(&state).unwrap_or(state.active)
+                } else {
+                    state.active
+                };
+                let all_params: [&dyn rusqlite::ToSql; 4] =
+                    [&generation.0, &parent, &name, &other.0];
+                let (statement, parameters): (&str, &[&dyn rusqlite::ToSql]) =
+                    if other == generation {
+                        (sql::CHANGED_NAMES, &all_params[..3])
+                    } else {
+                        (sql::CHANGED_NAMES_OTHER, &all_params[..])
+                    };
                 self.query_rows(
-                    (StatementKind::Capture, sql::CHANGED_NAMES),
-                    &[&generation.0, &parent, &name],
+                    (StatementKind::Capture, statement),
+                    parameters,
                     24 + name.len() as u64,
                     rows,
                     |row| {
@@ -94,16 +107,6 @@ impl Overlay {
                 (DirectoryEntry { inherited, ..upper }, kind)
             },
         )?;
-        // The statement looks for the inode's row beside the name's own. The
-        // other generation may hold it.
-        if sealed(&state).is_some() {
-            for (name, kind) in &mut names {
-                if let (Some(serial), None) = (name.serial, &kind) {
-                    let rows = self.layers(integer(serial)?, state.active.0, state.installed)?;
-                    *kind = rows.first().map(|row| row.kind);
-                }
-            }
-        }
         Ok(names)
     }
     /// The changed names that bind a directory with a change below it, and

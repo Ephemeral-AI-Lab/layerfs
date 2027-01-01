@@ -205,6 +205,18 @@ pub(crate) const CHANGED_NAMES: &str = concat!(
     AND (e.parent,e.name)>(?2,?3) ORDER BY e.parent,e.name LIMIT ",
     page_limit!()
 );
+/// The same window with the other live generation as a kind fallback. The
+/// correlated probe skips whiteouts (`e.inode IS NULL`) and uses `fs_inode`'s
+/// `(inode,generation)` primary key.
+pub(crate) const CHANGED_NAMES_OTHER: &str = concat!(
+    "SELECT e.parent,e.name,e.inode,e.inherited,
+    CASE WHEN e.inode IS NULL THEN NULL ELSE coalesce(i.kind,(SELECT kind FROM fs_inode
+    WHERE inode=e.inode AND generation=?4)) END
+    FROM fs_entry e INDEXED BY fs_entry_capture
+    LEFT JOIN fs_inode i ON i.inode=e.inode AND i.generation=?1 WHERE e.generation=?1
+    AND (e.parent,e.name)>(?2,?3) ORDER BY e.parent,e.name LIMIT ",
+    page_limit!()
+);
 /// Every changed name in the order of the table itself, whatever generation
 /// holds it: a row takes one step, and no index and no second table.
 pub(crate) const NAMES_UP: &str = "SELECT parent,name,generation,inode FROM fs_entry
