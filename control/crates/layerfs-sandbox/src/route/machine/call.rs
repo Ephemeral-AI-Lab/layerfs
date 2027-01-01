@@ -64,6 +64,22 @@ impl Op {
             .map_or("", |(_, name)| name)
     }
 
+    /// Whether a call on the built-in `host` environment routes through the
+    /// host worker's `ws.sock` endpoint (#381).
+    pub fn is_host_workspace(self) -> bool {
+        matches!(
+            self,
+            Self::Mount
+                | Self::Exec
+                | Self::ExecCancel
+                | Self::Commit
+                | Self::Unmount
+                | Self::Status
+                | Self::ListWorkspaces
+                | Self::Capacity
+        )
+    }
+
     /// Whether it only asks the Sandbox's daemon, as `sandbox.get`'s two
     /// reads do (its Workspace list and its capacity model): such an
     /// operation takes no Store lease, opens no Store and writes no record
@@ -340,6 +356,19 @@ pub struct Host {
     /// Workspace call runs on its Workspace's Store ([`Host::select`]), even
     /// on a worker whose disk holds only a thin Store record.
     pub others: Vec<(String, StoreRecord, Option<PgSelection>)>,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(url) = self.postgresql.as_mut().and_then(|p| p.url.take()) {
+            layerfs_home::secret::wipe::text(url);
+        }
+        for (_, _, pg) in &mut self.others {
+            if let Some(url) = pg.as_mut().and_then(|p| p.url.take()) {
+                layerfs_home::secret::wipe::text(url);
+            }
+        }
+    }
 }
 
 impl Host {

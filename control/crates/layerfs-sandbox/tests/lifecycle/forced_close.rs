@@ -190,12 +190,10 @@ fn forced_close(tag: &str, drain: &dyn serve::WorkspaceDrain) {
     )
     .write(&folder.join("workspace").join(format!("{id}.json")))
     .unwrap();
-    let host = Host {
-        store: "shop".to_owned(),
-        store_path: open.store_path.clone(),
-        store_record: Some(store_record),
-        ..base
-    };
+    let mut host = base;
+    host.store = "shop".to_owned();
+    host.store_path = open.store_path.clone();
+    host.store_record = Some(store_record);
     let answer = serve::close(&host, true, &[], drain).unwrap();
     assert_eq!(
         answer.get("left"),

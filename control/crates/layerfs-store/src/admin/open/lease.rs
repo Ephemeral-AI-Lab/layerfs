@@ -90,6 +90,21 @@ pub fn hold(home: &Path, store: &str) -> Result<Lease> {
     claim(home, store).map(|(lease, _)| lease)
 }
 
+/// Acquires (or shares) a host-worker lease under the Store lock so
+/// Workspace calls on PostgreSQL or `Unmount` share the worker's lease tag.
+pub fn hold_host(home: &Path, store: &str) -> Result<Lease> {
+    let none = || refused("NoSuchStore", format!("no Store named {store}"));
+    if !paths::store_record(home, store).is_file() {
+        return Err(none());
+    }
+    let _store = crate::admin::record::store::lock(home, store)?;
+    let record = StoreRecord::read(home, store)?.ok_or_else(none)?;
+    record.unblocked()?;
+    record.admit_machine(home)?;
+    holders(home, store)?;
+    hold_host_locked(home, store)
+}
+
 /// [`hold`], answering the Store's record as read under the Store's lock.
 pub fn claim(home: &Path, store: &str) -> Result<(Lease, StoreRecord)> {
     let none = || refused("NoSuchStore", format!("no Store named {store}"));

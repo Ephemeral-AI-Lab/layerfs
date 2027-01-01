@@ -14,8 +14,28 @@ use layerfs_home::reply::outcome::{
 };
 use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const HOST_STORES: usize = 16;
+
+static IN_HOST_WORKER: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as the host worker so Store and Workspace calls share
+/// the single `Route::Host` open-Store owner.
+pub fn mark_host_worker() {
+    IN_HOST_WORKER.store(true, Ordering::Release);
+}
+
+/// Whether this process is the host worker.
+pub fn is_host_worker() -> bool {
+    IN_HOST_WORKER.load(Ordering::Acquire)
+}
+
+/// Admits a host-worker Workspace call on the same `Route::Host` cache slot
+/// and `HOST_WORKER` lease that Store calls use, eliminating sqlite lock-out.
+pub fn hold_host_running(home: &Path, store: &str) -> Result<(OpenArgs, Running)> {
+    enter_host(home, store, "")
+}
 
 /// A cached host slot keeps its home and the two identity fields a hit must recheck.
 pub(super) struct Host {

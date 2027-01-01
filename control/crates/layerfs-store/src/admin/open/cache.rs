@@ -139,7 +139,7 @@ pub(super) fn call(
 }
 
 /// One call running on an open Store; its drop ends it.
-pub(super) struct Running {
+pub struct Running {
     pub(super) path: PathBuf,
     pub(super) owner: Route,
 }

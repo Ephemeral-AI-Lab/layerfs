@@ -44,6 +44,15 @@ pub(crate) enum Route {
     Host,
 }
 
+/// The route that owns open Store slots in this process.
+pub(crate) fn current_route() -> Route {
+    if crate::admin::open::host::is_host_worker() {
+        Route::Host
+    } else {
+        Route::Direct
+    }
+}
+
 impl Route {
     fn check(self, opened: &Opened) -> Result<(), SdkRefusal> {
         if self == opened.owner {
@@ -550,11 +559,12 @@ pub fn with_service<T>(
     work: impl FnOnce(&Arc<StoreService>) -> Result<T, SdkRefusal>,
 ) -> Result<T, SdkRefusal> {
     let path = args.store_path()?;
-    acquire(&path, args, Route::Direct)?;
+    let owner = current_route();
+    acquire(&path, args, owner)?;
     transition(
-        || service_at(&path, Route::Direct).and_then(|service| work(&service)),
+        || service_at(&path, owner).and_then(|service| work(&service)),
         |result| {
-            let released = release(&path, Route::Direct);
+            let released = release(&path, owner);
             let value = result?;
             released?;
             Ok(value)
@@ -565,7 +575,7 @@ pub fn with_service<T>(
 /// Runs one Store call in this process on the Store `open` names, with
 /// the call's own arguments `args` (any routing key in them is dropped).
 pub fn call(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
-    call_owned(method, open, args, Route::Direct)
+    call_owned(method, open, args, current_route())
 }
 
 /// One read (`commit.get`) of a Store no call here opened, under its own
@@ -573,6 +583,18 @@ pub fn call(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
 /// ([`cache::run`](super::cache::run)), a PostgreSQL Store's on one read
 /// session, no service opened.
 pub fn read(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
+    if open.postgresql.is_none() && super::host::is_host_worker() {
+        let (Some(home), Some(store)) = (open.home.as_deref(), open.store.as_deref()) else {
+            return Err(refused("InvalidInput", "a Store read names its Store"));
+        };
+        let project = open
+            .project
+            .as_deref()
+            .or_else(|| args.get_text("project"))
+            .unwrap_or_default()
+            .to_owned();
+        return super::host::run_host(home, store, &project, method, args);
+    }
     let lease = lease_of(open)?;
     match open.postgresql {
         Some(_) => postgres_read(method, open, args),
@@ -581,14 +603,18 @@ pub fn read(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
 }
 
 /// This process's use of the lease of the Store `open` names, for a read of
-/// a Store no call here opened: under a worker's own root, whose records
-/// admit nothing, one held there; else one taken through checked admission.
-/// An operation that holds the Store alone refuses either.
+/// a Store no call here opened: inside the host worker, its `host-worker`
+/// lease; under a worker's own root, whose records admit nothing, one held
+/// there; else one taken through checked admission. An operation that holds
+/// the Store alone refuses either.
 pub(crate) fn lease_of(open: &OpenArgs) -> Result<lease::Lease, SdkRefusal> {
     use layerfs_home::disk::layout::{detect, Layout};
     let (Some(home), Some(store)) = (open.home.as_deref(), open.store.as_deref()) else {
         return Err(refused("InvalidInput", "a Store read names its Store"));
     };
+    if super::host::is_host_worker() {
+        return lease::hold_host(home, store);
+    }
     match detect(home) {
         Ok(Layout::WorkerRoot) => lease::hold_locked(home, store),
         _ => lease::hold(home, store),

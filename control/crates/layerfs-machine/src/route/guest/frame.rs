@@ -38,7 +38,7 @@ pub fn frame_bytes(value: &SdkValue) -> Result<Vec<u8>, SdkRefusal> {
 
 // A large single attachment (including a Store piece) can go straight
 // from its owner to the socket. Check the full length before any write.
-pub(super) fn encode(value: &SdkValue, borrow: bool) -> Result<(Vec<u8>, &[u8]), SdkRefusal> {
+pub(crate) fn encode(value: &SdkValue, borrow: bool) -> Result<(Vec<u8>, &[u8]), SdkRefusal> {
     // the JSON is printed after 8 bytes kept for the header and its length
     let mut text = String::from("\0\0\0\0\0\0\0\0");
     let mut attachments = Vec::new();
@@ -95,7 +95,7 @@ pub fn read_frame(input: &mut impl Read) -> Result<Option<SdkValue>, SdkRefusal>
     read_frame_within(input, MAX_FRAME)
 }
 
-pub(super) enum FrameFailure {
+pub(crate) enum FrameFailure {
     Io(std::io::Error),
     Invalid(SdkRefusal),
 }
@@ -131,7 +131,7 @@ pub fn read_frame_within(
 }
 
 /// Keeps the I/O kind available to a caller with a deadline.
-pub(super) fn receive(input: &mut impl Read, max: usize) -> Result<Option<SdkValue>, FrameFailure> {
+pub(crate) fn receive(input: &mut impl Read, max: usize) -> Result<Option<SdkValue>, FrameFailure> {
     let mut header = [0u8; 4];
     match input.read(&mut header[..1]) {
         Ok(0) => return Ok(None),
@@ -183,8 +183,28 @@ fn read_bytes(input: &mut impl Read, length: usize) -> Result<Vec<u8>, FrameFail
 }
 
 fn parse(text: Vec<u8>) -> Result<SdkValue, SdkRefusal> {
-    let text = String::from_utf8(text).map_err(|_| malformed("its JSON is not UTF-8"))?;
-    json::parse(&text).map_err(|error| malformed(&error.0))
+    let mut text = text;
+    let parsed = std::str::from_utf8(&text)
+        .map_err(|_| malformed("its JSON is not UTF-8"))
+        .and_then(|s| json::parse(s).map_err(|error| malformed(&error.0)));
+    let carries_secret = matches!(
+        &parsed,
+        Ok(value)
+            if value.get("args").is_some_and(|args| {
+                args.get("postgresql").is_some()
+                    || matches!(
+                        args.get("others"),
+                        Some(SdkValue::List(items))
+                            if items.iter().any(|item| item.get("postgresql").is_some())
+                    )
+            })
+    );
+    if parsed.is_err() || carries_secret {
+        layerfs_home::secret::wipe::bytes(text);
+    } else {
+        text.clear();
+    }
+    parsed
 }
 
 /// What is left of an attached frame's body.

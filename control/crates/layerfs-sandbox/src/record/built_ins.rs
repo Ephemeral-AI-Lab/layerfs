@@ -102,10 +102,8 @@ pub fn forget_gone(home: &Path, store: &str) -> Result<(), layerfs_protocol::sdk
             return Ok(());
         }
         let host = crate::lifecycle::force_remove::local_host(home, HOST_ENVIRONMENT)?;
-        let host = crate::route::machine::Host {
-            store: store.to_owned(),
-            ..host
-        };
+        let mut host = host;
+        host.store = store.to_owned();
         // a recorded one is closed as a placement closes a gone daemon
         if daemon.is_some() {
             crate::lifecycle::serve::reclaim_daemon(&host, store)?;

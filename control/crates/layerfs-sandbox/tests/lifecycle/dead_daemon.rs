@@ -168,10 +168,8 @@ fn a_dead_daemon_s_mounts_are_cleared_before_its_store_s_next_daemon() {
     ];
     let docs = workspace(&records, 3, "docs", &points[2]);
 
-    let host = Host {
-        store: "shop".to_owned(),
-        ..host
-    };
+    let mut host = host;
+    host.store = "shop".to_owned();
     layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "shop").unwrap();
 
     // shop's mount points are free for its next daemon, its records gone
@@ -332,11 +330,12 @@ fn placed(tag: &str, sandbox: &'static str) -> Placed {
             .write(&file)
             .unwrap();
         Held {
-            host: Host {
-                store: store.to_owned(),
-                store_path: open.store_path.clone(),
-                store_record: Some(record),
-                ..local_host(&home, sandbox).unwrap()
+            host: {
+                let mut host = local_host(&home, sandbox).unwrap();
+                host.store = store.to_owned();
+                host.store_path = open.store_path.clone();
+                host.store_record = Some(record);
+                host
             },
             run,
             point,
@@ -407,10 +406,8 @@ fn a_dead_daemon_s_mount_intents_end_and_its_branch_removes() {
     )
     .write(&f.home)
     .unwrap();
-    let cross = Host {
-        others: vec![("docs".to_owned(), docs_record, None)],
-        ..f.held[0].host.clone()
-    };
+    let mut cross = f.held[0].host.clone();
+    cross.others = vec![("docs".to_owned(), docs_record, None)];
     serve::reclaim_daemon(&cross, "docs").unwrap();
     assert!(intents(&f, 1).is_empty(), "its mount intents stay");
 }
@@ -684,13 +681,11 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
     )
     .write(&f.folder.join("workspace").join(format!("{ws_id}.json")))
     .unwrap();
-    let pg_host = Host {
-        store: "pg".to_owned(),
-        store_path: None,
-        store_record: None,
-        postgresql: None,
-        ..local_host(&f.home, HOST_ENVIRONMENT).unwrap()
-    };
+    let mut pg_host = local_host(&f.home, HOST_ENVIRONMENT).unwrap();
+    pg_host.store = "pg".to_owned();
+    pg_host.store_path = None;
+    pg_host.store_record = None;
+    pg_host.postgresql = None;
     let handed = serve::reclaim_daemon_handed(&pg_host, "pg").unwrap();
     assert_eq!(handed.len(), 1);
     let ending = handed_reclaimed("pg", &handed).expect("handed list");

@@ -332,9 +332,21 @@ impl HostPaths {
         )
     }
 
+    pub(super) fn build_for_call(&self) -> Result<String, SdkRefusal> {
+        match &self.cli {
+            Some((_, build)) => Ok(build.clone()),
+            None => build_identity(),
+        }
+    }
+
     /// Connects to the worker at `path`, starting one as `start` says. A
     /// stopped host machine is refused before anything starts, as today.
-    fn acquire(&self, path: &Path, start: Start, end: Instant) -> Result<Reached, SdkRefusal> {
+    pub(super) fn acquire(
+        &self,
+        path: &Path,
+        start: Start,
+        end: Instant,
+    ) -> Result<Reached, SdkRefusal> {
         if start != Start::No {
             crate::record::machine::MachineRecord::admit_host(
                 &self.home,

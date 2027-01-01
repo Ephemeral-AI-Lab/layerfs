@@ -209,12 +209,11 @@ fn fixture(tag: &str) -> Fixture {
 fn host(root: &Path) -> Host {
     let store = StoreRecord::read(root, "shop").unwrap().unwrap();
     let open = OpenArgs::of_record(root, "shop", &store).unwrap();
-    Host {
-        store: "shop".to_owned(),
-        store_path: open.store_path.clone(),
-        store_record: Some(store),
-        ..local_host(root, "s1").unwrap()
-    }
+    let mut host = local_host(root, "s1").unwrap();
+    host.store = "shop".to_owned();
+    host.store_path = open.store_path.clone();
+    host.store_record = Some(store);
+    host
 }
 
 fn try_destroy_with(root: &Path, runtime: Runtime) -> Result<Destroyed, SdkRefusal> {
@@ -714,10 +713,8 @@ fn host_workspace_cleanup_without_daemon_record() {
     )
     .write(&path)
     .unwrap();
-    let host = Host {
-        store: "docs".into(),
-        ..local_host(&home, HOST_ENVIRONMENT).unwrap()
-    };
+    let mut host = local_host(&home, HOST_ENVIRONMENT).unwrap();
+    host.store = "docs".into();
     let result = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "docs");
     let kept = path.exists();
     std::fs::remove_dir_all(&home).unwrap();

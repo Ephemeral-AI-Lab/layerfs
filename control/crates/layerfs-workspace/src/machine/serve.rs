@@ -85,10 +85,8 @@ pub fn on_daemon<'a>(
 /// of a PostgreSQL one, are the ones sent along, else this side's own.
 fn own_store(host: &Host) -> Result<layerfs_store::admin::open::args::OpenArgs, SdkRefusal> {
     // this host names the Store alone: read what its record says
-    let unread = Host {
-        store: String::new(),
-        ..host.clone()
-    };
+    let mut unread = host.clone();
+    unread.store = String::new();
     let mut own = unread.select(&host.store, &host.project)?;
     let record = own
         .store_record

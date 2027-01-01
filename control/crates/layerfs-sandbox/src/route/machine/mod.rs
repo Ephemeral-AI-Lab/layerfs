@@ -6,6 +6,9 @@ mod call;
 pub mod dispatch;
 mod frame;
 mod held;
+#[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
+#[doc(hidden)]
+pub mod host_worker;
 #[doc(hidden)]
 pub mod send;
 

@@ -177,7 +177,7 @@ next trim gives them back.
 | `apple-container` | `0.0.0.0:7070` | `--publish 127.0.0.1:<port>:7070` at create |
 | `docker` (macOS) | `0.0.0.0:7070` | `-p 127.0.0.1::7070`, read back with `docker port` |
 | `docker` (Linux) | `127.0.0.1:<free port>` | nothing: host network |
-| `host` (macOS, Linux) | no TCP port: the host worker listens on `machine/<host machine>/worker.sock`, `writes.sock` and `worker.ctl` ([below](#host-worker-exchange-20-implementation-plan)) | eligible CLI Store reads go to the host worker; other calls run in the caller's process |
+| `host` (macOS, Linux) | no TCP port: the host worker listens on `machine/<host machine>/worker.sock`, `writes.sock`, `ws.sock` and `worker.ctl` ([below](#host-worker-exchange-20-implementation-plan)) | eligible CLI Store calls and CLI host Workspace calls (`ws.sock`) go to the host worker; other calls run in the caller's process |
 
 Every host-side address is loopback; the secret guards the worker on every
 bind address. `layerfs worker` reads its two settings, makes its root
@@ -440,15 +440,20 @@ message but a host
 
 The host exchange is versioned independently of the guest exchange. The
 ordinary socket is `worker.sock`, the streamed write socket is
-`writes.sock` and the management socket is `worker.ctl`, in the host
-machine directory. Each listener has its own admission capacity. A
+`writes.sock`, the host Workspace socket is `ws.sock` and the management socket
+is `worker.ctl`, in the host machine directory. Each listener has its own
+admission capacity. `ws.sock` speaks guest framing (up to 512 MiB, raw
+attachments, streaming `{ event }` frames) on one detached thread per
+connection, started inline by CLI host Workspace calls with no direct fallback;
+Store and Workspace calls share the host worker's single `Route::Host`
+open-Store owner and `host-worker` lease. A
 saturated ordinary or write listener leaves its backlog in the kernel,
 while management retains two slots.
 
 Both peers check the other's effective UID before sending or reading frames.
 The server sends the first frame only after admission to the connection
 queue. It is a plain bounded JSON frame with `ready: true`, `kind: "host"`,
-`protocol: 2`, `home_id` (the current home's record ID), `generation`
+`protocol: 3`, `home_id` (the current home's record ID), `generation`
 (a fresh worker incarnation token), and `build`. The build combines the
 running CLI's embedded source identity and the executable's filesystem
 identity: device, inode, size and mtime, and on macOS its ctime. Linux
@@ -459,7 +464,7 @@ before the ETXTBSY revert, and network or shared filesystems (NFS, 9p,
 virtiofs, FUSE), lack that hold; size and mtime still tell an ordinary
 rewrite there. The client validates the home, protocol and build before sending
 a request, including when its install path has since been replaced.
-Each request uses the guest envelope's `op` and `args` keys and adds a
+`ws.sock` omits `request_id` and answers `{ value }` or `{ refused }` (after zero or more `{ event }` frames); `ping` reports active `ws.sock` connections in `workspace`. On Store/management sockets, each request uses the guest envelope's `op` and `args` keys and adds a
 `generation` echo and a `request_id` correlation token. A final answer
 echoes the request ID and has exactly one of `ok` and `error`.
 `ping`, `store.close`, `store.postgresql_retire` and `drain` are
@@ -808,7 +813,7 @@ does (its own process group, the cleared environment below, output to
 descriptor is marked close-on-exec between fork and exec, so a pipe or
 channel the CLI's own caller passed ends with the CLI, not with the
 worker). It hands the startup lock to the worker as its stdin
-and does not wait: the worker keeps the lock until all three endpoints are
+and does not wait: the worker keeps the lock until all four endpoints are
 bound and private, then points stdin at `/dev/null`, so concurrent first
 calls start one worker and a worker that dies first frees the lock. The
 caller never waits for the child; a caller that lives on reaps it on

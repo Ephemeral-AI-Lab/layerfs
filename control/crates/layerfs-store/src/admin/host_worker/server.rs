@@ -1,9 +1,9 @@
 //! Host worker on the real home, with separate admission for management
 //! and for streamed writes.
 use crate::Result;
-use layerfs_home::reply::outcome::{failed, unavailable, unsupported, Outcome};
-use layerfs_machine::route::{record_worker_start_failure, HostHello, HostPaths, HOST_HELD_WRITES};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_home::reply::outcome::{unavailable, unsupported, Outcome};
+use layerfs_machine::route::{record_worker_start_failure, HostHello, HOST_HELD_WRITES};
+use layerfs_protocol::sdk::SdkValue;
 use nix::poll::{poll, PollFd, PollFlags};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -34,13 +34,13 @@ pub const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// names, so a `connect` that already resolved a name lands in a listen
 /// queue that is still read.
 const UNPUBLISHED: Duration = Duration::from_secs(1);
-const ORDINARY: Lane = Lane {
+pub(super) const ORDINARY: Lane = Lane {
     index: 0,
     slots: 16,
     threads: 8,
     name: "layerfs-host-call",
 };
-const CONTROL: Lane = Lane {
+pub(super) const CONTROL: Lane = Lane {
     index: 1,
     slots: 2,
     threads: 2,
@@ -51,7 +51,7 @@ const CONTROL: Lane = Lane {
 /// while its connections and held writes together are below
 /// [`HOST_HELD_WRITES`], so further writers wait in its listen queue and,
 /// past their hello bound, are refused before they send anything (§11).
-const WRITES: Lane = Lane {
+pub(super) const WRITES: Lane = Lane {
     index: 3,
     slots: HOST_HELD_WRITES,
     threads: 2,
@@ -78,8 +78,8 @@ pub(crate) const POSTGRES: Lane = Lane {
 pub(crate) struct Lane {
     pub(crate) index: usize,
     pub(crate) slots: usize,
-    threads: usize,
-    name: &'static str,
+    pub(super) threads: usize,
+    pub(super) name: &'static str,
 }
 
 pub(crate) struct Pending {
@@ -99,6 +99,8 @@ pub(crate) struct Activity {
     pub(crate) lanes: [Queue; 4],
     pub(crate) last_call: Instant,
     pub(crate) admitted: usize,
+    pub(crate) workspace: usize,
+    pub(crate) workspace_pending: usize,
     pub(crate) draining: bool,
     pub(crate) answered: u64,
     last_close: Option<SdkValue>,
@@ -106,11 +108,13 @@ pub(crate) struct Activity {
 }
 
 impl Activity {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             lanes: Default::default(),
             last_call: Instant::now(),
             admitted: 0,
+            workspace: 0,
+            workspace_pending: 0,
             draining: false,
             answered: 0,
             last_close: None,
@@ -133,6 +137,8 @@ impl Activity {
     /// answered: a queued or running read keeps the worker from idle exit.
     fn quiet(&self) -> bool {
         self.admitted == 0
+            && self.workspace == 0
+            && self.workspace_pending == 0
             && self.lanes.iter().all(|lane| lane.outstanding == 0)
             && self.writes.held() == 0
     }
@@ -141,13 +147,17 @@ impl Activity {
 pub(crate) struct HostServer {
     pub(super) hello: HostHello,
     pub(crate) home: PathBuf,
-    home_id: String,
-    identity: Vec<(&'static str, SdkValue)>,
-    activity: Mutex<Activity>,
+    pub(super) home_id: String,
+    pub(super) identity: Vec<(&'static str, SdkValue)>,
+    pub(super) activity: Mutex<Activity>,
     pub(crate) queued: [Condvar; 4],
     /// Wakes a write thread: a write is held, or the worker drains.
     pub(crate) writable: Condvar,
-    wake: UnixStream,
+    /// Wakes drain once the last active Workspace request ends.
+    pub(super) workspace_done: Condvar,
+    pub(super) wake: UnixStream,
+    /// Wakes the `ws.sock` accept loop when drain begins.
+    pub(super) wake_ws: UnixStream,
 }
 
 impl HostServer {
@@ -162,12 +172,14 @@ impl HostServer {
         let _ = (&self.wake).write(&[1]);
     }
 
-    fn drain(&self, activity: &mut Activity) {
+    pub(super) fn drain(&self, activity: &mut Activity) {
         activity.draining = true;
         for ready in &self.queued {
             ready.notify_all();
         }
         self.writable.notify_all();
+        self.workspace_done.notify_all();
+        let _ = (&self.wake_ws).write(&[1]);
         self.notify();
     }
 
@@ -186,7 +198,7 @@ impl HostServer {
         }
     }
 
-    fn work(&self, lane: Lane) {
+    pub(super) fn work(&self, lane: Lane) {
         while let Some(Pending { stream, request }) = self.pop(lane) {
             let mut admitted = false;
             let serve = |stream: &UnixStream, request, admitted: &mut bool| {
@@ -279,9 +291,10 @@ impl HostServer {
         }
     }
 
-    fn listen(
+    pub(super) fn listen(
         &self,
         [ordinary, writes, control]: [&UnixListener; 3],
+        ws_poll: &UnixListener,
         mut wake_read: UnixStream,
         unpublish: &dyn Fn(),
     ) -> io::Result<()> {
@@ -313,7 +326,8 @@ impl HostServer {
                         if at.elapsed() >= UNPUBLISHED
                             && !queued(ordinary)?
                             && !queued(writes)?
-                            && !queued(control)? =>
+                            && !queued(control)?
+                            && !queued(ws_poll)? =>
                     {
                         self.drain(&mut activity);
                         return Ok(());
@@ -446,6 +460,7 @@ impl HostServer {
                         SdkValue::Int(activity.lanes[CONTROL.index].outstanding as i64),
                     ),
                     ("admitted", SdkValue::Int(activity.admitted as i64)),
+                    ("workspace", SdkValue::Int(activity.workspace as i64)),
                     ("writes", SdkValue::Int(activity.writes.counts().0 as i64)),
                     (
                         "writes_waiting",
@@ -584,7 +599,7 @@ impl HostServer {
         self.lock().last_close = Some(summary);
     }
 
-    fn close_drained_stores(&self) {
+    pub(super) fn close_drained_stores(&self) {
         for (path, report) in crate::admin::open::close::close_idle_report(Duration::ZERO) {
             if let Some(store) = path
                 .parent()
@@ -679,66 +694,11 @@ pub(crate) fn log(message: &str) {
     let _ = writeln!(io::stderr(), "layerfs host worker: {message}");
 }
 
-fn run(
-    listeners: [UnixListener; 3],
-    hello: HostHello,
-    home: PathBuf,
-    home_id: String,
-    unpublish: &dyn Fn(),
-) -> io::Result<layerfs_machine::route::accept::Served> {
-    for listener in &listeners {
-        listener.set_nonblocking(true)?;
-    }
-    let (wake_read, wake) = UnixStream::pair()?;
-    wake_read.set_nonblocking(true)?;
-    wake.set_nonblocking(true)?;
-    let server = HostServer {
-        hello,
-        home,
-        home_id,
-        identity: layerfs_home::record::process::identity(),
-        activity: Mutex::new(Activity::new()),
-        queued: Default::default(),
-        writable: Condvar::new(),
-        wake,
-    };
-    let served = std::thread::scope(|scope| {
-        let result = (|| {
-            let server = &server;
-            for lane in [CONTROL, ORDINARY, WRITES, POSTGRES] {
-                for _ in 0..lane.threads {
-                    std::thread::Builder::new()
-                        .name(lane.name.to_owned())
-                        .spawn_scoped(scope, move || match lane.index == POSTGRES.index {
-                            true => server.work_postgres(),
-                            false => server.work(lane),
-                        })?;
-                }
-            }
-            for _ in 0..super::write_queue::WRITE_THREADS {
-                std::thread::Builder::new()
-                    .name("layerfs-host-write".to_owned())
-                    .spawn_scoped(scope, move || server.work_writes())?;
-            }
-            let [ordinary, writes, control] = &listeners;
-            server.listen([ordinary, writes, control], wake_read, unpublish)
-        })();
-        server.drain(&mut server.lock());
-        drop(listeners);
-        // Scope exit joins accepted connections before releasing the owner.
-        result
-    });
-    server.close_drained_stores();
-    served?;
-    let requests = server.lock().answered;
-    Ok(layerfs_machine::route::accept::Served { requests })
-}
-
 /// Points stdin at `/dev/null` once every endpoint is published: a caller
 /// that started this worker in the background handed it the startup lock
 /// as its stdin (#833), and other callers may now start a worker again
 /// (which finds this one ready). Any other stdin is dropped the same way.
-fn release_startup_lock() {
+pub(super) fn release_startup_lock() {
     let released = std::fs::File::open("/dev/null")
         .and_then(|null| nix::unistd::dup2_stdin(&null).map_err(io::Error::from));
     if let Err(error) = released {
@@ -749,7 +709,7 @@ fn release_startup_lock() {
 /// Records a panic before this worker publishes its endpoints as its failed
 /// start (#833), for doctor, then panics as before; the flag it answers is
 /// set once they are published, after which a panic is not a start's.
-fn record_startup_panics(home: &Path) -> Arc<AtomicBool> {
+pub(super) fn record_startup_panics(home: &Path) -> Arc<AtomicBool> {
     let published = Arc::new(AtomicBool::new(false));
     let (flag, home) = (published.clone(), home.to_owned());
     let previous = std::panic::take_hook();
@@ -765,55 +725,8 @@ fn record_startup_panics(home: &Path) -> Arc<AtomicBool> {
 /// Runs the host worker with the real home and its lifetime lock.
 /// This entry runs in its own process, above the Store and machine crates.
 pub fn serve_host(home: &Path) -> Result<layerfs_machine::route::accept::Served> {
-    // before any request, which may carry a PostgreSQL password, is read
-    crate::admin::host_worker::postgresql::limit_core_dumps();
-    let started = record_startup_panics(home);
-    let paths = HostPaths::new(home)
-        .inspect_err(|error| record_worker_start_failure(home, &error.message))?;
-    let guard = paths
-        .try_hold()
-        .inspect_err(|error| paths.record_start_failure(&error.message))?
-        .ok_or_else(|| unavailable("another host worker owns the endpoint for this home"))?;
-    let run = (|| {
-        let published = (|| {
-            let hello = HostHello::own(&paths)?;
-            let _home = layerfs_home::lock::home::take(home)?;
-            layerfs_machine::record::machine::MachineRecord::admit_host(
-                home,
-                layerfs_home::names::HOST_MACHINE,
-            )?;
-            Ok::<_, SdkRefusal>((
-                hello,
-                [
-                    paths.bind(false, &guard)?,
-                    paths.bind_writes(&guard)?,
-                    paths.bind(true, &guard)?,
-                ],
-            ))
-        })();
-        let (hello, listeners) = published.inspect_err(|error| {
-            // a background start's caller has gone: doctor reads it here
-            paths.record_start_failure(&error.message);
-        })?;
-        paths.clear_start_failure();
-        started.store(true, Ordering::Release);
-        release_startup_lock();
-        run(
-            listeners,
-            hello,
-            paths.home.clone(),
-            paths.home_id.clone(),
-            &|| {
-                if let Err(error) = paths.remove_endpoints(&guard) {
-                    log(&format!("idle socket removal failed: {}", error.message));
-                }
-            },
-        )
-        .map_err(failed)
-    })();
-    let cleanup = paths.remove_endpoints(&guard);
-    if let Err(error) = &cleanup {
-        log(&format!("socket cleanup failed: {}", error.message));
-    }
-    run.and_then(|served| cleanup.map(|()| served))
+    let (mut handle, workspace) = super::workspace::HostHandle::bind(home)?;
+    let served = handle.serve_store();
+    drop(workspace);
+    handle.finish(served)
 }

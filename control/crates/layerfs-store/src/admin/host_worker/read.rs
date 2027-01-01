@@ -51,11 +51,18 @@ pub(crate) fn record_direct(worker: &str, op: &str, reason: DirectReason) {
 
 thread_local! {
     static CLI: Cell<bool> = const { Cell::new(false) };
+    static HOST_CLI: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether this thread runs a checked operation of the CLI executable.
 pub(crate) fn cli() -> bool {
     CLI.get()
+}
+
+/// Whether this thread runs a CLI call eligible to route host Workspaces
+/// through the host worker (`ws.sock`).
+pub fn host_cli() -> bool {
+    HOST_CLI.get()
 }
 
 /// Enables planning for one checked operation of the CLI executable.
@@ -67,6 +74,18 @@ pub fn with_cli<T>(enabled: bool, call: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(CLI.replace(enabled));
+    call()
+}
+
+/// Enables host Workspace routing through the host worker for CLI calls.
+pub fn with_host_cli<T>(enabled: bool, call: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOST_CLI.set(self.0);
+        }
+    }
+    let _restore = Restore(HOST_CLI.replace(enabled));
     call()
 }
 

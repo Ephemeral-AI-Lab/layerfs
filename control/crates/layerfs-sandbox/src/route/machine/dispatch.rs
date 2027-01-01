@@ -290,10 +290,8 @@ fn every_daemon(host: &Host, call: &Call, directory: &std::path::Path) -> Outcom
                     .and_then(|state| crate::status::capacity::lent(&state.controls))
                     .map(drop),
                 false => projects.into_iter().try_for_each(|project| {
-                    let host = Host {
-                        project: project.clone(),
-                        ..host.clone()
-                    };
+                    let mut host = host.clone();
+                    host.project = project.clone();
                     let answer = daemon_backend(&host, &store, call)?;
                     if let Some(SdkValue::List(items)) = answer.get("workspaces") {
                         mounted += items.len();

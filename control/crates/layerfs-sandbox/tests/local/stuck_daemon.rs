@@ -236,9 +236,10 @@ fn closing_a_gone_host_workspace_ends_its_own_mount_and_never_a_newer_one_in_its
             let (of, on) = (("api", store), ("main", at));
             WorkspaceRecord::mounted(format!("{number:064x}"), Some(name), of, on, number)
         };
-        let host = |store: &str| Host {
-            store: store.to_owned(),
-            ..local_host(&home, HOST_ENVIRONMENT).unwrap()
+        let host = |store: &str| {
+            let mut host = local_host(&home, HOST_ENVIRONMENT).unwrap();
+            host.store = store.to_owned();
+            host
         };
         let left = || -> Vec<String> {
             (discovery::workspaces(&folder).unwrap().iter())

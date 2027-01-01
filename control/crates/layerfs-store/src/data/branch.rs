@@ -387,6 +387,20 @@ pub fn head(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
 ) -> Result<Option<layerfs_history::CommitId>, SdkRefusal> {
+    if args.postgresql.is_none() && crate::admin::open::host::is_host_worker() {
+        let (Some(home), Some(store)) = (args.home.as_deref(), args.store.as_deref()) else {
+            return Err(refused("InvalidInput", "a Store read names its Store"));
+        };
+        let (open, _running) = crate::admin::open::host::hold_host_running(home, store)?;
+        let service =
+            crate::admin::open::service::service(&open, crate::admin::open::service::Route::Host)?;
+        let found = service
+            .store
+            .published(|history| history.branch(branch))
+            .map_err(failed)?;
+        let record = found.ok_or_else(|| refused("NoSuchBranch", "Branch not found"))?;
+        return Ok(record.head_commit);
+    }
     let _lease = crate::admin::open::service::lease_of(args)?;
     if args.postgresql.is_some() {
         return crate::backend::postgresql::reader::head(args, branch);

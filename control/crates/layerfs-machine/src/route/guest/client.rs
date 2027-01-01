@@ -136,7 +136,7 @@ pub fn request(op: &str, args: SdkValue) -> Result<Vec<u8>, SdkRefusal> {
     frame_bytes(&envelope(op, args))
 }
 
-fn envelope(op: &str, args: SdkValue) -> SdkValue {
+pub(crate) fn envelope(op: &str, args: SdkValue) -> SdkValue {
     let mut request = SdkValue::map([("op", SdkValue::text(op)), ("args", args)]);
     // the caller's home id: the worker's root has none of its own (O33)
     if let Some(id) = layerfs_home::disk::guest::current_id() {
@@ -377,12 +377,33 @@ fn answer(
             ))
         })?;
     layerfs_home::log::trace::step("request");
+    receive_frames(
+        op,
+        || {
+            let mut answered = Until {
+                stream: &stream,
+                end,
+            };
+            receive(&mut answered, MAX_FRAME)
+        },
+        events,
+        || {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        },
+    )
+}
+
+/// Reads streamed `{ event }` frames until one `{ value }` or `{ refused }`
+/// answer arrives, forwarding `steps` when traced. Shared by TCP guest workers
+/// and Unix host Workspace endpoints.
+pub(crate) fn receive_frames(
+    op: &str,
+    mut next: impl FnMut() -> Result<Option<SdkValue>, super::frame::FrameFailure>,
+    events: &mut EventSink<'_>,
+    mut abort: impl FnMut(),
+) -> Result<SdkValue, ReadFailure> {
     loop {
-        let mut answered = Until {
-            stream: &stream,
-            end,
-        };
-        let mut frame = match receive(&mut answered, MAX_FRAME) {
+        let mut frame = match next() {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 return Err(ReadCause::Lost.failure(lost(op, "the worker closed the connection")))
@@ -395,7 +416,7 @@ fn answer(
         };
         if let Some(event) = take_field(&mut frame, "event") {
             if let Err(refusal) = events(event) {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+                abort();
                 return Err(ReadCause::Refused.failure(refusal));
             }
             continue;
@@ -426,7 +447,7 @@ pub(crate) fn refusal_of(refusal: &SdkValue) -> SdkRefusal {
     }
 }
 
-fn lost(op: &str, why: &str) -> SdkRefusal {
+pub(crate) fn lost(op: &str, why: &str) -> SdkRefusal {
     refused(
         "Unknown",
         format!("{op}: the worker's answer was lost ({why}); it may have run, and was not resent"),

@@ -682,6 +682,7 @@ SHARED_PARTS = (
             "control/crates/layerfs-sandbox/src/runtime/stop.rs",
             "control/crates/layerfs-sandbox/src/spawn/listener.rs",
             "control/crates/layerfs-store/src/admin/host_worker/server.rs",
+            "control/crates/layerfs-store/src/admin/host_worker/workspace.rs",  # 50 ms passing poll/accept backoff, split from server.rs
             "control/crates/layerfs-store/src/admin/maintenance/upgrade.rs",
             "control/crates/layerfs-store/src/admin/open/close.rs",
             "control/crates/layerfs-store/src/admin/stage.rs",

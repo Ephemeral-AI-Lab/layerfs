@@ -473,11 +473,9 @@ fn placed(held: i64, port: Option<u16>) -> Option<(Placed, Deploy)> {
     };
     fixture.folder = fixture.root.join("sandbox").join("host");
     private_dir(&fixture.folder).unwrap();
-    let host = Host {
-        sandbox: Some("host".to_owned()),
-        deploy: Some(deploy.clone()),
-        ..fixture.host(URL, "on")
-    };
+    let mut host = fixture.host(URL, "on");
+    host.sandbox = Some("host".to_owned());
+    host.deploy = Some(deploy.clone());
     let start = layerfs_sandbox::lifecycle::boot::start;
     drop(start((&host, platform(), None), &fixture.folder).unwrap());
     let environment = discovery::started(&fixture.folder).unwrap().unwrap();
@@ -514,10 +512,11 @@ fn an_address_not_reached_ends_no_daemon_forced_or_not() {
         let Some((mut placed, deploy)) = placed(held, None) else {
             return;
         };
-        let host = |url: &str, sync: &str| Host {
-            sandbox: Some("host".to_owned()),
-            deploy: Some(deploy.clone()),
-            ..placed.fixture.host(url, sync)
+        let host = |url: &str, sync: &str| {
+            let mut host = placed.fixture.host(url, sync);
+            host.sandbox = Some("host".to_owned());
+            host.deploy = Some(deploy.clone());
+            host
         };
         let (_, started) = place(&host(URL, "on"), 4, false).unwrap();
         assert!(
@@ -568,11 +567,9 @@ fn a_daemon_that_could_not_be_ended_is_not_said_to_be_placed() {
     let Some((mut placed, deploy)) = placed(0, Some(0)) else {
         return;
     };
-    let host = Host {
-        sandbox: Some("host".to_owned()),
-        deploy: Some(deploy),
-        ..placed.fixture.host(CHANGED[0], "on")
-    };
+    let mut host = placed.fixture.host(CHANGED[0], "on");
+    host.sandbox = Some("host".to_owned());
+    host.deploy = Some(deploy);
     let reclaim = layerfs_sandbox::lifecycle::serve::reclaim_daemon;
     let refusal = reclaim(&host, "shop").unwrap_err();
     assert_eq!(refusal.code, "Busy", "{refusal:?}");
@@ -593,10 +590,11 @@ fn a_daemon_another_process_started_is_used_and_not_ended() {
         let Some((mut placed, deploy)) = placed(0, None) else {
             return;
         };
-        let host = |placed: &Placed, url: &str| Host {
-            sandbox: Some("host".to_owned()),
-            deploy: Some(deploy.clone()),
-            ..placed.fixture.host(url, "on")
+        let host = |placed: &Placed, url: &str| {
+            let mut host = placed.fixture.host(url, "on");
+            host.sandbox = Some("host".to_owned());
+            host.deploy = Some(deploy.clone());
+            host
         };
         let (reached, started) = place(&host(&placed, URL), 4, false).unwrap();
         assert!(!started && reached.controls.dial().instance == INSTANCE);
@@ -619,11 +617,9 @@ fn a_call_is_given_the_daemon_another_process_started() {
     let Some((mut placed, deploy)) = placed(0, None) else {
         return;
     };
-    let host = Host {
-        sandbox: Some("host".to_owned()),
-        deploy: Some(deploy),
-        ..placed.fixture.host(URL, "on")
-    };
+    let mut host = placed.fixture.host(URL, "on");
+    host.sandbox = Some("host".to_owned());
+    host.deploy = Some(deploy);
     let sandbox = layerfs_sandbox::lifecycle::registry::sandbox;
     let first = sandbox(&host).unwrap();
     assert!(Arc::ptr_eq(&first, &sandbox(&host).unwrap()), "it is kept");
@@ -639,11 +635,9 @@ fn a_remove_asks_the_daemon_another_process_started() {
     let Some((mut placed, deploy)) = placed(0, None) else {
         return;
     };
-    let host = Host {
-        sandbox: Some("host".to_owned()),
-        deploy: Some(deploy),
-        ..placed.fixture.host(URL, "on")
-    };
+    let mut host = placed.fixture.host(URL, "on");
+    host.sandbox = Some("host".to_owned());
+    host.deploy = Some(deploy);
     place(&host, 4, false).unwrap();
     placed.replaced(URL);
     let close = layerfs_sandbox::lifecycle::serve::close;

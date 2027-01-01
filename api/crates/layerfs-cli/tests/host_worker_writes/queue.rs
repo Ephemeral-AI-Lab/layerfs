@@ -247,7 +247,7 @@ fn a_piped_write_is_spooled_before_the_cli_dials_so_a_slow_producer_commits_once
     let routed_before = routed(path);
     let admitted = || home.ping().get_int("admitted");
     let idle = admitted();
-    // an idle worker's sockets: three listeners and its wake pair. A
+    // an idle worker's sockets: four listeners and its two wake pairs. A
     // caller that dialled, greeted or not, is one more
     #[cfg(target_os = "linux")]
     let sockets = {
@@ -256,7 +256,7 @@ fn a_piped_write_is_spooled_before_the_cli_dials_so_a_slow_producer_commits_once
     };
     #[cfg(target_os = "linux")]
     proof::wait_for("the idle worker's sockets", || {
-        (sockets() == 5).then_some(())
+        (sockets() == 8).then_some(())
     });
     let mut child = cli(path, &["file", "write", "shop/api", "work", "/late"])
         .stdin(Stdio::piped())
@@ -285,11 +285,11 @@ fn a_piped_write_is_spooled_before_the_cli_dials_so_a_slow_producer_commits_once
     #[cfg(target_os = "linux")]
     {
         proof::wait_for("the pings' connections to close", || {
-            (sockets() == 5).then_some(())
+            (sockets() == 8).then_some(())
         });
         let quiet = Instant::now() + Duration::from_millis(500);
         while Instant::now() < quiet {
-            assert_eq!(sockets(), 5, "a caller dialled before its input ended");
+            assert_eq!(sockets(), 8, "a caller dialled before its input ended");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

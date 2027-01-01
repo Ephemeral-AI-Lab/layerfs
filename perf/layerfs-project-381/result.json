@@ -1,0 +1,603 @@
+{
+  "cases": {
+    "host_workspace_calls": {
+      "goal": "time_ms",
+      "env": {
+        "os": "Linux-6.12.122+deb13-cloud-amd64-x86_64-with-glibc2.36",
+        "cpu": "x86_64, 30 cores",
+        "loadavg1": 32.1,
+        "store": "sqlite",
+        "mount": "fuse",
+        "warnings": [
+          "machine loadavg1=32.10 > 15.0"
+        ]
+      },
+      "small": {
+        "calls": 10,
+        "time_ms": [
+          85.8,
+          47.0
+        ],
+        "cpu_ms": [
+          88.9,
+          50.3
+        ],
+        "peak_memory_mb": [
+          56.8,
+          61.7
+        ],
+        "idle_memory_mb": [
+          47.7,
+          52.8
+        ],
+        "disk_kb": [
+          0.0,
+          0.0
+        ],
+        "write_kb": [
+          0.0,
+          0.0
+        ],
+        "threads": [
+          39.0,
+          41.0
+        ],
+        "daemon_threads": [
+          10.0,
+          11.0
+        ],
+        "worker_threads": [
+          29.0,
+          30.0
+        ],
+        "worker_sockets": [
+          5.0,
+          10.0
+        ],
+        "leases": [
+          1.0,
+          1.0
+        ],
+        "pairs": {
+          "time_ms": [
+            [
+              85.8,
+              47.5
+            ],
+            [
+              85.9,
+              46.3
+            ],
+            [
+              85.6,
+              47.0
+            ]
+          ],
+          "cpu_ms": [
+            [
+              88.9,
+              50.3
+            ],
+            [
+              88.9,
+              58.8
+            ],
+            [
+              98.6,
+              39.4
+            ]
+          ],
+          "peak_memory_mb": [
+            [
+              56.6,
+              59.9
+            ],
+            [
+              56.8,
+              63.9
+            ],
+            [
+              56.9,
+              61.7
+            ]
+          ],
+          "idle_memory_mb": [
+            [
+              47.4,
+              51.1
+            ],
+            [
+              47.7,
+              55.1
+            ],
+            [
+              47.8,
+              52.8
+            ]
+          ],
+          "disk_kb": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ]
+          ],
+          "write_kb": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ]
+          ],
+          "threads": [
+            [
+              39.0,
+              41.0
+            ],
+            [
+              39.0,
+              41.0
+            ],
+            [
+              39.0,
+              41.0
+            ]
+          ],
+          "daemon_threads": [
+            [
+              10.0,
+              11.0
+            ],
+            [
+              10.0,
+              11.0
+            ],
+            [
+              10.0,
+              11.0
+            ]
+          ],
+          "worker_threads": [
+            [
+              29.0,
+              30.0
+            ],
+            [
+              29.0,
+              30.0
+            ],
+            [
+              29.0,
+              30.0
+            ]
+          ],
+          "worker_sockets": [
+            [
+              5.0,
+              10.0
+            ],
+            [
+              5.0,
+              10.0
+            ],
+            [
+              5.0,
+              10.0
+            ]
+          ],
+          "leases": [
+            [
+              1.0,
+              1.0
+            ],
+            [
+              1.0,
+              1.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ]
+        },
+        "n_daemon": [
+          1,
+          1
+        ],
+        "n_worker": [
+          1,
+          1
+        ],
+        "host_worker_lease": [
+          true,
+          true
+        ]
+      },
+      "large": {
+        "calls": 100,
+        "time_ms": [
+          843.4,
+          454.6
+        ],
+        "cpu_ms": [
+          865.2,
+          446.0
+        ],
+        "peak_memory_mb": [
+          56.5,
+          59.6
+        ],
+        "idle_memory_mb": [
+          47.6,
+          51.0
+        ],
+        "disk_kb": [
+          0.0,
+          0.0
+        ],
+        "write_kb": [
+          0.0,
+          0.0
+        ],
+        "threads": [
+          39.0,
+          41.0
+        ],
+        "daemon_threads": [
+          10.0,
+          11.0
+        ],
+        "worker_threads": [
+          29.0,
+          30.0
+        ],
+        "worker_sockets": [
+          5.0,
+          10.0
+        ],
+        "leases": [
+          1.0,
+          1.0
+        ],
+        "pairs": {
+          "time_ms": [
+            [
+              843.4,
+              458.6
+            ],
+            [
+              809.0,
+              454.6
+            ],
+            [
+              848.9,
+              453.5
+            ]
+          ],
+          "cpu_ms": [
+            [
+              865.2,
+              446.0
+            ],
+            [
+              829.4,
+              443.3
+            ],
+            [
+              878.2,
+              464.0
+            ]
+          ],
+          "peak_memory_mb": [
+            [
+              56.5,
+              59.5
+            ],
+            [
+              61.1,
+              59.6
+            ],
+            [
+              56.5,
+              64.0
+            ]
+          ],
+          "idle_memory_mb": [
+            [
+              47.1,
+              51.0
+            ],
+            [
+              51.8,
+              51.0
+            ],
+            [
+              47.6,
+              54.9
+            ]
+          ],
+          "disk_kb": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ]
+          ],
+          "write_kb": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ]
+          ],
+          "threads": [
+            [
+              39.0,
+              41.0
+            ],
+            [
+              39.0,
+              41.0
+            ],
+            [
+              39.0,
+              41.0
+            ]
+          ],
+          "daemon_threads": [
+            [
+              10.0,
+              11.0
+            ],
+            [
+              10.0,
+              11.0
+            ],
+            [
+              10.0,
+              11.0
+            ]
+          ],
+          "worker_threads": [
+            [
+              29.0,
+              30.0
+            ],
+            [
+              29.0,
+              30.0
+            ],
+            [
+              29.0,
+              30.0
+            ]
+          ],
+          "worker_sockets": [
+            [
+              5.0,
+              10.0
+            ],
+            [
+              5.0,
+              10.0
+            ],
+            [
+              5.0,
+              10.0
+            ]
+          ],
+          "leases": [
+            [
+              1.0,
+              1.0
+            ],
+            [
+              1.0,
+              1.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ]
+        },
+        "n_daemon": [
+          1,
+          1
+        ],
+        "n_worker": [
+          1,
+          1
+        ],
+        "host_worker_lease": [
+          true,
+          true
+        ]
+      }
+    }
+  },
+  "main": "5bff1560ba",
+  "change": "12dffbbbc1459b",
+  "probes": {
+    "main": {
+      "cold_mount_ms": 56.2,
+      "bug1_order_b_branch_list_rc": 0,
+      "bug1_leases_after_mount_and_list": [
+        "3007:1798767008061 98949066 bac843c5ef814b729bde714a858aead5 host-worker"
+      ],
+      "worker_socket_breakdown": {
+        "unix": 5,
+        "tcp": 0,
+        "tcp_states": []
+      },
+      "procs_after_mount_and_list": {
+        "n_daemon": 1,
+        "n_worker": 1,
+        "daemon_threads": 10,
+        "worker_threads": 26,
+        "worker_fds": 15,
+        "worker_sockets": 5
+      },
+      "warm_status_ms": 8.5,
+      "warm_exec_ms": 9.6,
+      "warm_commit_ms": 6.0,
+      "warm_remount_ms": 16.0,
+      "bug1_order_a_rcs": [
+        0,
+        0,
+        0
+      ],
+      "finding1_status_moved": {
+        "branch_moved": true,
+        "branch_head_matches": true
+      },
+      "finding1_commit_expected_rc": 0,
+      "finding1_commit_expected_err": "",
+      "finding1_commit_expected_prefix_rc": 0,
+      "finding1_commit_expected_prefix_err": "",
+      "bug2_1_6mb": {
+        "rc": 3,
+        "stdout_bytes": 1048576,
+        "stderr_bytes": 614400,
+        "stdout_sha256": "9bc1b2a288b26af7257a36277ae3816a7d4f16e89c1e7e77d0a5c48bad62b360",
+        "stderr_sha256": "47adc81b887e1400a06c0326523721ab367c108a3ba0f4ab9d38c2335c0e591a"
+      },
+      "bug2_4mb": {
+        "rc": 3,
+        "stdout_bytes": 1048576,
+        "stderr_bytes": 247,
+        "stderr_has_spill": true,
+        "stdout_sha256": "8f990ba0b577b51cf009ea049368c16bbda1b21e1b93be07a824758bb253c39b"
+      },
+      "bug3_parallel_12": {
+        "wall_s": 2.02,
+        "all_rc_0": true,
+        "rcs": [
+          0
+        ],
+        "branch_list_rc": 0,
+        "branch_list_ms": 4.6
+      },
+      "bug3_parallel_20": {
+        "wall_s": 2.04,
+        "all_rc_0": true,
+        "rcs": [
+          0
+        ],
+        "branch_list_rc": 0,
+        "branch_list_ms": 4.9
+      },
+      "env_forwarding": {
+        "caller_rc": 0,
+        "caller_out": "from-caller",
+        "override_rc": 0,
+        "override_out": "from-override"
+      }
+    },
+    "change": {
+      "cold_mount_ms": 57.0,
+      "bug1_order_b_branch_list_rc": 0,
+      "bug1_leases_after_mount_and_list": [
+        "3587:1798767012742 98949534 bac843c5ef814b729bde714a858aead5 host-worker"
+      ],
+      "worker_socket_breakdown": {
+        "unix": 8,
+        "tcp": 1,
+        "tcp_states": [
+          "tcp:st=01"
+        ]
+      },
+      "procs_after_mount_and_list": {
+        "n_daemon": 1,
+        "n_worker": 1,
+        "daemon_threads": 11,
+        "worker_threads": 27,
+        "worker_fds": 20,
+        "worker_sockets": 10
+      },
+      "warm_status_ms": 4.8,
+      "warm_exec_ms": 9.2,
+      "warm_commit_ms": 4.8,
+      "warm_remount_ms": 15.3,
+      "bug1_order_a_rcs": [
+        0,
+        0,
+        0
+      ],
+      "finding1_status_moved": {
+        "branch_moved": true,
+        "branch_head_matches": true
+      },
+      "finding1_commit_expected_rc": 0,
+      "finding1_commit_expected_err": "",
+      "finding1_commit_expected_prefix_rc": 0,
+      "finding1_commit_expected_prefix_err": "",
+      "bug2_1_6mb": {
+        "rc": 3,
+        "stdout_bytes": 1048576,
+        "stderr_bytes": 614400,
+        "stdout_sha256": "9bc1b2a288b26af7257a36277ae3816a7d4f16e89c1e7e77d0a5c48bad62b360",
+        "stderr_sha256": "47adc81b887e1400a06c0326523721ab367c108a3ba0f4ab9d38c2335c0e591a"
+      },
+      "bug2_4mb": {
+        "rc": 3,
+        "stdout_bytes": 1048576,
+        "stderr_bytes": 247,
+        "stderr_has_spill": true,
+        "stdout_sha256": "8f990ba0b577b51cf009ea049368c16bbda1b21e1b93be07a824758bb253c39b"
+      },
+      "bug3_parallel_12": {
+        "wall_s": 2.06,
+        "all_rc_0": true,
+        "rcs": [
+          0
+        ],
+        "branch_list_rc": 0,
+        "branch_list_ms": 5.2
+      },
+      "bug3_parallel_20": {
+        "wall_s": 2.08,
+        "all_rc_0": true,
+        "rcs": [
+          0
+        ],
+        "branch_list_rc": 0,
+        "branch_list_ms": 4.7
+      },
+      "env_forwarding": {
+        "caller_rc": 0,
+        "caller_out": "from-caller",
+        "override_rc": 0,
+        "override_out": "from-override"
+      }
+    }
+  }
+}

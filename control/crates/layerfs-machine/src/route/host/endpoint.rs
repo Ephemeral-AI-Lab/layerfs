@@ -1,4 +1,4 @@
-//! The host worker's endpoint custody: its canonical home and three
+//! The host worker's endpoint custody: its canonical home and four
 //! endpoints ([`HostPaths`]), the lifetime lock ([`HostGuard`]), binding a
 //! private endpoint and the peer check.
 use layerfs_home::disk::{self, paths};
@@ -21,6 +21,8 @@ pub(super) enum Endpoint {
     Control,
     /// Streamed file writes only (S2.2).
     Writes,
+    /// Host Workspace calls with guest framing and thread-per-connection isolation.
+    Workspace,
 }
 
 impl Endpoint {
@@ -33,7 +35,7 @@ impl Endpoint {
     }
 }
 
-/// Canonical home authority and its three endpoints.
+/// Canonical home authority and its four endpoints.
 pub struct HostPaths {
     pub(super) cli: Option<(PathBuf, String)>,
     /// Canonical pathname of the existing home.
@@ -46,6 +48,8 @@ pub struct HostPaths {
     pub control: PathBuf,
     /// Streamed write endpoint with independent admission.
     pub writes: PathBuf,
+    /// Host Workspace endpoint with guest framing and independent threads.
+    pub workspace: PathBuf,
 }
 
 /// Ownership of the stable lifetime lock. Drop only after removing the sockets.
@@ -130,6 +134,7 @@ impl HostPaths {
             socket: paths::host_worker_socket(&canonical),
             control: paths::host_worker_control(&canonical),
             writes: paths::host_worker_writes(&canonical),
+            workspace: paths::host_worker_workspace(&canonical),
             home_id: file.id,
             home: canonical,
         })
@@ -140,9 +145,9 @@ impl HostPaths {
         self.endpoints().iter().all(|path| socket::path_fits(path))
     }
 
-    /// The ordinary, write and management endpoints.
-    pub fn endpoints(&self) -> [&Path; 3] {
-        [&self.socket, &self.writes, &self.control]
+    /// The ordinary, write, Workspace and management endpoints.
+    pub fn endpoints(&self) -> [&Path; 4] {
+        [&self.socket, &self.writes, &self.workspace, &self.control]
     }
 
     pub(super) fn verify_directories(&self) -> Result<(), SdkRefusal> {
@@ -228,6 +233,11 @@ impl HostPaths {
         self.bind_at(Endpoint::Writes, guard)
     }
 
+    /// [`Self::bind`] for the host Workspace endpoint.
+    pub fn bind_workspace(&self, guard: &HostGuard) -> Result<UnixListener, SdkRefusal> {
+        self.bind_at(Endpoint::Workspace, guard)
+    }
+
     fn bind_at(&self, endpoint: Endpoint, guard: &HostGuard) -> Result<UnixListener, SdkRefusal> {
         self.check_guard(guard)?;
         let path = self.endpoint(endpoint);
@@ -257,8 +267,9 @@ impl HostPaths {
         };
         let ordinary = remove(&self.socket);
         let writes = remove(&self.writes);
+        let workspace = remove(&self.workspace);
         let management = remove(&self.control);
-        ordinary.and(writes).and(management)
+        ordinary.and(writes).and(workspace).and(management)
     }
 
     pub(super) fn endpoint(&self, endpoint: Endpoint) -> &Path {
@@ -266,6 +277,7 @@ impl HostPaths {
             Endpoint::Ordinary => &self.socket,
             Endpoint::Control => &self.control,
             Endpoint::Writes => &self.writes,
+            Endpoint::Workspace => &self.workspace,
         }
     }
 }

@@ -18,4 +18,7 @@ pub mod write;
 pub(crate) mod write_queue;
 
 #[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
+pub mod workspace;
 pub use server::serve_host;
+#[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
+pub use workspace::{HostHandle, HostWorkspace, WorkspaceGuard};

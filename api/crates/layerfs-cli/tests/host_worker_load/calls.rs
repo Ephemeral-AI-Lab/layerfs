@@ -34,9 +34,9 @@ fn twenty_cli_reads_clear_the_backlog_and_leave_management_available() {
         proof::wait_for("all caller sockets to connect", || {
             reads.iter().all(proof::Cli::connected).then_some(())
         });
-        // Three listeners and the wake pair plus accepted ordinary sockets
+        // Four listeners, wake pair, and ws.sock stop pair (8) plus accepted ordinary sockets
         // and up to two reserved management connections.
-        assert!(proof::sockets(worker.pid()) <= 5 + accepted as usize + 2);
+        assert!(proof::sockets(worker.pid()) <= 8 + accepted as usize + 2);
         assert_eq!(proof::threads(worker.pid()), idle_threads);
     }
     drop(gate);

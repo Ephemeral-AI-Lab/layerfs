@@ -4,10 +4,12 @@
 pub(crate) mod connection;
 #[cfg(feature = "worker-fault")]
 pub mod fault;
+#[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
+pub mod host;
 pub(crate) mod ops;
 pub mod serve;
 
-pub use layerfs_machine::route::*;
 #[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
-pub use layerfs_store::admin::host_worker::server::serve_host;
+pub use host::serve_host;
+pub use layerfs_machine::route::*;
 pub use serve::{prepare_network, serve, serve_with_incarnation};

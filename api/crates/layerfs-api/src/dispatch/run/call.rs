@@ -530,7 +530,9 @@ fn scoped(
     let value =
         layerfs_store::admin::open::cache::with_one_shot(log.client == Client::Cli, || {
             layerfs_store::admin::host_worker::read::with_cli(host, || {
-                (spec.run)(&mut context, &args)
+                layerfs_store::admin::host_worker::read::with_host_cli(log.host_reads, || {
+                    (spec.run)(&mut context, &args)
+                })
             })
         })?;
     let value = match scope {

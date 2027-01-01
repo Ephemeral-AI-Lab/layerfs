@@ -5,10 +5,10 @@ use crate::proof;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// An idle worker's sockets: its three listeners (ordinary, streamed
-/// writes, management) and its wake pair.
+/// An idle worker's sockets: its four listeners (ordinary, streamed
+/// writes, workspace, management) and its two wake pairs.
 #[cfg(target_os = "linux")]
-const IDLE_SOCKETS: usize = 5;
+const IDLE_SOCKETS: usize = 8;
 
 #[test]
 fn a_killed_cli_caller_does_not_strand_the_other_nine() {

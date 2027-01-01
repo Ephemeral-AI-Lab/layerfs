@@ -158,10 +158,8 @@ fn fixture(tag: &str, endpoint: Option<SocketAddr>) -> Fixture {
     let overlay = run.join("overlay").join("1.sqlite");
     std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
     std::fs::write(&overlay, b"a change no Commit took").unwrap();
-    let host = Host {
-        store: "docs".to_owned(),
-        ..host
-    };
+    let mut host = host;
+    host.store = "docs".to_owned();
     Fixture {
         home,
         host,

@@ -7,3 +7,4 @@ pub(crate) mod frame;
 pub(crate) mod hello;
 pub(crate) mod start;
 pub(crate) mod stream;
+pub(crate) mod workspace;

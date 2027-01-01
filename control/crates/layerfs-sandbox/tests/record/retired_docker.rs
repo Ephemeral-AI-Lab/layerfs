@@ -144,19 +144,17 @@ fn a_create_of_the_same_name_forgets_a_retired_docker_record() {
     } else {
         "namespaces"
     };
-    let host = Host {
-        store: "pg".to_owned(),
-        project: "api".to_owned(),
-        postgresql: Some(PgSelection {
-            url: Some("postgresql://127.0.0.1:1/none".to_owned()),
-            ..PgSelection::default()
-        }),
-        deploy: Some(Deploy {
-            sandbox: Some(backend.to_owned()),
-            ..Deploy::default()
-        }),
-        ..host(&root)
-    };
+    let mut host = host(&root);
+    host.store = "pg".to_owned();
+    host.project = "api".to_owned();
+    host.postgresql = Some(PgSelection {
+        url: Some("postgresql://127.0.0.1:1/none".to_owned()),
+        ..PgSelection::default()
+    });
+    host.deploy = Some(Deploy {
+        sandbox: Some(backend.to_owned()),
+        ..Deploy::default()
+    });
     let refusal = layerfs_sandbox::lifecycle::serve::create(&host, None, None).unwrap_err();
     assert_ne!(refusal.code, "Exists", "{}", refusal.message);
     assert!(
@@ -200,13 +198,11 @@ fn a_worker_preserves_an_old_environment_until_explicit_close() {
     } else {
         "namespaces"
     };
-    let worker = Host {
-        deploy: Some(Deploy {
-            sandbox: Some(backend.to_owned()),
-            ..Deploy::default()
-        }),
-        ..host(&root)
-    };
+    let mut worker = host(&root);
+    worker.deploy = Some(Deploy {
+        sandbox: Some(backend.to_owned()),
+        ..Deploy::default()
+    });
     let refusal = layerfs_sandbox::lifecycle::serve::create(&worker, None, None).unwrap_err();
     assert_eq!(refusal.code, "Unsupported");
     assert_eq!(read_record(&file).unwrap(), Some(record));

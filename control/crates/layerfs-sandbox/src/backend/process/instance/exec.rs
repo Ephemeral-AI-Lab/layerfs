@@ -66,10 +66,13 @@ impl Sandbox {
                 command
             }
         };
+        command.env_clear();
+        if !layerfs_store::admin::open::host::is_host_worker() {
+            command
+                .env("PATH", host_search_path())
+                .envs(user_environment());
+        }
         command
-            .env_clear()
-            .env("PATH", host_search_path())
-            .envs(user_environment())
             .current_dir(Path::new(&request.directory))
             // std drops supplementary groups (setgroups 0) when it sets a uid as root
             .uid(request.identity.uid)
@@ -196,7 +199,7 @@ fn held(request: &ExecRequest) -> Command {
 /// The caller's Rust and Git locations, when present, so a command
 /// whose `HOME` is the Sandbox's scratch directory still sees them unless the
 /// caller's environment or the request sets its own.
-fn user_environment() -> Vec<(&'static str, OsString)> {
+pub(crate) fn user_environment() -> Vec<(&'static str, OsString)> {
     use std::path::PathBuf;
     let home = non_empty_env("HOME").map(PathBuf::from);
     let existing = |path: PathBuf| path.exists().then(|| path.into_os_string());

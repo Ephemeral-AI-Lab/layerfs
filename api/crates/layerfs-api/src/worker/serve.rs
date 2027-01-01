@@ -36,7 +36,7 @@
 //! panic in an operation by that connection alone.
 
 #[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
-pub use layerfs_store::admin::host_worker::server::serve_host;
+pub use super::host::serve_host;
 
 pub use super::connection::REQUEST_WAIT;
 pub use layerfs_machine::route::accept::Served;

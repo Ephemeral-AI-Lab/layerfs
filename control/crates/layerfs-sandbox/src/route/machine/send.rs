@@ -29,7 +29,7 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 /// the caller resolved and reached ([`reached`]). `root` says whether the
 /// request makes its side's run root: one that only asks the daemon
 /// ([`Op::asks_daemon_only`]) names it and changes nothing.
-fn host_args(
+pub(super) fn host_args(
     home: &Path,
     (store, project, record): (&str, &str, Option<&StoreRecord>),
     postgresql: Option<PgSelection>,
@@ -108,7 +108,7 @@ fn store_target(home: &Path, store: &str) -> Result<resolve::Target> {
 
 /// Whether a host request makes its side's run root ([`host_args`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RunRoot {
+pub(super) enum RunRoot {
     /// Made, with its modes set, before the operation runs.
     Made,
     /// Named as it is found: nothing is created or changed.
@@ -474,15 +474,20 @@ fn host_op(
     // a Sandbox's host operations run where its machine runs them, for
     // either Store kind (#535 §7.4)
     let mut executor = executor::on_machine(&home, machine)?;
+    let to_host_worker = matches!(executor, Executor::Local)
+        && record.name() == layerfs_home::names::HOST_ENVIRONMENT
+        && op.is_host_workspace()
+        && layerfs_store::admin::host_worker::read::host_cli()
+        && !layerfs_store::admin::open::host::is_host_worker();
     // the Sandbox's other daemons' Stores, each with its server when the
     // operation dials it (D3). A call on a Workspace is sent them only to a
-    // worker, whose disk lacks their records, and only when it reads its
-    // Workspace's Store: one that cannot be read is left out, and never
-    // refuses a call on another's Workspace.
+    // worker (guest or host), and only when it reads its Workspace's Store:
+    // one that cannot be read is left out, and never refuses a call on
+    // another's Workspace.
     let of_workspace = matches!(op, Op::Status | Op::Unmount) || prefix;
     let unread = match op {
         Op::Exec | Op::ExecCancel | Op::Mount | Op::Commit if !prefix => true,
-        _ => of_workspace && !matches!(executor, Executor::Worker(_)),
+        _ => of_workspace && !matches!(executor, Executor::Worker(_)) && !to_host_worker,
     };
     let mut others = Vec::new();
     for store in stores.iter().filter(|_| !unread) {
@@ -540,6 +545,89 @@ fn host_op(
     // resolves the rest
     let choice = deploy::choose(&home, machine, image.as_deref())?;
     match executor {
+        Executor::Local if to_host_worker => {
+            #[cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
+            {
+                if held.is_some() {
+                    return Err(refused(
+                        "InvalidInput",
+                        "held Sandbox close lease is invalid for a host Workspace operation",
+                    ));
+                }
+                let mut call = call;
+                super::host_worker::attach_caller_env(&mut call)?;
+                let (store, project, store_record) = match &target {
+                    Some(target) => (
+                        target.store.clone(),
+                        target.project.clone(),
+                        target.record.clone(),
+                    ),
+                    None => (
+                        String::new(),
+                        String::new(),
+                        StoreRecord::from_record("", SdkValue::Null),
+                    ),
+                };
+                let project_record = match project.is_empty() {
+                    true => None,
+                    false => ProjectRecord::read(&home, &store, &project)?,
+                }
+                .unwrap_or_else(|| ProjectRecord::from_record(&store, &project, SdkValue::Null));
+                let sent = Sent {
+                    call,
+                    message,
+                    sandbox,
+                    store,
+                    project,
+                    store_record,
+                    project_record,
+                    choice,
+                    reach_hint: postgresql.as_ref().and(hint),
+                    postgresql,
+                    others,
+                    scope,
+                };
+                let secret =
+                    sent.postgresql.is_some() || sent.others.iter().any(|(_, _, pg)| pg.is_some());
+                struct SentWipe(Sent);
+                impl Drop for SentWipe {
+                    fn drop(&mut self) {
+                        if let Some(url) = self.0.postgresql.as_mut().and_then(|p| p.url.take()) {
+                            layerfs_home::secret::wipe::text(url);
+                        }
+                        for (_, _, pg) in &mut self.0.others {
+                            if let Some(url) = pg.as_mut().and_then(|p| p.url.take()) {
+                                layerfs_home::secret::wipe::text(url);
+                            }
+                        }
+                    }
+                }
+                let encoded = {
+                    let wipe = SentWipe(sent);
+                    crate::route::machine::encode(&wipe.0)
+                };
+                let request = layerfs_home::secret::wipe::Guard::new(encoded?, secret);
+                let paths = layerfs_machine::route::HostPaths::new(&home)?;
+                let attempt = paths.call_workspace("sandbox.host", request.take(), &mut |event| {
+                    events.event(event)
+                });
+                match attempt {
+                    Ok(outcome) => outcome,
+                    Err(Unreached(refusal)) => {
+                        *unreached = Some(Unreached(refusal.clone()));
+                        Err(refusal)
+                    }
+                }
+            }
+            #[cfg(not(all(feature = "machine", any(target_os = "macos", target_os = "linux"))))]
+            {
+                let _ = (events, held, unreached);
+                return Err(refused(
+                    "Unsupported",
+                    "host worker requires macOS or Linux",
+                ));
+            }
+        }
         Executor::Local => {
             // before a daemon starts on `native`, what earlier starts and
             // removals left in its run root goes (spec v20)
@@ -565,20 +653,20 @@ fn host_op(
                     (sandbox, message),
                     RunRoot::AsFound,
                 )?;
-                return local(Host { others, ..host }, call);
+                let mut host = host;
+                host.others = others;
+                return local(host, call);
             }
-            let host = Host {
-                reach_hint: hint,
-                others,
-                ..host_args(
-                    &home,
-                    (&store, &project, target.as_ref().map(|t| &t.record)),
-                    postgresql,
-                    how,
-                    (sandbox, message),
-                    RunRoot::Made,
-                )?
-            };
+            let mut host = host_args(
+                &home,
+                (&store, &project, target.as_ref().map(|t| &t.record)),
+                postgresql,
+                how,
+                (sandbox, message),
+                RunRoot::Made,
+            )?;
+            host.reach_hint = hint;
+            host.others = others;
             // A Mount keeps the Store's lease until its daemon holds one, and
             // reads nothing of the Store here: the daemon opens it.
             let (_lease, opened) = match &target {
@@ -683,7 +771,12 @@ fn host_op(
 /// Whether the Workspace `call` names in Sandbox `sandbox` under `root` is
 /// one `scope` holds, as its record says: refused `out of scope: workspace`
 /// otherwise, a Workspace with no record here included.
-fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &WorkspaceScope) -> Result<()> {
+pub(super) fn in_scope(
+    root: &Path,
+    sandbox: Option<&str>,
+    call: &Call,
+    scope: &WorkspaceScope,
+) -> Result<()> {
     let out = || refused("InvalidInput", "out of scope: workspace");
     let (Some(sandbox), Some(path)) = (sandbox, call.path()) else {
         return Err(out());
@@ -767,13 +860,9 @@ pub fn in_worker(
             RunRoot::AsFound,
         )?;
         layerfs_home::log::trace::step("host_args");
-        return runner(
-            Host {
-                others: selections,
-                ..host
-            },
-            call,
-        );
+        let mut host = host;
+        host.others = selections;
+        return runner(host, call);
     }
     // before a Sandbox starts on this machine, what earlier starts and
     // removals left in its run root goes (spec v20)
@@ -831,18 +920,16 @@ pub fn in_worker(
     }
     let postgresql = postgresql.filter(|_| pg);
     let held = pg || !named || matches!(op, Op::Unmount | Op::Mount);
-    let host = Host {
-        reach_hint,
-        others: selections,
-        ..host_args(
-            root,
-            (store, project, record.as_ref()),
-            postgresql,
-            how,
-            (sandbox, message),
-            RunRoot::Made,
-        )?
-    };
+    let mut host = host_args(
+        root,
+        (store, project, record.as_ref()),
+        postgresql,
+        how,
+        (sandbox, message),
+        RunRoot::Made,
+    )?;
+    host.reach_hint = reach_hint;
+    host.others = selections;
     layerfs_home::log::trace::step("host_args");
     // a PostgreSQL Store opens no Store service here (#65); its reads run
     // on the held read session

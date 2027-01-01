@@ -1152,11 +1152,11 @@ impl Fixture {
     /// The Host of a call that ends this Sandbox or its daemon: the one whose
     /// deployment gives the recorded names.
     fn owner(&self) -> Host {
-        let host = layerfs_sandbox::lifecycle::force_remove::local_host(&self.home, &self.sandbox);
-        Host {
-            store: self.store.clone(),
-            ..host.unwrap()
-        }
+        let mut host =
+            layerfs_sandbox::lifecycle::force_remove::local_host(&self.home, &self.sandbox)
+                .unwrap();
+        host.store = self.store.clone();
+        host
     }
 
     /// Records the daemon as the exact process of `command`, in a run folder
@@ -1384,9 +1384,10 @@ fn a_mount_hands_back_what_another_stores_dead_daemon_left() {
             *state.drop_mount_with_namespace.lock().unwrap() = Some(None);
         }
         let answer = dispatch::call(
-            Host {
-                deploy: fx.owner().deploy,
-                ..fx.host()
+            {
+                let mut host = fx.host();
+                host.deploy = fx.owner().deploy.clone();
+                host
             },
             Call::Mount {
                 branch: Some("dev".to_owned()),

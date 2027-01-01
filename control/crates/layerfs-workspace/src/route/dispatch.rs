@@ -86,18 +86,29 @@ fn call_inner(host: Host, call: Call) -> Outcome {
             target,
             force,
             caller,
-        } => workspace::mount(
-            &host,
-            branch.as_deref(),
-            name.as_deref(),
-            (
-                (writeback, allow_other),
-                force,
-                workspaces,
-                target.as_deref(),
-            ),
-            caller.as_deref(),
-        ),
+        } => {
+            let _host_lease =
+                if layerfs_store::admin::open::host::is_host_worker() && !host.store.is_empty() {
+                    Some(layerfs_store::admin::open::lease::hold_host(
+                        &host.home,
+                        &host.store,
+                    )?)
+                } else {
+                    None
+                };
+            workspace::mount(
+                &host,
+                branch.as_deref(),
+                name.as_deref(),
+                (
+                    (writeback, allow_other),
+                    force,
+                    workspaces,
+                    target.as_deref(),
+                ),
+                caller.as_deref(),
+            )
+        }
         Call::Commit {
             force,
             ref expected,

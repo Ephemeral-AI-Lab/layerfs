@@ -66,6 +66,12 @@ pub fn host_worker_socket(home: &Path) -> PathBuf {
     machine_dir(home, crate::names::HOST_MACHINE).join("worker.sock")
 }
 
+/// The native worker's Workspace endpoint, served with guest framing and
+/// one thread per connection so long commands never share the Store pool.
+pub fn host_worker_workspace(home: &Path) -> PathBuf {
+    machine_dir(home, crate::names::HOST_MACHINE).join("ws.sock")
+}
+
 /// The native worker's endpoint for streamed file writes, with admission
 /// of its own: a held write never takes a place of the ordinary endpoint.
 pub fn host_worker_writes(home: &Path) -> PathBuf {
