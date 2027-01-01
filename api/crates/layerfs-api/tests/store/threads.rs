@@ -1,6 +1,6 @@
 //! Steps on a Store that start their thread before they touch it, each under
 //! a real kernel refusal (layerfs-project#213): the sqlite format upgrade's
-//! cancel watcher, the doctor's structural check, a snapshot's copy, the
+//! cancel watcher, the doctor's structural check, the
 //! audit's watcher, a SQLite compaction build's stop watcher and the
 //! PostgreSQL upgrade's cancel watcher.
 use crate::thread_limit;
@@ -56,25 +56,6 @@ fn structure_copy(copy: &thread_limit::Copy) {
         std::fs::read(&file).unwrap() != before
     ));
     copy.restored(format!("{:?}", structure(&file)));
-}
-
-/// In the copy: the snapshot refused under the limit, then the same once
-/// it is gone.
-fn snapshot_copy(copy: &thread_limit::Copy) {
-    let token = copy.arg();
-    let made = token.join("copy.sqlite");
-    let handles = created(&token);
-    copy.ready();
-    copy.limited(format!(
-        "{:?} made={}",
-        handles.snapshot(&made).map(|_| ()),
-        made.exists()
-    ));
-    copy.restored(format!(
-        "{:?} made={}",
-        handles.snapshot(&made).map(|_| ()),
-        made.exists()
-    ));
 }
 
 /// In the copy: the audit refused under the limit, then the same once it is
@@ -263,8 +244,6 @@ const UPGRADE: &str =
     "threads::thread_limit_an_upgrade_whose_cancel_watcher_did_not_start_changes_nothing";
 const STRUCTURE: &str =
     "threads::thread_limit_a_structural_check_whose_watcher_did_not_start_is_refused";
-const SNAPSHOT: &str =
-    "threads::thread_limit_a_snapshot_whose_copy_thread_did_not_start_is_refused";
 const AUDIT: &str = "threads::thread_limit_an_audit_whose_watcher_did_not_start_is_refused";
 const COMPACT: &str =
     "threads::thread_limit_a_compaction_whose_stop_watcher_did_not_start_is_refused";
@@ -320,23 +299,6 @@ fn thread_limit_a_structural_check_whose_watcher_did_not_start_is_refused() {
         "{line}"
     );
     assert_eq!(parent.restored(), "Ok(())");
-    parent.finish();
-}
-
-#[test]
-fn thread_limit_a_snapshot_whose_copy_thread_did_not_start_is_refused() {
-    if let Some(copy) = thread_limit::copy("snapshot-copy") {
-        return snapshot_copy(&copy);
-    }
-    let Some(mut parent) = denied("snapshot-copy", SNAPSHOT) else {
-        return;
-    };
-    parent.deny();
-    assert_eq!(
-        parent.limited(),
-        "Err(Refused { status: \"Capacity\" }) made=false"
-    );
-    assert_eq!(parent.restored(), "Ok(()) made=true");
     parent.finish();
 }
 

@@ -59,7 +59,7 @@ impl Copy {
     fn copy(&self, temp: &Temp, label: &str) -> Self {
         let path = temp.join(label);
         let handles = SqliteHandles::open_writable(config(&self.0), BINDING, CURSOR).unwrap();
-        handles.snapshot_observed(&path, &mut |_, _| {}).unwrap();
+        handles.snapshot(&path).unwrap();
         Self(path)
     }
 

@@ -26,16 +26,7 @@ impl StorageProvider {
         &self,
         destination: &std::path::Path,
     ) -> Result<crate::SealedStore, PersistenceError> {
-        self.session.snapshot(destination, &mut |_, _| ())
-    }
-    /// [`Self::snapshot`], calling `progress(done, total)` with the bytes
-    /// written and a bound of the copy's size while it runs (#506 E4).
-    pub fn snapshot_observed(
-        &self,
-        destination: &std::path::Path,
-        progress: &mut dyn FnMut(u64, u64),
-    ) -> Result<crate::SealedStore, PersistenceError> {
-        self.session.snapshot(destination, progress)
+        self.session.snapshot(destination)
     }
     /// Read-only counters from this already-open session, without a SQL query.
     /// Application observers need no history or acquisition capability.
