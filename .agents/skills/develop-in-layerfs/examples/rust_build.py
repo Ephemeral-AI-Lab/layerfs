@@ -52,7 +52,10 @@ STRIP = {
 
 
 class Refused(Exception):
-    pass
+    def __init__(self, message, returncode=None, raw=None):
+        super().__init__(message)
+        self.returncode = returncode
+        self.raw = message if raw is None else raw
 
 
 HELD = {"calls": 0, "by": 0, "left": False}
@@ -93,16 +96,22 @@ def lfs(*args, stdin=None, ok=()):
             continue
         if any(word in said for word in ok):
             return None
-        raise Refused("layerfs %s: %s" % (" ".join(args[:4]), said[-600:]))
+        raise Refused("layerfs %s: %s" % (" ".join(args[:4]), said[-600:]), returncode=p.returncode, raw=said)
 
 
-def run(ws, command, env=None, stdin=None):
+def run(ws, command, env=None, stdin=None, logged=False):
+    """Run one command in a Workspace. Internal probes stay out of the call log; user-facing steps pass logged=True."""
     args = ["workspace", "exec", ws, command]
     for k, v in (env or {}).items():
         args += ["--env", "%s=%s" % (k, v)]
     if stdin is not None:
         args.append("--stdin")
-    p = subprocess.run([LFS, *args], input=stdin, text=True, capture_output=True)
+    proc_env = None
+    if not logged:
+        proc_env = os.environ.copy()
+        proc_env["LAYERFS_LOGS"] = "0"
+        proc_env.pop("LAYERFS_LOGS_TAG", None)
+    p = subprocess.run([LFS, *args], input=stdin, text=True, capture_output=True, env=proc_env)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -196,7 +205,12 @@ def pinned(project, branch, at=None):
 def drop(box, name):
     """Destroy our Workspace and its uncommitted output, including any running commands."""
     ws = "%s:%s" % (box, name)
-    lfs("workspace", "unmount", ws, ok=("not mounted", "NotFound", "NotMounted"))
+    try:
+        lfs("workspace", "unmount", ws, "--discard", ok=("not mounted", "NotFound", "NotMounted"))
+    except Refused as e:
+        if e.returncode != 2 or "unknown option --discard" not in e.raw:
+            raise
+        lfs("workspace", "unmount", ws, ok=("not mounted", "NotFound", "NotMounted"))
 
 
 def sandbox(conf, box, ok=()):
@@ -330,6 +344,7 @@ def build(conf, box, branch, kind, part=None):
             "%s > %s 2>&1; rc=$?; grep -c '^ *\\(Compiling\\|Checking\\)' %s; [ $rc = 0 ] || { grep -A14 -E '^error' %s | head -60 | grep . ; } || tail -40 %s; exit $rc"
             % (line, log, log, log, log),
             env=env_of(conf),
+            logged=True,
         )
         if rc and (
             rc >= 124
@@ -949,7 +964,10 @@ sed -nE "s#^test result: .*[.] ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignore
             " ".join(shlex.quote(x) for x in args),
         )
         rc, out, err = run(
-            ws, cargo(conf, words) + " 2>~/cargo-test.err", env={**env, **({"QUIET": "1"} if quiet else {})}
+            ws,
+            cargo(conf, words) + " 2>~/cargo-test.err",
+            env={**env, **({"QUIET": "1"} if quiet else {})},
+            logged=True,
         )
         got, said, lost = {"programs": 0, "passed": 0, "failed": 0, "ignored": 0}, [], {}
         for line in out.splitlines():
@@ -1003,6 +1021,7 @@ def doc_tests(conf, a, args):
             )
             + " > ~/doc.log 2>&1; rc=$?; [ $rc = 0 ] || tail -60 ~/doc.log; grep '^test result' ~/doc.log | sed 's/^/=/'; exit $rc",
             env=env_of(conf),
+            logged=True,
         )
         if rc >= 124:
             raise Refused("the documentation tests did not finish (exit %d):\n%s" % (rc, (out + err)[-900:]))
@@ -1067,6 +1086,7 @@ def c_run(a):
             "exec 2>&1\n( %s\n)\nrc=$?; find . -path ./.git -prune -o \\( -newer ~/before -o -cnewer ~/before \\) -printf '%%P\\n' > ~/wrote.new; mv ~/wrote.new ~/wrote; exit $rc"
             % " ".join([a.name or "true", *a.args, *(["--", *a.after] if a.after else [])]),
             env={**env_of(conf), **({"RUSTUP_TOOLCHAIN": conf["toolchain"]} if conf["toolchain"] else {})},
+            logged=True,
         )
         lost, wrote, _ = long(ws, "cat ~/wrote")
         if lost:
@@ -1241,4 +1261,5 @@ def main():
         sys.exit("STOPPED: %s" % e)
 
 
-main()
+if __name__ == "__main__":
+    main()
