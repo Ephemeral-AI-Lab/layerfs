@@ -197,26 +197,52 @@ again and export that; after the commit, `git -C <git> fetch origin main`
 and `git -C <git> merge -s ours --no-edit origin/main`, so the pull
 request contains `main` and the push stays a fast-forward.
 
-**Sync `main`:** bring upstream's change in as one Commit on a plumbing
-Branch, then publish it as above:
+**Sync `main`:** `layerfs file apply --patch` caps unified diffs at 1 MiB
+(`api/crates/layerfs-cli/src/parse.rs`, `const MAX_PATCH: u64 = 1024 * 1024;`),
+and the store engine also caps each patched file before and after applying at
+1 MiB UTF-8 without NUL (`engine/crates/layerfs-store-service/src/filesystem/change/patch.rs`,
+`MAXIMUM_TEXT_BYTES`). The long-term CLI cap change is tracked in
+`Ephemeral-AI-Lab/layerfs#1986`. Even ~10 upstream commits can exceed the
+1 MiB cap (for example, `172098711656..59a99a4863b2` is 1,490,185 bytes and
+fails with `layerfs: patch exceeds 1 MiB`). Use
+[`examples/sync_main.py`](../examples/sync_main.py) (stdlib-only Python 3):
 
 ```bash
 git -C <git> fetch origin main
-git -C <git> diff --no-renames --summary --numstat <S> origin/main     # what changed: binary files show -, mode changes show mode
-git -C <git> diff --no-renames <S> origin/main > <scratch>/sync.patch
-layerfs branch fork --caller <caller> <project> sync-<date> main || exit
-layerfs file apply --caller <caller> <project> sync-<date> --patch <scratch>/sync.patch -m "sync from upstream $(git -C <git> rev-parse origin/main)" || exit
+python3 skills/develop-in-layerfs/examples/sync_main.py \
+  --git <git> --project <project> --caller <caller> \
+  --old <S> --new origin/main --branch sync-<date> --publish
 ```
 
-- `file apply --patch` takes git's text diff, added and deleted files
-  included (`--no-renames`: a rename is a delete and an add). A binary
-  file (`-` in `--numstat`) goes in with `file write --from <git>/<path>`
-  on `sync-<date>` before the publish; a mode change with a `chmod` op in
-  a JSON `file apply`.
-- Check it: `layerfs project export` `sync-<date>` and `diff -r --exclude
-  .git` it against `mkdir <scratch>/up && git -C <git> archive origin/main |
-  tar -x -C <scratch>/up`: no differences. Then `branch publish --expected`
-  and remove `sync-<date>`.
+- It runs `git diff --no-renames --raw -z` and `--numstat -z` (with unquoted
+  NUL-terminated paths and hardened diff config overrides) to classify text
+  diffs, binary adds/edits/deletes (`-` in `--numstat`), mode changes,
+  typechanges, symlinks, and submodules. Adding/modifying symlinks (`120000`)
+  or changing submodules (`160000`) is refused before touching LayerFS.
+- It splits text patches cleanly at `diff --git ` boundaries into chunks
+  `<= 750 KiB` (safely below the 1 MiB cap). Any single text file whose diff
+  exceeds 750 KiB, whose before/after blob exceeds 1 MiB, or that cannot go
+  through `file apply --patch` (non-UTF-8/NUL in the old blob or diff, empty
+  file adds/deletes, mode+content changes, quoted/backslash/tab/newline paths,
+  file/directory replacements, or symlink-to-regular typechanges) falls back
+  to `file rm` (applied before writes) and `file write --from` (streamed via
+  `git show <S_new>:<path>` with `--mode`).
+- Binary adds/edits go in with `file write --from` (preserving `--mode`),
+  binary deletes with `file rm`, and mode-only changes with JSON `chmod` ops
+  in `file apply` using 4-digit octal text (`"0755"`, `"0644"` — numeric modes
+  are rejected by `control/crates/layerfs-store/src/data/file/apply.rs`).
+- Before publishing, it exports `<branch>` with `layerfs project export`,
+  extracts `git archive <S_new>` with `tar -xp`, and checks entry kinds,
+  symlink targets, regular-file executable bits (`0o111`), and `diff -rq`
+  (with `--no-dereference` when supported), skipping only root `.git`. Any
+  difference aborts without calling `branch publish`. Note: `git archive`
+  honors `.gitattributes` `export-ignore` and `export-subst`. Omit `--publish`
+  to verify only (pass `--dry-run` to inspect the JSON plan without touching
+  LayerFS).
+- `--publish` requires `--base main`, checks fast-forward ancestry
+  (`git merge-base --is-ancestor`), and runs `branch publish --expected <H>`
+  against the `main` head read before forking. Keep `sync-<date>` as the
+  record (never remove a Branch unless the user asks).
 - The Store's `/.git` stays at the import: git state lives in `<git>`.
 
 ## Export a folder
