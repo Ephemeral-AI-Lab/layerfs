@@ -8,8 +8,7 @@ use crate::{
     ContentError, ContentResult, EditRecordChange, IndexedEditBacking, IndexedRecordPage, ObjectId,
 };
 
-const PROVISIONAL: u32 = serial_state::BINDING_PROVISIONAL;
-const CERTIFIED: u32 = serial_state::BINDING_CERTIFIED;
+const BINDINGS: u32 = serial_state::BINDINGS;
 const BLOCK_ROWS: usize = 64;
 const HINT_HEADER: usize = 17;
 const MARKER_BYTES: usize = 41;
@@ -44,15 +43,16 @@ impl BindingChanges {
         visit: &mut dyn FnMut(u64, u64, &PathName) -> ContentResult<()>,
     ) -> ContentResult<()> {
         let mut cursor = Cursor::new(self.blocks);
-        let mut load = |block, after| match records.entries_after(CERTIFIED, after)? {
+        let mut load = |block, after| match records.entries_after(BINDINGS, after)? {
             Some(page) => Ok(page),
-            None => point(CERTIFIED, block, self.blocks, |key| records.get(key)),
+            None => point(block, self.blocks, |key| records.get(key)),
         };
         let mut previous = None;
         let mut seen = 0;
         while let Some(row) = cursor.next(&mut load)? {
+            // The proof has already matched each marker against its final inode.
             let Event::Binding(parent, child, name) = row else {
-                return Err(integrity());
+                continue;
             };
             check_order(&mut previous, parent, &name)?;
             seen += 1;
@@ -70,8 +70,7 @@ impl BindingChanges {
 
 #[derive(Default)]
 pub(super) struct BindingTransitions {
-    provisional: Blocks,
-    certified: Blocks,
+    events: Blocks,
     cursor: Cursor,
     first: Option<Event>,
     unproven: bool,
@@ -88,8 +87,7 @@ impl BindingTransitions {
         after: Option<u64>,
     ) -> ContentResult<()> {
         if let Some(child) = after.filter(|value| Some(*value) != before) {
-            self.provisional
-                .binding(state, PROVISIONAL, parent, child, name)?;
+            self.events.binding(state, parent, child, name)?;
         }
         Ok(())
     }
@@ -100,12 +98,12 @@ impl BindingTransitions {
         parent: u64,
         root: ObjectId,
     ) -> ContentResult<()> {
-        self.provisional.marker(state, parent, root)
+        self.events.marker(state, parent, root)
     }
 
     pub(super) fn begin_proof(&mut self, state: &SerialState<'_>) -> ContentResult<()> {
-        self.provisional.flush(state, PROVISIONAL)?;
-        self.cursor = Cursor::new(self.provisional.written);
+        self.events.flush(state)?;
+        self.cursor = Cursor::new(self.events.written);
         Ok(())
     }
 
@@ -116,8 +114,7 @@ impl BindingTransitions {
         before: Option<InodeValue>,
         final_value: Option<InodeValue>,
     ) -> ContentResult<()> {
-        let mut load =
-            |block, after| provisional_page(state, block, after, self.provisional.written);
+        let mut load = |block, after| events_page(state, block, after, self.events.written);
         if self.first.is_none() {
             self.first = self.cursor.next(&mut load)?;
         }
@@ -136,13 +133,12 @@ impl BindingTransitions {
         let mut seen = 0u64;
         loop {
             match current.take().ok_or_else(integrity)? {
-                Event::Binding(parent, child, name) if parent == serial => {
+                Event::Binding(parent, _, name) if parent == serial => {
                     check_order(&mut previous, parent, &name)?;
-                    if final_value.is_some() {
-                        self.certified
-                            .binding(state, CERTIFIED, parent, child, &name)?;
-                        seen = seen.checked_add(1).ok_or(ContentError::LengthOverflow)?;
-                    }
+                    // Only certify the whole stream if every emitted binding
+                    // survived. Otherwise use the existing canonical comparison.
+                    self.unproven |= final_value.is_none();
+                    seen = seen.checked_add(1).ok_or(ContentError::LengthOverflow)?;
                 }
                 Event::Parent(parent, root) if parent == serial => {
                     if final_value.is_some_and(|value| {
@@ -169,9 +165,7 @@ impl BindingTransitions {
         if self.first.is_some()
             || self
                 .cursor
-                .next(&mut |block, after| {
-                    provisional_page(state, block, after, self.provisional.written)
-                })?
+                .next(&mut |block, after| events_page(state, block, after, self.events.written))?
                 .is_some()
         {
             return Err(integrity());
@@ -179,9 +173,8 @@ impl BindingTransitions {
         if self.unproven {
             return Ok(None);
         }
-        self.certified.flush(state, CERTIFIED)?;
         Ok(Some(BindingChanges {
-            blocks: self.certified.written,
+            blocks: self.events.written,
             rows: self.rows,
         }))
     }
@@ -199,13 +192,12 @@ impl Blocks {
     fn binding(
         &mut self,
         state: &SerialState<'_>,
-        kind: u32,
         parent: u64,
         child: u64,
         name: &PathName,
     ) -> ContentResult<()> {
         if self.rows == BLOCK_ROWS {
-            self.stage(state, kind)?;
+            self.stage(state)?;
         }
         self.bytes.extend_from_slice(&[name.as_bytes().len() as u8]);
         self.bytes.extend_from_slice(&parent.to_be_bytes());
@@ -222,7 +214,7 @@ impl Blocks {
         root: ObjectId,
     ) -> ContentResult<()> {
         if self.rows == BLOCK_ROWS {
-            self.stage(state, PROVISIONAL)?;
+            self.stage(state)?;
         }
         self.bytes.push(0);
         self.bytes.extend_from_slice(&parent.to_be_bytes());
@@ -231,15 +223,15 @@ impl Blocks {
         Ok(())
     }
 
-    fn flush(&mut self, state: &SerialState<'_>, kind: u32) -> ContentResult<()> {
-        self.stage(state, kind)?;
+    fn flush(&mut self, state: &SerialState<'_>) -> ContentResult<()> {
+        self.stage(state)?;
         if !self.pending.is_empty() {
             state.apply(std::mem::take(&mut self.pending))?;
         }
         Ok(())
     }
 
-    fn stage(&mut self, state: &SerialState<'_>, kind: u32) -> ContentResult<()> {
+    fn stage(&mut self, state: &SerialState<'_>) -> ContentResult<()> {
         if self.rows != 0 {
             if self.pending.capacity() == 0 {
                 self.pending = Vec::with_capacity(APPLY_BLOCKS);
@@ -252,7 +244,7 @@ impl Blocks {
                 .into_boxed_slice()
                 .into_vec();
             self.pending
-                .push(serial_state::change(kind, index, None, value));
+                .push(serial_state::change(BINDINGS, index, None, value));
             if self.pending.len() == APPLY_BLOCKS {
                 state.apply(std::mem::take(&mut self.pending))?;
             }
@@ -364,27 +356,24 @@ impl Cursor {
     }
 }
 
-fn provisional_page(
+fn events_page(
     state: &SerialState<'_>,
     block: u64,
     after: Option<[u8; 32]>,
     total: u64,
 ) -> ContentResult<IndexedRecordPage> {
-    match state.entries_after(PROVISIONAL, after)? {
+    match state.entries_after(BINDINGS, after)? {
         Some(page) => Ok(page),
-        None => point(PROVISIONAL, block, total, |_| {
-            state.raw_record(PROVISIONAL, block)
-        }),
+        None => point(block, total, |_| state.raw_record(BINDINGS, block)),
     }
 }
 
 fn point(
-    kind: u32,
     block: u64,
     total: u64,
     read: impl FnOnce(crate::EditRecordKey) -> ContentResult<Option<Vec<u8>>>,
 ) -> ContentResult<IndexedRecordPage> {
-    let key = serial_state::key(kind, block);
+    let key = serial_state::key(BINDINGS, block);
     let value = read(key)?.ok_or_else(integrity)?;
     Ok((vec![(key.key, value)], block == total))
 }

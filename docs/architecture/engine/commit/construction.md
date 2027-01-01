@@ -17,6 +17,7 @@ How one captured generation becomes one canonical filesystem root in the Commit'
        acquire_captured_reader, acquire_operation      (two owner jobs)
        ConstructPool::construct(save, Staging{save.sink()}, |objects, sink|
            CapturedNamespace::new(workspace, overlay, reader, owner)
+               .with_notes(private notes)
                .with_digests(StoreDigests)          (Store construct pool)
                .construct(policy, capacities, objects, sink))
        classify(result, first original cause)
@@ -214,9 +215,12 @@ For a captured Commit whose sealed headers and values exceed one record
 job, the sorted inode merge observes each changed serial's
 original and final canonical values. That includes link-count changes,
 fresh values and removals released with a dropped directory. It records
-the same file roots and signed weights as the inode-table difference.
-Full windows of 1,024 weighted roots occupy 48 KiB each in the existing
-operation record scope. Its partial window is resident, together with
+the file roots and signed weights from the inode-table difference.
+Adjacent equal roots of the same sign share a length request if their
+combined link count fits in 64 bits.
+Each full window holds a one-byte tag and 1,024 digests. The payload is
+32 KiB when every weight is +1 and 48 KiB when it includes explicit signed
+weights. The partial window is resident, together with
 the existing bounded changed-directory hints. The count reads one
 window at a time.
 
@@ -236,11 +240,12 @@ as the canonical directory merge consumes it. The final inode merge checks
 each contributing parent's rebuilt root against its surviving directory
 value. A parent with a final tombstone contributes no binding hints. A mismatched proof fails the capture. If a final inode replaces a
 directory listing without an observed directory merge, Commit uses the
-canonical binding comparison for that root pair. The operation owner keeps the provisional and certified records in
-its existing Overlay database until reclamation.
+canonical binding comparison for that root pair. The producer proves the blocks in place and reuses the same rows
+for the final hint reader. If a removed directory contributed a binding,
+the existing canonical comparison supplies the hints for this root pair.
 
 One record holds at most 64 events and 17,408 bytes of encoded payload.
-A binding uses 17 bytes plus the full name in each stream. A provisional
+A binding uses 17 bytes plus the full name. An
 end-of-parent marker uses 41 bytes. The reader checks order across records
 and carries one write batch of at most 4,096 hints. An indexed keyset
 read holds up to 64 record blocks and 64 KiB of encoded bytes. Writes group
@@ -313,15 +318,15 @@ Project Init.
 ## Records (`namespace/records.rs`, `cursor.rs`)
 
 ```text
- operation_record scope (owner = OperationOwner, file_scope = 0)
+ private namespace index (file_scope = 0)
  key = kind (u32) .. serial (u64, big-endian)  -> key order = serial order
  +---------------------+-------------------------------------------+
  | CONTEXT 0x434E_0000 | reader identity, base, totals, sealed     |
  | HEADER  0x434E_0001 | parent serial -> changed-name count       |
- | VALUE   0x434E_0002 | serial -> dense rank if fresh, then the   |
+ | VALUE   0x434E_0002 | serial -> dense rank if fresh and the     |
  |                     | typed final inode value                   |
  +---------------------+-------------------------------------------+
- each changed file: same owner, file_scope = its serial
+ each changed file: temporary index, file_scope = its serial
 ```
 
 | Rule | Value | Source |
@@ -332,10 +337,30 @@ Project Init.
 | Second attempt in the same scope | Refused by the existing `CONTEXT` record | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
 | Digest lookups | `FILE_DIGEST_WINDOW` = 1,024: one `file_roots` and one `record_file_digests` call per captured inode page | [`digests.rs`](../../../../engine/crates/layerfs-vfs/src/ports/digests.rs) |
 
-Records live in the Workspace's overlay file as operation records
-([Overlay](../overlay/README.md)). No namespace-sized collection is held in
-memory; Content's own filesystem state uses the same scope through `Backing`
-([`records.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/records.rs)).
+The private VALUE codec uses 57 bytes for an inline inode with one link.
+Bit 6 in the tag marks the rank in place of the known link count. The decoder
+restores the count and the 16 zero padding bytes before canonical validation.
+Other values keep the full 73 bytes followed by the rank. Zero stands for an
+existing inode and a positive rank starts at one. Stored inode leaves are unchanged.
+
+The captured reader still pages sealed input from the Workspace. The
+producer owns the namespace index, and Content uses the same index through
+`Backing` ([records.rs](../../../../engine/crates/layerfs-vfs/src/construction/namespace/records.rs)).
+While namespace writes pause, one changed file may use the remaining
+part of the 100 MiB index budget. Its records are released before the
+next file. A full window of consecutive inode requests shares one ordered
+read when the values are present. During the final inode merge, each joined
+window first resolves fresh ranks, dropped parents and base records. Its last
+serial then permits the private index to reclaim complete VALUE pages through
+that key in batches. The iterator can hold later rows. A final sweep releases
+both the remaining values and headers, keeping CONTEXT for the attempt. The remaining notes move to the accounting
+and hint readers only for the matching roots. A moved head releases it before Merge starts.
+The Overlay owner still governs capture and release. Construction never
+sends its private notes to that owner. Standalone VFS callers can still
+supply an Overlay-backed scope for `CapturedFileEdits::prepare` and
+`CapturedNamespace::new`. The single-threaded reference test exercises
+that contract. Every Store Commit supplies `with_notes` unconditionally.
+New files stream complete runs without building an edit index.
 
 ## Outcome (`outcome.rs`)
 

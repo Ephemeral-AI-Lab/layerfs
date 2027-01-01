@@ -436,7 +436,7 @@ impl Ctx<'_, '_> {
 
     /// The binding decided at one name.
     pub(super) fn named(&self, target: u64, name: &PathName) -> ContentResult<Option<Option<u64>>> {
-        let bytes = self.spill.get(NAMED, placed(target, name))?;
+        let bytes = self.spill.named(target, name)?;
         bytes.map(|bytes| Ok(read_binding(&bytes)?.0)).transpose()
     }
 

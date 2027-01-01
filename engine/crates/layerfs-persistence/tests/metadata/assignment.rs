@@ -13,7 +13,7 @@ use layerfs_content::{
     FilesystemInput, FilesystemObjects, FilesystemResources, FinalizedConsumer, FinalizedObject,
     InodeUpdate, ObjectId, PathName,
 };
-use layerfs_persistence::MergeScratch;
+use layerfs_persistence::{MergeScratch, RESIDENT_BYTES};
 use layerfs_telemetry::timer::Timing;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -39,9 +39,6 @@ impl AuthenticatedObjects for Pool {
 
 const POLICY: ConstructionPolicy = ConstructionPolicy::frozen_default();
 
-// Each unrelated replacement takes a fresh plan point and a decided name.
-// This fills the plan's held tier before the first name of the hard link.
-const BEFORE: u64 = 24_000;
 const FRESH: u64 = 1_000_000;
 const DISTINCT: u64 = 811;
 const REPEAT: [u64; 4] = [809, 0, 808, 810];
@@ -59,7 +56,7 @@ enum Side {
 // Ours changes the first line, theirs the last. The many unrelated
 // names share one inode on base and theirs, separate inodes on ours.
 // The final group has the opposite arrangement.
-fn root(pool: &Pool, side: Side) -> FilesystemRootId {
+fn root(pool: &Pool, side: Side, before: u64) -> FilesystemRootId {
     let meta = |mode| {
         InodeMetadata::Inline(PortableMetadata {
             mode,
@@ -95,13 +92,13 @@ fn root(pool: &Pool, side: Side) -> FilesystemRootId {
         Side::Base | Side::Theirs => "x\ny\nz\n",
         Side::Ours => "ours\ny\nz\n",
     });
-    let tags = (0..BEFORE)
+    let tags = (0..before)
         .map(|_| None)
         .chain((0..DISTINCT).chain(REPEAT).map(Some));
     for (i, tag) in (0u64..).zip(tags) {
         let serial = match side {
-            Side::Base | Side::Theirs => 2 + i.saturating_sub(BEFORE - 1),
-            Side::Ours => 100_000 + i.min(BEFORE),
+            Side::Base | Side::Theirs => 2 + i.saturating_sub(before - 1),
+            Side::Ours => 100_000 + i.min(before),
         };
         changes.push((name(i), Some(serial)));
         if serial == inodes.last().unwrap().serial {
@@ -145,14 +142,24 @@ fn root(pool: &Pool, side: Side) -> FilesystemRootId {
 }
 
 #[test]
-fn backed_assignments_reuse_links_across_the_record_boundary() {
+fn late_assignments_reuse_links_across_the_record_boundary() {
+    // Exercise the same promotion after a large run of unrelated replacements.
+    check_assignments(24_000);
+}
+
+#[test]
+fn early_assignments_reuse_links_across_the_record_boundary() {
+    check_assignments(1);
+}
+
+fn check_assignments(before: u64) {
     let directory = Temp::new("merge-assign");
-    let mut records = MergeScratch::local(directory.path().to_owned()).begin();
+    let mut records = MergeScratch::local(directory.path().to_owned()).begin(RESIDENT_BYTES);
     let pool = Pool::default();
     let input = MergeInput {
-        base: root(&pool, Side::Base),
-        ours: root(&pool, Side::Ours),
-        theirs: root(&pool, Side::Theirs),
+        base: root(&pool, Side::Base, before),
+        ours: root(&pool, Side::Ours, before),
+        theirs: root(&pool, Side::Theirs, before),
         labels: ["ours", "theirs"],
         rules_from: RulesFrom::Ours,
         reuse_rules: None,
@@ -181,7 +188,7 @@ fn backed_assignments_reuse_links_across_the_record_boundary() {
     assert_eq!(serials.next(), Some(FRESH + DISTINCT));
     let tree = TreeTable::open(&pool, merged.root).unwrap();
     for (index, slot) in (0..DISTINCT).chain(REPEAT).enumerate() {
-        let file = tree.lookup(&pool, 1, &name(BEFORE + index as u64)).unwrap();
+        let file = tree.lookup(&pool, 1, &name(before + index as u64)).unwrap();
         assert_eq!(file, Some(FRESH + slot));
         assert!(tree.value(&pool, FRESH + slot).unwrap().is_some());
     }

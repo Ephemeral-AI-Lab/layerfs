@@ -246,9 +246,10 @@ deletion spends no table cells and remains exact.
 | Unequal file roots prove nothing; equality is decided by bytes | [`bytes.rs`](../../../../core/crates/layerfs-content/src/compare/bytes.rs) |
 | A merge walks only the deciding side's changes from the base | [`serial/walk.rs`](../../../../core/crates/layerfs-content/src/merge/serial/walk.rs) |
 | A merge result is an ordinary tree, built by the same backed update as a Commit | `finish` in [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
+| A plan serial fits the same eight-byte slot as a construction serial | Directory headers, final values and fresh markers share the zero-prefix serial key. Chunk and name keys retain both parts. See [`plan/rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
 | One source inode can yield several values | `Plan::assign` reuses the first matching serial. Both assignment readers validate every entry in order without collecting decoded values. Appending requests space for the old record and one entry together. See [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
 | Conflicts and `.lww` decisions are reported in path order | [`merge/roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs) |
-| Merge state beyond its memory hold spills to the caller's records | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Merge and Commit stream private records through a bounded in-memory index. If the index cannot fit them, the operation returns `Capacity` before publication | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 
 ## Limits and failures
 
@@ -264,7 +265,7 @@ deletion spends no table cells and remains exact.
 | Objects one cross-version demand carries | 128 (the directory window; 1 MiB of pages, one storage `PREPARED_LEAVES` window); a wider wave takes more demands | [`across.rs`](../../../../core/crates/layerfs-content/src/compare/across.rs) |
 | `/.lww` files per load | `MAXIMUM_RULE_FILES` 16, includes counted | [`rule/lww.rs`](../../../../core/crates/layerfs-content/src/merge/rule/lww.rs) |
 | Changed serials a bounded merge decides | the caller's `bound`, else `BoundedCapacityExceeded { what: "merge.bound" }`; the publication lane passes `LANE_MERGE_PATHS` = 1,024. Files whose inline mode or time alone the walked side changed are held to 8 times the bound | [`serial/walk.rs`](../../../../core/crates/layerfs-content/src/merge/serial/walk.rs), [`merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
-| Merge state in memory | `HELD_BYTES` 8 MiB, then the caller's records | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Merge state in memory | the caller's private record index with [operation-scoped memory](../../engine/store/README.md#merge-records), or resident records for a caller-bounded walk | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 | Decoded tree pages one merge keeps | `MERGE_PAGE_BYTES` 1 MiB, least recently used go first | [`merge/pages.rs`](../../../../core/crates/layerfs-content/src/merge/pages.rs) |
 | Ours and theirs in different scopes | `InvalidRecord("merge scope")` | [`merge/roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs) |
 | Malformed merge unit | `Units::new` error naming the unit or pattern | [`rule/units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) |

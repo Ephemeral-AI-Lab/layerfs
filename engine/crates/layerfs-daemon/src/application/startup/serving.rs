@@ -113,12 +113,9 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
 /// Control and kernel serving share the same Store handle and overlay owner;
 /// the Service's registry stays the sole authority for every mount. The
 /// Store takes its explicit serial low-water here, before any Workspace, and
-/// its merge spill folder: the overlay template's folder, on the Sandbox's
-/// own disk (never the Store, never the Sandbox's tmpfs). That folder
-/// outlives the daemon, so the names a killed daemon's spills left there are
-/// swept here, before any merge. Every daemon path (a Store opened at
-/// startup, installed, or kept after a late install failure) builds its
-/// Service here, so none merges without the folder. A pause of the Store's
+/// sets the optional Save pack folder beside the overlay template. This
+/// folder outlives the daemon, so startup sweeps abandoned names before
+/// opening the service. A pause of the Store's
 /// read-aheads is noted in `quiet` as a Commit is, so the heap is trimmed.
 pub fn service(
     store: Arc<Store>,

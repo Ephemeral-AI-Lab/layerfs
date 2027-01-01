@@ -53,6 +53,11 @@ pub(super) struct Tally {
 }
 impl Tally {
     pub fn encode(self) -> Vec<u8> {
+        match (self.gained, self.lost) {
+            (1, 0) => return vec![2],
+            (0, 1) => return vec![3],
+            _ => {}
+        }
         let mut bytes = Vec::with_capacity(17);
         bytes.push(1);
         bytes.extend_from_slice(&self.gained.to_be_bytes());
@@ -60,12 +65,13 @@ impl Tally {
         bytes
     }
     pub fn decode(bytes: &[u8]) -> ContentResult<Self> {
-        let number = |at: usize| {
-            let raw = bytes.get(at..at + 8)?;
-            Some(u64::from_be_bytes(raw.try_into().ok()?))
-        };
-        match (bytes.first(), number(1), number(9), bytes.len()) {
-            (Some(1), Some(gained), Some(lost), 17) => Ok(Self { gained, lost }),
+        match bytes {
+            [2] => Ok(Self { gained: 1, lost: 0 }),
+            [3] => Ok(Self { gained: 0, lost: 1 }),
+            [1, sums @ ..] if sums.len() == 16 => Ok(Self {
+                gained: u64::from_be_bytes(sums[..8].try_into().unwrap()),
+                lost: u64::from_be_bytes(sums[8..].try_into().unwrap()),
+            }),
             _ => Err(ContentError::InvalidRecord("filesystem reference row")),
         }
     }

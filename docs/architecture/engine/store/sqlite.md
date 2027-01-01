@@ -690,8 +690,7 @@ from one thread.
 ## Merge records
 
 A merge's records never reach the Store file on either engine: they stay in
-the merging process and spill past their resident bound to a private local
-file ([Store: merge records](README.md#merge-records)). The `merge_operation`
+the merging process in a bounded private index ([Store: merge records](README.md#merge-records)). The `merge_operation`
 and `merge_record` tables stay in the schema until the next Store format
 step drops them, with this sweep, the doctor's check and compaction's checks.
 
