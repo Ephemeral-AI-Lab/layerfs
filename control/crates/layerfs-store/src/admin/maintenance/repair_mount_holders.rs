@@ -202,15 +202,16 @@ fn audit_after(after: Option<&SdkValue>) -> Result<Option<GcAuditAfter>> {
     Ok(Some(GcAuditAfter { updated_ms, op_id }))
 }
 
-/// The actions on the live intents that hold the Branch: its mounts, and the
-/// Init, merge and removal operations at the Branch or its project.
-/// The same read-only preview as the repair call, on an already opened catalog.
-pub fn preview_catalog(
-    catalog: &dyn HistoryCatalog,
-    branch: BranchId,
+/// A bounded Store-wide mount preview for the PostgreSQL doctor. Use the
+/// same liveness and row formatting as the operator's Branch preview.
+pub fn preview_mounts(
+    store: &layerfs_persistence::PostgresHandles,
     limit: u32,
 ) -> Result<SdkValue> {
-    page(catalog, &intents(catalog, branch)?, "preview", limit, None)
+    let mounts = store
+        .mount_intents(limit.saturating_add(1))
+        .map_err(failed)?;
+    page(&store.history, &mounts, "preview", limit, None)
 }
 
 fn intents(catalog: &dyn HistoryCatalog, branch: BranchId) -> Result<Vec<GcIntent>> {
