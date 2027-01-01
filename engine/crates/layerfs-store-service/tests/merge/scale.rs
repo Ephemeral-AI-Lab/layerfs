@@ -509,8 +509,7 @@ fn large_record_sets_cost_the_store_nothing() {
     let after = writer();
     assert!(failure.is_none(), "{failure:?}");
     assert!(
-        work.peak_allocated_bytes > 8 << 20
-            && work.peak_allocated_bytes <= layerfs_persistence::RESIDENT_BYTES as u64,
+        work.peak_allocated_bytes > 8 << 20 && work.peak_allocated_bytes <= 100 << 20,
         "{work:?}"
     );
     assert_eq!(

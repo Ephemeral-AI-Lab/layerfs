@@ -234,10 +234,12 @@ the Branch is respected. Fold or release failure breaks the Workspace.
 | A fused request too large for one message | `Fused::Overflow`, nothing sent: the tail and the hints are published first, then the Commit alone is attempted fused | [`fused.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/fused.rs) |
 | New bindings past one hint transaction (4,096 rows) | The tail is published, then every binding recorded, then the Commit alone is attempted fused; no hint row precedes its objects | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs), [`hints.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/hints.rs) |
 
-Captured input is paged. The private namespace and current file indexes
-share a 100 MiB budget per Commit. Exceeding it refuses the attempt before
-publication. The limit covers charged record storage only. File content,
-input pages and Save buffers have separate lifetimes and bounds.
+Captured input is paged. Private namespace and current file records grow
+on demand. There is no fixed per-Commit byte ceiling. Many simultaneous
+changes can exhaust memory even though each page is small. A reported index
+allocation failure returns `Capacity` before publication. The OS can also
+terminate a process under memory pressure. Post-Commit [heap reclamation](../daemon/README.md#giving-memory-back)
+reduces idle resident memory. It cannot reduce peak demand during Commit.
 
 ## Demonstration
 

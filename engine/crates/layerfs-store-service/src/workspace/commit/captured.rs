@@ -64,8 +64,8 @@ impl CapturedLogical {
 }
 
 /// One private index for the captured namespace and one short-lived index
-/// for the changed file. File construction cannot interleave namespace
-/// writes, so a file can use exactly the budget left by the namespace.
+/// for the changed file. Both grow on demand and the file index is dropped
+/// before the next file.
 struct Notes {
     namespace: MergeRecords,
     file: Option<MergeRecords>,
@@ -77,7 +77,7 @@ impl layerfs_vfs::CommitNotes for Notes {
             &mut self.namespace
         } else {
             self.file
-                .get_or_insert_with(|| MergeRecords::memory(self.namespace.remaining_bytes()))
+                .get_or_insert_with(|| MergeRecords::memory(RESIDENT_BYTES))
         }
     }
 

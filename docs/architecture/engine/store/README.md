@@ -180,11 +180,12 @@ slots and the larger of the added width and the average width so far.
 A full page of single-link inline inode values requests 64 times 57 payload bytes.
 Additions of 512 bytes or more request only the missing space. Splits
 and removals shrink buffers when they become at most half full.
-The default allowance is 100 MiB per index, allocated on demand. It excludes
-caller batches, returned pages, allocator overhead, the Save and other
-operations. Work counters distinguish current and peak retained allocation.
-If the index cannot grow, the operation discards it and returns the first
-`Capacity` refusal. No partial root is published. There is no disk fallback.
+Commit and Merge allocate pages on demand with no fixed index cap or disk
+fallback. Retained bytes grow with live records and add up across concurrent
+operations. Work counters report current and peak index allocations, excluding
+caller batches, returned pages, allocator overhead and Save. A failed reserve
+discards the index and returns `Capacity` before publication. Process or host
+memory exhaustion can still terminate the operation without a reply.
 
 ### Save pack cache
 
