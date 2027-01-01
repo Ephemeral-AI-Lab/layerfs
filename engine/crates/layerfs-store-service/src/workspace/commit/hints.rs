@@ -206,6 +206,7 @@ pub(super) fn record_rows(
 /// catalog failure is kept to answer with its own cause.
 pub struct CatalogHints<'a> {
     catalog: &'a dyn HistoryCatalog,
+    recent_only: bool,
     /// The catalog failure that ended a lookup, if any.
     pub failure: RefCell<Option<HistoryError>>,
 }
@@ -215,13 +216,29 @@ impl<'a> CatalogHints<'a> {
     pub fn new(catalog: &'a dyn HistoryCatalog) -> Self {
         Self {
             catalog,
+            recent_only: false,
             failure: RefCell::new(None),
+        }
+    }
+
+    /// Timestamping checks the first bounded part of the recorded names.
+    /// It can walk the result if those names do not cover all live links.
+    pub fn for_stamping(catalog: &'a dyn HistoryCatalog) -> Self {
+        Self {
+            recent_only: true,
+            ..Self::new(catalog)
         }
     }
 }
 
 impl BindingHints for CatalogHints<'_> {
     fn bindings_of(&self, child: u64) -> ContentResult<Vec<(u64, PathName)>> {
+        if self.recent_only {
+            return Ok(self
+                .bindings_of_many(&[child])?
+                .remove(&child)
+                .unwrap_or_default());
+        }
         match self.catalog.bindings_of(child) {
             Ok(rows) => Ok(rows
                 .into_iter()
@@ -240,7 +257,13 @@ impl BindingHints for CatalogHints<'_> {
         &self,
         children: &[u64],
     ) -> ContentResult<std::collections::HashMap<u64, Vec<(u64, PathName)>>> {
-        match self.catalog.bindings_of_many(children) {
+        let rows = if self.recent_only {
+            self.catalog
+                .recent_bindings(children, &mut Default::default())
+        } else {
+            self.catalog.bindings_of_many(children)
+        };
+        match rows {
             Ok(map) => Ok(map
                 .into_iter()
                 .map(|(child, rows)| {

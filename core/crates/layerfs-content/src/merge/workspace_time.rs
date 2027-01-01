@@ -256,23 +256,33 @@ impl Files<'_> {
             return Ok(HashSet::new());
         }
         let after = &self.after;
-        let names = match self.input.hints {
-            Some(hints) => name_files(reader, hints, after, changed, &mut self.folders)?,
-            None => Vec::new(),
+        let (mut derived, unnamed) = match self.input.hints {
+            Some(hints) => named_derived(
+                reader,
+                hints,
+                after,
+                changed
+                    .iter()
+                    .map(|file| (file.serial, file.new.namespace_ref_count)),
+                &mut self.folders,
+                rules,
+            )?,
+            None => (
+                HashSet::new(),
+                changed.iter().map(|file| file.serial).collect(),
+            ),
         };
-        let mut derived: HashSet<u64> = names.iter().map(|(serial, _)| *serial).collect();
-        let serials = changed.iter().map(|file| file.serial);
-        let unnamed: Vec<u64> = serials.filter(|serial| !derived.contains(serial)).collect();
-        for (serial, path) in &names {
-            if rules.matching(path).is_none() {
-                derived.remove(serial);
-            }
-        }
         // Naming the others lists the whole tree. Under the lane they are
         // taken as sources instead, as a file no rule matches is.
         if !unnamed.is_empty() && self.input.lane.is_none() {
             if self.walked.is_none() {
-                self.walked = Some(collect_derived_serials(reader, after, after, Some(rules))?);
+                self.walked = Some(collect_derived_serials(
+                    reader,
+                    after,
+                    after,
+                    Some(rules),
+                    |_| true,
+                )?);
             }
             if let Some(walked) = &self.walked {
                 derived.extend(unnamed.iter().filter(|serial| walked.contains(serial)));
@@ -282,6 +292,33 @@ impl Files<'_> {
     }
 }
 
+/// Derived serials and those still unnamed in one window of (serial, link count).
+/// Both stamps require every live name of a hard link to match.
+pub(super) fn named_derived(
+    reader: &dyn AuthenticatedObjects,
+    hints: &dyn BindingHints,
+    tree: &TreeTable,
+    changed: impl Iterator<Item = (u64, u64)>,
+    folders: &mut HashMap<u64, String>,
+    rules: &super::Rules,
+) -> ContentResult<(HashSet<u64>, Vec<u64>)> {
+    let files: BTreeMap<_, _> = changed.map(|(id, links)| (id, links.max(1))).collect();
+    let files: Vec<_> = files.into_iter().collect();
+    let names = name_files(reader, hints, tree, &files, folders)?;
+    let mut derived: HashSet<u64> = names.iter().map(|(serial, _)| *serial).collect();
+    let unnamed = files
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| !derived.contains(id))
+        .collect();
+    for (serial, path) in names {
+        if rules.matching(&path).is_none() {
+            derived.remove(&serial);
+        }
+    }
+    Ok((derived, unnamed))
+}
+
 /// Every path in `tree` of each of the `changed` files that recorded bindings
 /// name completely, each binding checked against the tree: one lookup of them
 /// for the files and one per folder level not named before.
@@ -289,7 +326,7 @@ fn name_files(
     reader: &dyn AuthenticatedObjects,
     hints: &dyn BindingHints,
     tree: &TreeTable,
-    changed: &[File],
+    changed: &[(u64, u64)],
     folders: &mut HashMap<u64, String>,
 ) -> ContentResult<Vec<(u64, String)>> {
     if folders.len() >= FOLDERS {
@@ -300,27 +337,38 @@ fn name_files(
     let checked = |children: &[(u64, u64)]| -> ContentResult<Vec<(u64, u64, PathName)>> {
         let serials: Vec<u64> = children.iter().map(|(serial, _)| *serial).collect();
         let mut recorded = hints.bindings_of_many(&serials)?;
+        let mut pending = serials.into_iter().flat_map(|serial| {
+            let mut bindings = recorded.remove(&serial).unwrap_or_default();
+            bindings.sort_unstable();
+            bindings.dedup();
+            bindings.into_iter().map(move |binding| (serial, binding))
+        });
         let mut out = Vec::with_capacity(children.len());
-        for (serial, links) in children {
-            let bindings = recorded.remove(serial).unwrap_or_default();
-            let bindings: BTreeSet<_> = bindings.into_iter().collect();
-            let first = out.len();
-            for (parent, name) in bindings {
-                if tree.lookup(reader, parent, &name)? == Some(*serial) {
-                    out.push((*serial, parent, name));
+        let mut counts = HashMap::new();
+        loop {
+            let (ids, batch): (Vec<_>, Vec<_>) = pending.by_ref().take(WINDOW).unzip();
+            if batch.is_empty() {
+                break;
+            }
+            let found = tree.lookups(reader, &batch)?;
+            for ((parent, name), (serial, bound)) in
+                batch.into_iter().zip(ids.into_iter().zip(found))
+            {
+                if bound == Some(serial) {
+                    out.push((serial, parent, name));
+                    *counts.entry(serial).or_insert(0u64) += 1;
                 }
             }
-            if ((out.len() - first) as u64) < *links {
-                out.truncate(first);
+        }
+        for (serial, links) in children {
+            if counts.get(serial).copied().unwrap_or_default() < *links {
+                counts.remove(serial);
             }
         }
+        out.retain(|(serial, _, _)| counts.contains_key(serial));
         Ok(out)
     };
-    let files: BTreeMap<u64, u64> = changed
-        .iter()
-        .map(|file| (file.serial, file.new.namespace_ref_count.max(1)))
-        .collect();
-    let files = checked(&files.into_iter().collect::<Vec<_>>())?;
+    let files = checked(changed)?;
     // Folders above them, a level at a time, until every parent is named.
     let mut levels: Vec<Vec<(u64, u64, PathName)>> = Vec::new();
     let mut above: BTreeSet<u64> = files.iter().map(|(_, parent, _)| *parent).collect();

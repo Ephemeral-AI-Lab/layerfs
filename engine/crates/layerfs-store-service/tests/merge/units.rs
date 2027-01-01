@@ -520,6 +520,152 @@ fn units_come_before_lww_rules_which_still_apply_outside() {
 }
 
 #[test]
+fn stamp_candidates_need_only_a_bounded_part_of_the_name_history() {
+    use layerfs_content::compare::BindingHints;
+    use layerfs_history::BindingHint;
+    use layerfs_store_service::store::CatalogHints;
+
+    let fixture = seeded("stamp-recent");
+    let catalog = fixture.service.store.history();
+    let child = 90_001;
+    for i in 0..160 {
+        catalog
+            .record_bindings(&[BindingHint {
+                child,
+                parent: 1,
+                name: format!("old-{i}").into_bytes(),
+            }])
+            .unwrap();
+    }
+    let all = CatalogHints::new(catalog).bindings_of(child).unwrap();
+    assert_eq!(all.len(), 160);
+    let hints = CatalogHints::for_stamping(catalog);
+    let recent = hints
+        .bindings_of_many(&[child])
+        .unwrap()
+        .remove(&child)
+        .unwrap();
+    assert!(recent.len() < all.len());
+    assert!(recent.iter().any(|(_, name)| name.as_str() == "old-159"));
+    fixture.cleanup();
+}
+
+#[test]
+fn unit_rules_deleted_on_both_sides_do_not_silently_overwrite_a_conflict() {
+    let fixture = Fixture::new("unit-rule-delete", |src| {
+        fs::write(src.join(".lww"), "*.gen\n").unwrap();
+        fs::write(src.join("out.gen"), "base\n").unwrap();
+        2
+    });
+    sides(
+        &fixture,
+        ("l", vec![rm("/.lww"), write("/out.gen", "left\n")]),
+        ("r", vec![rm("/.lww"), write("/out.gen", "right\n")]),
+    );
+    let before = root_of(&fixture, "l");
+    let refused = fixture
+        .try_call(
+            "branch.merge",
+            vec![
+                ("branch", text("l")),
+                ("with", text("r")),
+                ("units", bare(&["/.lww"])),
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(refused.detail.get("paths"), Some(&bare(&["/out.gen"])));
+    assert_eq!(root_of(&fixture, "l"), before);
+    fixture.cleanup();
+}
+
+#[test]
+fn unit_rules_use_the_destination_include_even_when_the_incoming_file_wins() {
+    let fixture = Fixture::new("unit-rule-include", |src| {
+        fs::write(src.join(".lww"), "%include filter\n").unwrap();
+        fs::write(src.join("filter"), "base-only\n").unwrap();
+        fs::write(src.join("out.gen"), "base\n").unwrap();
+        3
+    });
+    sides(
+        &fixture,
+        (
+            "l",
+            vec![write("/filter", "*.gen\n"), write("/out.gen", "left\n")],
+        ),
+        (
+            "r",
+            vec![write("/filter", "other\n"), write("/out.gen", "right\n")],
+        ),
+    );
+    let reply = merge(&fixture, "m", Some(bare(&["/filter"]))).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(read(&fixture, "m", "/filter").as_deref(), Some("other\n"));
+    assert_eq!(read(&fixture, "m", "/out.gen").as_deref(), Some("right\n"));
+    let Some(SdkValue::List(lww)) = reply.get("lww") else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(lww.len(), 1);
+    assert_eq!(lww[0].get_text("path"), Some("/out.gen"));
+    fixture.cleanup();
+}
+
+#[test]
+fn unit_rules_still_classify_output_when_reverting_ours_leaves_only_the_base() {
+    let fixture = Fixture::new("unit-rule-stamp", |src| {
+        fs::write(src.join(".lww"), "a.gen\n").unwrap();
+        fs::write(src.join("out.gen"), "base\n").unwrap();
+        2
+    });
+    fixture.fork("l");
+    fixture.fork("r");
+    fixture.workspace_commit("l", &[Change::Write("/.lww", b"*.gen\n")], 1, || {});
+    fixture.workspace_commit(
+        "r",
+        &[
+            Change::Write("/.lww", b"b.gen\n"),
+            Change::Mtime("/.lww", 125),
+            Change::Write("/out.gen", b"next\n"),
+        ],
+        2,
+        || {},
+    );
+    let reply = merge(&fixture, "m", Some(bare(&["/.lww"]))).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(read(&fixture, "m", "/out.gen").as_deref(), Some("next\n"));
+    let stat = fixture.call(
+        "file.stat",
+        vec![("branch", text("m")), ("path", text("/out.gen"))],
+    );
+    // The incoming Workspace wrote the derived output at 123 s.
+    assert_eq!(stat.get_int("modifiedMs"), Some(123_000));
+    fixture.cleanup();
+}
+
+#[test]
+fn unit_rules_report_comments_from_the_destination_before_reverting() {
+    let fixture = Fixture::new("unit-rule-comment", |src| {
+        fs::write(src.join("out.gen"), "base\n").unwrap();
+        1
+    });
+    let rule = "*.gen # generated";
+    sides(
+        &fixture,
+        ("l", vec![write("/.lww", rule), write("/out.gen", "left\n")]),
+        (
+            "r",
+            vec![write("/.lww", "*.gen\n"), write("/out.gen", "right\n")],
+        ),
+    );
+    let refused = merge(&fixture, "m", Some(bare(&["/.lww"]))).unwrap_err();
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(refused.detail.get("paths"), Some(&bare(&["/out.gen"])));
+    assert_eq!(refused.detail.get("lwwComments"), Some(&bare(&[rule])));
+    fixture.fork("m");
+    fixture.cleanup();
+}
+
+#[test]
 fn a_long_unit_list_is_truncated_by_its_byte_window() {
     const UNITS: usize = 60;
     let fixture = Fixture::new("f057-window", |source| {

@@ -6,7 +6,7 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::plan::{
     build,
-    spill::{Spill, SpillStack},
+    spill::{single, Spill, SpillStack, DERIVED_NAMES},
 };
 use super::rule::lww::Rules;
 use super::workspace_time::Files;
@@ -15,7 +15,7 @@ use crate::compare::{
     changes::{ChangeWalk, Pair},
     pages::{Difference, ReadAhead},
     tree::inode_differences,
-    DifferenceWork,
+    BindingHints, DifferenceWork,
 };
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::attribute::{portable_root, read_portable, AttributeReadWork};
@@ -51,6 +51,8 @@ pub struct MergeTimeContext<'a> {
     /// Derived-artifact rules from `/.lww`. Changed files matching these rules are not
     /// stamped forward to the merge clock (and are clamped strictly below it when needed).
     pub derived: Option<&'a Rules>,
+    /// Recorded names to check against the result for stamp candidates.
+    pub hints: Option<&'a dyn BindingHints>,
 }
 
 /// Stamps additions and content changes against the destination's visible root.
@@ -118,6 +120,7 @@ pub(super) fn collect_derived_serials(
     base: &TreeTable,
     result: &TreeTable,
     derived: Option<&Rules>,
+    wanted: impl Fn(u64) -> bool,
 ) -> ContentResult<HashSet<u64>> {
     let has_rules = derived.is_some_and(|r| !r.is_empty());
     let mut matched = HashSet::new();
@@ -125,31 +128,103 @@ pub(super) fn collect_derived_serials(
     if !has_rules {
         return Ok(matched);
     }
-    // It enters every folder, so each window's listings are located at once.
-    let mut walk = ChangeWalk::full(reader, base, result, None)?.prelocating();
-    while let Some(pair) = walk.next_pair()? {
-        let (path, b, s) = &pair;
-        if let Some(entry) = s {
-            if entry.value.kind != InodeKind::Directory {
-                let is_derived = derived.is_some_and(|r| r.matching(path).is_some());
-                if is_derived {
-                    matched.insert(entry.serial);
-                } else if entry.value.namespace_ref_count > 1 {
-                    // Only a file with another name can be in `matched`.
-                    non_derived.insert(entry.serial);
-                }
+    visit_files(reader, base, result, |path, serial, links| {
+        if wanted(serial) {
+            if derived.is_some_and(|r| r.matching(path).is_some()) {
+                matched.insert(serial);
+            } else if links > 1 {
+                non_derived.insert(serial);
             }
         }
-        let b_dir = b.is_some_and(|e| e.value.kind == InodeKind::Directory);
-        let s_dir = s.is_some_and(|e| e.value.kind == InodeKind::Directory);
-        if b_dir || s_dir {
-            walk.enter(&pair as &Pair)?;
-        }
-    }
+        Ok(false)
+    })?;
     for serial in non_derived {
         matched.remove(&serial);
     }
     Ok(matched)
+}
+
+/// Visit result names up to the first true answer. Prelocate one window
+/// of folder listings at a time, including on the full fallback walk.
+fn visit_files(
+    reader: &dyn AuthenticatedObjects,
+    base: &TreeTable,
+    result: &TreeTable,
+    mut stop: impl FnMut(&str, u64, u64) -> ContentResult<bool>,
+) -> ContentResult<()> {
+    let mut walk = ChangeWalk::full(reader, base, result, None)?.prelocating();
+    while let Some(pair) = walk.next_pair()? {
+        let (path, _, entry) = &pair;
+        if let Some(file) = entry.filter(|file| file.value.kind != InodeKind::Directory) {
+            if stop(path, file.serial, file.value.namespace_ref_count)? {
+                break;
+            }
+        }
+        walk.enter(&pair as &Pair)?;
+    }
+    Ok(())
+}
+
+/// A single matching name is proof only for a file with one link. Count
+/// matching names in the merge's bounded scratch records, so a tree of
+/// mixed links needs no resident set of all its serials.
+fn last_matching_name(spill: &Spill<'_>, serial: u64, links: u64) -> ContentResult<bool> {
+    if links <= 1 {
+        return Ok(true);
+    }
+    let key = single(serial);
+    let Some(old) = spill.get(DERIVED_NAMES, key)? else {
+        spill.insert(DERIVED_NAMES, key, 1u64.to_be_bytes().to_vec())?;
+        return Ok(false);
+    };
+    let count = u64::from_be_bytes(
+        old.as_slice()
+            .try_into()
+            .map_err(|_| ContentError::InvalidRecord("merge derived name count"))?,
+    )
+    .checked_add(1)
+    .ok_or(ContentError::InvalidRecord("merge derived name count"))?;
+    if count == links {
+        return Ok(true);
+    }
+    spill.replace(DERIVED_NAMES, key, old, count.to_be_bytes().to_vec())?;
+    Ok(false)
+}
+
+/// Check every name of each stamp candidate, including replacements at a
+/// name whose new inode did not itself change.
+fn candidate_outputs(
+    edit: &Edit<'_, '_, '_, '_>,
+    result: &TreeTable,
+    rules: &Rules,
+    hints: &dyn BindingHints,
+    sources: &HashSet<u64>,
+) -> ContentResult<HashSet<u64>> {
+    let changed = &edit.changed_inodes;
+    let mut folders = HashMap::new();
+    let mut derived = HashSet::new();
+    let mut files = changed
+        .iter()
+        .filter(|(id, _)| !sources.contains(*id))
+        .map(|(&id, value)| (id, value.namespace_ref_count))
+        .peekable();
+    while files.peek().is_some() {
+        let (matched, unnamed) = super::workspace_time::named_derived(
+            edit.reader,
+            hints,
+            result,
+            files.by_ref().take(FILES),
+            &mut folders,
+            rules,
+        )?;
+        if !unnamed.is_empty() {
+            return collect_derived_serials(edit.reader, result, result, Some(rules), |id| {
+                changed.contains_key(&id) && !sources.contains(&id)
+            });
+        }
+        derived.extend(matched);
+    }
+    Ok(derived)
 }
 
 /// Pass 2 of a divergent merge: adds to the files to stamp every file `ours`
@@ -344,12 +419,54 @@ fn stamp(
     let mut derived_serials = HashSet::new();
     if let Some(ctx) = context {
         let base_tree = TreeTable::open(reader, ctx.base)?;
-        if edit.content_changed && ctx.derived.is_some_and(|r| !r.is_empty()) {
-            derived_serials = collect_derived_serials(reader, &base_tree, &result, ctx.derived)?;
-        }
-        if edit.content_changed && !derived_serials.is_empty() && ctx.base != before {
-            let theirs_tree = TreeTable::open(reader, ctx.theirs)?;
-            restamp_sources(&mut edit, &base_tree, &before_tree, &result, &theirs_tree)?;
+        if let Some(rules) = ctx
+            .derived
+            .filter(|r| edit.content_changed && !r.is_empty())
+        {
+            // If the result is theirs, any file kept from ours already has
+            // their bytes. Otherwise even one untouched output can require
+            // stamping retained sources. The first proven output is enough.
+            let may_restamp = before != ctx.base && after != ctx.theirs;
+            let mut found = false;
+            let mut sources = HashSet::new();
+            if may_restamp || ctx.hints.is_none() {
+                visit_files(reader, &base_tree, &result, |path, serial, links| {
+                    if rules.matching(path).is_none() {
+                        // One nonmatching name proves a source, even for a
+                        // hard link. Never query these candidates again.
+                        if ctx.hints.is_some() && edit.changed_inodes.contains_key(&serial) {
+                            sources.insert(serial);
+                        }
+                        return Ok(false);
+                    }
+                    if !last_matching_name(&spill, serial, links)? {
+                        return Ok(false);
+                    }
+                    if may_restamp && !found {
+                        let theirs_tree = TreeTable::open(reader, ctx.theirs)?;
+                        restamp_sources(
+                            &mut edit,
+                            &base_tree,
+                            &before_tree,
+                            &result,
+                            &theirs_tree,
+                        )?;
+                        found = true;
+                    }
+                    if ctx.hints.is_some() {
+                        return Ok(true);
+                    }
+                    // Without hints, finish this walk. All candidates are
+                    // now known and no earlier file qualified as output.
+                    if edit.changed_inodes.contains_key(&serial) {
+                        derived_serials.insert(serial);
+                    }
+                    Ok(false)
+                })?;
+            }
+            if let Some(hints) = ctx.hints.filter(|_| !may_restamp || found) {
+                derived_serials = candidate_outputs(&edit, &result, rules, hints, &sources)?;
+            }
         }
     }
 
@@ -486,9 +603,7 @@ pub(super) struct Edit<'a, 'objects, 'records, 'spill> {
     pub(super) directories: SpillStack,
     pub(super) keep_replacement_time: bool,
     content_changed: bool,
-    /// The files to stamp, by serial: one entry per changed file, so this
-    /// map, like the two sets of `collect_derived_serials`, is sized by the
-    /// change.
+    /// One entry per file that may need a new time.
     changed_inodes: HashMap<u64, InodeValue>,
     /// Set for a merge a Workspace installs: its files are decided there, a
     /// window at a time, and not held in `changed_inodes`.

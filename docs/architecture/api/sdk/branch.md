@@ -206,8 +206,14 @@ changes. If `branch` already holds `from`, merging in place answers `unchanged`.
 A divergent merge or an advance that brings in file contents writes one
 merge Commit, with `branch`'s head as `parent` when it is a Commit and
 `from`'s head as `second_parent`. In a merge Commit, new and content-changed
-files take the merge time, and unchanged files keep the destination's time,
-as do folders whose listing (names and the inodes they bind) is unchanged.
+source files take the merge time. In a divergent merge using `/.lww`, changed
+files matching the destination's rules at every name are derived output.
+They keep their incoming time if it precedes the merge clock and otherwise
+are set just before it. A retained local source can also be stamped when
+the merge brings content into a tree with derived output
+([merge times](../../core/compare-and-merge/merge.md#branch-merge-timestamps)).
+Other unchanged files and folders with unchanged listings keep the
+destination's time.
 The merge time is the merge's own wall clock (later when a changed file
 already holds a later time), so a source the merge changed looks newer than
 output built before it. Two merges of the same sides therefore give the
@@ -218,7 +224,9 @@ alone, and `commit diff` between the two results lists each such path as
 writes the result to a new Branch and changes neither side. `main` takes
 changes through `publish`. Merging into it without `--into` is `InvalidInput`.
 
-The `/.lww` rules of `branch` decide paths both sides changed:
+The merge uses `/.lww` and its included files as they were on `branch`
+when the merge began. A unit can select new versions of those files for
+the result. Those versions take effect on subsequent merges.
 `overwritten` lists the paths a newer-write-wins rule took (the first 20,
 then `overwritten_count`). `--units` groups paths into units; a unit both
 sides changed comes whole from the side with the later write, and

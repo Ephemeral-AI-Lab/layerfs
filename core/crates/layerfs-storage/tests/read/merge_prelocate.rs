@@ -796,6 +796,7 @@ fn stamp(
                 base: FilesystemRootId(roots[0]),
                 theirs: FilesystemRootId(roots[2]),
                 derived: Some(rules),
+                hints: None,
             }),
             &mut records,
             timing,

@@ -46,6 +46,29 @@ pub fn merge_roots(
     records: Option<&mut dyn IndexedEditBacking>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<MergeOutcome> {
+    merge_roots_with_destination(reader, consumer, input, input.ours, fresh, records, timing)
+}
+
+/// Like [`merge_roots`], with the visible destination before reverting lost
+/// units. A revert can replace `/.lww` or any file it includes. Only the
+/// trees being merged change in that step, never the rules for this merge.
+pub fn merge_roots_with_destination(
+    reader: &dyn AuthenticatedObjects,
+    consumer: &mut dyn FinalizedConsumer,
+    input: &MergeInput<'_>,
+    destination: FilesystemRootId,
+    fresh: &mut dyn FnMut() -> ContentResult<u64>,
+    records: Option<&mut dyn IndexedEditBacking>,
+    timing: &TimingScope<'_, Active>,
+) -> ContentResult<MergeOutcome> {
+    let reverted = destination != input.ours;
+    if reverted
+        && (input.rules_from != RulesFrom::Ours
+            || input.bound.is_some()
+            || input.reuse_rules.is_some())
+    {
+        return Err(ContentError::InvalidRecord("merge unit rules"));
+    }
     if input.decide_from == WalkSide::Smaller && input.bound.is_some() {
         return Err(ContentError::InvalidRecord(
             "merge bound with a probed side",
@@ -55,7 +78,13 @@ pub fn merge_roots(
         root: input.theirs,
         conflicts: Vec::new(),
         lww: Vec::new(),
-        rules: None,
+        // Even a shortcut after reverting a unit needs the original rules
+        // to distinguish derived output when stamping the merged tree.
+        rules: if reverted {
+            Some(LoadedRules::read(reader, destination, timing)?)
+        } else {
+            None
+        },
         verdicts: Vec::new(),
         decided: 0,
         work: DifferenceWork::default(),
@@ -91,8 +120,9 @@ pub fn merge_roots(
     // has the same identity on this merge's rules side; one mismatch, an
     // added or a removed rule file included, loads again. A reuse borrows:
     // the lane's hold must not grow with the rule count (#341).
-    let loaded = match input.reuse_rules {
-        Some(reuse) if reuse.reusable(&mut resolver, rules_side)? => None,
+    let loaded = match (outcome.rules.take(), input.reuse_rules) {
+        (Some(original), _) => Some(original),
+        (None, Some(reuse)) if reuse.reusable(&mut resolver, rules_side)? => None,
         _ => Some(LoadedRules::load(
             &mut resolver,
             rules_side,
@@ -327,7 +357,7 @@ impl LoadedRules {
         Ok(Self { rules, files })
     }
 
-    /// The rules `root` holds, for a merge that needed none to decide.
+    /// Reads the rules from a root separate from the merge's working trees.
     pub(super) fn read(
         reader: &dyn AuthenticatedObjects,
         root: FilesystemRootId,
