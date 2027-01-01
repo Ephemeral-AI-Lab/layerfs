@@ -356,6 +356,7 @@ impl State<'_> {
             losing: &mut self.losing,
             packs: &mut self.packs,
             pool: &mut self.pool,
+            groups: &mut self.groups,
             decode: &mut self.decode,
             chain: &mut self.chain,
             chain_total: &mut self.chain_total,

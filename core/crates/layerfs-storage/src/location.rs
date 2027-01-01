@@ -170,6 +170,16 @@ pub trait Source {
     fn crosses(&self, _child: &ObjectLocation, _id: ObjectId) -> bool {
         false
     }
+    /// Eligible locations of `ids` in one batch when the source supports it.
+    fn locate_batch(&self, ids: &[ObjectId], ceiling: i64) -> StorageResult<Vec<ObjectLocation>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(loc) = self.location(*id, ceiling)? {
+                out.push(loc);
+            }
+        }
+        Ok(out)
+    }
     /// Whether a location of `id` is held already; asks nothing. Default: no.
     fn located(&self, _id: ObjectId) -> bool {
         false

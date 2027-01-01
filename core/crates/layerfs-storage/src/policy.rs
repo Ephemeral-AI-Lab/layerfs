@@ -297,13 +297,17 @@ pub const INODE_LEAF_LIMIT: usize = 8_192;
 /// and overstated the real bound by an order of magnitude.
 pub const METADATA_INDEX_VALUES: usize = 131_072;
 /// Persisted storage policy: one profile plus the configurable construction values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// `metadata_delta_mode` is an unpersisted in-memory write-side policy and is
+/// excluded from equality so reader/store policy checks compare only persisted fields.
+#[derive(Clone, Copy, Debug)]
 pub struct StoragePolicy {
     format_profile: u8,
     small_file_threshold_bytes: u64,
     whole_file_delta_max_depth: u8,
     chunk_delta_max_depth: u8,
     metadata_delta_max_depth: u8,
+    metadata_delta_mode: crate::encoding::delta::retention::MetadataDeltaMode,
 }
 
 impl StoragePolicy {
@@ -316,6 +320,7 @@ impl StoragePolicy {
             whole_file_delta_max_depth: construction.whole_file_delta_max_depth(),
             chunk_delta_max_depth: construction.chunk_delta_max_depth(),
             metadata_delta_max_depth: DEFAULT_METADATA_DELTA_MAX_DEPTH,
+            metadata_delta_mode: crate::encoding::delta::retention::MetadataDeltaMode::KeepAll,
         }
     }
 
@@ -332,6 +337,7 @@ impl StoragePolicy {
             whole_file_delta_max_depth,
             chunk_delta_max_depth,
             metadata_delta_max_depth: DEFAULT_METADATA_DELTA_MAX_DEPTH,
+            metadata_delta_mode: crate::encoding::delta::retention::MetadataDeltaMode::KeepAll,
         }
     }
 
@@ -339,6 +345,20 @@ impl StoragePolicy {
     pub const fn with_metadata_depth(mut self, metadata_delta_max_depth: u8) -> Self {
         self.metadata_delta_max_depth = metadata_delta_max_depth;
         self
+    }
+
+    /// Builds a candidate with an explicit write-side metadata delta retention mode (#1601).
+    pub const fn with_metadata_delta_mode(
+        mut self,
+        mode: crate::encoding::delta::retention::MetadataDeltaMode,
+    ) -> Self {
+        self.metadata_delta_mode = mode;
+        self
+    }
+
+    /// Configured write-side metadata delta retention mode (in-memory only, not persisted).
+    pub const fn metadata_delta_mode(self) -> crate::encoding::delta::retention::MetadataDeltaMode {
+        self.metadata_delta_mode
     }
 
     /// Rejects any profile or value this slice does not implement.
@@ -400,6 +420,18 @@ impl StoragePolicy {
         )
     }
 }
+
+impl PartialEq for StoragePolicy {
+    fn eq(&self, other: &Self) -> bool {
+        self.format_profile == other.format_profile
+            && self.small_file_threshold_bytes == other.small_file_threshold_bytes
+            && self.whole_file_delta_max_depth == other.whole_file_delta_max_depth
+            && self.chunk_delta_max_depth == other.chunk_delta_max_depth
+            && self.metadata_delta_max_depth == other.metadata_delta_max_depth
+    }
+}
+
+impl Eq for StoragePolicy {}
 
 impl Default for StoragePolicy {
     fn default() -> Self {

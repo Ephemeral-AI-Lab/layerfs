@@ -192,6 +192,10 @@ pub(super) struct State<'a> {
     pub(super) ahead: Option<std::sync::Arc<super::prepare::ahead::Shared>>,
     /// The current page's chunk trials prepared ahead (`prepare/trials.rs`).
     pub(super) trials: super::prepare::trials::Trials,
+    /// Write-side metadata delta retention mode for this Save (#1601).
+    pub(super) retention_mode: crate::encoding::delta::retention::MetadataDeltaMode,
+    /// Bounded per-Save metadata retention tracker (allocated only when active).
+    pub(super) retention: Option<Box<crate::encoding::delta::retention::RetentionTracker>>,
 }
 impl<'a> State<'a> {
     pub(super) fn new(storage: &'a Storage) -> StorageResult<Self> {
@@ -251,9 +255,16 @@ impl<'a> State<'a> {
             peers: vec![None; super::publish::register::IN_FLIGHT],
             ahead: None,
             trials: Default::default(),
+            retention_mode: storage.policy().metadata_delta_mode(),
+            retention: None,
             next_pack: 0,
             pack_end: 0,
         };
+        if state.retention_mode.needs_tracker() {
+            state.retention = Some(Box::new(
+                crate::encoding::delta::retention::RetentionTracker::new(state.retention_mode),
+            ));
+        }
         state.reserve_initial()?;
         Ok(state)
     }

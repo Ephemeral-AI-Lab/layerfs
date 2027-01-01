@@ -34,6 +34,8 @@ struct Base {
     read_depth: u8,
     chain_canonical: u64,
     chain_encoded: u64,
+    /// Unpooled canonical bytes, kept only when write-side retention tracking is active.
+    canonical: Option<Vec<u8>>,
 }
 
 /// Candidate filter of one value: a 64-bit mix of all 73 bytes. A filter of
@@ -134,17 +136,39 @@ impl State<'_> {
         // waits for it, and the bases are read and tried again: another
         // writer's body of it may hold other ordinals (#1439). The values of
         // this leaf keep theirs.
-        loop {
+        let already_noted = loop {
             let counted = self.pool_stats;
-            let Some(record) = self.pooled_program(object, &bases, &body, &full)? else {
-                break;
+            let retention_counted = self.retention.as_ref().map(|tracker| tracker.counters);
+            let (Some(record), noted) = self.pooled_program(object, &bases, &body, &full)? else {
+                break None;
             };
             match record.base.filter(|base| self.unsettled(*base)) {
-                None => return Ok(record),
+                None => {
+                    if let Some(tracker) = self.retention.as_deref_mut() {
+                        for &id in advisory {
+                            if Some(id) != record.base && Some(id) != noted {
+                                tracker.note_broken_base(id);
+                            }
+                        }
+                    }
+                    return Ok(record);
+                }
                 Some(base) => {
                     self.pool_stats = counted;
+                    if let (Some(tracker), Some(rc)) =
+                        (self.retention.as_deref_mut(), retention_counted)
+                    {
+                        tracker.counters = rc;
+                    }
                     self.store_first(base)?;
                     bases = self.pooled_bases(advisory, &mut BTreeMap::new())?;
+                }
+            }
+        };
+        if let Some(tracker) = self.retention.as_deref_mut() {
+            for &id in advisory {
+                if Some(id) != already_noted {
+                    tracker.note_broken_base(id);
                 }
             }
         }
@@ -167,9 +191,13 @@ impl State<'_> {
         bases: &[Base],
         body: &[u8],
         full: &[u8],
-    ) -> StorageResult<Option<EncodedRecord>> {
+    ) -> StorageResult<(Option<EncodedRecord>, Option<ObjectId>)> {
+        if self.retention_mode == crate::encoding::delta::retention::MetadataDeltaMode::AlwaysFull {
+            return Ok((None, None));
+        }
         let capacities = self.storage.capacities();
         let cap = capacities.metadata_delta_max_depth;
+        let mut already_noted = None;
         for base in bases {
             // Another writer built the base on this very leaf (`select.rs`, #1439).
             if base.depth > 0 && self.storage.source.located_here(&object.id()) {
@@ -206,22 +234,53 @@ impl State<'_> {
             super::super::SaveProfile::charge(&mut self.profile.delta_ns, started);
             if let Some(program) = program? {
                 if program.len() < full.len() {
-                    self.pool_stats.delta_leaves += 1;
                     let depth = base.depth.saturating_add(1);
+                    if let (Some(tracker), Some(base_canonical)) =
+                        (self.retention.as_deref_mut(), base.canonical.as_deref())
+                    {
+                        let source = WaveSource {
+                            fetch: &self.storage.source,
+                            packer: &self.packer,
+                            signatures: &self.signatures,
+                            values: &self.values,
+                        };
+                        let saving = full.len().saturating_sub(program.len());
+                        if tracker.should_store_full(
+                            ObjectRole::InodeLeaf,
+                            base.id,
+                            base_canonical,
+                            object.canonical(),
+                            saving,
+                            depth,
+                            &source,
+                            &capacities,
+                            &mut self.packs,
+                            &mut self.pool,
+                            &mut self.groups,
+                            &mut self.decode,
+                        )? {
+                            already_noted = Some(base.id);
+                            break;
+                        }
+                    }
+                    self.pool_stats.delta_leaves += 1;
                     crate::encoding::delta::select::note_depth(&mut self.pool_stats.depths, depth);
-                    return Ok(Some(EncodedRecord {
-                        lane: PackLane::Ordinary,
-                        record: program,
-                        canonical_length: object.canonical_len(),
-                        raw_length: body.len(),
-                        base: Some(base.id),
-                        depth,
-                    }));
+                    return Ok((
+                        Some(EncodedRecord {
+                            lane: PackLane::Ordinary,
+                            record: program,
+                            canonical_length: object.canonical_len(),
+                            raw_length: body.len(),
+                            base: Some(base.id),
+                            depth,
+                        }),
+                        already_noted,
+                    ));
                 }
             }
             break;
         }
-        Ok(None)
+        Ok((None, already_noted))
     }
     /// Reads every stored inode leaf the caller named, authenticated, and adds
     /// the ordinal of each of its values to `known`. A base too deep to carry
@@ -307,6 +366,7 @@ impl State<'_> {
                 known.entry(row.value).or_insert(pooled.ordinal);
             }
             let (read_depth, chain_canonical) = self.pool.chain_read();
+            let base_canonical = self.retention.is_some().then(|| canonical.into_bytes());
             bases.push(Base {
                 id: *id,
                 body,
@@ -314,6 +374,7 @@ impl State<'_> {
                 read_depth,
                 chain_canonical,
                 chain_encoded: self.pool.chain_encoded_bytes(),
+                canonical: base_canonical,
             });
         }
         Ok(bases)

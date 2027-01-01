@@ -334,6 +334,9 @@ impl State<'_> {
             {
                 return Err(StorageError::Collision(object.id()));
             }
+            if let Some(tracker) = self.retention.as_deref_mut() {
+                tracker.note_emitted(object.role(), object.references());
+            }
             self.outcome.reused += 1;
         } else {
             // A held root has no pack yet. Place it before admitting a

@@ -71,6 +71,31 @@ impl Source for WaveSource<'_> {
         }
         self.fetch.crossed(crossed)
     }
+    fn locate_batch(&self, ids: &[ObjectId], ceiling: i64) -> StorageResult<Vec<ObjectLocation>> {
+        let mut out = Vec::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        for id in ids {
+            // Check local held maps directly without flipping `unstored_met`.
+            let own = match self.packer.held(*id) {
+                Some(place) => Some(place),
+                None => self.fetch.held_location(*id)?.map(Some),
+            };
+            match own {
+                Some(Some(place)) => out.push(place),
+                Some(None) => {}
+                None => missing.push(*id),
+            }
+        }
+        for page in missing.chunks(crate::policy::READ_OBJECT_LIMIT) {
+            self.fetch.locate(page)?;
+            for &id in page {
+                if let Some(place) = self.fetch.location(id, ceiling)? {
+                    out.push(place);
+                }
+            }
+        }
+        Ok(out)
+    }
     fn located(&self, id: ObjectId) -> bool {
         self.fetch.located_here(&id)
     }
