@@ -58,6 +58,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -123,6 +124,87 @@ OWN_MOUNTS = (
 ).format("/sys/fs/fuse/connections")
 
 MOUNTS_IT_ITSELF = "control_root::a_private_control_tree_is_mounted_once_reused_and_never_adopted"
+MAX_TMPDIR_BYTES = 48
+
+
+def _fs_type(path):
+    result = subprocess.run(
+        ["stat", "-f", "-c", "%T", str(path)], capture_output=True, text=True, timeout=5, check=False
+    )
+    if result.returncode == 0:
+        kind = result.stdout.strip()
+        return "ext4" if kind == "ext2/ext3" else kind
+    return None
+
+
+def _is_world_traversable(home):
+    return all(p.stat().st_mode & stat.S_IXOTH for p in (home, *home.parents))
+
+
+def _disk_tmpdir(stack, shared):
+    if sys.platform != "linux" or os.environ.get("TMPDIR") or not os.environ.get("HOME"):
+        return None
+    # Rust defaults to /tmp on Linux even if Python honors TMP or TEMP.
+    tmp_fs = _fs_type("/tmp")
+    if tmp_fs not in {"tmpfs", "overlay", "overlayfs"}:
+        return None
+    home = Path(os.path.realpath(os.environ["HOME"], strict=True))
+    # Local Sandbox commands run as a different user, even in tests without --mount.
+    if not home.is_dir() or not _is_world_traversable(home):
+        return None
+    fs = _fs_type(home)
+    if fs not in {"ext4", "xfs", "btrfs"}:
+        return None
+
+    path = stack.enter_context(tempfile.TemporaryDirectory(prefix=".lt-", dir=home))
+    os.chmod(path, 0o1777 if shared else 0o711)
+    # Leave room for test-specific socket names in Linux's 108-byte sun_path.
+    if len(os.fsencode(path)) > MAX_TMPDIR_BYTES:
+        wrapper = stack.enter_context(tempfile.TemporaryDirectory(prefix=".l-", dir="/tmp"))
+        os.chmod(wrapper, 0o711)
+        link = os.path.join(wrapper, "t")
+        os.symlink(path, link)
+        path = link
+    return path, fs, tmp_fs
+
+
+@contextlib.contextmanager
+def ensure_disk_tmpdir(share_with_other_users=False):
+    """Use a disk-backed temp directory for one test run, preserving an explicit TMPDIR."""
+    # Restore the signal handlers only after both temporary directories are gone.
+    with contextlib.ExitStack() as restore, contextlib.ExitStack() as stack:
+        try:
+            choice = _disk_tmpdir(stack, share_with_other_users)
+        except (OSError, subprocess.TimeoutExpired):
+            choice = None
+        if choice is None:
+            stack.close()
+            yield None
+            return
+
+        path, fs, tmp_fs = choice
+        old = os.environ.get("TMPDIR")
+        cached = tempfile.tempdir
+        main = threading.current_thread() is threading.main_thread()
+        if main:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                previous = signal.getsignal(sig)
+                restore.callback(signal.signal, sig, previous)
+                if sig == signal.SIGTERM or (sig == signal.SIGHUP and previous != signal.SIG_IGN):
+                    signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
+        try:
+            os.environ["TMPDIR"] = tempfile.tempdir = path
+            print(f"TMPDIR={path} (on {fs}; /tmp is {tmp_fs})", flush=True)
+            yield path
+        finally:
+            if main:
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    signal.signal(sig, signal.SIG_IGN)
+            tempfile.tempdir = cached
+            if old is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = old
 
 
 def git(*words):
@@ -596,9 +678,16 @@ def main():
     if url and "DBNAME" not in url and args.jobs > 1:
         raise SystemExit("LAYERFS_TEST_POSTGRES_URL: write DBNAME for the database, so each worker has its own")
 
+    if args.show:
+        return run(args, why)
+    with ensure_disk_tmpdir(share_with_other_users=args.mount and os.geteuid() == 0):
+        return run(args, why)
+
+
+def run(args, jobs_message):
     runner = Runner({}, args.jobs, args.mount, args.tier == "load", args.fault, args.all_steps, args.tier == "fault")
     began = time.monotonic()
-    print(why, flush=True)
+    print(jobs_message, flush=True)
     try:
         plan = fault_tests(args, runner) if runner.strict else tier_tests(args, runner)
     except OSError as error:
