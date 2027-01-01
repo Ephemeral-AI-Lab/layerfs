@@ -868,3 +868,84 @@ fn cp_from_main_takes_a_whole_file_that_one_read_would_cut() {
     std::fs::remove_dir_all(source).unwrap();
     remove_home(&home);
 }
+
+/// Commit diff describes each name of a shared inode. Replaying it on the
+/// same base must produce the source bytes, even when two names are apart.
+#[test]
+fn replay_a_patch_with_two_names_of_one_file() {
+    let source = tempdir("patch-links-src");
+    let home = tempdir("patch-links-home");
+    std::fs::write(source.join("a"), "old\n").unwrap();
+    std::fs::hard_link(source.join("a"), source.join("z")).unwrap();
+    std::fs::write(source.join("b"), "old\n").unwrap();
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+    for name in ["dev", "source"] {
+        ok(call(&home, &["branch", "fork", "s/p", name]));
+    }
+    for name in ["/a", "/b"] {
+        ok(run_with_stdin(
+            &mut bare_layerfs(&home, &["file", "write", "s/p", "source", name]),
+            b"old\nnew\n",
+        ));
+    }
+    let diff = ok(call(
+        &home,
+        &[
+            "commit", "diff", "s/p", "source", "--from", "main", "--with", "patch",
+        ],
+    ));
+    assert_eq!(diff.matches("--- a/").count(), 3, "{diff}");
+    let answer = ok(file(
+        &home,
+        "apply",
+        &["--patch", "-", "--json"],
+        diff.as_bytes(),
+    ));
+    for name in ["/a", "/b", "/z"] {
+        let read = ok(file(&home, "read", &[name, "--json"], b""));
+        assert_eq!(
+            json::parse(&read).unwrap().get_text("text"),
+            Some("old\nnew\n"),
+            "{name}"
+        );
+    }
+    let answer = json::parse(&answer).unwrap();
+    let Some(layerfs_protocol::sdk::SdkValue::List(lines)) = answer.get("changed_lines") else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(lines.len(), 2);
+    // Scope validation and deferred JSON input also split the diff.
+    for name in ["scoped.dev", "deferred"] {
+        ok(call(&home, &["branch", "fork", "s/p", name]));
+    }
+    let scoped = [
+        "--scope-project",
+        "s/p",
+        "--scope-branch",
+        "scoped",
+        "--scope",
+        "/",
+        "--patch",
+        "-",
+    ];
+    ok(file(&home, "apply", &scoped, diff.as_bytes()));
+    let encoded = json::print(&layerfs_protocol::sdk::SdkValue::text(&diff));
+    ok(run_with_stdin(
+        &mut bare_layerfs(&home, &["file", "apply", "s/p", "deferred"]),
+        encoded.as_bytes(),
+    ));
+    for name in ["scoped.dev", "deferred"] {
+        let reply = ok(call(&home, &["file", "read", "s/p", name, "/z", "--json"]));
+        assert_eq!(
+            json::parse(&reply).unwrap().get_text("text"),
+            Some("old\nnew\n"),
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(source).unwrap();
+    remove_home(&home);
+}

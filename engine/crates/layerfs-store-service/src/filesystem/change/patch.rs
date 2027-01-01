@@ -1,11 +1,12 @@
 //! Unified diffs over UTF-8 regular files in the private change Workspace.
-use super::mutation::{Mutation, Result};
+use super::mutation::{read_failure, Mutation, Result};
 use super::preview::Preview;
 use crate::filesystem::path::path;
 use crate::lookup::{invalid, refuse};
 use layerfs_content::compare::{as_text, MAXIMUM_TEXT_BYTES};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_protocol::sdk::SdkValue;
+use layerfs_vfs::ViewStat;
 
 const NO_NEWLINE: &str = r"\ No newline at end of file";
 
@@ -216,12 +217,32 @@ fn hunks<'a>(rest: &mut &[&'a str]) -> Result<Vec<Hunk<'a>>> {
     Ok(hunks)
 }
 
-fn patched(before: &str, body: &str, path: &str) -> Result<String> {
+enum Direction {
+    Forward,
+    Reverse,
+}
+
+fn patched(before: &str, body: &str, path: &str, direction: Direction) -> Result<String> {
     let lines: Vec<_> = body.split_inclusive('\n').collect();
     let mut rest = lines.as_slice();
-    let hunks = hunks(&mut rest)?;
+    let mut hunks = hunks(&mut rest)?;
     if !rest.is_empty() {
         return Err(invalid("unexpected text after the last patch hunk"));
+    }
+    // The first validated section describes the deleted lines as well
+    // as the additions. Its inverse recovers the input from the overlay
+    // with the same position, context and newline checks as the edit.
+    if matches!(direction, Direction::Reverse) {
+        for hunk in &mut hunks {
+            std::mem::swap(&mut hunk.old, &mut hunk.new);
+            for (op, _) in &mut hunk.lines {
+                *op = match *op {
+                    b'+' => b'-',
+                    b'-' => b'+',
+                    other => other,
+                };
+            }
+        }
     }
     let old: Vec<_> = before.split_inclusive('\n').collect();
     let mut current = 0;
@@ -274,15 +295,99 @@ fn patched(before: &str, body: &str, path: &str) -> Result<String> {
     Ok(after)
 }
 
+/// Keep only unified hunks for multiply named files, bounded by the
+/// input diff. No copies of the original or resulting files are retained.
+#[derive(Default)]
+pub(super) struct Sections(std::collections::BTreeMap<u64, Applied>);
+
+struct Applied {
+    // Modifying a second name ends same-path sequencing. A sequence of multiple
+    // sections has no single hunk body we can compare verbatim.
+    path: Option<String>,
+    body: Option<String>,
+}
+
+impl Sections {
+    fn alias(
+        &mut self,
+        stat: &ViewStat,
+        path: &str,
+        action: Action,
+        body: &str,
+    ) -> Option<&Applied> {
+        use std::collections::btree_map::Entry;
+        // A preceding deletion may have left just one name. The link
+        // count limits new entries only, never lookups of earlier ones.
+        match self.0.entry(stat.serial) {
+            Entry::Vacant(entry) => {
+                if stat.namespace_refs > 1 && action == Action::Modify {
+                    entry.insert(Applied {
+                        path: Some(path.to_owned()),
+                        body: Some(body.to_owned()),
+                    });
+                }
+                None
+            }
+            Entry::Occupied(entry) => {
+                let first = entry.into_mut();
+                let same_name = first.path.as_deref() == Some(path);
+                if action == Action::Modify {
+                    if same_name {
+                        first.body = None;
+                    } else {
+                        first.path = None;
+                    }
+                }
+                (!same_name).then_some(first)
+            }
+        }
+    }
+}
+
 impl Mutation<'_> {
+    fn patch_text(&self, stat: &ViewStat, path: &str) -> Result<String> {
+        let mut bytes = Vec::with_capacity(stat.logical_len as usize);
+        while (bytes.len() as u64) < stat.logical_len {
+            let next = self.read(stat.serial, bytes.len() as u64, 32768)?;
+            if next.is_empty() {
+                return Err(crate::lookup::failed("patch target shortened"));
+            }
+            bytes.extend(next);
+        }
+        as_text(&bytes)
+            .map(str::to_owned)
+            .ok_or_else(|| invalid(format!("{path} is not UTF-8 text")))
+    }
+
+    // A deletion checks only the original, which can be much smaller
+    // than the replacement. A sequence of edits has no single inverse.
+    fn original_text(&self, serial: u64, path: &str) -> Result<String> {
+        let base = self.view.base();
+        let inode = base
+            .inode(serial)
+            .map_err(|error| read_failure(error.into()))?;
+        let file = base
+            .content(inode.value.content_root.to_bytes())
+            .map_err(|error| read_failure(error.into()))?;
+        if file.length() > MAXIMUM_TEXT_BYTES {
+            return Err(invalid(format!(
+                "{path}: a patch requires a regular text file of at most 1 MiB"
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.read(0, file.length(), &mut bytes)
+            .map_err(|error| read_failure(error.into()))?;
+        String::from_utf8(bytes).map_err(|_| invalid(format!("{path} is not UTF-8 text")))
+    }
+
     pub(super) fn patch(
         &mut self,
         path: &str,
         action: Action,
         body: &str,
         mode: Option<u32>,
-        index: usize,
-        preview: Option<&mut Preview>,
+        sections: Option<&mut Sections>,
+        preview: Option<(&mut Preview, usize)>,
     ) -> Result<()> {
         check_text(body)?;
         let stat = self.optional(path)?;
@@ -308,20 +413,33 @@ impl Mutation<'_> {
                         "{path}: a patch requires a regular text file of at most 1 MiB"
                     )));
                 }
-                let mut bytes = Vec::new();
-                while (bytes.len() as u64) < stat.logical_len {
-                    let next = self.read(stat.serial, bytes.len() as u64, 32768)?;
-                    if next.is_empty() {
-                        return Err(crate::lookup::failed("patch target shortened"));
+                let replay = sections.and_then(|seen| seen.alias(&stat, path, action, body));
+                match replay {
+                    None => self.patch_text(&stat, path)?,
+                    Some(_) if action == Action::Delete => self.original_text(stat.serial, path)?,
+                    Some(first) => {
+                        if first.body.as_deref() == Some(body) {
+                            // Identical hunks already matched this exact inode.
+                            return Ok(());
+                        }
+                        let current = self.patch_text(&stat, path)?;
+                        let original = match &first.body {
+                            Some(prior) => patched(&current, prior, path, Direction::Reverse)?,
+                            None => self.original_text(stat.serial, path)?,
+                        };
+                        if patched(&original, body, path, Direction::Forward)? != current {
+                            return Err(refuse(
+                                "Conflict",
+                                format!("patches disagree for hard links of {path}"),
+                                SdkValue::Null,
+                            ));
+                        }
+                        return Ok(());
                     }
-                    bytes.extend(next);
                 }
-                as_text(&bytes)
-                    .ok_or_else(|| invalid(format!("{path} is not UTF-8 text")))?
-                    .to_owned()
             }
         };
-        let after = patched(&before, body, path)?;
+        let after = patched(&before, body, path, Direction::Forward)?;
         if action == Action::Delete {
             if !after.is_empty() {
                 return Err(invalid(format!(
@@ -332,7 +450,7 @@ impl Mutation<'_> {
         } else {
             self.write(path, after.as_bytes(), mode)?;
         }
-        if let Some(preview) = preview {
+        if let Some((preview, index)) = preview {
             preview.record(path, index, Some(&before), Some(&after));
         }
         Ok(())

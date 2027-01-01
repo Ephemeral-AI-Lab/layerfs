@@ -107,6 +107,7 @@ pub struct WriteOptions<'a> {
     pub show_changes: bool,
     pub parent_floor: Option<&'a str>,
     pub create_parents: bool,
+    pub unified_patch: bool,
 }
 
 type Bound<'a> = (
@@ -497,6 +498,7 @@ fn change(
     let mut mutation = Mutation::new(workspace)?;
     mutation.parent_floor = options.parent_floor;
     mutation.create_parents = options.create_parents;
+    let mut patches = options.unified_patch.then(super::patch::Sections::default);
     let (mut result, mut replaced) = (Ok(()), 0u64);
     let mut preview = options.show_changes.then(Preview::default);
     let mut sources = Sources::default();
@@ -588,7 +590,14 @@ fn change(
                     action,
                     body,
                     mode,
-                } => mutation.patch(path, *action, body, *mode, index, preview.as_mut()),
+                } => mutation.patch(
+                    path,
+                    *action,
+                    body,
+                    *mode,
+                    patches.as_mut(),
+                    preview.as_mut().map(|p| (p, index)),
+                ),
                 Change::Mkdir { path, mode } => mutation.mkdir(path, *mode),
                 Change::Chmod { path, mode } => mutation.chmod(path, *mode),
                 // `rm` treats a hidden path as absent for the same reason.

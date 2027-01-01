@@ -133,6 +133,7 @@ pub fn apply(home: &Path, events: &mut Events<'_>, request: &FileApply) -> Outco
     let mut args = base(&request.branch, &request.guard);
     args.boolean("showChanges", Some(true))
         .boolean("createParents", Some(true))
+        .boolean("unifiedPatch", request.unified_patch.then_some(true))
         .put("changes", SdkValue::List(changes));
     let value = run(home, events, &request.project, "file.apply", args)
         .map_err(|refusal| of_change(on_main(refusal, &request.project), label))?;

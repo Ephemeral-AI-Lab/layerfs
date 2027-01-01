@@ -266,6 +266,8 @@ pub struct FileApply {
     pub branch: String,
     /// The changes, in order.
     pub changes: Vec<Change>,
+    /// The changes came from one unified diff, not an ordered operations list.
+    pub unified_patch: bool,
     /// The head guard and message.
     pub guard: Guard,
 }
