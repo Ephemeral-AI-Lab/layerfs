@@ -40,14 +40,50 @@ pub const SHOWN: usize = 20;
 /// there are when the source knows more than `items` holds (at least
 /// `items.len()` is used); `cut` says the source itself left some out
 /// without knowing how many, so the count is then what is known.
-pub fn shown(mut items: Vec<SdkValue>, total: usize, cut: bool) -> (SdkValue, SdkValue) {
-    let total = total.max(items.len());
+pub fn shown(items: Vec<SdkValue>, total: usize, cut: bool) -> (SdkValue, SdkValue) {
+    let total = i64::try_from(total.max(items.len())).unwrap_or(i64::MAX);
+    show_prefix(items, total, cut)
+}
+
+fn show_prefix(mut items: Vec<SdkValue>, total: i64, cut: bool) -> (SdkValue, SdkValue) {
     items.truncate(SHOWN);
-    let count = match total > items.len() || cut {
-        true => SdkValue::Int(i64::try_from(total).unwrap_or(i64::MAX)),
+    let count = match cut || total > items.len() as i64 {
+        true => SdkValue::Int(total),
         false => SdkValue::Null,
     };
     (SdkValue::List(items), count)
+}
+
+/// Keep the wire total at full width even on a 32-bit reader. For an older
+/// producer without a total, count the entire received prefix before taking 20.
+fn decisions(
+    value: &SdkValue,
+    list: &str,
+    count: &str,
+    truncated: &str,
+    project: impl Fn(&SdkValue) -> SdkValue,
+) -> (SdkValue, SdkValue) {
+    let Some(SdkValue::List(rows)) = value.get(list) else {
+        return (SdkValue::List(Vec::new()), SdkValue::Null);
+    };
+    let total = value
+        .get_int(count)
+        .unwrap_or_default()
+        .max(rows.len() as i64);
+    let items = rows.iter().take(SHOWN).map(project).collect();
+    show_prefix(items, total, value.get_bool(truncated))
+}
+
+/// Paths selected by newer-write-wins rules for a Branch merge or file change.
+pub fn overwritten(value: &SdkValue) -> (SdkValue, SdkValue) {
+    decisions(value, "lww", "overwrittenCount", "lwwTruncated", |row| {
+        row.get("path").cloned().unwrap_or_default()
+    })
+}
+
+/// Units on which the merge made a decision.
+pub fn decided_units(value: &SdkValue) -> (SdkValue, SdkValue) {
+    decisions(value, "units", "unitsCount", "unitsTruncated", Clone::clone)
 }
 
 /// `names` as an answer's list of text and its `<list>_count` companion, as

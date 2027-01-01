@@ -26,7 +26,7 @@ use layerfs_history::{
     CommitVia, ForkRequest, ForkSource, HistoryCatalog, HistoryError, LayerId, LayerStackRecord,
     MergeCommit, MergeHead, MergeSide, NodeId, Relation,
 };
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::{self, SdkRefusal, SdkValue};
 use layerfs_vfs::InodeSerials;
 use std::{cell::Cell, sync::Arc};
 
@@ -379,10 +379,11 @@ fn merge_inner(
         let merged = merged
             .map_err(|error| step_failure(&save, &ports, hints.failure.take(), scratch, error))?;
         store.note_merge(&merged);
-        let lww = layerfs_protocol::sdk::lww(&merged.lww);
         if !merged.clean() {
             // Nothing is created: the unfinished Save is dropped.
             drop(save);
+            let (lww, lww_total) = sdk::lww_window(&merged.lww);
+            let (units, unit_total) = sdk::units_window(&decided);
             // a rule whose trailing `# note` is part of its pattern most
             // likely matched nothing: say so where its absence shows (#1149)
             let commented = (merged.rules.as_ref())
@@ -435,15 +436,9 @@ fn merge_inner(
                             &merged.conflicts,
                         )),
                     ),
-                    (
-                        "lwwTruncated",
-                        SdkValue::Bool(layerfs_protocol::sdk::lww_truncated(&merged.lww)),
-                    ),
-                    ("units", layerfs_protocol::sdk::units(&decided)),
-                    (
-                        "unitsTruncated",
-                        SdkValue::Bool(layerfs_protocol::sdk::units_truncated(&decided)),
-                    ),
+                    ("lwwTruncated", SdkValue::Bool(lww_total.is_some())),
+                    ("units", units),
+                    ("unitsTruncated", SdkValue::Bool(unit_total.is_some())),
                 ]),
             ));
         }
@@ -487,8 +482,7 @@ fn merge_inner(
         .saturating_mul(1000)
         .saturating_add(i64::from(stamped.stamped_time.1 / 1_000_000));
     let merged_root = stamped.root;
-    let lww = layerfs_protocol::sdk::lww(&decisions);
-    let lww_truncated = layerfs_protocol::sdk::lww_truncated(&decisions);
+    let (lww, lww_total) = sdk::lww_window(&decisions);
     let known = store.logical_size(ln).map_err(history)?;
     let saved = save.finish().map_err(args::storage_failure)?;
     store.note_save(&saved);
@@ -548,7 +542,8 @@ fn merge_inner(
     // The merge's one publish write, timed on its own: its writer hold.
     let snapshot =
         crate::telemetry::timed("branch.merge.publish", |_| write(&publish)).map_err(history)?;
-    Ok(SdkValue::map([
+    let (units, unit_total) = sdk::units_window(&decided);
+    let mut value = SdkValue::map([
         ("kind", SdkValue::text("Merged")),
         ("fastForward", SdkValue::Bool(false)),
         ("unchanged", SdkValue::Bool(false)),
@@ -567,13 +562,13 @@ fn merge_inner(
         ("conflicts", SdkValue::List(Vec::new())),
         ("lww", lww),
         ("conflictsTruncated", SdkValue::Bool(false)),
-        ("lwwTruncated", SdkValue::Bool(lww_truncated)),
-        ("units", layerfs_protocol::sdk::units(&decided)),
-        (
-            "unitsTruncated",
-            SdkValue::Bool(layerfs_protocol::sdk::units_truncated(&decided)),
-        ),
-    ]))
+        ("lwwTruncated", SdkValue::Bool(lww_total.is_some())),
+        ("units", units),
+        ("unitsTruncated", SdkValue::Bool(unit_total.is_some())),
+    ]);
+    value.add_cut_count("overwrittenCount", lww_total);
+    value.add_cut_count("unitsCount", unit_total);
+    Ok(value)
 }
 
 /// Publishes the Commit `at` (an id or a prefix; the Branch's head when

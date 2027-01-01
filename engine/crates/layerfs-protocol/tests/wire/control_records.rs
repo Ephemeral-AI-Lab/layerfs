@@ -43,6 +43,60 @@ fn record() -> CommitRecord {
 }
 
 #[test]
+fn file_commit_keeps_the_total_before_cutting_its_decisions_by_bytes() {
+    use layerfs_protocol::sdk::{commit_value, SdkValue};
+
+    let mut record = record();
+    record.meta.via = CommitVia::Files;
+    record.meta.lww = (0..80)
+        .map(|i| layerfs_content::merge::LwwDecision {
+            path: format!("/generated/{i}/{}", "a".repeat(180)),
+            kept_ours: true,
+            deleted: false,
+            rule: "generated/".into(),
+        })
+        .collect();
+    let value = commit_value(&record, Some("dev"));
+    let Some(SdkValue::List(rows)) = value.get("lww") else {
+        panic!("missing decisions");
+    };
+    assert!(rows.len() < 20);
+    assert!(value.get_bool("lwwTruncated"));
+    assert_eq!(value.get_int("overwrittenCount"), Some(80));
+
+    record.meta.lww_truncated = true;
+    assert_eq!(
+        commit_value(&record, None).get_int("overwrittenCount"),
+        None
+    );
+}
+
+#[test]
+fn file_commit_counts_even_a_first_decision_too_large_for_the_window() {
+    use layerfs_protocol::sdk::{commit_value, SdkValue};
+
+    // One leading slash, a multi-byte name, a three-byte rule and 96 bytes of overhead.
+    let mut record = record();
+    record.meta.via = CommitVia::Files;
+    record.meta.lww.push(layerfs_content::merge::LwwDecision {
+        path: format!("/{}", "界".repeat(1332)),
+        kept_ours: false,
+        deleted: false,
+        rule: "gen".into(),
+    });
+    let exact = commit_value(&record, None);
+    assert!(!exact.get_bool("lwwTruncated"));
+    assert_eq!(exact.get("overwrittenCount"), None);
+    assert!(matches!(exact.get("lww"), Some(SdkValue::List(rows)) if rows.len() == 1));
+
+    record.meta.lww[0].path.push('a');
+    let cut = commit_value(&record, None);
+    assert!(cut.get_bool("lwwTruncated"));
+    assert_eq!(cut.get("lww"), Some(&SdkValue::List(Vec::new())));
+    assert_eq!(cut.get_int("overwrittenCount"), Some(1));
+}
+
+#[test]
 fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     let binding = binding();
     let token = token();

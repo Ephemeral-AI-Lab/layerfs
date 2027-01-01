@@ -68,6 +68,17 @@ impl SdkValue {
         )
     }
 
+    /// Keep a known total beside a byte-limited list. Complete replies
+    /// already carry their count in the list and retain their original shape.
+    pub fn add_cut_count(&mut self, name: &str, total: Option<usize>) {
+        if let (Some(n), Self::Map(fields)) = (total, self) {
+            fields.push((
+                name.to_owned(),
+                Self::Int(i64::try_from(n).unwrap_or(i64::MAX)),
+            ));
+        }
+    }
+
     /// Text.
     pub fn text(value: impl Into<String>) -> Self {
         Self::Text(value.into())
@@ -337,8 +348,7 @@ pub fn conflicts(values: &[Conflict]) -> SdkValue {
     )
 }
 
-fn lww_count(values: &[LwwDecision]) -> usize {
-    let mut remaining = WINDOW;
+fn lww_count(values: &[LwwDecision], mut remaining: usize) -> usize {
     values
         .iter()
         .take_while(|decision| {
@@ -356,14 +366,24 @@ fn lww_count(values: &[LwwDecision]) -> usize {
 
 /// Whether the byte window omitted any generated-path decisions.
 pub fn lww_truncated(values: &[LwwDecision]) -> bool {
-    lww_count(values) != values.len()
+    lww_count(values, WINDOW) != values.len()
 }
 
 /// `.lww` decisions in one byte window. SDK results pair this list with
 /// `lwwTruncated`; this bounds diagnostics, never the merge's total work.
 pub fn lww(values: &[LwwDecision]) -> SdkValue {
-    SdkValue::List(
-        values[..lww_count(values)]
+    lww_window(values).0
+}
+
+/// The visible decisions and their original count only when some were omitted.
+pub fn lww_window(values: &[LwwDecision]) -> (SdkValue, Option<usize>) {
+    lww_in(values, WINDOW)
+}
+
+fn lww_in(values: &[LwwDecision], budget: usize) -> (SdkValue, Option<usize>) {
+    let kept = lww_count(values, budget);
+    let rows = SdkValue::List(
+        values[..kept]
             .iter()
             .map(|decision| {
                 SdkValue::map([
@@ -377,7 +397,8 @@ pub fn lww(values: &[LwwDecision]) -> SdkValue {
                 ])
             })
             .collect(),
-    )
+    );
+    (rows, (kept < values.len()).then_some(values.len()))
 }
 
 fn units_count(values: &[UnitReport]) -> usize {
@@ -396,9 +417,15 @@ pub fn units_truncated(values: &[UnitReport]) -> bool {
 /// Merge units both sides changed and how each was decided, in one byte
 /// window. SDK results pair this list with `unitsTruncated`.
 pub fn units(values: &[UnitReport]) -> SdkValue {
+    units_window(values).0
+}
+
+/// The reported units and the number decided, only when the window cut them.
+pub fn units_window(values: &[UnitReport]) -> (SdkValue, Option<usize>) {
+    let kept = units_count(values);
     let count = |n: u64| SdkValue::Int(i64::try_from(n).unwrap_or(i64::MAX));
-    SdkValue::List(
-        values[..units_count(values)]
+    let rows = SdkValue::List(
+        values[..kept]
             .iter()
             .map(|unit| {
                 SdkValue::map([
@@ -418,7 +445,8 @@ pub fn units(values: &[UnitReport]) -> SdkValue {
                 ])
             })
             .collect(),
-    )
+    );
+    (rows, (kept < values.len()).then_some(values.len()))
 }
 
 /// RFC 3339 UTC text of a modification time, with nanoseconds.
@@ -488,15 +516,7 @@ pub fn via(via: CommitVia) -> &'static str {
 /// A Commit as the SDK shows it.
 pub fn commit_value(record: &CommitRecord, branch: Option<&str>) -> SdkValue {
     let meta = &record.meta;
-    let mut bytes = 0usize;
-    let count = meta
-        .lww
-        .iter()
-        .take_while(|fact| {
-            bytes += fact.path.len() + fact.rule.len() + 96;
-            bytes <= 4096
-        })
-        .count();
+    let (lww, total) = lww_in(&meta.lww, 4096);
     let mut value = SdkValue::map([
         ("id", SdkValue::text(hex(record.id.as_slice()))),
         ("branch", SdkValue::opt_text(branch)),
@@ -535,12 +555,17 @@ pub fn commit_value(record: &CommitRecord, branch: Option<&str>) -> SdkValue {
             "displaced",
             SdkValue::opt_text(meta.displaced.map(|id| hex(id.as_slice()))),
         ),
-        ("lww", lww(&meta.lww[..count])),
+        ("lww", lww),
         (
             "lwwTruncated",
-            SdkValue::Bool(meta.lww_truncated || meta.lww.len() > count),
+            SdkValue::Bool(meta.lww_truncated || total.is_some()),
         ),
     ]);
+    // A file change answers from this bounded record. Keep the total when
+    // this projection was the first to cut the list.
+    if !meta.lww_truncated {
+        value.add_cut_count("overwrittenCount", total);
+    }
     // The merge units a Branch merge ran with (#352 F-057), only when given.
     if let (false, SdkValue::Map(fields)) = (meta.units.is_empty(), &mut value) {
         let units = meta.units.iter().map(|unit| {

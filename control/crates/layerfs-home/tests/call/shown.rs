@@ -57,3 +57,45 @@ fn the_count_is_set_only_beside_a_cut_list() {
     let (_, count) = shown(names(2), 0, true);
     assert_eq!(count, SdkValue::Int(2));
 }
+
+#[test]
+fn decision_totals_survive_both_windows_and_legacy_replies() {
+    use layerfs_home::reply::values::{decided_units, overwritten};
+    use SdkValue::{Bool, Int, List, Null};
+
+    let empty = (List(Vec::new()), Null);
+    assert_eq!(overwritten(&Null), empty);
+    for (received, total, cut, expected) in [
+        (0, None, false, Null),
+        (0, None, true, Int(0)),
+        (0, Some(1), true, Int(1)),
+        (1, Some(i64::MAX), true, Int(i64::MAX)),
+        (2, Some(-1), true, Int(2)),
+        (3, Some(1), true, Int(3)),
+        (20, None, false, Null),
+        (21, None, false, Int(21)),
+        (37, None, true, Int(37)),
+        (37, Some(81), true, Int(81)),
+    ] {
+        let rows: Vec<_> = names(received)
+            .into_iter()
+            .map(|name| SdkValue::map([("path", name)]))
+            .collect();
+        let mut reply = SdkValue::map([
+            ("lww", List(rows.clone())),
+            ("units", List(rows.clone())),
+            ("lwwTruncated", Bool(cut)),
+            ("unitsTruncated", Bool(cut)),
+        ]);
+        if let (Some(n), SdkValue::Map(fields)) = (total, &mut reply) {
+            fields.push(("overwrittenCount".into(), Int(n)));
+            fields.push(("unitsCount".into(), Int(n)));
+        }
+        let kept = received.min(SHOWN);
+        assert_eq!(overwritten(&reply), (List(names(kept)), expected.clone()));
+        assert_eq!(
+            decided_units(&reply),
+            (List(rows[..kept].to_vec()), expected)
+        );
+    }
+}

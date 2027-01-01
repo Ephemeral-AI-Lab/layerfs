@@ -12,7 +12,7 @@ use super::Content;
 use crate::admin::route::methods::Args;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{invalid_input, with_fix, Outcome};
-use layerfs_home::reply::values::{map_of, shown};
+use layerfs_home::reply::values::{map_of, overwritten};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -38,33 +38,23 @@ pub(super) fn not_a_mode(text: &str) -> SdkRefusal {
     ))
 }
 
-/// The paths of a Commit's overwritten (`.lww`) decisions, the first 20,
-/// and their count only when the list was cut.
-pub(super) fn overwritten(commit: &SdkValue) -> (SdkValue, SdkValue) {
-    let paths = match commit.get("lww") {
-        Some(SdkValue::List(rows)) => rows.iter().map(|row| take(row, "path")).collect(),
-        _ => Vec::new(),
-    };
-    shown(paths, 0, commit.get_bool("lwwTruncated"))
-}
-
 /// A write's answer from the Store's: `replaced` only for `file.edit`.
 pub(super) fn answer(value: &SdkValue, replaced: Option<SdkValue>) -> SdkValue {
-    let commit = take(value, "commit");
+    let commit = value.get("commit").unwrap_or(&SdkValue::Null);
     let committed = value.get_text("kind") == Some("Committed");
-    let merged = committed && take(&commit, "mergedFrom") != SdkValue::Null;
-    let (paths, count) = overwritten(&commit);
+    let merged = committed && !matches!(commit.get("mergedFrom"), None | Some(SdkValue::Null));
+    let (paths, count) = overwritten(commit);
     let outcome = match (committed, merged) {
         (false, _) => "unchanged",
         (true, true) => "merged",
         (true, false) => "committed",
     };
-    let parent = match take(&commit, "parent") {
-        SdkValue::Null => take(&commit, "base"),
+    let parent = match take(commit, "parent") {
+        SdkValue::Null => take(commit, "base"),
         parent => parent,
     };
     let root = match committed {
-        true => take(&commit, "root"),
+        true => take(commit, "root"),
         false => take(value, "root"),
     };
     // the Branch's head as `branch get` names it: its head Commit, else the
@@ -89,7 +79,7 @@ pub(super) fn answer(value: &SdkValue, replaced: Option<SdkValue>) -> SdkValue {
         ("branch", take(value, "branch")),
         ("parent", parent),
         ("root", root),
-        ("message", take(&commit, "message")),
+        ("message", take(commit, "message")),
         ("created_at", date(commit.get("time"))),
     ]);
     map_of(fields)
