@@ -81,8 +81,10 @@ fn workers() -> usize {
 /// Measured with and without the workers (#1440), below this they save no time
 /// for one file, and about 5 ms for a Commit of 100 small files; from 1 MiB of
 /// text they save more, growing with the size. The bound is per slice: a slice
-/// of a wave's 512 objects, each under 1 KiB, stays under it however large the
-/// Commit, and a Commit of 10,000 such files took as long either way.
+/// of a Commit's wave, 512 objects, each under 1 KiB, stays under it however
+/// large the Commit, and a Commit of 10,000 such files took as long either way.
+/// An import's wave may have 3,500 objects (`IMPORT_BATCH_OBJECTS`), so its
+/// slices of small files pass the bound and go to the workers.
 const MIN_BYTES: usize = 512 * 1024;
 
 /// The process's encode workers, started at the first slice offered to them.

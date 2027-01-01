@@ -105,10 +105,18 @@ encoder: `layerfs-project` depends only on Content, Storage, History,
 Persistence, Bridge and Telemetry, the same libraries a Workspace Commit uses
 ([`Cargo.toml`](../../../../engine/crates/layerfs-project/Cargo.toml),
 [Commit](../commit/README.md)). Each of the three Saves publishes in fenced
-flights (`Save::publishing_in_flights`, #818 I3c): one round trip per
+flights (`Save::for_import`, #818 I3c): one round trip per
 publication on PostgreSQL, with the ordinary publication's custody
 ([Namespace Init's Saves](../store/postgresql.md#captured-save-registration));
-SQLite publishes as before.
+SQLite publishes as before. On PostgreSQL, where each read is a round trip,
+`for_import` also gives these Saves larger bounds than a Commit's
+(layerfs-project#544): waves of up to 3,500 objects instead of 512, ended at
+8 MiB, or at the ordinary 16 MiB after a wave that did not shrink to half;
+8 MiB each of unsent delta bases and of files waiting for one, so a
+similar file seldom sends a publication of its own; and 64 MiB of the packs
+they published instead of 16, so an import reads none of its own packs back
+while its whole-file packs fit. On SQLite they would only cost memory and CPU
+([`policy.rs`](../../../../core/crates/layerfs-storage/src/policy.rs), `IMPORT_*`).
 
 ```text
  owner thread (holds Save and backing)

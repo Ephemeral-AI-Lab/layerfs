@@ -17,6 +17,9 @@ mod encoder_reuse;
 mod exact_reuse_trust;
 mod files_counted_short;
 mod fixed_lists;
+#[path = "../support/import_rival.rs"]
+mod import_rival;
+mod import_save;
 mod kept_ids_pooled_chains;
 mod kept_reads;
 mod leaves_counted_short;

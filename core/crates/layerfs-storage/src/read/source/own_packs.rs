@@ -6,7 +6,9 @@
 //! every acknowledged metadata pack it published, and each WholeFile-lane
 //! pack holding a FULL file it admitted to the ring, stays here as the
 //! publication's own `Arc` (nothing is copied), least recently used dropped
-//! first past [`SAVE_OWN_PACK_BYTES`]. Chunk-lane packs stay out: no Save
+//! first past [`SAVE_OWN_PACK_BYTES`] (an import's Save, where
+//! a read is a round trip:
+//! [`crate::policy::IMPORT_OWN_PACK_BYTES`]). Chunk-lane packs stay out: no Save
 //! proposes a chunk it just wrote. A pack is served as the published bodies
 //! are (`Fetch::published_body`), and everything is dropped when the Save
 //! ends.
@@ -63,6 +65,8 @@ pub(crate) struct OwnPacks {
     order: VecDeque<(u64, i64)>,
     stamp: u64,
     bytes: usize,
+    /// The most `bytes` may be.
+    limit: usize,
     /// Each pack the Save published: its order and lane.
     published: HashMap<i64, (u64, u8)>,
     count: u64,
@@ -115,10 +119,10 @@ impl OwnPacks {
         body: &Arc<Vec<u8>>,
         spills: Option<&dyn PackSpills>,
     ) -> StorageResult<()> {
-        if body.len() > SAVE_OWN_PACK_BYTES || self.bodies.contains_key(&info.pack_id) {
+        if body.len() > self.limit || self.bodies.contains_key(&info.pack_id) {
             return Ok(());
         }
-        while self.bytes + body.len() > SAVE_OWN_PACK_BYTES {
+        while self.bytes + body.len() > self.limit {
             let Some((stamp, old)) = self.order.pop_front() else {
                 break;
             };
@@ -182,8 +186,13 @@ impl Fetch {
     pub(crate) fn open_own_packs(&self) {
         *self.own.borrow_mut() = OwnPacks {
             open: true,
+            limit: SAVE_OWN_PACK_BYTES,
             ..OwnPacks::default()
         };
+    }
+    /// Keeps up to `bytes` of the open Save's packs from now on.
+    pub(crate) fn limit_own_packs(&self, bytes: usize) {
+        self.own.borrow_mut().limit = bytes;
     }
     /// Drops the kept packs and the spill, and returns the Save's counts.
     pub(crate) fn close_own_packs(&self) -> OwnPacksProfile {
@@ -270,7 +279,7 @@ impl Fetch {
         self.own.borrow().bodies.contains_key(&id)
     }
     /// The packs [`Self::own_body`] would answer from memory, for a joined
-    /// locate's resident list (at most [`SAVE_OWN_PACK_BYTES`] of packs).
+    /// locate's resident list (at most the Save's bound of packs).
     /// Spilled packs are not listed, nor reported by `published_has`: a
     /// resident list of up to [`SAVE_SPILL_PACKS`] ids would ride on every
     /// locate. A joined reply or a planned page read may return a spilled

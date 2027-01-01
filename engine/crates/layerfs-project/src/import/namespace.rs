@@ -25,6 +25,7 @@ use crate::error::ProjectError as Failure;
 use crate::error::{content, malformed, storage};
 use crate::import::git_index::{GitIndexes, Written};
 use crate::import::observe::InitCounters;
+use crate::import::run::begin_save;
 use crate::scan::Scanned;
 use layerfs_content::filesystem::root::{profile_id, FilesystemRoot};
 use layerfs_content::filesystem::tree::directory::update::{build_directory, empty_directory};
@@ -99,7 +100,7 @@ pub(crate) fn build_namespace<'a>(
         .filter(|end| *end <= i64::MAX as u64)
         .ok_or(Failure::Capacity)?;
     progress.tick()?;
-    let save = store.begin_save().map_err(storage)?.publishing_in_flights();
+    let save = begin_save(store)?;
     let written = indexes.save(root_serial, store, &save, progress)?;
     let built = {
         let mut sink = save.sink();

@@ -255,6 +255,9 @@ layerfs-persistence	postgresql	chain_counts::sqlite_random_histories_count_as_st
 layerfs-persistence	postgresql	commit_round_trips::commit_store_calls_are_counted_on_both_engines	0.7
 layerfs-persistence	postgresql	history_scaling::stage_1_grow_to_50_and_probe	5.3
 layerfs-persistence	postgresql	identical_ids::round4_r1_upload_pool_lost_reply_resolves_via_pass_lane	2.2
+layerfs-persistence	postgresql	import_rival::on_postgresql_an_import_that_loses_a_large_publication_goes_on	1.6
+layerfs-persistence	postgresql	import_rival::on_postgresql_files_lost_to_longer_chains_are_read_together	5.5
+layerfs-persistence	postgresql	import_rival::on_postgresql_the_values_of_lost_leaves_are_looked_up_together	1.1
 layerfs-persistence	postgresql	kept_plans::a_plan_kept_from_a_small_store_suits_it_once_it_has_grown	0.5
 layerfs-persistence	postgresql	kept_plans::a_read_by_key_keeps_one_plan_for_any_values	0.5
 layerfs-persistence	postgresql	leaf_ordinals::postgresql_a_leaf_keeps_its_values_on_a_base_with_other_ordinals	1.0
@@ -526,6 +529,10 @@ layerfs-storage	save	chain_counts::random_histories_count_as_stored	4.6
 layerfs-storage	save	chunks_counted_short::a_chunk_on_a_base_at_the_cap_or_past_it_is_stored_whole	0.5
 layerfs-storage	save	concurrent_winner_chain::pages_written_against_a_winner_use_the_winners_chain	4.4
 layerfs-storage	save	edited_chunks::a_losing_file_that_wins_again_misses_a_gap_of_deltas_at_most	0.5
+layerfs-storage	save	import_save::an_import_reads_none_of_its_own_packs_back	1.1
+layerfs-storage	save	import_save::an_import_that_loses_a_large_publication_goes_on	0.7
+layerfs-storage	save	import_save::an_import_that_loses_to_longer_chains_reads_them_together	1.5
+layerfs-storage	save	import_save::the_next_save_of_the_handle_has_the_ordinary_bounds	1.4
 layerfs-storage	save	memo_lookup::the_same_once_the_stored_copys_place_is_forgotten	0.7
 layerfs-storage	save	one_writer::a_lost_race_costs_the_next_save_of_the_handle_nothing	0.9
 layerfs-storage	save	overlapped_waves::a_chunk_against_a_base_in_flight_has_no_trial_ahead	0.5

@@ -14,8 +14,11 @@ use crate::{
     },
     error::StorageResult,
     location::SignatureRow,
-    policy::SAVE_PENDING_BASE_BYTES,
-    save::{prepare::resolved::Resolved, PendingBatch, SaveProfile},
+    policy::{SAVE_DEFERRED_BYTES, SAVE_PENDING_BASE_BYTES},
+    save::{
+        prepare::{deferred::Deferred, resolved::Resolved},
+        PendingBatch, SaveProfile,
+    },
     storage::{Carried, Storage},
 };
 use layerfs_content::inode_leaf::INODE_VALUE_BYTES;
@@ -136,11 +139,11 @@ pub(super) struct State<'a> {
     /// Canonical bytes this Save resolved, within a byte bound.
     pub(super) resolved: Resolved,
     /// Canonical bytes of whole-file objects this Save stored FULL, within
-    /// [`crate::store::policy::SAVE_PENDING_BASE_BYTES`]: the bases the
+    /// [`crate::policy::SAVE_PENDING_BASE_BYTES`]: the bases the
     /// similarity ring may propose before they are published (#810).
     pub(super) stored_full: Resolved,
     /// Whole-file objects waiting for this Save to publish their delta base.
-    pub(super) deferred: super::prepare::deferred::Deferred,
+    pub(super) deferred: Deferred,
     /// Unsent records whose delta base is in a wave in flight.
     pub(super) unsettled: super::publish::unsettled::Unsettled,
     /// Values this Save assigned and has not published yet, by ordinal.
@@ -225,7 +228,7 @@ impl<'a> State<'a> {
             pool,
             resolved,
             stored_full: Resolved::new(SAVE_PENDING_BASE_BYTES),
-            deferred: Default::default(),
+            deferred: Deferred::new(SAVE_DEFERRED_BYTES),
             unsettled: Default::default(),
             values: BTreeMap::new(),
             value_memo: BTreeMap::new(),

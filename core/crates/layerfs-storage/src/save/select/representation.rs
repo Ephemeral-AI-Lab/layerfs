@@ -1,5 +1,10 @@
 //! Unchanged representation selection and lane group limits.
-use super::super::{prepare::source::WaveSource, publish::seal::Member, state::State, SaveProfile};
+use super::super::{
+    prepare::{deferred::Waiting, source::WaveSource},
+    publish::seal::Member,
+    state::State,
+    SaveProfile,
+};
 use crate::{
     encoding::{
         delta::{
@@ -17,15 +22,15 @@ use crate::{
 };
 use layerfs_content::{FinalizedObject, ObjectId, ObjectRole};
 impl State<'_> {
-    /// Selects and places one new object. With `base`, the object was held
-    /// until this Save published `base`, its ring proposal
-    /// (`save/deferred.rs`), which is then tried after the declared
-    /// candidates as the ring's proposal would be.
+    /// Selects and places one new object. A `held` one waited until this Save
+    /// published its base, its ring proposal (`save/deferred.rs`), which is
+    /// then tried after the declared candidates as the ring's proposal would be.
     pub(crate) fn offer(
         &mut self,
         object: &FinalizedObject,
-        base: Option<ObjectId>,
+        held: Option<Waiting>,
     ) -> StorageResult<()> {
+        let (base, kept) = held.unzip();
         let storage = self.storage;
         let site = storage.source.locate_site(LocateSite::Reference);
         for reference in object.references() {
@@ -51,7 +56,10 @@ impl State<'_> {
         // From here on a sealed record may be this one's base.
         self.check_noted(&[])?;
         let mut physical_candidates = advisory.clone();
-        let mut full = self.take_ahead(object.id())?;
+        let mut full = match kept {
+            Some(record) => Some(record),
+            None => self.take_ahead(object.id())?,
+        };
         let mut ring_lost = false;
         let sig = if PackLane::for_role(object.role()) == PackLane::WholeFile {
             let sig = signature(raw_payload(object.canonical(), object.role())?);
@@ -96,7 +104,10 @@ impl State<'_> {
                             proposed = None;
                             ring_lost = true;
                         }
-                        Some(true) if self.deferred.hold(object, id) => return Ok(()),
+                        Some(true) if self.deferred.has_room(object) => {
+                            self.deferred.hold(object, (id, record));
+                            return Ok(());
+                        }
                         _ => {}
                     }
                 }

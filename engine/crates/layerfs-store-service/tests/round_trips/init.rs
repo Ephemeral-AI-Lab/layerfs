@@ -126,13 +126,16 @@ const SQLITE: &[InitPin] = &[
 // #412: a Save's small transactions take one message each: `nested_1k` 93 to
 // 87, `flat_1k` 100 to 94, `hardlink_window` 292 to 286, `wide_hardlinks` 703
 // to 697, `dir_600` 100 to 94 and 1 cases more.
+// layerfs-project#544: an import's Save takes waves of 3,500 objects here
+// instead of 512, so the shapes above 512 files have one wave, and one
+// membership locate, less.
 const POSTGRESQL: &[InitPin] = &[
     // probe init.nested_1k at baseline: [0, 229, 118, 33]
     // at I2a [0, 209, 98, 33]; at I3a [0, 158, 79, 18]; at I3c [0, 145, 88, 18]
     // at I3b C [0, 119, 93, 18]
     pin(
         "nested_1k",
-        [0, 87, 109, 18],
+        [0, 86, 108, 18],
         9900,
         137268,
         "6ac312b34cca5d86",
@@ -142,7 +145,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 129, 99, 19]
     pin(
         "flat_1k",
-        [0, 94, 118, 19],
+        [0, 93, 117, 19],
         10890,
         137359,
         "8a79e63caabd7530",
@@ -170,7 +173,7 @@ const POSTGRESQL: &[InitPin] = &[
     // baseline [0, 1,438, 1,317, 37]
     // at I2a [0, 228, 107, 37]; at I3a [0, 168, 85, 19]; at I3c [0, 155, 94, 19]
     // at I3b C [0, 129, 99, 19]
-    pin("dir_600", [0, 94, 118, 19], 6490, 82511, "f2238ebb0be91b92"),
+    pin("dir_600", [0, 93, 117, 19], 6490, 82511, "f2238ebb0be91b92"),
     // added at I1 (no baseline row)
     // at I2a [0, 255, 129, 38]; at I3a [0, 189, 105, 18]; at I3c [0, 173, 116, 18]
     // at I3b C [0, 147, 121, 18]

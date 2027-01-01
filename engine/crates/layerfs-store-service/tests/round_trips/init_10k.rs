@@ -94,17 +94,19 @@ const SQLITE_FLAT: InitPin = pin(
 // (probe at 056e920166) to [0, 209, 281, 34] and [0, 241, 321, 37], which are
 // [0, 140, 175, 25] and [0, 158, 202, 28] at 4,200. After #412 (a Save's small
 // transactions take one message each) 6 trips and 1 transaction fewer and 6
-// statements more, at both sizes.
+// statements more, at both sizes. After layerfs-project#544 (waves of 3,500
+// objects) [0, 134, 182, 24] nested and [0, 152, 209, 27] flat are 7 and 8
+// trips fewer.
 const POSTGRESQL_NESTED: InitPin = pin(
     "nested_4k",
-    [0, 134, 182, 24],
+    [0, 127, 175, 24],
     44780,
     578772,
     "0e41f6239def1a7d",
 );
 const POSTGRESQL_FLAT: InitPin = pin(
     "flat_4k",
-    [0, 152, 209, 27],
+    [0, 144, 197, 26],
     49290,
     579343,
     "dec78abd12d1bb72",
