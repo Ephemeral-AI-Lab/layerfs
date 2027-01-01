@@ -15,6 +15,10 @@ this process has open, and moves or removes a sqlite Store's file.
 | Used by | [Sandboxes](../sandboxes/README.md), [Backups](../backups/README.md), [Doctor](../doctor/README.md), [API: store](../../api/sdk/store.md), [branch](../../api/sdk/branch.md), [commit](../../api/sdk/commit.md), [file](../../api/sdk/file.md), [project](../../api/sdk/project.md) |
 | Flows | [Call](../../flows/call.md), [Init](../../flows/init.md), [Commit](../../flows/commit.md) |
 
+Release builds compile `layerfs-store` as one code generation unit to
+reduce the executable pages touched during maintenance. The SQLite
+page cache, transfer buffers and on-disk format are unchanged.
+
 ## Picture
 
 ```text
@@ -100,17 +104,23 @@ outcome (`Unknown` or `store.move`'s non-`Stopped` `record` failure) marks `op`
 `uncertain: true` (`intent::leave` clears `owner` on paths that call it—directly
 or via `intent::end_refusal` for `store.upgrade`, `store.compact`, `backup.create`,
 and `backup.restore`—whereas `sqlite::family::ended_with` for `store.move` and
-`store.remove` saves `op.as_uncertain()` and preserves `owner`). Home and Store lock waits (`lock::home::take_stoppable` / `store::lock_stoppable`) wake on a stop request, at a call's own stop checks; `store.upgrade` saves a recovery point before dispatch and can stop while waiting for that write. Once dispatched, progress never rewrites the Store record; `intent::end_refusal` settles a `Stopped` under the Store lock with the lock's ordinary bounded wait (`120 s`), as every other end does: waiting for a lock is not a retry, so a stop whose Store lock another call holds for a moment still writes `last_op { outcome: "stopped" }` before it answers. No end's failure is dropped (#373 B6): an end (`intent::end_refusal`, `finish_with_stop`, `leave`) that still cannot be written (a lock held past the wait, a record that cannot be read or written) leaves the `op` on the record, retired in this process (`Op::end_in_process`), and answers `intent::unended` (the cause's code, the message saying the record still names the `op` as running in this process, which other processes read until it ends, when the next maintenance call settles it); the call keeps its own answer and carries that failure beside it (`intent::beside` / `with_settle`: the message `; settling its entry failed too: …` and `detail.settle { code, message }`; a cleanup's `; cleaning up failed too: …` and `detail.cleanup`). A failure beside an answer, or inside one, keeps its words without its own `; nothing was changed`, which a lock's expiry says of its own wait only (`intent::cause_words`, #373 review F1); an end whose Store record is gone (a remove's folder delete took it) says the record is gone, never that it still names the `op` (F2). A compaction's marker is advisory: a failure to write it goes beside a refusal, and to `sweep.jsonl` beside a report, which has no place for it. A leftover cleanup's delete on another machine (`leftovers::copy`, #373 B3) carries its end's failure the same way, so it no longer reads its own `op` as another call's. A host-worker hand-off that stops restores the record the same way. A dead Store `op` (whether certain or `uncertain: true`)
-does not block calls or make the Store `broken` `unresolved`; instead, the next
-explicit maintenance call settles it (decided once outside the locks, written once under the Store's lock if nothing changed, else `Conflict`) into
-`last_op { name, phase, at, outcome: "stopped" }` alongside any implied
-`leftovers`, and a later successful completion of the same operation (`last_op.name`)
-clears `last_op` while preserving any `last_op` from a different operation
+`store.remove` saves `op.as_uncertain()` and preserves `owner`). Home and Store lock waits (`lock::home::take_stoppable` / `store::lock_stoppable`) wake on a stop request, at a call's own stop checks; `store.upgrade` saves a recovery point before dispatch and can stop while waiting for that write. Once dispatched, progress never rewrites the Store record; `intent::end_refusal` settles a `Stopped` under the Store lock with the lock's ordinary bounded wait (`120 s`), as every other end does: waiting for a lock is not a retry, so a stop whose Store lock another call holds for a moment still writes `last_op { outcome: "stopped" }` before it answers. No end's failure is dropped (#373 B6): an end (`intent::end_refusal`, `finish_with_stop`, `leave`) that still cannot be written (a lock held past the wait, a record that cannot be read or written) leaves the `op` on the record, retired in this process (`Op::end_in_process`), and answers `intent::unended` (the cause's code, the message saying the record still names the `op` as running in this process, which other processes read until it ends, when the next maintenance call settles it); the call keeps its own answer and carries that failure beside it (`intent::beside` / `with_settle`: the message `; settling its entry failed too: …` and `detail.settle { code, message }`; a cleanup's `; cleaning up failed too: …` and `detail.cleanup`). A failure beside an answer, or inside one, keeps its words without its own `; nothing was changed`, which a lock's expiry says of its own wait only (`intent::cause_words`, #373 review F1); an end whose Store record is gone (a remove's folder delete took it) says the record is gone, never that it still names the `op` (F2). A compaction's marker is advisory: a failure to write it goes beside a refusal, and to `sweep.jsonl` beside a report, which has no place for it. A leftover cleanup's delete on another machine (`leftovers::copy`, #373 B3) carries its end's failure the same way, so it no longer reads its own `op` as another call's. A host-worker hand-off that stops restores the record the same way. A dead Store `op` does not block ordinary reads. An explicit maintenance call
+checks the evidence outside locks, then compares the full record under the
+Store lock before writing. An interrupted move can leave a stopped
+`last_op` and a cleanup entry. A confirmed upgrade instead clears its
+intent and any previous upgrade history. For an uncertain compaction at
+`mark`, once the engine rules out a live run, recovery drops the marker
+and preserves the previous history. Backup and restore use their own
+transfer evidence. Successful completion clears only history for the
+same operation
 ([`store.rs`](../../../../control/crates/layerfs-store/src/admin/record/store.rs)
-`unblocked` / `clear_last_op_for`, [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs)
+`unblocked` / `finish_op`, [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs)
 `settle_dead` / `touch`). Ordinary opens, worker admission and mounts
 read the published location and check live ownership without resolving a
-past operation. Old and new records keep their pending evidence, including
+past operation. Diagnostics and explicit maintenance derive the same optional
+move residue from the recorded machine and route. Only a source still named
+by the record can imply new residue. Publication already records the old
+copy. An unreadable route grants no cleanup rights. Old and new records keep their pending evidence, including
 `incoming_on` and leftovers, for explicit maintenance. Records-only recovery
 leaves remote results pending. PostgreSQL connection updates, attach and
 detach preserve pending maintenance evidence, including on refused calls
@@ -146,6 +156,11 @@ A live competing Store operation keeps its intent and the new compaction
 returns `Busy`. The Store's ordinary admission continues to govern
 independent SDK and Sandbox holders.
 
+For SQLite the engine keeps its own marker locked while the run is active,
+including the gap between installing the file and settling the intent.
+A new marker reports `mark` throughout. Progress events still name each
+step. Old markers retain their original phase and process evidence.
+
 The worker records maintenance and drain close outcomes in
 `log/worker-close.jsonl`, including the checkpoint result and observed WAL
 presence. Valid WAL may remain while another process holds the Store.
@@ -158,8 +173,17 @@ worker's PID file under the Store lock. An incomplete identity on a live
 PID still prevents release. Admission checks all holders separately.
 The fence settles only after release or proved death. A new fence discovered during admission blocks
 the call even when its caller died after sending the close. Native and
-guest workers retain their PID files for older readers. The guest users
-lock protects the actual opener after its caller dies.
+guest workers retain their PID files for older readers. Local opens and
+worker caches share one kernel lock per process and Store until final close,
+even if a caller dies or its PID file disappears. The lock file is
+`store/.<name>.users.lock`, outside the folder a removal replaces.
+Maintenance checks old leases under the Store lock. Removal takes the
+exclusive users lock directly, without creating a transient PID file,
+and retains it through local unlink. Upgrade, in-place restore and disconnect
+also take it exclusively. Move steps take it on the machine accessing the
+file. Each acquisition is one nonblocking attempt. PostgreSQL still uses
+database coordination between homes. A lock cannot establish the result of
+a missing worker reply or replace the mixed-version close fence.
 
 ### Leftover cleanup
 

@@ -13,7 +13,9 @@ fn mount(f: &fixture::Fixture, tag: u8) -> Result<Reply, Failure> {
     f.service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .map(|success| success.reply)
 }
@@ -23,7 +25,7 @@ fn a_bind_first_keeps_the_service_open() {
     let f = fixture::Fixture::new("idle-bind-first");
     let seen = f.service.changes().count().unwrap();
     let token = match mount(&f, 131).unwrap() {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("{other:?}"),
     };
     // the count the quiet period began with is gone, and so is emptiness
@@ -33,11 +35,9 @@ fn a_bind_first_keeps_the_service_open() {
         !f.service.close_if_idle(now),
         "a bound Workspace keeps it open"
     );
-    f.service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    f.service.unmount(token).unwrap();
     // a later bind still works: nothing was marked
-    assert!(matches!(mount(&f, 132).unwrap(), Reply::Bound { .. }));
+    assert!(matches!(mount(&f, 132).unwrap(), Reply::Mounted { .. }));
     f.cleanup();
 }
 

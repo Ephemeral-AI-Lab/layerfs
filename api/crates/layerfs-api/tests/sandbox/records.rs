@@ -1,9 +1,7 @@
 //! Sandbox records without a running Sandbox (#533 review P1-22, P1-25;
-//! #536 §7.1): the built-in machine names are refused as Sandbox names, a
-//! live create's intent refuses other operations `Busy`, a gone owner's
-//! uncertain intent refuses them `Unresolved` until `sandbox.remove` clears
-//! it, a gone owner's certain intent is ignored, `sandbox.get` answers the
-//! state with its companion, `sandbox.list` pages by cursor, and a worker
+//! #536 §7.1): the built-in machine names are refused as Sandbox names, an
+//! incomplete record is broken/missing and its Workspace writes name the
+//! create/remove remedies, `sandbox.list` pages by cursor, and a worker
 //! replaces a project record
 //! left by a removed project of the same name.
 use layerfs_api::home::{self, paths, read_record, versioned, write_record};
@@ -35,27 +33,13 @@ fn call(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> Result<SdkValue, 
         .map_err(|r| (r.code, r.message))
 }
 
-/// A Sandbox record as `sandbox.create` leaves it, without an id: with
-/// its create's intent owned by `pid`, uncertain or not, or with none.
-fn unstarted(home: &Path, name: &str, owner: Option<(i64, bool)>) {
-    let mut record = SdkValue::map([
+/// A Sandbox record as `sandbox.create` leaves it, without an id.
+fn unstarted(home: &Path, name: &str) {
+    let record = SdkValue::map([
         ("layout", SdkValue::Int(5)),
         ("name", t(name)),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
     ]);
-    if let Some((pid, uncertain)) = owner {
-        let op = SdkValue::map([
-            ("id", t("op-00000000000000bb")),
-            ("name", t("sandbox.create")),
-            ("phase", t("start")),
-            ("args", SdkValue::Null),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(pid))])),
-            ("started", SdkValue::Int(1)),
-            ("updated", SdkValue::Int(1)),
-            ("uncertain", SdkValue::Bool(uncertain)),
-        ]);
-        record = home::with_field(record, "op", op);
-    }
     write_record(&paths::sandbox_record(home, name), &record).unwrap();
 }
 
@@ -95,57 +79,9 @@ fn sandbox_records_without_a_sandbox() {
         assert_eq!(code, "InvalidInput", "{message}");
     }
 
-    // a create in flight (its process lives) keeps its name: `Busy`
-    unstarted(&home, "busy", Some((i64::from(std::process::id()), false)));
-    let (code, message) = call(&home, "sandbox.remove", &[("sandbox", t("busy"))]).unwrap_err();
-    assert_eq!(code, "Busy", "{message}");
-    assert!(message.contains("sandbox.create"), "{message}");
-    let (code, _) = call(
-        &home,
-        "workspace.exec",
-        &[("workspace", t("busy:w")), ("command", t("true"))],
-    )
-    .unwrap_err();
-    assert_eq!(code, "Busy");
-    // a live op is `busy`, its companion the op's call word, phase and start
-    let got = call(&home, "sandbox.get", &[("sandbox", t("busy"))]).unwrap();
-    assert_eq!(got.get_text("state"), Some("busy"), "{got:?}");
-    let op = got.get("op").expect("a busy Sandbox names its op");
-    assert_eq!(op.get_text("name"), Some("create"));
-    assert_eq!(op.get_text("phase"), Some("start"));
-    assert_eq!(op.get_text("started_at"), Some("1970-01-01T00:00:00Z"));
-    assert!(
-        op.get("owner").is_none() && op.get("id").is_none(),
-        "{op:?}"
-    );
-
-    // a gone owner's certain intent holds nothing: the Sandbox, with no
-    // runtime, is `broken` `missing`, and its remove says it was gone
-    let mut ended = std::process::Command::new("true").spawn().unwrap();
-    let dead = i64::from(ended.id());
-    ended.wait().unwrap();
-    unstarted(&home, "crashed", Some((dead, false)));
-    let got = call(&home, "sandbox.get", &[("sandbox", t("crashed"))]).unwrap();
-    assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
-    assert_eq!(got.get_text("reason"), Some("missing"), "{got:?}");
-    assert_eq!(got.get_text("fix"), Some("layerfs sandbox remove crashed"));
-    let removed = call(
-        &home,
-        "sandbox.remove",
-        &[("sandbox", t("crashed")), ("detail", SdkValue::Bool(true))],
-    )
-    .unwrap();
-    assert_eq!(
-        removed.get_text("outcome"),
-        Some("already_gone"),
-        "{removed:?}"
-    );
-    assert_eq!(removed.get("left"), Some(&SdkValue::List(vec![])));
-
-    // a gone owner's incomplete create never returns `Unresolved`: writes
-    // fail `Unavailable` with a fix naming create takeover or remove, reads
-    // report `broken missing` (not `unresolved`), and `sandbox.remove` cleans up
-    unstarted(&home, "lost", Some((dead, true)));
+    // An incomplete create is broken/missing. Workspace writes name both
+    // remedies and do not rewrite the record; removal cleans it up.
+    unstarted(&home, "lost");
     let refusal = layerfs_api::call(
         Some(crate::root::root_of(&home)),
         "workspace.exec",
@@ -154,89 +90,46 @@ fn sandbox_records_without_a_sandbox() {
     )
     .unwrap_err();
     assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
-    assert!(
-        refusal.message.contains("`layerfs sandbox create lost`"),
-        "{refusal:?}"
-    );
-    assert!(
-        refusal.message.contains("`layerfs sandbox remove lost`"),
-        "{refusal:?}"
-    );
-    let detail = &refusal.detail;
-    let fix = detail.get_text("fix").expect("create/remove fix");
-    assert!(
-        fix.contains("layerfs sandbox create lost") && fix.contains("layerfs sandbox remove lost"),
-        "{detail:?}"
-    );
-    let got = call(
+    assert!(refusal.message.contains("`layerfs sandbox create lost`"));
+    assert!(refusal.message.contains("`layerfs sandbox remove lost`"));
+    let fix = refusal.detail.get_text("fix").expect("create/remove fix");
+    assert!(fix.contains("layerfs sandbox create lost"));
+    assert!(fix.contains("layerfs sandbox remove lost"));
+    let got = call(&home, "sandbox.get", &[("sandbox", t("lost"))]).unwrap();
+    assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
+    assert_eq!(got.get_text("reason"), Some("missing"), "{got:?}");
+    assert_eq!(got.get("op"), None, "{got:?}");
+    let doc = call(
         &home,
-        "sandbox.get",
+        "sandbox.doctor",
         &[("sandbox", t("lost")), ("detail", SdkValue::Bool(true))],
     )
     .unwrap();
-    assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
-    assert_eq!(got.get_text("reason"), Some("missing"), "{got:?}");
-    assert_eq!(got.get("op"), Some(&SdkValue::Null), "{got:?}");
+    assert_eq!(doc.get_text("status"), Some("error"), "{doc:?}");
+    assert_eq!(doc.get_text("check"), Some("sandbox.runtime"), "{doc:?}");
     assert_eq!(
-        got.get_text("fix"),
-        Some("layerfs sandbox remove lost"),
-        "{got:?}"
+        doc.get("evidence").and_then(|e| e.get_text("runtime")),
+        Some("none_recorded"),
+        "{doc:?}"
     );
-    let settled = read_record(&paths::sandbox_record(&home, "lost"))
+    assert!(matches!(doc.get("fix"), None | Some(SdkValue::Null)));
+    let before = read_record(&paths::sandbox_record(&home, "lost"))
         .unwrap()
         .unwrap();
-    assert!(settled.get("op").is_none(), "{settled:?}");
-    let last_op = settled.get("last_op").expect("write settled dead op");
-    assert_eq!(last_op.get_text("name"), Some("sandbox.create"));
-    assert_eq!(last_op.get_text("outcome"), Some("stopped"));
-
+    assert!(before.get("op").is_none() && before.get("last_op").is_none());
     let removed = call(
         &home,
         "sandbox.remove",
         &[("sandbox", t("lost")), ("detail", SdkValue::Bool(true))],
     )
     .unwrap();
-    assert_eq!(
-        removed.get_text("outcome"),
-        Some("already_gone"),
-        "{removed:?}"
-    );
+    assert_eq!(removed.get_text("outcome"), Some("already_gone"));
     assert_eq!(removed.get("left"), Some(&SdkValue::List(vec![])));
     assert!(!paths::sandbox_dir(&home, "lost").exists());
 
-    // Direct removal of an unsettled uncertain create still reports what was
-    // unknown; repeating remove says NotFound.
-    unstarted(&home, "lost_direct", Some((dead, true)));
-    let removed_direct = call(
-        &home,
-        "sandbox.remove",
-        &[
-            ("sandbox", t("lost_direct")),
-            ("detail", SdkValue::Bool(true)),
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        removed_direct.get_text("outcome"),
-        Some("already_gone"),
-        "{removed_direct:?}"
-    );
-    let left = removed_direct.get("left").cloned().unwrap_or_default();
-    assert!(
-        matches!(&left, SdkValue::List(items) if items.len() == 1),
-        "{removed_direct:?}"
-    );
-    assert!(!paths::sandbox_dir(&home, "lost_direct").exists());
-    assert_eq!(
-        call(&home, "sandbox.remove", &[("sandbox", t("lost"))])
-            .unwrap_err()
-            .0,
-        "NotFound"
-    );
-
     // sandbox.list pages by cursor, which carries its filters
     for name in ["a1", "a2", "a3"] {
-        unstarted(&home, name, None);
+        unstarted(&home, name);
     }
     let first = call(&home, "sandbox.list", &[("limit", SdkValue::Int(2))]).unwrap();
     assert_eq!(names(&first), ["a1", "a2"], "{first:?}");
@@ -250,7 +143,7 @@ fn sandbox_records_without_a_sandbox() {
         &[("limit", SdkValue::Int(2)), ("cursor", t(&cursor))],
     )
     .unwrap();
-    assert_eq!(names(&second), ["a3", "busy"], "{second:?}");
+    assert_eq!(names(&second), ["a3"], "{second:?}");
     assert_eq!(
         second.get("next_cursor"),
         None,
@@ -262,7 +155,6 @@ fn sandbox_records_without_a_sandbox() {
         other => panic!("{other:?}"),
     };
     assert_eq!(rows[0].get_text("reason"), Some("missing"), "{rows:?}");
-    assert_eq!(rows[1].get_text("state"), Some("busy"), "{rows:?}");
     // the cursor carries the filters: another filter is refused
     let (code, message) = call(
         &home,
@@ -295,6 +187,54 @@ fn sandbox_records_without_a_sandbox() {
     .unwrap();
     let of_shop = call(&home, "sandbox.list", &[("project", t("shop/app"))]).unwrap();
     assert_eq!(names(&of_shop), ["d1"]);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// A mount must decide from the Sandbox runtime, even if an older caller left
+/// a dead create intent (#373/24). Neither refusal may settle that intent.
+#[cfg(feature = "machine")]
+#[test]
+fn mount_leaves_a_legacy_sandbox_intent_alone() {
+    use layerfs_home::record::intent::Op;
+
+    let home = tempdir("legacy-mount");
+    home::open(&home).unwrap();
+    call(&home, "store.create", &[("name", t("shop"))]).unwrap();
+    write_record(
+        &paths::project_record(&home, "shop", "app"),
+        &SdkValue::map([("name", t("app"))]),
+    )
+    .unwrap();
+    let path = paths::sandbox_record(&home, "box");
+    let op = Op::begin("sandbox.create", "start", SdkValue::Null)
+        .unwrap()
+        .unowned()
+        .as_uncertain();
+    for (id, expected) in [(SdkValue::Null, "Unavailable"), (t("box"), "Unsupported")] {
+        let record = SdkValue::map([
+            ("layout", SdkValue::Int(5)),
+            ("name", t("box")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", id),
+            ("route", t("nfs")),
+            ("op", op.to_record().clone()),
+        ]);
+        write_record(&path, &record).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let (code, message) = call(
+            &home,
+            "workspace.mount",
+            &[
+                ("sandbox", t("box")),
+                ("project", t("shop/app")),
+                ("branch", t("dev")),
+                ("writeback", SdkValue::Bool(true)),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(code, expected, "{message}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
     std::fs::remove_dir_all(&home).unwrap();
 }
 

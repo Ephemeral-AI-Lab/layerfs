@@ -309,13 +309,16 @@ fn write_outs_held_while_the_drain_s_fsync_fails() {
     let (send, receive) = mpsc::channel();
     let token = ready.token;
     std::thread::spawn(move || {
-        let _ = send.send(service.execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        })));
+        let _ = send.send(service.execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        )));
     });
     let early = receive.recv_timeout(Duration::from_millis(300)).ok();
     println!(

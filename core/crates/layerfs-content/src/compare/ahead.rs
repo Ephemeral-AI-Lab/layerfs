@@ -13,6 +13,7 @@
 //! What the plan does not hold is read where the walk reaches it: a name that
 //! moved without a change to its inode, and a folder that is not the same
 //! inode on both sides.
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use super::changes::{DirtyNames, Plan};
@@ -58,10 +59,12 @@ impl Bounds<'_> {
 
 /// A folder the walk is in, or will be: its marked names not visited yet, and
 /// of those visited the folders not entered yet.
-pub(super) struct Folder<'a> {
-    pub(super) path: String,
+/// A frame lends its path while we plan the windows. Paths built for
+/// folders further ahead belong to this look ahead.
+pub(super) struct Folder<'plan, 'frame> {
+    pub(super) path: Cow<'frame, str>,
     pub(super) serial: u64,
-    pub(super) dirty: [Option<DirtyNames<'a>>; 2],
+    pub(super) dirty: [Option<DirtyNames<'plan>>; 2],
     pub(super) children: VecDeque<(PathName, u64)>,
 }
 
@@ -74,7 +77,7 @@ pub(super) fn next_name<'a>(dirty: &mut [Option<DirtyNames<'a>>; 2]) -> Option<&
         .min()
 }
 
-impl<'a> Folder<'a> {
+impl<'a> Folder<'a, '_> {
     /// The next name and the inode each side's plan has for it.
     fn take(&mut self) -> Option<(&'a PathName, [Option<u64>; 2])> {
         let name = next_name(&mut self.dirty)?;
@@ -102,13 +105,13 @@ impl Window<'_> {
 /// The next windows of the walk that is in `folders`, the deepest last, until
 /// they hold `limit` names. A window is of one folder, of at most `limit`
 /// names and `bytes` of them, as the walk reads it.
-pub(super) fn windows<'a>(
-    plan: &'a Plan,
-    mut folders: Vec<Folder<'a>>,
+pub(super) fn windows<'plan: 'frame, 'frame>(
+    plan: &'plan Plan,
+    mut folders: Vec<Folder<'plan, 'frame>>,
     bounds: Bounds<'_>,
     limit: usize,
     bytes: usize,
-) -> Vec<Window<'a>> {
+) -> Vec<Window<'plan>> {
     let (mut windows, mut taken) = (Vec::new(), 0);
     while taken < limit {
         let Some(folder) = folders.last_mut() else {
@@ -119,7 +122,7 @@ pub(super) fn windows<'a>(
             if bounds.enters(&path) {
                 let dirty = plan.names(serial, bounds.from(&path).as_ref());
                 folders.push(Folder {
-                    path,
+                    path: Cow::Owned(path),
                     serial,
                     dirty,
                     children: VecDeque::new(),

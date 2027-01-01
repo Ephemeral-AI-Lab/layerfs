@@ -84,7 +84,7 @@ no Commit or read path does.
 | Limit | Value | Constant | Source |
 | --- | --- | --- | --- |
 | Name bytes | 1 to 255 | `MAXIMUM_NAME_BYTES` | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs) |
-| `LogicalPath` bytes / components | 4,096 / 256 (enforced by `LogicalPath` / `FilesystemRead`, not tree construction; Store `file.*` calls enforce the 4,096-byte path limit without a component-count cap) | `MAXIMUM_PATH_BYTES`, `MAXIMUM_PATH_COMPONENTS` | same, [`path.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/path.rs) |
+| Path bytes / components | 4,096 / 256 (enforced by `NormalizedPath` in history catalog, not tree construction; merge uses both only as a cache heuristic; Store `file.*` calls enforce 4,096 bytes without a component-count cap, except cross-parent directory `file.mv`, where VFS `outside()` keeps a 256-component cap) | `MAXIMUM_PATH_BYTES`, `MAXIMUM_PATH_COMPONENTS` | same, [`path.rs`](../../../../core/crates/layerfs-history/src/catalog/path.rs), [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs), [`path.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/path.rs) |
 | Tree page | 8,192 canonical bytes | `MAXIMUM_PAGE_BYTES` | same |
 | Tree level | 31 (the file mapping's `MAX_LEVEL`) | `MAXIMUM_TREE_LEVEL` | same |
 | Inode leaf rows (non-root) | 50 to 100 | `MINIMUM_` / `MAXIMUM_INODE_LEAF_ROWS` | same |
@@ -94,7 +94,6 @@ no Commit or read path does.
 | Operation scratch | 4 MiB; a reservation that does not fit fails | `MAXIMUM_OPERATION_SCRATCH_BYTES` | same, [`pages/budget.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/budget.rs) |
 | Symlink target | 4,096 bytes | `MAXIMUM_SYMLINK_TARGET_BYTES` | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs) |
 | Attribute domain / key / value | 64 / 255 / 32,768 bytes | `MAXIMUM_ATTRIBUTE_*` | same |
-| Keys per attribute listing | 4,096 | `MAXIMUM_ATTRIBUTE_KEYS` | same |
 | Inode serial | 1 to `i64::MAX` | `MAXIMUM_INODE_SERIAL` | [`identity.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/identity.rs) |
 | Objects per read wave | 4,096 | `MAXIMUM_READ_DEMANDS` | [`objects.rs`](../../../../core/crates/layerfs-content/src/filesystem/objects.rs) |
 | Reference run tiers | 32 | `MAXIMUM_LEVELS` | [`reference_count/runs.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/runs.rs) |

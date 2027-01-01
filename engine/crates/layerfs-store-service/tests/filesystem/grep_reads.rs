@@ -497,6 +497,67 @@ fn grep_count_keeps_matches_before_a_binary_window() {
     fixture.cleanup();
 }
 
+/// A legacy in-file skip and a numeric page can both switch to a signed
+/// cursor. Looking ahead to the next root must not move the cursor past
+/// an intervening binary file or count that file twice.
+#[test]
+fn grep_legacy_and_numeric_pages_resume_through_context() {
+    let fixture = Fixture::new("sdk-grep-resume-context", |source| {
+        fs::create_dir(source.join("d")).unwrap();
+        fs::write(source.join("d/a"), b"hit\0a").unwrap();
+        fs::write(source.join("d/b"), "hit\nhit\ntail\n").unwrap();
+        fs::write(source.join("d/c"), b"hit\0c").unwrap();
+        fs::write(source.join("z"), "hit\n").unwrap();
+        5
+    });
+    let request = [
+        ("branch", SdkValue::text("main")),
+        ("pattern", SdkValue::text("hit")),
+        ("after", SdkValue::Int(1)),
+        (
+            "paths",
+            SdkValue::List(vec![SdkValue::text("/d"), SdkValue::text("/z")]),
+        ),
+    ];
+    let (items, cursors, skipped) = grep_pages(&fixture, &request, 1);
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[1].get_int("line"), Some(2));
+    assert!(items[2].get_bool("context"));
+    assert_eq!(items[3].get_text("path"), Some("/z"));
+    assert_eq!(skipped, 2);
+    let inside = &cursors[1];
+    assert_eq!(inside.get_int("offset"), Some(8));
+    assert_eq!(inside.get_int("line"), Some(3));
+    assert_eq!(inside.get_int("following"), Some(1));
+    let done = &cursors[2];
+    assert!(done.get_bool("done"));
+    for cursor in [inside, done] {
+        assert_eq!(cursor.get_text("root"), Some("/d"));
+        assert_eq!(cursor.get_text("path"), Some("/d/b"));
+        assert_eq!(cursor.get_int("skipped"), Some(1));
+    }
+
+    let mut args = request.to_vec();
+    args.push(("pageSize", SdkValue::Int(1)));
+    args.push(("pagePos", SdkValue::Int(1)));
+    let numeric = fixture.call("file.grep", args.clone());
+    assert_eq!(numeric.get_int("nextPagePos"), Some(2));
+    args.pop();
+    args.extend([
+        ("afterRoot", SdkValue::text("/d")),
+        ("afterPath", SdkValue::text("/d/b")),
+        ("afterSkip", SdkValue::Int(1)),
+        ("afterSkipped", SdkValue::Int(1)),
+    ]);
+    let legacy = fixture.call("file.grep", args);
+    let expected = SdkValue::List(vec![items[1].clone()]);
+    for page in [numeric, legacy] {
+        assert_eq!(page.get("items"), Some(&expected));
+        assert_eq!(page.get("nextResume"), Some(inside));
+    }
+    fixture.cleanup();
+}
+
 #[test]
 fn grep_count_pages_preserve_binary_skips_at_file_boundaries() {
     let fixture = Fixture::new("sdk-grep-count-pages", |source| {
@@ -524,6 +585,7 @@ fn grep_count_pages_preserve_binary_skips_at_file_boundaries() {
         assert_eq!(cursors.len(), paths.len() - 1);
         for (cursor, path) in cursors.iter().zip(paths) {
             assert_eq!(cursor.get_text("path"), Some(path));
+            assert_eq!(cursor.get_text("root"), Some(path));
             assert!(cursor.get_bool("done"));
             assert_eq!(cursor.get_int("skipped"), Some(i64::from(path == "/b")));
         }

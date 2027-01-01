@@ -39,30 +39,24 @@ fn join(path: &str, name: &[u8]) -> Result<String> {
     ))
 }
 impl Mutation<'_> {
-    /// Lists one directory page with its entries' kinds in one demand
-    /// (#818 W5): a walk needs no child's metadata or length to descend.
-    fn list_kinds(&self, serial: u64, after: Option<&[u8]>) -> Result<(Vec<Row>, Option<Vec<u8>>)> {
+    /// Fills `frame` with its directory's next listed page, each entry with
+    /// its kind from one demand for the page (#818 W5): a walk needs no
+    /// child's metadata or length to descend.
+    fn next_page(&self, frame: &mut Frame) -> Result<()> {
         let page = (self.view)
-            .list(self.op.overlay(), serial, after)
+            .list(self.op.overlay(), frame.serial, frame.after.as_deref())
             .map_err(read_failure)?;
         let serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
         let kinds = (self.view)
             .kinds(self.op.overlay(), &serials)
             .map_err(read_failure)?;
-        let rows = page
-            .entries
-            .into_iter()
-            .zip(kinds)
-            .map(|((name, serial), kind)| (name, serial, kind))
-            .collect();
-        Ok((rows, page.continuation))
-    }
-    /// Fills `frame` with its directory's next listed page.
-    fn next_page(&self, frame: &mut Frame) -> Result<()> {
-        let (rows, continuation) = self.list_kinds(frame.serial, frame.after.as_deref())?;
-        frame.after = continuation;
+        frame.after = page.continuation;
         frame.done = frame.after.is_none();
-        frame.rows = rows.into_iter();
+        let rows = page.entries.into_iter().zip(kinds);
+        frame.rows = rows
+            .map(|((name, serial), kind)| (name, serial, kind))
+            .collect::<Vec<Row>>()
+            .into_iter();
         Ok(())
     }
     /// Refuses moving the folder `top` from `from` to `to` if any entry below
@@ -73,17 +67,28 @@ impl Mutation<'_> {
         }
         let mut stack = vec![(to.len(), top, None::<Vec<u8>>)];
         while let Some((dir_len, serial, after)) = stack.pop() {
-            let (rows, next) = self.list_kinds(serial, after.as_deref())?;
-            if let Some(continuation) = next {
-                stack.push((dir_len, serial, Some(continuation)));
-            }
-            for (name, child_serial, kind) in rows {
+            let page = (self.view)
+                .list(self.op.overlay(), serial, after.as_deref())
+                .map_err(read_failure)?;
+            for (name, _) in &page.entries {
                 let len = dir_len + 1 + name.len();
                 if len > MAXIMUM_PATH_BYTES {
                     return Err(path::too_long_below(to, len));
                 }
+            }
+            if let Some(continuation) = page.continuation {
+                stack.push((dir_len, serial, Some(continuation)));
+            }
+            if page.entries.is_empty() || dir_len >= MAXIMUM_PATH_BYTES - 1 {
+                continue;
+            }
+            let serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
+            let kinds = (self.view)
+                .kinds(self.op.overlay(), &serials)
+                .map_err(read_failure)?;
+            for ((name, child_serial), kind) in page.entries.into_iter().zip(kinds) {
                 if kind == InodeKind::Directory {
-                    stack.push((len, child_serial, None));
+                    stack.push((dir_len + 1 + name.len(), child_serial, None));
                 }
             }
         }

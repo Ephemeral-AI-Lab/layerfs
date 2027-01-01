@@ -140,6 +140,9 @@ impl State<'_> {
         if order.len() != members.len() {
             return Err(StorageError::Integrity("registration reference cycle"));
         }
+        // A pack and its ring rows can land in different batches. Each flight
+        // needs the whole wave's map when it settles.
+        let members = Arc::new(members);
         let limits = self.storage.capacities();
         let mut batch = Publication::default();
         let mut canonical_bytes = 0_u64;
@@ -310,14 +313,14 @@ impl State<'_> {
     pub(super) fn acknowledge(
         &mut self,
         batch: &mut Publication,
-        members: &Members,
+        members: &Arc<Members>,
     ) -> StorageResult<()> {
         self.acknowledge_with(batch, members, false, None)
     }
     pub(crate) fn acknowledge_with(
         &mut self,
         batch: &mut Publication,
-        members: &Members,
+        members: &Arc<Members>,
         captured_tail: bool,
         held: Option<u64>,
     ) -> StorageResult<()> {
@@ -349,7 +352,7 @@ impl State<'_> {
                 }
             };
             if let Some(peer) = peer {
-                return self.send(std::mem::take(batch), members.clone(), peer, slot);
+                return self.send(std::mem::take(batch), Arc::clone(members), peer, slot);
             }
         }
         self.land()?;
@@ -376,7 +379,7 @@ impl State<'_> {
     fn send(
         &mut self,
         batch: Publication,
-        members: Members,
+        members: Arc<Members>,
         peer: Arc<dyn PackPersistence>,
         slot: usize,
     ) -> StorageResult<()> {
@@ -451,9 +454,8 @@ impl State<'_> {
                 self.written(Err(error))?
             }
         };
-        let batch = std::mem::take(&mut flight.batch);
-        let members = std::mem::take(&mut flight.members);
-        self.settle(&batch, &members, &result.lost, Some(flight.key))
+        let held = Some(flight.key);
+        self.settle(&flight.batch, &flight.members, &result.lost, held)
     }
     /// What an acknowledged publication of `batch` leaves: `lost` (ids a
     /// location of which was already stored) compared with the winners, the
@@ -587,7 +589,7 @@ pub(super) type Members =
 pub(crate) struct InFlight {
     reply: Option<std::thread::JoinHandle<Result<(Published, u64), PersistenceError>>>,
     batch: Publication,
-    members: Members,
+    members: Arc<Members>,
     /// The publication peer it was sent on, and its held key.
     slot: usize,
     pub(crate) key: u64,
@@ -611,7 +613,7 @@ impl Drop for InFlight {
 /// A sealed batch held from publication, and its members.
 pub(crate) struct Held {
     pub(crate) batch: Publication,
-    pub(crate) members: Members,
+    pub(crate) members: Arc<Members>,
     pub(crate) key: u64,
 }
 

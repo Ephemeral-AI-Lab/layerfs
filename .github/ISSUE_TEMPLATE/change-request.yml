@@ -13,15 +13,15 @@ body:
   - type: textarea
     id: today
     attributes:
-      label: Today
-      description: What it does now, with a command and its output.
+      label: What goes wrong
+      description: What it does now, with a command and its output, and whom that hurts.
     validations:
       required: true
   - type: textarea
     id: instead
     attributes:
-      label: Instead
-      description: What it should do, with the same command.
+      label: "Proposal: before and after"
+      description: What it should do, with the same command, and a BEFORE and AFTER diagram from guides/diagrams.md of the skill.
     validations:
       required: true
   - type: textarea

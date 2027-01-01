@@ -4,13 +4,14 @@
 //! Store calls take ([`StoreUsers`]). Each runs at the point it ran before,
 //! under the same locks.
 use crate::admin::open::lease::Owner;
+use crate::Result;
 use layerfs_home::reply::state::State;
 use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 
 /// A related-use check on the Store or project `name` in home `home`.
-type Check = fn(home: &Path, name: &str) -> Result<(), SdkRefusal>;
-type Except = fn(home: &Path, name: &str, owner: &Owner) -> Result<(), SdkRefusal>;
+type Check = fn(home: &Path, name: &str) -> Result<()>;
+type Except = fn(home: &Path, name: &str, owner: &Owner) -> Result<()>;
 
 /// What the Store calls read from the Sandboxes and machines that use a
 /// Store, implemented by the crate that owns them (the Sandbox crate's
@@ -21,12 +22,12 @@ pub trait StoreUsers {
     /// Machine `machine`'s state as `machine get` derives it from the
     /// records, so a Store's `blocked_by` says what `machine get` says of
     /// its machine.
-    fn machine_state(&self, home: &Path, machine: &str) -> Result<State, SdkRefusal>;
+    fn machine_state(&self, home: &Path, machine: &str) -> Result<State>;
     /// The Sandboxes on machine `machine` (a refusal's fix counts them).
-    fn sandboxes_on(&self, home: &Path, machine: &str) -> Result<Vec<String>, SdkRefusal>;
+    fn sandboxes_on(&self, home: &Path, machine: &str) -> Result<Vec<String>>;
     /// `store.detach`: refused while a Sandbox of Store `store`'s projects
     /// is on `machine`.
-    fn store_idle_on(&self, home: &Path, store: &str, machine: &str) -> Result<(), SdkRefusal>;
+    fn store_idle_on(&self, home: &Path, store: &str, machine: &str) -> Result<()>;
     /// `refusal` with the fix of machine `machine` when it has no VM name,
     /// for a check dialled from it.
     fn nameless_fix(&self, home: &Path, machine: &str, refusal: SdkRefusal) -> SdkRefusal;
@@ -57,7 +58,7 @@ pub const LEASES: Related = Related {
     can_remove_project: |_, _| Ok(()),
 };
 
-fn leases(home: &Path, store: &str, owner: Option<&Owner>) -> Result<(), SdkRefusal> {
+fn leases(home: &Path, store: &str, owner: Option<&Owner>) -> Result<()> {
     let holders = crate::admin::open::lease::holders_except(home, store, owner)?;
     if holders.is_empty() {
         return Ok(());
@@ -70,12 +71,7 @@ fn leases(home: &Path, store: &str, owner: Option<&Owner>) -> Result<(), SdkRefu
 }
 
 impl Related {
-    pub(crate) fn check_idle(
-        self,
-        home: &Path,
-        store: &str,
-        owner: Option<&Owner>,
-    ) -> Result<(), SdkRefusal> {
+    pub(crate) fn check_idle(self, home: &Path, store: &str, owner: Option<&Owner>) -> Result<()> {
         match (self.store_idle_except, owner) {
             (Some(check), Some(owner)) => check(home, store, owner),
             _ => (self.store_idle)(home, store),

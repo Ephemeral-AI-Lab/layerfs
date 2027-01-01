@@ -167,7 +167,7 @@ fn workspace_list_reports_the_actual_worker_failure() {
     let shipped = layerfs_store::admin::route::executor::READ.answer;
     assert_eq!(shipped, Duration::from_secs(8));
     let name = "workspaces::workspace_list_reports_the_actual_worker_failure";
-    if !crate::shortened::shortened(name, &[("LAYERFS_TEST_WORKER_READ_MS", 2_000)]) {
+    if !crate::shortened::shortened(name, &[("LAYERFS_TEST_WORKER_READ_MS", 1_000)]) {
         return;
     }
     use layerfs_machine::route::{read_frame, write_frame, Hello};

@@ -94,12 +94,19 @@ pub fn delete(
     // Unlink already ended this claim. Looking the name up again could
     // clear an Init that another thread has started in the same process.
     if let Some(owner) = claim {
-        match &outcome {
-            Ok(value) if !value.get_bool("home_entry_kept") => {}
-            Err(error) if error.code == "Unknown" => {
-                let _ = owner.finish(home, store, name, Some(&error.message));
+        match outcome {
+            Ok(ref value) if !value.get_bool("home_entry_kept") => {}
+            Err(error) => {
+                // A pending receipt must keep the saved Init and its copy
+                // address through a refusal. Without a receipt finish
+                // restores the Init itself.
+                let unknown =
+                    (left_init || error.code == "Unknown").then_some(error.message.as_str());
+                let settled = owner.finish(home, store, name, unknown);
+                return Err(crate::admin::record::intent::with_settle(error, settled));
             }
-            _ => {
+            Ok(_) => {
+                // A committed marker stays successful with home_entry_kept.
                 let _ = owner.finish(home, store, name, None);
             }
         }

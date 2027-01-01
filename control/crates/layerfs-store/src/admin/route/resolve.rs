@@ -2,7 +2,7 @@
 //! checks every Store call makes on them first.
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::data::project::record::project::ProjectRecord;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{invalid_input, refused};
 use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 
@@ -22,10 +22,9 @@ pub struct Target {
 /// `NoSuchStore`, no project `NoSuchProject` (1.1.0's codes, S §2.9).
 pub fn target(home: &Path, project: &str) -> Result<Target, SdkRefusal> {
     let (store, name) = project.split_once('/').ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            format!("project `{project}` must be written with its Store"),
-        )
+        invalid_input(format!(
+            "project `{project}` must be written with its Store"
+        ))
     })?;
     let record = StoreRecord::read(home, store)?
         .ok_or_else(|| refused("NoSuchStore", format!("no Store named {store}")))?;

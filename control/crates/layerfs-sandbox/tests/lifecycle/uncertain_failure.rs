@@ -9,9 +9,9 @@ use layerfs_protocol::duplex::ChannelError;
 use layerfs_protocol::provision::install::ControlError;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::internal::{ControlCause, ControlFailure, ControlPhase};
-use layerfs_sandbox::route::daemon::refusal::{failure, mount_failure, sdk_error, wire, ATTEMPTED};
+use layerfs_sandbox::route::daemon::refusal::{failure, sdk_error, wire, ATTEMPTED};
 use layerfs_sandbox::{ContainerId, RuntimeError, WireFailure, OUTCOME_UNKNOWN};
-use layerfs_sandbox::{MountFailure, OperationCause, OperationFailure, SdkError};
+use layerfs_sandbox::{OperationCause, OperationFailure, SdkError};
 use std::io;
 
 fn unmount() -> Request {
@@ -134,19 +134,12 @@ fn a_daemon_refusal_is_known_and_keeps_its_code() {
 
 #[test]
 fn a_mount_whose_bind_was_sent_and_lost_is_uncertain() {
-    let mount = Box::new(MountFailure {
-        bound: None,
-        failure: exchange(ControlPhase::Send, true, reset(), None),
-    });
-    let refusal = mount_failure(mount);
+    let refusal = failure(exchange(ControlPhase::Send, true, reset(), None));
     assert_eq!(refusal.code, "Failed");
     assert!(uncertain(&refusal), "{refusal:?}");
     let protocol = ControlCause::Protocol(ControlError("record"));
-    let unsent = Box::new(MountFailure {
-        bound: None,
-        failure: exchange(ControlPhase::Encode, false, protocol, None),
-    });
-    assert_eq!(mount_failure(unsent).detail.get(ATTEMPTED), None);
+    let unsent = exchange(ControlPhase::Encode, false, protocol, None);
+    assert_eq!(failure(unsent).detail.get(ATTEMPTED), None);
 }
 
 fn sent(cause: RuntimeError, observed: bool) -> Box<WireFailure> {

@@ -58,13 +58,16 @@ fn commit_drain_status_loops_with_writers() {
             let mut calls = 0;
             while !stop.load(Ordering::SeqCst) {
                 let request = match kind {
-                    "commit" => Request::Commit(CommitControl {
-                        caller: None,
-                        token,
-                        force: false,
-                        message: None,
-                        expected: None,
-                    }),
+                    "commit" => Request::Commit(
+                        CommitControl {
+                            caller: None,
+                            token,
+                            force: false,
+                            message: None,
+                            expected: None,
+                        },
+                        None,
+                    ),
                     "drain" => Request::Drain(token),
                     _ => Request::Status(token),
                 };
@@ -73,8 +76,16 @@ fn commit_drain_status_loops_with_writers() {
                 calls += 1;
                 let text = match &done {
                     Ok(done) => match &done.reply {
-                        Reply::Committed(_) => "Committed".to_owned(),
-                        Reply::MergeCommitted(_) => "MergeCommitted".to_owned(),
+                        Reply::Committed {
+                            merged: None,
+                            folded: false,
+                            ..
+                        } => "Committed".to_owned(),
+                        Reply::Committed {
+                            merged: Some(_),
+                            folded: false,
+                            ..
+                        } => "MergeCommitted".to_owned(),
                         Reply::Drained(_) => "Drained".to_owned(),
                         Reply::Status(_) => "Status".to_owned(),
                         other => format!("{other:?}").chars().take(120).collect(),
@@ -192,13 +203,16 @@ fn unmount_race(label: &str, writeback: bool) {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 let done = match which {
-                    "commit" => service.execute_control(&Request::Commit(CommitControl {
-                        caller: None,
-                        token,
-                        force: false,
-                        message: None,
-                        expected: None,
-                    })),
+                    "commit" => service.execute_control(&Request::Commit(
+                        CommitControl {
+                            caller: None,
+                            token,
+                            force: false,
+                            message: None,
+                            expected: None,
+                        },
+                        None,
+                    )),
                     _ => service.unmount(token),
                 };
                 let _ = send.send((which, done));
@@ -369,12 +383,18 @@ fn writeback_beside_default_30_rounds() {
             if let Some(entry) = tree.get(theirs.as_bytes()) {
                 // A fold publishes without replacing the local view.
                 // Check the previous bytes (or absence) for that receipt.
-                let expected =
-                    if matches!(done.reply, layerfs_protocol::daemon::Reply::MergeFolded(_)) {
-                        before.as_deref()
-                    } else {
-                        Some(entry.payload.as_slice())
-                    };
+                let expected = if matches!(
+                    done.reply,
+                    layerfs_protocol::daemon::Reply::Committed {
+                        merged: Some(_),
+                        folded: true,
+                        ..
+                    }
+                ) {
+                    before.as_deref()
+                } else {
+                    Some(entry.payload.as_slice())
+                };
                 let size = peer
                     .try_exists()
                     .unwrap()

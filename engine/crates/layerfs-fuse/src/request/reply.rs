@@ -181,11 +181,13 @@ fn dispose(answer: KernelRead) -> RequestDisposition {
         Err(error) => RequestDisposition::Retained(Box::new(error)),
     }
 }
-/// The declared page-cache treatment of every opened or created file.
+/// The declared page-cache treatment of every opened or created file, the
+/// same for read-only, writable and created descriptors. Pages cached by an
+/// earlier open stay valid: every change to a mounted view arrives as a
+/// request on this connection, which updates or drops the affected pages
+/// itself, and a known base install changes no name, byte, link, attribute or
+/// serial of the mounted view. Reads and writes go through the page cache,
+/// never around it (no `FOPEN_DIRECT_IO`).
 pub(super) fn open_flags() -> FopenFlags {
-    let cache = crate::request::coherence::open_cache();
-    let mut flags = FopenFlags::empty();
-    flags.set(FopenFlags::FOPEN_KEEP_CACHE, cache.keep);
-    flags.set(FopenFlags::FOPEN_DIRECT_IO, cache.direct);
-    flags
+    FopenFlags::FOPEN_KEEP_CACHE
 }

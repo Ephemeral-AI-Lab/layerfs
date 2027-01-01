@@ -10,9 +10,9 @@
 //! order that is the slot's handle, in mount order the closing one. A
 //! pass-through tap names the SQL of every server message, so the release
 //! transaction (the one whose requests run the publication statement) is
-//! found in a clean flight, and every one of its steps
-//! (`fault_proxy::steps`, a run's turn of them) is then faulted, `Drop`
-//! and `HoldKill`, in both orders.
+//! found in a clean flight, and its listed steps
+//! (`fault_proxy::steps`, `Take::Listed`) are then faulted, `Drop` and
+//! `HoldKill`, in both orders.
 //!
 //! After each faulted unmount, checked:
 //! * the Store's counter is either unmoved or rewound by exactly the
@@ -256,7 +256,7 @@ fn sweep(tag: &str, reverse: bool, fault: Fault) {
     let mut positions = release_positions(&clean);
     let selected = steps(&clean.window.log, fault);
     positions.retain(|n| selected.contains(n));
-    let positions = fault_proxy::turn::this_turn(tag, positions);
+    let positions = fault_proxy::Take::Listed.of(tag, positions);
     println!("RELEASE_TX {positions:?}");
     let mut classes = std::collections::BTreeMap::<String, u64>::new();
     for n in &positions {

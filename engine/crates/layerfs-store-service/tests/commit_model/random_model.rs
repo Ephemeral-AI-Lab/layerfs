@@ -318,10 +318,8 @@ fn seeded_workloads_match_the_model_on_both_backends() {
     // Later roots depend on the preceding workloads in this Store.
     // Running seed 7 first, for example, changes its final root.
     let stores = TestStore::both("random-model", SEED_FILES);
-    // Rotate prefixes so we replay each selected seed with its original history.
-    // The last turn and LAYERFS_TEST_TURN=all both check the entire sequence.
-    let ends = turn::this_turn("seed prefixes", [2, 3, 4, 6, SEEDS.len()]);
-    check_seeds(&stores, &SEEDS[..*ends.last().unwrap()]);
+    // So no list can leave seeds out: every run takes them all, in order.
+    check_seeds(&stores, SEEDS);
 }
 
 fn check_seeds(stores: &[TestStore], seeds: &[(u64, &str)]) {
@@ -374,16 +372,16 @@ fn check_seeds(stores: &[TestStore], seeds: &[(u64, &str)]) {
 }
 
 #[allow(dead_code)]
-#[path = "../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
-mod turn;
+#[path = "../../../../../core/crates/layerfs-storage/tests/support/take.rs"]
+mod take;
 
-/// Use a fresh Store per seed so selecting a turn cannot change other roots.
+/// A fresh Store for each seed, so that no seed changes the roots of another.
 #[test]
 fn seeded_moves_merges_and_hidden_paths() {
     use layerfs_history::{HistoryError, NodeId};
     use layerfs_store_service::store::{CommitError, CommitOptions};
     let text = |s: &str| SdkValue::text(s);
-    for seed in turn::this_turn("moves", [507, 492, 768, 1595, 1688]) {
+    for seed in take::Take::Whole.of("moves", [507, 492, 768, 1595, 1688]) {
         let mut rng = Rng(seed);
         let moved = format!("/parent/d{}", rng.below(100));
         let data = rng.next().to_le_bytes().to_vec();

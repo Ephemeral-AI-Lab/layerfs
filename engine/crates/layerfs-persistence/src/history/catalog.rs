@@ -83,15 +83,6 @@ impl HistoryCatalog for HistoryProvider {
         }
         Ok(read.found())
     }
-    fn recent_bindings(
-        &self,
-        children: &[u64],
-        read: &mut RecentBindings,
-    ) -> HistoryResult<RecordedBindings> {
-        let part = hints::Recent::of(children, read);
-        let rows = self.read_statement(|tx| hints::recent(tx, &part))?;
-        part.take(&rows, read)
-    }
     fn node_roots(
         &self,
         nodes: &[NodeId],
@@ -493,6 +484,10 @@ impl HistoryCatalog for HistoryProvider {
         }
     }
 
+    fn held(&self, holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+        Ok(Box::new(self.held_by(Some(holder))))
+    }
+
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
         self.write(|tx| commit::commit_branch(tx, request))
     }
@@ -518,7 +513,12 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn mark_branch_removed(&self, branch: BranchId, removed_ms: i64) -> HistoryResult<()> {
-        self.write(|tx| super::graph::removal::mark_branch_removed(tx, branch, removed_ms))
+        self.write(|tx| {
+            let record = branch::branch(tx, branch)?.ok_or(HistoryError::Missing(
+                layerfs_history::error::Missing::Branch,
+            ))?;
+            super::graph::removal::mark_branch_removed(tx, &record, removed_ms)
+        })
     }
 
     fn reserve_inodes(&self, request: &ReserveRequest) -> HistoryResult<Reservation> {

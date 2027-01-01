@@ -1,10 +1,11 @@
-### Problem
+### What goes wrong
 
-<The user problem, and why it belongs in LayerFS.>
+<What a user cannot do today, and why it belongs in LayerFS.>
 
-### Proposed behaviour
+### Proposal: before and after
 
-<What LayerFS should do, with an example.>
+<What LayerFS should do, with an example, and a BEFORE and AFTER diagram from
+guides/diagrams.md. The pull request uses it again.>
 
 ### Public surface
 

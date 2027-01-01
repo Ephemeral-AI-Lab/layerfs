@@ -22,9 +22,7 @@ pub type RequestFuture = Pin<Box<dyn Future<Output = RequestDisposition> + Send>
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DispatchError {
-    InvalidConfig,
     Capacity,
-    DuplicateMount,
     Stale,
     Stopped,
     Busy,

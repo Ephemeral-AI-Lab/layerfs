@@ -93,7 +93,8 @@ inputs, an optional Commit last. A shell option is the name with `-` for `_`.
                                             (fork's from defaults to <ns>.main)
                 workspace.mount         --> only "main", as <ns>.main; never
                                             with force
-                workspace.exec          --> cd '.<folder>' && <command>
+                workspace.exec          --> cwd inside folder (folder when
+                                            left off); command unchanged
                 workspace commit/unmount/status/changes/cancel
                                         --> unchanged
                 anything else (branch.remove, workspace.list,
@@ -118,14 +119,15 @@ A reference that is a 66-character lowercase hex id stays as given (a Commit
 or Layer id); any other value is a Branch name composed as `<ns>.<name>`, and
 a name that cannot be composed, or a scope without `branch`, is
 `out of scope: branch`. A scope guards call arguments, not processes:
-`workspace.exec` under a scope is a `cd` prefix, and the command can reach
-anywhere in the mounted tree.
+`workspace.exec` under a scope sets its starting `cwd` (refusing one outside
+the folder as `out of scope: path`), and the command can still reach anywhere
+in the mounted tree.
 
 ### The call log
 
 Calls through the shared dispatcher (`call_from`) end
 with one line in `<home>/trace/calls.jsonl`, except a call whose entry is
-`quiet` (`home.get`, `home.log`, `home.clear_log`, `sandbox.files`,
+`quiet` (`home.get`, `home.log`, `home.clear_log`, `home.move`, `sandbox.files`,
 `sandbox.log`, `machine.stats`, `machine.files`, `machine.log`: a client
 polls them, and a line per poll would bury the calls that changed something) and with `LAYERFS_LOGS=0`
 ([`call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs),
@@ -162,7 +164,7 @@ changes it. Reading and clearing it are `home.log` and `home.clear_log`
 
 The call surface 2.0 ([specification](../../../../core/docs/issues/call-surface-2-0/README.md))
 gives every call one form of answer, declared on its entry as a `Form`. All
-85 entries declare one. `home.log`'s entry, from
+92 entries declare one. `home.log`'s entry, from
 [`home/log.rs`](../../../../api/crates/layerfs-api/src/families/home/log.rs):
 
 ```rust

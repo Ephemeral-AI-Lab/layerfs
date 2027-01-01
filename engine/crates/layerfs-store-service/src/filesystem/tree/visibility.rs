@@ -68,12 +68,7 @@ impl Visibility {
         removals: root::Removals,
     ) -> Result<Self, SdkRefusal> {
         match removals {
-            Ok(Some((serial, markers))) => Ok(Self {
-                serial,
-                markers,
-                index: OnceLock::new(),
-                queries: AtomicUsize::new(0),
-            }),
+            Ok(Some((serial, markers))) => Ok(Self::from_markers(serial, markers)),
             Ok(None) => Self::for_stack(store, stack.id, snap.serial),
             Err(error) if unsupported(&error) => Self::for_stack(store, stack.id, snap.serial),
             Err(error) => Err(lookup::published(error)),
@@ -84,12 +79,7 @@ impl Visibility {
     pub fn for_snap(store: &Arc<Store>, snap: &root::Snap) -> Result<Self, SdkRefusal> {
         match Self::stack_of(store, snap.node)? {
             Some(stack) => Self::for_stack(store, stack, snap.serial),
-            None => Ok(Self {
-                serial: snap.serial,
-                markers: Vec::new(),
-                index: OnceLock::new(),
-                queries: AtomicUsize::new(0),
-            }),
+            None => Ok(Self::from_markers(snap.serial, Vec::new())),
         }
     }
 
@@ -97,12 +87,7 @@ impl Visibility {
     pub fn for_node(store: &Arc<Store>, node: NodeId) -> Result<Self, SdkRefusal> {
         match Self::stack_of(store, node)? {
             Some(stack) => Self::for_stack(store, stack, Self::node_serial(store, node)?),
-            None => Ok(Self {
-                serial: 0,
-                markers: Vec::new(),
-                index: OnceLock::new(),
-                queries: AtomicUsize::new(0),
-            }),
+            None => Ok(Self::from_markers(0, Vec::new())),
         }
     }
 
@@ -128,12 +113,7 @@ impl Visibility {
             Err(error) if unsupported(&error) => Vec::new(),
             Err(error) => return Err(lookup::published(error)),
         };
-        Ok(Self {
-            serial,
-            markers,
-            index: OnceLock::new(),
-            queries: AtomicUsize::new(0),
-        })
+        Ok(Self::from_markers(serial, markers))
     }
 
     /// The filter over markers and a node position the caller already holds,

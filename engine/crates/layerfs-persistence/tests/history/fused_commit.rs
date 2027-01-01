@@ -504,13 +504,14 @@ fn postgresql_fused_commit_is_one_round_trip() {
     // [round trips, prepares, transactions, write commits]. The first Commit
     // prepares every statement of the message in one flight, the second the
     // lineage statement of a Commit with a parent; the third is warm: one
-    // flight, one transaction.
+    // flight, one transaction. What prepares does so in a read transaction,
+    // for its `lock_timeout` (layerfs-project#471), in the same round trip.
     assert_eq!(
         deltas[0][0], 2,
         "cold: the prepares, then the message: {deltas:?}"
     );
     assert!(deltas[0][1] >= 6, "{deltas:?}");
-    assert_eq!(deltas[1], [2, 1, 1, 1], "{deltas:?}");
+    assert_eq!(deltas[1], [2, 1, 2, 1], "{deltas:?}");
     assert_eq!(deltas[2], [1, 0, 1, 1], "warm: {deltas:?}");
     head_moved(&fixture);
     object_stored_meanwhile(&fixture);
@@ -1231,7 +1232,8 @@ fn postgresql_cancelled_barrier_is_released() {
             let row = observer
                 .query_opt(
                     "SELECT pid FROM pg_stat_activity \
-                      WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_xact_lock(%' LIMIT 1",
+                      WHERE datname = current_database() AND wait_event = 'PgSleep' \
+                        AND query LIKE '%pg_advisory_xact_lock(%' LIMIT 1",
                     &[],
                 )
                 .unwrap();

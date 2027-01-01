@@ -33,6 +33,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::support;
 
+use crate::artifacts;
 use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectId, ObjectRole};
 use layerfs_history::records::{FileDigest, GcIntent, GcIntentKind, GcScopeKind};
 use layerfs_history::{
@@ -352,12 +353,13 @@ fn arm_sidecar_at_install() {
 }
 
 fn arm_status_phases() {
-    // One stop point per SQLite phase, including an installed one (install).
+    // Failpoints across the whole run all read coarse `mark` because the
+    // marker keeps invariant `phase=compact` and persists no saved step.
     let cases: [(CompactFailpoint, &str, bool); 4] = [
         (CompactFailpoint::BeforeSeal, "mark", false),
-        (CompactFailpoint::BeforeCopy, "build", false),
-        (CompactFailpoint::DuringVerify, "verify", false),
-        (CompactFailpoint::DuringRename, "install", true),
+        (CompactFailpoint::BeforeCopy, "mark", false),
+        (CompactFailpoint::DuringVerify, "mark", false),
+        (CompactFailpoint::DuringRename, "mark", true),
     ];
     let mut seen = BTreeSet::new();
     for (index, (failpoint, phase, installed)) in cases.iter().enumerate() {
@@ -369,6 +371,7 @@ fn arm_status_phases() {
         let before = generation(&handles);
         let error = handles.compact(&request_at(op, *failpoint)).unwrap_err();
         assert!(matches!(error, HistoryError::UnknownOutcome), "{error:?}");
+        artifacts::assert_raw_phase_compact(&path);
         let status = compact_op_status(&path).expect("the op record remains");
         assert_eq!(status.op_id, op);
         assert_eq!(status.generation, i64::try_from(before).unwrap());
@@ -392,11 +395,15 @@ fn arm_status_phases() {
             assert_eq!(receipt.generation_after, before + 1);
         }
         assert!(compact_op_status(&path).is_none(), "the op settled");
+        assert!(
+            artifacts::rebuild_entries(&path).is_empty(),
+            "no scratch left"
+        );
     }
     assert_eq!(
         seen.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["build", "install", "mark", "verify"],
-        "every SQLite phase was observed"
+        vec!["mark"],
+        "coarse mark is the only reported phase for an admitted run"
     );
 }
 
@@ -666,7 +673,11 @@ fn arm_mount_during_compaction_is_busy() {
         HistoryError::BusyOp(state) => {
             assert_eq!(state.kind, GcIntentKind::Compaction);
             assert_eq!(state.op, hex16(&[88; 16]));
-            assert_eq!(state.phase.as_deref(), Some("mark"));
+            assert_eq!(
+                state.phase.as_deref(),
+                None,
+                "compaction intent has no saved phase"
+            );
         }
         other => panic!("expected BusyOp, got {other:?}"),
     }
@@ -1278,7 +1289,7 @@ const MATRIX: [Row; 60] = [
         evidence: &["runner#arm_status_phases",
                     "control/crates/layerfs-store/tests/maintenance/compact_report_status.rs#a_live_read_shows_the_sidecar_phase_and_state_and_remembers_a_leftover",
                     "engine/crates/layerfs-persistence/tests/sqlite_compact/crash.rs#crash_before_seal"],
-        note: "The op sidecar records mark/build/verify/install (runner); T10 projects it through store.status, and the named control test asserts the phase, state and phases list." },
+        note: "The op sidecar records invariant phase=compact and projects as coarse mark for an admitted run with no saved step (runner); T10 projects it through store.status, and the named control test asserts legacy phase, state and phases list." },
     Row { id: "AC-52", backend: Backend::Both, tier: "E2", status: Status::Covered,
         evidence: &["engine/crates/layerfs-persistence/tests/sqlite_compact/fixtures.rs#the_sqlite_compaction_receipts_match_the_golden_transcript",
                     "engine/crates/layerfs-persistence/tests/support/fixtures/sqlite_compact_golden.json",
@@ -1788,7 +1799,7 @@ fn generate_report() -> String {
     .unwrap();
     writeln!(
         out,
-        "  leaves no `.compact`, `.compact-visited` or `.compact-op`, and the WAL is"
+        "  leaves no `.lfs-rebuild-*` scratch or `.compact-op`, and the WAL is"
     )
     .unwrap();
     writeln!(
@@ -1809,12 +1820,12 @@ fn generate_report() -> String {
     writeln!(out, "  no op and an unchanged generation.").unwrap();
     writeln!(
         out,
-        "- AC-51: `arm_status_phases` - stop points at mark, build, verify and install"
+        "- AC-51: `arm_status_phases` - stop points before seal, in build, verify and"
     )
     .unwrap();
     writeln!(
         out,
-        "  record the same phase in `<store>.compact-op`; every phase is observed."
+        "  rename all record `phase=compact` and read coarse `mark` from the marker."
     )
     .unwrap();
     writeln!(
@@ -2067,10 +2078,10 @@ fn generate_report() -> String {
     .unwrap();
     writeln!(
         out,
-        "render; the runner still asserts the recorded SQLite phases directly, so"
+        "render; the runner asserts the raw `phase=compact` line and its coarse"
     )
     .unwrap();
-    writeln!(out, "AC-51 does not depend on the projection alone.").unwrap();
+    writeln!(out, "`mark` projection directly, alongside `store.status`.").unwrap();
     writeln!(out).unwrap();
     writeln!(out, "## Run environment").unwrap();
     writeln!(out).unwrap();

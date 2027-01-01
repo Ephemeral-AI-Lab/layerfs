@@ -78,13 +78,16 @@ fn defer(rig: &rig::Rig, b: &ReadyMount) -> Deferred {
                 );
             }
         })));
-        let done = service.execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }));
+        let done = service.execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ));
         mark_phases(None);
         let _ = finished.send(done);
     });
@@ -96,7 +99,7 @@ fn defer(rig: &rig::Rig, b: &ReadyMount) -> Deferred {
         .unwrap_or_else(|_| panic!("A's Commit reached no install phase: {}", outcome(&first)))
         .expect("open the merge-changed file before install");
     assert!(
-        matches!(&first, Ok(done) if matches!(done.reply, Reply::MergeFolded(_))),
+        matches!(&first, Ok(done) if matches!(done.reply, Reply::Committed { merged: Some(_), folded: true, .. })),
         "A must publish but defer installation: {}",
         outcome(&first)
     );

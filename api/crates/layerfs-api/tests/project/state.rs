@@ -748,6 +748,31 @@ pre-release",
     }
 
     #[test]
+    fn an_abandoned_certain_delete_cannot_hide_a_replacements_head() {
+        let (home, folder, commit) = shop_with_api("dead-delete-replaced");
+        let old = layerfs_history::LayerStackId::from_authority([0xab; 16]);
+        project_record(
+            &home,
+            "shop",
+            "api",
+            vec![
+                ("op", op("project.delete", "mark", 0, false)),
+                ("stack", t(&layerfs_protocol::sdk::hex(old.as_slice()))),
+                ("created", SdkValue::Int(99)),
+            ],
+        );
+        let path = paths::project_record(&home, "shop", "api");
+        let before = std::fs::read(&path).unwrap();
+        assert_no_delete(&home, Some(&commit), "unresolved");
+        let list = ok(&home, "project.list", &[("detail", SdkValue::Bool(true))]);
+        assert_eq!(items(&list)[0].get("created_at"), Some(&SdkValue::Null));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        layerfs_api::close_idle(std::time::Duration::ZERO);
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn missing_manifests_do_not_suggest_deleting_a_committed_project() {
         let (home, folder, commit) = shop_with_api("manifests");
         let record = ProjectRecord::read(&home, "shop", "api")

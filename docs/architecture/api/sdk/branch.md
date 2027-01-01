@@ -236,7 +236,9 @@ the final publish holds it.
 | `Exists` | the `--into` name is taken | `fix`: the same merge with `--into <into>-2` |
 | `InvalidInput` | merging into `main` without `--into`; the sides share no history (raised `NoMergeBase`); a bad `--units`; an ambiguous prefix (`matches`) | |
 | `NotFound` | `branch` or `from` is missing | |
-| `Failed` | a Store without merge scratch, or another failure that ran once | |
+| `Busy`, `Capacity` | the Store was busy or full before the head moved: nothing is changed | merge again |
+| `Failed` | a Store without merge scratch, or another failure before the head moved, a lost reply to a write of the merged tree included: nothing is changed | |
+| `Unknown` | the reply to the write that moves the head was lost, or to one of the two writes around it that register and release the call's own `gc_intent` row | `branch get` says whether it moved |
 
 Run on macOS (`macos-host`) with a debug build:
 
@@ -309,7 +311,8 @@ main` shows between the new head and `base`. `--expected C` refuses
 | `Conflict` | `main` gained a publication since the fork (without `--force`), or `main`'s head is not `--expected`; `commit` names `main`'s head | merge `main` in and publish again, or `--force` |
 | `NotFound` | the Branch is missing or is `main`; it has no Commit; `--at` is not in its history (raised `NoCommit`, `NotInHistory`) | |
 | `InvalidInput` | an ambiguous prefix (`matches`) | |
-| `Unknown` | the reply was lost | publish the same Commit again: it answers `unchanged` if it landed |
+| `Busy`, `Capacity`, `Failed` | the Store refused a step before `main` moved: nothing is changed | publish again |
+| `Unknown` | the reply to the write that moves `main` was lost, or to one of the two writes around it that register and release the call's own `gc_intent` row | publish the same Commit again: it answers `unchanged` if it landed |
 
 Run on macOS (`macos-host`) with a debug build:
 
@@ -345,13 +348,19 @@ resolution, fork, merge, publish and mount of it are refused, and its
 Commits and objects stay until a later
 [`store.compact`](store.md#storecompact). Its name stays taken until then.
 
+The [marker transaction](../../../../engine/crates/layerfs-persistence/src/gc/admission/removal.rs)
+checks holders and writes the marker without registering a separate operation.
+A competing remove that enters after the first commits sees `NotFound`. A live
+retirement row from an earlier version still gives `Busy` with its operation
+details.
+
 | Refusal | When | Source |
 | --- | --- | --- |
 | `InvalidInput` | the Branch is `main` (raised `ReservedName`) | [`families/branch/remove.rs`](../../../../engine/crates/layerfs-store-service/src/families/branch/remove.rs) |
 | `NotFound` | the Branch is missing or already removed | same |
 | `InUse` | a Workspace of the Branch is mounted, a file write runs on it (`workspace list` does not show one), or a mount hold was left behind (raised `MountsActive`); `fix` is the call again once running writes have ended, then the Workspaces to unmount, then `store repair-mount-holders` for a hold that stays while no other computer mounts the Branch | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
 | `Busy`, `Unresolved` | another operation holds the Branch, or a gone owner left one uncertain | |
-| `Unknown` | worker route: the answer was lost; it names the Branch | [`unknown.rs`](../../../../control/crates/layerfs-store/src/data/unknown.rs) |
+| `Unknown` | the marker commit reply was lost (Branch named, `phase` and `op` null), or a worker reply was lost. Check `branch.list` | [`branch_remove.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch_remove.rs), [`unknown.rs`](../../../../control/crates/layerfs-store/src/data/unknown.rs) |
 
 Run on macOS (`macos-host`) with a debug build:
 

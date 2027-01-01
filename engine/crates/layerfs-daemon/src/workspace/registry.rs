@@ -4,9 +4,7 @@ use super::{
     Failure, Success,
 };
 use layerfs_history::{BranchSnapshot, CommitOutcome, WorkspaceId};
-use layerfs_protocol::daemon::{
-    Activity, CommitKnowledge, ControlCode, MountPhase, TeardownStage, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{Activity, CommitKnowledge, ControlCode, WorkspaceToken};
 use layerfs_store_service::{
     store::{BoundWorkspace, Store},
     Owner, OwnerClient,
@@ -32,6 +30,16 @@ enum Cleanup {
     Pending(Finish),
 }
 
+/// Only one ticket can authorize detach. A known refusal preserves the
+/// original Commit knowledge for a new ticket, never for a replay.
+#[derive(Default)]
+pub(crate) enum Detach {
+    #[default]
+    Inactive,
+    Staged(CommitKnowledge),
+    Retryable(CommitKnowledge),
+}
+
 /// A revoked binding retains its existing capacity slot until final close.
 /// Only the admitted Commit can inherit teardown, never a later caller.
 #[derive(Default)]
@@ -40,16 +48,13 @@ pub(crate) struct Retirement {
     /// Public revocation always has a nonzero ticket, even after detach
     /// consumes the staged knowledge. Internal closes can finish inline.
     pub(crate) ticket: u64,
-    pub(crate) staged: Option<CommitKnowledge>,
-    /// A revoked FUSE session still owns the mount. Only force may retry it.
-    #[cfg(target_os = "linux")]
-    pub(crate) retry: Option<CommitKnowledge>,
+    pub(crate) detach: Detach,
     pub(crate) detached: Option<Box<layerfs_protocol::daemon::Reply>>,
     pub(crate) failure: Option<String>,
 }
 
-/// The kernel identifies an Attach. Only Commit has subphases. Failure
-/// provenance affects diagnostics, never admission: even a conflict with
+/// Only Commit has subphases. A mount operation is a close once revoked.
+/// Failure provenance affects diagnostics, never admission: even a conflict with
 /// no publication can fail locally while invalidating the mounted view.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Work {
@@ -71,9 +76,8 @@ pub(crate) struct Binding {
     /// The last admitted Attach asked for the kernel writeback cache: its
     /// Commit and status drain first.
     pub writeback: bool,
-    /// A kernel connection or export ever served this binding: until then
-    /// its overlay holds only what its bind wrote.
-    pub attached: bool,
+    /// Set before any Attach effect. Only a proven clean refusal clears it.
+    pub attach_started: bool,
     /// The explicit mount point its attach holds, released when its kernel
     /// is known detached (Unattached) or the binding goes.
     pub target: Option<super::kernel::Reserved>,
@@ -83,35 +87,33 @@ pub(crate) const BROKEN: &str = "workspace:broken";
 /// The refusal of an ordinary operation on a broken Workspace: its detail is
 /// the cause alone, which the caller's answer quotes.
 pub(crate) fn broken(cause: String) -> Failure {
-    Failure::Kernel(Box::new(super::receipts::KernelFailure {
-        code: ControlCode::Failed,
-        phase: BROKEN,
-        detail: cause,
-        evidence: None,
-    }))
+    Failure::kernel(ControlCode::Failed, BROKEN, cause)
 }
 impl Binding {
     /// Checked with the registry lock held through the movement of the
     /// kernel owner and revoke(), which consumes the staged ticket.
     pub(crate) fn check_detach(&self, ticket: u64) -> Result<CommitKnowledge, Failure> {
-        let staged = self
-            .retirement
-            .as_ref()
-            .filter(|r| r.ticket == ticket)
-            .and_then(|r| r.staged.as_ref())
-            .ok_or(Failure::Rejected(
+        match self.retirement.as_ref() {
+            Some(Retirement {
+                ticket: current,
+                detach: Detach::Staged(commit),
+                ..
+            }) if ticket == *current => Ok(self.latest(commit)),
+            _ => Err(Failure::Rejected(
                 ControlCode::Invalid,
                 "stale detach ticket",
-            ))?;
-        // The original Commit can report publication while custody is
-        // retained or between exchanges. Only this generation's own
-        // outcome can resolve Unknown, never a later Branch head.
-        Ok(match (staged, &self.published) {
+            )),
+        }
+    }
+
+    /// Only the originally admitted Commit can resolve Unknown between exchanges.
+    pub(crate) fn latest(&self, commit: &CommitKnowledge) -> CommitKnowledge {
+        match (commit, &self.published) {
             (CommitKnowledge::Unknown, Some(done)) => {
                 CommitKnowledge::Published(Box::new(done.clone()))
             }
-            _ => staged.clone(),
-        })
+            _ => commit.clone(),
+        }
     }
 
     pub(crate) fn revoke(&mut self) -> &mut Retirement {
@@ -127,7 +129,7 @@ impl Binding {
             },
             ..Retirement::default()
         });
-        retired.staged = None;
+        retired.detach = Detach::Inactive;
         retired
     }
 
@@ -148,16 +150,10 @@ impl Binding {
             {
                 return Some(layerfs_protocol::daemon::RELEASE_PENDING.into());
             }
-            let retryable = match &self.kernel {
-                #[cfg(target_os = "linux")]
-                Kernel::Ready(_) => retired.retry.is_some(),
-                Kernel::ExportKept(kept) => kept.restartable(),
-                _ => false,
-            };
-            if retryable {
+            if matches!(retired.detach, Detach::Retryable(_)) && self.kernel.mounted() {
                 return Some(layerfs_protocol::daemon::DETACH_RETRYABLE.into());
             }
-            if retired.staged.is_some() {
+            if matches!(retired.detach, Detach::Staged(_)) {
                 return Some(layerfs_protocol::daemon::REVOKED_BEFORE_DETACH.into());
             }
             return Some(
@@ -180,7 +176,7 @@ impl Binding {
         match self.work {
             Work::Idle => Activity::Idle,
             Work::Commit(_) => Activity::Committing,
-            Work::Mount if matches!(self.kernel, Kernel::Attaching) => Activity::Attaching,
+            Work::Mount if self.retirement.is_none() => Activity::Attaching,
             Work::Mount => Activity::Closing,
             Work::Broken { local: true } => Activity::LocalFailure,
             Work::Broken { local: false } => Activity::Uncertain,
@@ -190,7 +186,7 @@ impl Binding {
     pub(super) fn phase(&self) -> &'static str {
         match self.work {
             Work::Commit(phase) => phase,
-            Work::Mount if matches!(self.kernel, Kernel::Attaching) => "attach",
+            Work::Mount if self.retirement.is_none() => "attach",
             Work::Mount => "close",
             _ => "",
         }
@@ -320,7 +316,7 @@ impl Service {
         let workspace = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound(&entries, token)?;
-            if value.retirement.is_some() || value.activity() == Activity::Closing {
+            if value.retirement.is_some() {
                 return Err(Failure::Rejected(ControlCode::Busy, "Workspace is closing"));
             }
             value.workspace.clone()
@@ -355,6 +351,21 @@ impl Service {
     pub(super) fn is_ending(&self) -> bool {
         self.ending.load(Ordering::Acquire)
     }
+    pub(super) fn admit_attach(
+        &self,
+        token: WorkspaceToken,
+        writeback: bool,
+    ) -> Result<Arc<BoundWorkspace>, Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = bound_mut(&mut entries, token)?;
+        attachable(token, value)?;
+        value.attach_started = true;
+        value.writeback = writeback;
+        value.enter(Work::Mount);
+        value.epoch = value.epoch.saturating_add(1);
+        Ok(value.workspace.clone())
+    }
+
     pub(super) fn admit_commit(
         &self,
         token: WorkspaceToken,
@@ -421,7 +432,7 @@ impl Service {
     /// and the Store's producer handle returns its kept ordinals. One that
     /// waits for a silent Store connection holds no other's
     /// ([`Store::close_workspaces`]).
-    pub(crate) fn close_bound(&self) {
+    pub fn close_bound(&self) {
         // A live Commit owns its capture even across application shutdown,
         // and an admitted teardown owns the only close. Drop kernel receipts
         // and targets outside the registry mutex.
@@ -473,7 +484,7 @@ impl Service {
         // reservation while a Commit might still perform path-based I/O.
         // NFS releases it itself after its export has shut down.
         #[cfg(target_os = "linux")]
-        if !inherited && matches!(binding.kernel, Kernel::Leaving(_)) {
+        if !inherited && matches!(&binding.kernel, Kernel::Ready(a) if a.session.is_none()) {
             binding.target = None;
         }
         retired
@@ -551,7 +562,7 @@ impl Service {
             return;
         };
         #[cfg(target_os = "linux")]
-        if matches!(binding.kernel, Kernel::Leaving(_)) {
+        if matches!(&binding.kernel, Kernel::Ready(a) if a.session.is_none()) {
             binding.target = None;
         }
         drop(entries);
@@ -579,7 +590,7 @@ impl Service {
     }
 
     pub(super) fn guard_custody<T>(&self, token: WorkspaceToken, run: impl FnOnce() -> T) -> T {
-        let mut custody = CustodyGuard::arm(self, token);
+        let mut custody = UnwindGuard::custody(self, token);
         let outcome = run();
         custody.disarm();
         outcome
@@ -593,80 +604,62 @@ impl Service {
             return;
         };
         #[cfg(target_os = "linux")]
-        if matches!(binding.kernel, Kernel::Leaving(_)) {
+        // A session in the hands of teardown is not evidence of detach.
+        if matches!(&binding.kernel, Kernel::Ready(a) if a.session.is_none() && a.observer.is_detached())
+        {
             binding.kernel = Kernel::Unattached;
             binding.target = None;
         }
-        if matches!(binding.kernel, Kernel::ExportLeaving(_)) {
-            let Kernel::ExportLeaving(leaving) =
-                std::mem::replace(&mut binding.kernel, Kernel::Attaching)
-            else {
-                unreachable!();
-            };
-            let stage = if matches!(leaving.phase, MountPhase::Draining) {
-                TeardownStage::Revoke
-            } else {
-                TeardownStage::Detach
-            };
-            binding.kernel = Kernel::ExportKept(Box::new(super::nfs::custody::ExportKept {
-                ready: Some(leaving.ready),
-                stage,
-                detail: "export teardown panicked".into(),
-                work: Some(leaving.work),
-                exported: None,
-                evidence: Box::new("export teardown panicked"),
-                forced: None,
-                helper_ended: false,
-            }));
-        }
+        // An NFS export stays in the entry as it was: nothing to move back.
         if matches!(binding.work, Work::Commit(_) | Work::Mount) {
             binding.retain_custody();
         }
     }
 }
 
-/// An unsettled Commit may hand back only its own activity. After
-/// revocation it must leave the terminal operation's custody untouched.
-pub(super) struct CommitGuard<'a> {
-    pub service: &'a Service,
-    pub token: WorkspaceToken,
-    pub armed: bool,
-}
-
-impl Drop for CommitGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.service.finish_retirement(self.token);
-        }
-    }
-}
-
-/// Restores retained/uncertain custody when an admitted operation unwinds
-/// before settling its registry entry.
-pub(super) struct CustodyGuard<'a> {
+/// The one unwind guard for admitted Workspace operations: an unsettled
+/// Commit hands its generation back to retirement; any other admitted
+/// operation restores its retained custody.
+pub(super) struct UnwindGuard<'a> {
     service: &'a Service,
     token: WorkspaceToken,
-    armed: bool,
+    mode: GuardMode,
 }
 
-impl<'a> CustodyGuard<'a> {
-    pub(super) fn arm(service: &'a Service, token: WorkspaceToken) -> Self {
+enum GuardMode {
+    Disarmed,
+    Retirement,
+    Custody,
+}
+
+impl<'a> UnwindGuard<'a> {
+    pub(super) fn retirement(service: &'a Service, token: WorkspaceToken) -> Self {
         Self {
             service,
             token,
-            armed: true,
+            mode: GuardMode::Retirement,
+        }
+    }
+
+    pub(super) fn custody(service: &'a Service, token: WorkspaceToken) -> Self {
+        Self {
+            service,
+            token,
+            mode: GuardMode::Custody,
         }
     }
 
     pub(super) fn disarm(&mut self) {
-        self.armed = false;
+        self.mode = GuardMode::Disarmed;
     }
 }
 
-impl Drop for CustodyGuard<'_> {
+impl Drop for UnwindGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.service.recover_custody(self.token);
+        match self.mode {
+            GuardMode::Disarmed => {}
+            GuardMode::Retirement => self.service.finish_retirement(self.token),
+            GuardMode::Custody => self.service.recover_custody(self.token),
         }
     }
 }

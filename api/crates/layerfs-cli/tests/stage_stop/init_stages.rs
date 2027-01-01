@@ -267,13 +267,68 @@ cases! {
     init_host_after_check: HOST, "AfterCheck", "check", false, Coop::Stopped(&["check"]) => sigkill sigint;
     init_host_before_install: HOST, "BeforeInstall", "install", false, Coop::Stopped(&["install"]) => sigkill sigint;
     init_host_after_install: HOST, "AfterInstall", "install", true, Coop::Finishes => sigkill sigint;
+    init_host_publishing: HOST, "Publishing", "install", true, Coop::Finishes => sigkill;
     init_host_after_record: HOST, "AfterRecord", "record", true, Coop::Finishes => sigkill sigint;
     init_worker_after_check: WORKER, "AfterCheck", "check", false, Coop::Stopped(&["check"]) => sigkill sigint;
     init_worker_during_send: WORKER, "DuringSend", "send", false, Coop::Stopped(&["send"]) => sigkill sigint;
     init_worker_after_send: WORKER, "AfterSend", "send", false, Coop::Stopped(&["send"]) => sigkill sigint;
     init_worker_before_install: WORKER, "BeforeInstall", "install", false, Coop::Stopped(&["install"]) => sigkill sigint;
     init_worker_after_install: WORKER, "AfterInstall", "install", true, Coop::Finishes => sigkill sigint;
+    init_worker_publishing: WORKER, "Publishing", "install", true, Coop::Finishes => sigkill;
     init_worker_after_record: WORKER, "AfterRecord", "record", true, Coop::Finishes => sigkill sigint;
+}
+
+#[test]
+fn published_answer_survives_a_later_index_failure() {
+    for machine in [HOST, WORKER] {
+        let h = home("published-answer", machine);
+        let words = ["project", "init", "s/q", h.more.to_str().unwrap()];
+        let mut parked = park(&h.home, &words, "project.init", "AfterRecord");
+        let path = paths::project_record(&h.home, "s", "q");
+        let saved = std::fs::read(&path).unwrap();
+        let record = read_record(&path).unwrap().unwrap();
+        assert!(record.get("op").is_none());
+        let created = layerfs_home::reply::time::iso(record.get_int("created").unwrap());
+        std::fs::write(&path, b"unreadable index").unwrap();
+        parked.go();
+        let ended = parked.ended();
+        std::fs::write(&path, saved).unwrap();
+        assert!(ended.status.success(), "{ended:?}");
+        let reply = json::parse(ended.stdout.trim()).unwrap();
+        assert_eq!(reply.get_text("created_at"), Some(created.as_str()));
+        let again = call(&h.home, &words);
+        assert_eq!(reply.get_text("commit"), again.get_text("commit"));
+        assert_eq!(read_q(&h.home).as_deref(), Ok(MORE));
+    }
+}
+
+#[test]
+fn independent_worker_imports_overlap_while_an_existing_project_stays_writable() {
+    let h = home("overlap", WORKER);
+    let src = h.more.to_str().unwrap();
+    let start = |name: &str| {
+        park(
+            &h.home,
+            &["project", "init", name, src],
+            "project.init",
+            "DuringSend",
+        )
+    };
+    let mut one = start("s/q");
+    let mut two = start("s/r");
+    let fork = call(&h.home, &["branch", "fork", "s/p", "concurrent", "main"]);
+    assert!(fork.get_text("commit").is_some());
+    assert!(!one.gone() && !two.gone());
+    two.go();
+    let ended = two.ended();
+    assert!(ended.status.success(), "{ended:?}");
+    let read = call(&h.home, &["file", "read", "s/r", "main", "/b.txt"]);
+    assert_eq!(read.get_text("text"), Some(MORE));
+    assert!(!one.gone());
+    one.go();
+    let ended = one.ended();
+    assert!(ended.status.success(), "{ended:?}");
+    assert_eq!(read_q(&h.home).as_deref(), Ok(MORE));
 }
 
 /// A stopped Init whose entry cannot be settled (its record cannot be

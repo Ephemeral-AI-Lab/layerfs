@@ -302,18 +302,8 @@ fn spawn_move_parked_at_record_write(
     let (mut child, rx, mut seen) = spawn_move_until_phase(home, target, "send");
     let mut held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
 
-    // the `send` event comes before its record write: the move may still
-    // wait here for the Store lock to write `send`. The target's step lock
-    // stops the first piece's write once it has.
-    if read_record_op_phase(home, "s").as_deref() == Some("check") {
-        let held_dst_step =
-            layerfs_home::lock::entity::take(&target_step_lock, WAIT, "park send write").unwrap();
-        drop(held_store);
-        wait_record_op_phase(home, "s", "send", &mut child);
-        held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
-        drop(held_dst_step);
-    }
-
+    // The send event follows the ownership check. Installation is the
+    // next boundary that must replace the send record.
     if read_record_op_phase(home, "s").as_deref() == Some("send") {
         wait_rx_phase(&rx, "verify", &mut seen, &mut child);
         wait_rx_phase(&rx, "install", &mut seen, &mut child);

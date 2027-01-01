@@ -19,19 +19,21 @@ fn revision(
     branch: &str,
     path: &str,
     anchor: Option<&str>,
-    page: i64,
+    continuation: Option<&SdkValue>,
     size: i64,
     traversal: &str,
 ) -> SdkValue {
     let mut args = vec![
         ("branch", t(branch)),
         ("path", t(path)),
-        ("page", integer(page)),
         ("pageSize", integer(size)),
         ("traversal", t(traversal)),
     ];
     if let Some(anchor) = anchor {
         args.push(("commit", t(anchor)));
+    }
+    if let Some(continuation) = continuation {
+        args.push(("continuation", continuation.clone()));
     }
     f.call("file.history", args)
 }
@@ -44,7 +46,7 @@ fn branch_revisions_compare_first_commit_to_base_and_pin_matching_pages() {
     });
     f.fork("work");
     f.apply("work", vec![write("/other", "unrelated\n")]);
-    assert!(items(&revision(&f, "work", "/target", None, 1, 2, "branch")).is_empty());
+    assert!(items(&revision(&f, "work", "/target", None, None, 2, "branch")).is_empty());
     let edited = f.apply("work", vec![write("/target", "changed\n")]);
     let edited_id = id(&edited).to_owned();
     f.chmod("work", "/target", 0o600);
@@ -53,7 +55,7 @@ fn branch_revisions_compare_first_commit_to_base_and_pin_matching_pages() {
         vec![operation("rm", "/target"), write("/target", "changed\n")],
     );
     f.apply("work", vec![operation("rm", "/target")]);
-    let first = revision(&f, "work", "/target", None, 1, 2, "branch");
+    let first = revision(&f, "work", "/target", None, None, 2, "branch");
     let anchor = first.get("at").unwrap().get_text("id").unwrap().to_owned();
     assert_eq!(items(&first).len(), 2);
     assert_eq!(items(&first)[0].get_text("kind"), Some("Removed"));
@@ -62,7 +64,8 @@ fn branch_revisions_compare_first_commit_to_base_and_pin_matching_pages() {
     assert!(!identity.get_bool("content"));
     assert!(first.get_bool("hasMore"));
     f.apply("work", vec![write("/target", "new head\n")]);
-    let second = revision(&f, "work", "/target", Some(&anchor), 2, 2, "branch");
+    let next = first.get("continuation");
+    let second = revision(&f, "work", "/target", Some(&anchor), next, 2, "branch");
     assert_eq!(items(&second).len(), 2);
     assert!(items(&second)[0]
         .get("changes")
@@ -81,14 +84,14 @@ fn branch_revisions_compare_first_commit_to_base_and_pin_matching_pages() {
     assert!(!second.get_bool("hasMore"));
     assert_eq!(
         second,
-        revision(&f, "work", "/target", Some(&anchor), 2, 2, "branch")
+        revision(&f, "work", "/target", Some(&anchor), next, 2, "branch")
     );
     assert!(items(&revision(
         &f,
         "work",
         "/never",
         Some(&anchor),
-        1,
+        None,
         2,
         "provenance"
     ))
@@ -104,14 +107,14 @@ fn first_changed_inherited_file_is_modified_and_provenance_includes_init() {
     });
     f.fork("work");
     f.apply("work", vec![write("/target", "new\n")]);
-    let own = revision(&f, "work", "/target", None, 1, 10, "branch");
+    let own = revision(&f, "work", "/target", None, None, 10, "branch");
     assert_eq!(items(&own).len(), 1);
     assert_eq!(items(&own)[0].get_text("kind"), Some("Modified"));
     assert_eq!(
         items(&own)[0].get("comparedTo").unwrap().get_text("kind"),
         Some("Layer")
     );
-    let inherited = revision(&f, "work", "/target", None, 1, 10, "provenance");
+    let inherited = revision(&f, "work", "/target", None, None, 10, "provenance");
     assert_eq!(items(&inherited).len(), 2);
     assert_eq!(items(&inherited)[1].get_text("kind"), Some("Added"));
     assert_eq!(
@@ -275,11 +278,8 @@ fn blame_reply_admits_duplicated_owner_messages_and_json_escaping() {
 }
 
 #[test]
-fn operator_commit_storage_and_revisions_keyset_resume_in_constant_work() {
-    use layerfs_protocol::sdk::SdkCall;
-    use layerfs_store_service::families::operator;
-
-    let f = Fixture::new("operator-keyset-resume", |source| {
+fn history_and_commit_list_cursors_resume_in_constant_work() {
+    let f = Fixture::new("history-keyset-resume", |source| {
         fs::write(source.join("f.txt"), "v0\n").unwrap();
         1
     });
@@ -296,129 +296,77 @@ fn operator_commit_storage_and_revisions_keyset_resume_in_constant_work() {
         );
     }
 
-    let op_call = |method: &str, mut fields: Vec<(&str, SdkValue)>| -> SdkValue {
-        fields.push(("project", t("installed")));
-        let call = SdkCall {
-            method: method.into(),
-            args: SdkValue::Map(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
-        };
-        operator::dispatch(&f.service, &call).unwrap()
-    };
-
-    // 1. list_commit_storage: keyset pagination via after/nextAfter matches legacy pagePos
-    let mut full_commits = Vec::new();
-    let mut pos = Some(0i64);
-    while let Some(p) = pos {
-        let page = op_call(
-            "backend.store.branch.list_commit_storage",
-            vec![
-                ("branch", t("work")),
-                ("pageSize", SdkValue::Int(25)),
-                ("pagePos", SdkValue::Int(p)),
-            ],
-        );
-        if let Some(SdkValue::List(items)) = page.get("items") {
-            full_commits.extend(items.iter().cloned());
-        }
-        pos = page.get_int("nextPagePos");
-    }
-    assert_eq!(full_commits.len(), 60);
-
-    let mut after: Option<String> = None;
-    let mut paged_commits = Vec::new();
-    let mut first_work = None;
-    let mut last_work = None;
-    for _ in 0..16 {
-        let mut fields = vec![("branch", t("work")), ("pageSize", SdkValue::Int(10))];
-        if let Some(a) = &after {
-            fields.push(("after", t(a)));
-        }
-        let before = f.work();
-        let page = op_call("backend.store.branch.list_commit_storage", fields);
-        let work = f.since(before);
-        if first_work.is_none() {
-            first_work = Some(work);
-        }
-        last_work = Some(work);
-        if let Some(SdkValue::List(items)) = page.get("items") {
-            paged_commits.extend(items.iter().cloned());
-        }
-        match page.get_text("nextAfter") {
-            Some(next) => after = Some(next.to_owned()),
-            None => break,
-        }
-    }
-    assert_eq!(paged_commits, full_commits);
-    let (fw, lw) = (first_work.unwrap(), last_work.unwrap());
-    assert!(
-        lw.statements <= fw.statements * 2 + 4,
-        "list_commit_storage last page must stay O(page): first={fw:?}, last={lw:?}"
+    // Every page of ten, from the cursor of the page before, against one page
+    // of all the rows: `next` gives the arguments a page's cursor adds.
+    type Next = fn(&SdkValue) -> Option<Vec<(&'static str, SdkValue)>>;
+    type Case = (
+        &'static str,
+        &'static str,
+        Vec<(&'static str, SdkValue)>,
+        usize,
+        Next,
     );
-
-    // 2. list_revisions: keyset pagination via after/nextAfter matches legacy pagePos
-    let mut full_revs = Vec::new();
-    let mut pos = Some(0i64);
-    while let Some(p) = pos {
-        let page = op_call(
-            "backend.store.fs.list_revisions",
-            vec![
-                ("branch", t("work")),
-                ("path", t("/f.txt")),
-                ("pageSize", SdkValue::Int(25)),
-                ("pagePos", SdkValue::Int(p)),
-            ],
+    let calls: [Case; 2] = [
+        (
+            "commit.list",
+            "limit",
+            vec![("branch", t("work"))],
+            60,
+            |page| {
+                let after = page.get_text("next")?;
+                Some(vec![
+                    ("at", page.get("at").unwrap().clone()),
+                    ("after", t(after)),
+                ])
+            },
+        ),
+        (
+            "file.history",
+            "pageSize",
+            vec![("branch", t("work")), ("path", t("/f.txt"))],
+            61,
+            |page| Some(vec![("continuation", t(page.get_text("continuation")?))]),
+        ),
+    ];
+    for (method, size, fields, rows, next) in calls {
+        let mut paged = Vec::new();
+        let mut works = Vec::new();
+        let mut cursor = Some(Vec::new());
+        for _ in 0..16 {
+            let Some(more) = cursor.take() else { break };
+            let args = [fields.clone(), vec![(size, integer(10))], more].concat();
+            let before = f.work();
+            let page = f.call(method, args);
+            works.push(f.since(before));
+            paged.extend(items(&page).iter().cloned());
+            cursor = next(&page);
+        }
+        assert_eq!(cursor, None, "{method} did not finish");
+        assert_eq!(works.len(), rows.div_ceil(10), "{method}");
+        let mut full = Vec::new();
+        let mut cursor = Some(Vec::new());
+        while let Some(more) = cursor.take() {
+            let page = f.call(
+                method,
+                [fields.clone(), vec![(size, integer(1000))], more].concat(),
+            );
+            full.extend(items(&page).iter().cloned());
+            cursor = next(&page);
+        }
+        assert_eq!(full.len(), rows, "{method}");
+        assert_eq!(paged, full, "{method}");
+        let (first, last) = (works[0], works[works.len() - 1]);
+        assert!(
+            last.statements <= first.statements * 2 + 4,
+            "{method}: the last page must stay O(page): first={first:?}, last={last:?}"
         );
-        if let Some(SdkValue::List(items)) = page.get("items") {
-            full_revs.extend(items.iter().cloned());
-        }
-        pos = page.get_int("nextPagePos");
     }
-    assert_eq!(full_revs.len(), 61);
-
-    let mut after: Option<String> = None;
-    let mut paged_revs = Vec::new();
-    let mut first_rev_work = None;
-    let mut last_rev_work = None;
-    for _ in 0..16 {
-        let mut fields = vec![
-            ("branch", t("work")),
-            ("path", t("/f.txt")),
-            ("pageSize", SdkValue::Int(10)),
-        ];
-        if let Some(a) = &after {
-            fields.push(("after", t(a)));
-        }
-        let before = f.work();
-        let page = op_call("backend.store.fs.list_revisions", fields);
-        let work = f.since(before);
-        if first_rev_work.is_none() {
-            first_rev_work = Some(work);
-        }
-        last_rev_work = Some(work);
-        if let Some(SdkValue::List(items)) = page.get("items") {
-            paged_revs.extend(items.iter().cloned());
-        }
-        match page.get_text("nextAfter") {
-            Some(next) => after = Some(next.to_owned()),
-            None => break,
-        }
-    }
-    assert_eq!(paged_revs, full_revs);
-    let (fw, lw) = (first_rev_work.unwrap(), last_rev_work.unwrap());
-    assert!(
-        lw.statements <= fw.statements * 2 + 4,
-        "list_revisions last page must stay O(page): first={fw:?}, last={lw:?}"
-    );
-
     f.cleanup();
 }
 
 #[test]
-fn operator_history_cursors_reject_raw_ids_and_foreign_lineages() {
-    use layerfs_protocol::sdk::SdkCall;
-    use layerfs_store_service::families::operator;
-
-    let f = Fixture::new("operator-keyset-auth", |source| {
+fn history_continuations_reject_raw_ids_and_foreign_queries() {
+    let f = Fixture::new("history-keyset-auth", |source| {
         fs::write(source.join("f.txt"), "base\n").unwrap();
         1
     });
@@ -438,79 +386,49 @@ fn operator_history_cursors_reject_raw_ids_and_foreign_lineages() {
     write("left", "left second\n");
     write("right", "right first\n");
     let sibling = write("right", "right second\n");
-    for method in [
-        "backend.store.branch.list_commit_storage",
-        "backend.store.fs.list_revisions",
-    ] {
-        let call = |branch: &str, path: &str, after: Option<&str>| {
-            let mut fields = vec![
-                ("project", t("installed")),
-                ("branch", t(branch)),
-                ("path", t(path)),
-                ("pageSize", integer(1)),
-            ];
-            if let Some(after) = after {
-                fields.push(("after", t(after)));
-            }
-            operator::dispatch(
-                &f.service,
-                &SdkCall {
-                    method: method.into(),
-                    args: SdkValue::Map(
-                        fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
-                    ),
-                },
-            )
-        };
+    let call = |branch: &str, path: &str, extra: Vec<(&'static str, SdkValue)>| {
+        let mut fields = vec![
+            ("branch", t(branch)),
+            ("path", t(path)),
+            ("pageSize", integer(1)),
+        ];
+        fields.extend(extra);
+        f.try_call("file.history", fields)
+    };
+    let refused = |branch: &str, path: &str, extra: Vec<(&'static str, SdkValue)>| {
         assert_eq!(
-            call("left", "/f.txt", Some(id(&sibling))).unwrap_err().code,
-            "InvalidInput"
+            call(branch, path, extra.clone()).unwrap_err().code,
+            "InvalidInput",
+            "{branch} {path} {extra:?}"
         );
-        let page = call("left", "/f.txt", None).unwrap();
-        let cursor = page.get_text("nextAfter").unwrap();
-        let keyed = call("left", "/f.txt", Some(cursor)).unwrap();
-        // A keyed page continues by `nextAfter` alone, never by a count.
-        assert_eq!(keyed.get("nextPagePos"), Some(&SdkValue::Null));
-        assert_eq!(
-            keyed.get_bool("hasMore"),
-            keyed.get_text("nextAfter").is_some()
-        );
-        let mixed = operator::dispatch(
-            &f.service,
-            &SdkCall {
-                method: method.into(),
-                args: SdkValue::map([
-                    ("project", t("installed")),
-                    ("branch", t("left")),
-                    ("path", t("/f.txt")),
-                    ("pageSize", integer(1)),
-                    ("pagePos", integer(1)),
-                    ("after", t(cursor)),
-                ]),
-            },
-        );
-        assert_eq!(mixed.unwrap_err().code, "InvalidInput");
-        assert_eq!(
-            call("right", "/f.txt", Some(cursor)).unwrap_err().code,
-            "InvalidInput"
-        );
-        if method.ends_with("list_revisions") {
-            assert_eq!(
-                call("left", "/other.txt", Some(cursor)).unwrap_err().code,
-                "InvalidInput"
-            );
-        }
-        write("left", &format!("new head for {method}\n"));
-        assert_eq!(
-            call("left", "/f.txt", Some(cursor)).unwrap_err().code,
-            "InvalidInput"
-        );
-    }
+    };
+    let after = |token: &str| ("continuation", t(token));
+    refused("left", "/f.txt", vec![after(id(&sibling))]);
+    let first = call("left", "/f.txt", vec![]).unwrap();
+    let token = first.get_text("continuation").unwrap();
+    let pin = first.get("at").unwrap().get("id").unwrap().clone();
+    let resumed = call("left", "/f.txt", vec![after(token)]).unwrap();
+    assert_eq!(
+        resumed.get_bool("hasMore"),
+        resumed.get_text("continuation").is_some()
+    );
+    refused(
+        "left",
+        "/f.txt",
+        vec![("pagePos", integer(1)), after(token)],
+    );
+    refused("right", "/f.txt", vec![after(token)]);
+    refused("left", "/other.txt", vec![after(token)]);
+    // A moved head is another query; the first page's own pin is not.
+    write("left", "new head\n");
+    refused("left", "/f.txt", vec![after(token)]);
+    let pinned = call("left", "/f.txt", vec![("commit", pin), after(token)]).unwrap();
+    assert_eq!(pinned, resumed);
     f.cleanup();
 }
 
 #[test]
-fn changing_cursor_size_does_not_shift_numbered_history_pages() {
+fn a_page_of_another_size_starts_where_the_cursor_says() {
     let f = Fixture::new("history-cursor-size", |source| {
         fs::write(source.join("target"), "base\n").unwrap();
         1
@@ -519,21 +437,83 @@ fn changing_cursor_size_does_not_shift_numbered_history_pages() {
     for text in ["one", "two", "three", "four"] {
         f.apply("work", vec![write("/target", text)]);
     }
-    let first = revision(&f, "work", "/target", None, 1, 2, "branch");
-    let resumed = f.call(
-        "file.history",
-        vec![
-            ("branch", t("work")),
+    let whole = revision(&f, "work", "/target", None, None, 4, "branch");
+    assert_eq!(items(&whole).len(), 4);
+    let first = revision(&f, "work", "/target", None, None, 2, "branch");
+    assert_eq!(items(&first), &items(&whole)[..2]);
+    // One row a page from the third on, though the first page held two.
+    let next = first.get("continuation");
+    let third = revision(&f, "work", "/target", None, next, 1, "branch");
+    assert_eq!(items(&third), &items(&whole)[2..3]);
+    let next = third.get("continuation");
+    let fourth = revision(&f, "work", "/target", None, next, 1, "branch");
+    assert_eq!(items(&fourth), &items(&whole)[3..]);
+    assert!(!fourth.get_bool("hasMore"));
+    f.cleanup();
+}
+
+/// A page has no number: `page` is refused, never read as the first page. A
+/// continuation of a build that counted its pages holds the same place, so it
+/// goes on from there.
+#[test]
+fn a_page_number_is_refused_and_an_older_continuation_goes_on() {
+    use layerfs_protocol::daemon::{Answer, Reply};
+    use layerfs_store_service::lookup::hex;
+
+    let f = Fixture::new("history-page-number", |source| {
+        fs::write(source.join("target"), "base\n").unwrap();
+        1
+    });
+    f.fork("work");
+    for text in ["one", "two", "three"] {
+        f.apply("work", vec![write("/target", text)]);
+    }
+    let ask = |name: &'static str, value: SdkValue| {
+        f.try_call(
+            "file.history",
+            vec![
+                ("branch", t("work")),
+                ("path", t("/target")),
+                ("pageSize", integer(1)),
+                (name, value),
+            ],
+        )
+    };
+    for number in [1, 2] {
+        let refusal = ask("page", integer(number)).unwrap_err();
+        assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
+    }
+    let first = ask("traversal", t("provenance")).unwrap();
+    let head = first.get("at").unwrap().get_text("id").unwrap().to_owned();
+    let second = ask("continuation", first.get("continuation").unwrap().clone()).unwrap();
+    let next = items(&second)[0].get("ref").unwrap().get("id").unwrap();
+    // The token of this page as this build and as an older one made it.
+    let token = |numbered: bool| {
+        let query = SdkValue::map([
+            ("kind", t("revision")),
+            ("start", t(&head)),
             ("path", t("/target")),
-            ("traversal", t("branch")),
-            ("pageSize", integer(1)),
-            ("continuation", first.get("continuation").unwrap().clone()),
-        ],
-    );
-    // Both requests should return the third revision. Saving the resumed
-    // boundary at two rows instead of three would skip it on page three.
-    let third = revision(&f, "work", "/target", None, 3, 1, "branch");
-    assert_eq!(items(&resumed).len(), 1);
-    assert_eq!(items(&third), items(&resumed));
+            ("branch", t("work")),
+            ("traversal", t("provenance")),
+            ("size", integer(1)),
+        ]);
+        let mut state = vec![
+            ("next".to_owned(), next.clone()),
+            ("candidate".to_owned(), integer(1)),
+        ];
+        state.extend(numbered.then(|| ("page".to_owned(), integer(2))));
+        let reply = Reply::Sdk(SdkValue::map([
+            ("query", query),
+            ("state", SdkValue::Map(state)),
+        ]));
+        let payload = Answer { id: 1, reply }.encode().unwrap();
+        let tag = (f.service.store.history())
+            .query_authenticator(&payload)
+            .unwrap();
+        t(&format!("lfq1:{}:{}", hex(&payload), hex(&tag)))
+    };
+    assert_eq!(Some(&token(false)), first.get("continuation"));
+    assert_eq!(ask("continuation", token(false)).unwrap(), second);
+    assert_eq!(ask("continuation", token(true)).unwrap(), second);
     f.cleanup();
 }

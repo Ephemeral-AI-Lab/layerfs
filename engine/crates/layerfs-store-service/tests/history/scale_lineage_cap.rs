@@ -15,8 +15,7 @@ use layerfs_history::records::{
     ForkRequest, ForkSource,
 };
 use layerfs_history::{BranchId, CommitId, HistoryName, LayerId, LayerStackId, NodeId};
-use layerfs_protocol::sdk::{SdkCall, SdkValue};
-use layerfs_store_service::families::operator;
+use layerfs_protocol::sdk::SdkValue;
 use std::fmt::Write;
 use std::fs;
 use std::time::Instant;
@@ -348,30 +347,27 @@ fn b_layers_between_two_sides() {
         published.get("overwroteHasMore"),
         Some(&SdkValue::Bool(true))
     );
-    // The full list is the backend's (owner 2026-10-19); the public table
-    // refuses the old name.
+    // The public table answers no full list, by its old name or another; the
+    // catalog pages it out to its last row.
     let fields = vec![
         ("layer", text(&id)),
         ("pageSize", SdkValue::Int(1000)),
         ("pagePos", SdkValue::Int(total - 10)),
     ];
     let refusal = fixture
-        .try_call("project.list_overwritten", fields.clone())
+        .try_call("project.list_overwritten", fields)
         .unwrap_err();
     assert_eq!(refusal.code, "UnknownMethod");
-    let call = SdkCall {
-        method: "backend.store.project.list_overwritten".into(),
-        args: SdkValue::Map(
-            fields
-                .into_iter()
-                .chain([("project", text("installed"))])
-                .map(|(name, value)| (name.to_owned(), value))
-                .collect(),
-        ),
+    let history = fixture.service.store.history();
+    let head = history.layer_stack(stack()).unwrap().unwrap().head_layer;
+    assert_eq!(hex(NodeId::Layer(head)), id);
+    let tail = |position: i64| {
+        history
+            .overwritten(head, position.try_into().unwrap(), 128)
+            .unwrap()
     };
-    let tail = operator::dispatch(&fixture.service, &call).unwrap();
-    assert_eq!(support::items(&tail).len(), 10, "{tail:?}");
-    assert_eq!(tail.get("hasMore"), Some(&SdkValue::Bool(false)));
+    assert_eq!(tail(total - 10).len(), 10);
+    assert!(tail(total).is_empty());
     println!("SCALE_353b ancestry={walks:?} merge={merges:?} publish_probe={publishes:?} publish_x={work:?} overwroteCount={:?} profile=Normal", published.get("overwroteCount"));
     flat("ancestry", &walks);
     flat("merge", &merges);

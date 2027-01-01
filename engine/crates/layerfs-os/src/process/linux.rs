@@ -30,12 +30,22 @@ pub fn boots_comparable(_: u128, _: u128) -> bool {
 /// State, process group and start time of `pid`. The command name may hold
 /// spaces and parentheses, so fields are counted after its last `)`.
 pub fn stat(pid: u32) -> io::Result<Stat> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    // reaped between the open and the read, it answers ESRCH: no such process
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|error| {
+        match error.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) {
+            true => io::Error::from(io::ErrorKind::NotFound),
+            false => error,
+        }
+    })?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "process stat fields");
     let rest = text.rsplit_once(')').ok_or_else(invalid)?.1;
     // field 3 (the state) is the first after the name, so field n is at n - 3
     let fields: Vec<&str> = rest.split_ascii_whitespace().collect();
     let field = |n: usize| fields.get(n - 3).copied().ok_or_else(invalid);
+    // a task the kernel has let go has no group any more, and it prints -1
+    if field(5)? == "-1" {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
     Ok(Stat {
         state: field(3)?.bytes().next().ok_or_else(invalid)?,
         group: field(5)?.parse().map_err(|_| invalid())?,

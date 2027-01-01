@@ -1,5 +1,6 @@
 //! Kernel half of one registry entry and its bounded status block.
-use layerfs_protocol::daemon::{MountPhase, MountStatus, WorkspaceToken};
+use super::{registry::bound_mut, Failure, Service};
+use layerfs_protocol::daemon::{ControlCode, MountStatus, WorkspaceToken, MOUNT_DIRECTORY_LIMIT};
 use std::{
     collections::BTreeSet,
     os::unix::fs::MetadataExt,
@@ -57,18 +58,15 @@ fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(), super::F
     if name.is_none() || std::fs::symlink_metadata(directory).is_err() {
         return Ok(());
     }
-    Err(super::Failure::Kernel(Box::new(
-        super::receipts::KernelFailure {
-            code: layerfs_protocol::daemon::ControlCode::Busy,
-            phase: "attach:directory",
-            detail: format!(
-                "Workspace mount point {} is still there: an earlier mount of this name \
-                 has not been released; unmount it, or mount under another name",
-                directory.display()
-            ),
-            evidence: None,
-        },
-    )))
+    Err(Failure::kernel(
+        ControlCode::Busy,
+        "attach:directory",
+        format!(
+            "Workspace mount point {} is still there: an earlier mount of this name \
+             has not been released; unmount it, or mount under another name",
+            directory.display()
+        ),
+    ))
 }
 
 /// Where one Attach mounts. A point under the mount home is created by the
@@ -77,33 +75,44 @@ fn named_point_free(directory: &Path, name: Option<&str>) -> Result<(), super::F
 /// and held in this daemon's [`Targets`] until its Workspace detaches.
 #[derive(Debug)]
 pub(crate) struct MountPoint {
-    pub path: PathBuf,
+    pub directory: String,
     pub adopted: bool,
-    /// The hold on an adopted point; the attach hands it to its binding.
-    pub reserved: Option<Reserved>,
 }
-impl MountPoint {
-    /// The mount home's folder of `name` (#846) or of the namespace, after
-    /// [`named_point_free`]; or the explicit `target`, after [`Targets::reserve`].
-    pub(crate) fn select(
+impl Service {
+    pub(super) fn mount_point(
+        &self,
         mounts: &Path,
-        targets: &Targets,
         (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
-    ) -> Result<Self, super::Failure> {
-        if let Some(target) = target {
-            let reserved = targets.reserve(Path::new(target))?;
-            return Ok(Self {
-                path: reserved.path.clone(),
-                adopted: true,
-                reserved: Some(reserved),
-            });
+    ) -> Result<MountPoint, Failure> {
+        let (path, reserved) = if let Some(target) = target {
+            let reserved = self.targets.reserve(Path::new(target))?;
+            (reserved.path.clone(), Some(reserved))
+        } else {
+            let path = mount_directory(mounts, token, name);
+            named_point_free(&path, name)?;
+            (path, None)
+        };
+        // Hand off the reservation before any kernel effect. Poisoned or stale
+        // bindings refuse the attempt and drop the hold here.
+        {
+            let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            bound_mut(&mut entries, token)?.target = reserved;
         }
-        let path = mount_directory(mounts, token, name);
-        named_point_free(&path, name)?;
-        Ok(Self {
-            path,
-            adopted: false,
-            reserved: None,
+        let directory = path
+            .into_os_string()
+            .into_string()
+            .ok()
+            .filter(|text| text.len() <= MOUNT_DIRECTORY_LIMIT)
+            .ok_or_else(|| {
+                Failure::kernel(
+                    ControlCode::Invalid,
+                    "attach:directory",
+                    "mount directory exceeds the control record bound",
+                )
+            })?;
+        Ok(MountPoint {
+            directory,
+            adopted: target.is_some(),
         })
     }
 }
@@ -149,14 +158,8 @@ impl Targets {
     /// under the registry lock) never waits on I/O. Two attaches that both
     /// pass the checks meet at the insert, where the second is refused.
     pub(crate) fn reserve(&self, target: &Path) -> Result<Reserved, super::Failure> {
-        let refused = |detail: String| {
-            super::Failure::Kernel(Box::new(super::receipts::KernelFailure {
-                code: layerfs_protocol::daemon::ControlCode::Invalid,
-                phase: "attach:target",
-                detail,
-                evidence: None,
-            }))
-        };
+        let refused =
+            |detail: String| Failure::kernel(ControlCode::Invalid, "attach:target", detail);
         let shown = target.display();
         let taken = |path: &PathBuf| -> Result<(), super::Failure> {
             let held = self.0.lock().map_err(|_| super::Failure::Poisoned)?;
@@ -221,74 +224,76 @@ impl Targets {
 /// The registry is the sole authority for which connection an entry owns.
 pub(crate) enum Kernel {
     Unattached,
-    /// One Attach is admitted, or its engine outcome is unknown.
-    Attaching,
     #[cfg(target_os = "linux")]
     Ready(Box<super::fuse::dispatcher::Attached>),
-    /// A terminal operation owns the session; status still observes it.
-    #[cfg(target_os = "linux")]
-    Leaving(Box<super::fuse::dispatcher::Leaving>),
-    /// NFS route: a serving export the host client has mounted.
-    Exported(Box<super::nfs::export::Exported>),
-    /// NFS route: a terminal operation owns the export.
-    ExportLeaving(Box<super::nfs::export::ExportLeaving>),
-    /// NFS route: export custody a teardown could not finish disposing.
-    ExportKept(Box<super::nfs::export::ExportKept>),
+    /// NFS route: a serving export the host client has mounted, kept from
+    /// Attach until it is stopped and its engine mount revoked.
+    Exported(Arc<super::nfs::export::Exported>),
 }
 impl Kernel {
-    /// Why a FUSE mount this entry owns stopped serving: a request that
-    /// failed for good, after which every later one is refused.
+    /// Why the mount this entry owns stopped serving: a FUSE request that
+    /// failed for good, or an NFS call that panicked, after which every later
+    /// one is refused. An unconfirmed NFS Attach is also terminal.
     pub(super) fn stopped_by(&self) -> Option<String> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Ready(attached) => attached.session.observer().stopped_by(),
+            Self::Ready(attached) => attached.observer.stopped_by(),
+            Self::Exported(exported) if exported.tracked.is_none() => {
+                Some("NFS mount helper outcome unknown".into())
+            }
+            Self::Exported(exported) => exported.server.fenced(),
+            Self::Unattached => None,
+        }
+    }
+    /// Whether this entry still owns a client-visible mount a refused
+    /// detach left in place, which only a later ticket may detach again.
+    pub(super) fn mounted(&self) -> bool {
+        match self {
             #[cfg(target_os = "linux")]
-            Self::Leaving(leaving) => leaving.observer.stopped_by(),
-            Self::Unattached
-            | Self::Attaching
-            | Self::Exported(_)
-            | Self::ExportLeaving(_)
-            | Self::ExportKept(_) => None,
+            Self::Ready(attached) => attached.session.is_some(),
+            Self::Exported(_) => true,
+            Self::Unattached => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn session(&self) -> Option<&layerfs_fuse::session::KernelSession> {
+        match self {
+            Self::Ready(attached) => attached.session.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+impl super::registry::Binding {
+    /// An unconfirmed attach retains the target even if no session came back.
+    pub(super) fn attaching(&self) -> bool {
+        match &self.kernel {
+            Kernel::Unattached => self.attach_started && self.retirement.is_none(),
+            Kernel::Exported(exported) => exported.tracked.is_none(),
+            #[cfg(target_os = "linux")]
+            Kernel::Ready(_) => false,
         }
     }
     /// Maintained observations only: no syscall, SQL job or kernel request.
-    pub(super) fn block(&self) -> MountStatus {
-        let plain = |phase| MountStatus {
-            phase,
+    pub(super) fn mount_status(&self) -> MountStatus {
+        let plain = MountStatus {
+            mounted: false,
             ready: None,
             detached: false,
-            work: None,
         };
-        match self {
-            Self::Unattached => plain(MountPhase::Unattached),
-            Self::Attaching => plain(MountPhase::Attaching),
-            Self::Exported(_) | Self::ExportLeaving(_) | Self::ExportKept(_) => {
-                super::nfs::export::block(self).unwrap_or_else(|| plain(MountPhase::Unattached))
-            }
+        if self.attaching() {
+            return plain;
+        }
+        match &self.kernel {
+            Kernel::Unattached => plain,
+            Kernel::Exported(exported) => super::nfs::export::block(exported),
             #[cfg(target_os = "linux")]
-            Self::Ready(attached) => {
-                let facts = attached.session.facts();
-                MountStatus {
-                    phase: if attached.ready.is_some() {
-                        MountPhase::Ready
-                    } else {
-                        MountPhase::Stopping
-                    },
-                    ready: attached.ready.clone(),
-                    detached: facts.detached,
-                    work: Some(super::fuse::dispatcher::work(&facts)),
-                }
-            }
-            #[cfg(target_os = "linux")]
-            Self::Leaving(leaving) => {
-                let facts = leaving.observer.facts();
-                MountStatus {
-                    phase: leaving.phase,
-                    ready: leaving.ready.clone(),
-                    detached: facts.detached,
-                    work: Some(super::fuse::dispatcher::work(&facts)),
-                }
-            }
+            Kernel::Ready(attached) => MountStatus {
+                mounted: attached.ready.is_some() && attached.session.is_some(),
+                ready: attached.ready.clone(),
+                detached: attached.observer.is_detached(),
+            },
         }
     }
 }

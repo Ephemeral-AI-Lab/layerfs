@@ -45,9 +45,15 @@ fn invalid(what: &'static str) -> io::Error {
 /// State, process group and start time of `pid` from the kernel
 /// (`proc_pidinfo`, `PROC_PIDTBSDINFO`); `NotFound` when no such process
 /// exists. Not `ps`: it is setuid root, and a sandboxed caller (dsh's
-/// Seatbelt profile for agents' bash) may not execute it.
-#[allow(unsafe_code)]
+/// Seatbelt profile for agents' bash) may not execute it. A process that is
+/// ending or not reaped yet is still one, as on Linux.
 pub fn stat(pid: u32) -> io::Result<Stat> {
+    read(pid, 1)
+}
+
+/// [`stat`], which finds an ending or unreaped process only when `ended` is 1.
+#[allow(unsafe_code)]
+fn read(pid: u32, ended: u64) -> io::Result<Stat> {
     let id = i32::try_from(pid).map_err(|_| invalid("process id width"))?;
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -56,7 +62,7 @@ pub fn stat(pid: u32) -> io::Result<Stat> {
         libc::proc_pidinfo(
             id,
             libc::PROC_PIDTBSDINFO,
-            0,
+            ended,
             info.as_mut_ptr().cast(),
             size,
         )
@@ -98,7 +104,9 @@ fn from_info(info: &libc::proc_bsdinfo) -> Stat {
 }
 
 /// Every process now, with its stat (`proc_listallpids`); a process that
-/// ends or is not readable between the listing and its read is left out.
+/// ends or is not readable between the listing and its read is left out. So is
+/// one that is ending: it runs nothing any more, and macOS refuses a signal to
+/// a group that has only such members.
 #[allow(unsafe_code)]
 pub fn processes() -> io::Result<Vec<(u32, Stat)>> {
     // SAFETY: a null buffer asks only for the count.
@@ -119,7 +127,7 @@ pub fn processes() -> io::Result<Vec<(u32, Stat)>> {
         .filter(|pid| *pid > 0)
         .filter_map(|pid| {
             let pid = pid as u32;
-            stat(pid).ok().map(|stat| (pid, stat))
+            read(pid, 0).ok().map(|stat| (pid, stat))
         })
         .collect())
 }

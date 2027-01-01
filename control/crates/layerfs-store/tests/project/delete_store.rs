@@ -369,6 +369,64 @@ fn a_live_operation_at_the_project_scope_is_busy_and_keeps_the_pending_sidecar()
 }
 
 #[test]
+fn a_repair_guard_defers_worker_cleanup_after_the_marker_commits() {
+    use layerfs_store::data::project::delete::worker::{delete_project, remove_project_entry};
+    use layerfs_store::data::project::frame::{DeleteEntryFrame, DeleteFrame, DeleteReply};
+    use layerfs_store::data::project::record::discovery;
+    let Some((home, open, stack)) = shop("worker-cleanup") else {
+        return;
+    };
+    let entry = paths::project_dir(&home, "shop", "app");
+    let guard = discovery::guard(&entry).unwrap();
+    let mut frame = DeleteFrame {
+        store: StoreName::parse("shop").unwrap(),
+        project: Some("app".to_owned()),
+        stack,
+        deleted_ms: Some(42),
+        op_id: None,
+        pending_retry: None,
+        can_defer_cleanup: true,
+        store_record: open.store_record.clone(),
+    };
+    let reply = DeleteReply::decode(&delete_project(&home, &frame).unwrap()).unwrap();
+    assert!(reply.cleanup_pending && entry.is_dir());
+    assert_eq!(reply.deleted_ms, 42);
+    with_service(&open, |service| {
+        let marker = service.store.history().stack_deleted_ms(stack).unwrap();
+        assert_eq!(marker, Some(42));
+        Ok(())
+    })
+    .unwrap();
+    frame.can_defer_cleanup = false;
+    let error = delete_project(&home, &frame).unwrap_err();
+    assert_eq!(error.code, "Unknown");
+    assert!(error.message.contains("committed"));
+    drop(guard);
+
+    // A home lock failure after the marker is just as recoverable. Force
+    // open() to fail rather than waiting for the full home lock deadline.
+    let lock = home.join("layerfs.lock");
+    let saved = home.join("held-lock");
+    std::fs::rename(&lock, &saved).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    frame.can_defer_cleanup = true;
+    let retry = DeleteReply::decode(&delete_project(&home, &frame).unwrap()).unwrap();
+    assert!(retry.cleanup_pending && entry.is_dir());
+    assert_eq!(retry.retired, Some(true));
+    assert_eq!(retry.deleted_ms, 42);
+    std::fs::remove_dir(&lock).unwrap();
+    std::fs::rename(saved, lock).unwrap();
+    let finish = DeleteEntryFrame {
+        store: frame.store,
+        project: frame.project,
+        stack,
+    };
+    remove_project_entry(&home, &finish).unwrap();
+    assert!(!entry.exists());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn an_unnamed_admission_names_the_project_for_a_later_refusal() {
     let Some((home, open, stack)) = shop("unnamed-admit") else {
         return;
@@ -383,8 +441,17 @@ fn an_unnamed_admission_names_the_project_for_a_later_refusal() {
         project: None,
         store_record: open.store_record.clone(),
     };
+    let mut wrong = frame.clone();
+    wrong.project = Some("other".to_owned());
+    assert_eq!(admit_project(&home, &wrong).unwrap_err().code, "Unresolved");
+    assert!(intents(&open, stack).is_empty());
     let answer = admit_project(&home, &frame).unwrap();
+    // Previous callers read only kind and stack_id. A current caller also
+    // checks the live name before sending its marker.
     assert_eq!(answer.get_text("kind"), Some("Admitted"), "{answer:?}");
+    let id = layerfs_protocol::sdk::hex(stack.as_slice());
+    assert_eq!(answer.get_text("stack_id"), Some(id.as_str()));
+    assert_eq!(answer.get_text("project"), Some("app"));
     let held = intents(&open, stack);
     assert_eq!(held.len(), 1);
     assert_eq!(

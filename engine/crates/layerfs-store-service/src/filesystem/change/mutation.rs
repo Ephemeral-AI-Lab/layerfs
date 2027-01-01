@@ -100,15 +100,8 @@ pub fn not_folder(at: &str) -> SdkRefusal {
 /// A refusal met before the call's Commit. Nothing is published there, so a
 /// failure whose own outcome is `Unknown` is a known `Failed` to the caller:
 /// `Unknown` is only for a Commit that may exist.
-pub fn unpublished(mut refusal: SdkRefusal) -> SdkRefusal {
-    if refusal.code == "Unknown" {
-        refusal.code = "Failed".to_owned();
-        refusal.message = format!(
-            "the call failed before its Commit. Nothing was changed; retrying the call is safe ({})",
-            refusal.message
-        );
-    }
-    refusal
+pub fn unpublished(refusal: SdkRefusal) -> SdkRefusal {
+    args::before("Commit", refusal)
 }
 /// A refused view read. A read changes nothing in the overlay, so an engine
 /// error is a known `Failed`, never the uncertain `Unknown`.

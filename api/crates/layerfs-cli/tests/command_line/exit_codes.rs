@@ -114,14 +114,14 @@ fn stdin_and_from_feed_the_content_and_json_positionals() {
     // empty or closed stdin is empty input, not a failure to read
     let (c, _, err) = code(&home, &call);
     assert_eq!(c, Some(2), "empty is not JSON: {err}");
-    // --from reads a file, and stdin is then not read
+    // --from reads a file, and stdin is then not read. It is a file too: the
+    // call can end before a pipe is written.
     let file = home.join("changes.json");
     std::fs::write(&file, json).unwrap();
-    let from = file.to_str().unwrap();
-    let out = run_with_stdin(
-        &mut layerfs(&home, &[&call[..], &["--from", from]].concat()),
-        b"{x",
-    );
+    let unread = home.join("unread.json");
+    std::fs::write(&unread, b"{x").unwrap();
+    let words = [&call[..], &["--from", file.to_str().unwrap()]].concat();
+    let out = run(layerfs(&home, &words).stdin(std::fs::File::open(&unread).unwrap()));
     assert_eq!(out.status.code(), Some(125), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("no Store named s"));
     // a file that cannot be read is a wrong command line

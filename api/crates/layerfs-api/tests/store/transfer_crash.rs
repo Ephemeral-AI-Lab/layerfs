@@ -1,6 +1,6 @@
 //! A move either way stopped at a phase (#536 §7.1, §7.3, H4–H6; lane K1's
 //! terminal-pass item 7). The binding calls the progress handler
-//! synchronously before the phase is written, so a panic there stands in
+//! synchronously at a progress event, so a panic there stands in
 //! for a kill at that point: the record keeps what a killed process would
 //! leave, and its owner is then made gone. The calls that clear what is left
 //! are the ones the refusals and the doctor name. A worker served in this
@@ -293,15 +293,105 @@ fn replaced_evidence_prevents_local_upgrade_of_a_different_store() {
 }
 
 #[test]
-fn a_snapshot_interruption_cannot_authorize_removing_an_unrelated_target() {
+fn snapshot_does_not_require_the_target_for_local_removal() {
     let (home, guest) = home_with_shop();
     let push = [("store", t("shop")), ("machine", t("box"))];
     let op = stopped_at(&home, "store.move", &push, "snapshot");
     assert_eq!(op.get_text("phase"), Some("check"));
+    assert!(!paths::store_file(&guest, "shop").exists());
+    std::fs::remove_file(paths::worker_record(&home, "box")).unwrap();
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert!(!paths::store_file(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(guest).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn interrupted_first_piece_can_be_retried() {
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    use nix::sys::resource::{setrlimit, Resource};
+    use std::os::unix::process::ExitStatusExt;
+
+    if let Some(root) = std::env::var_os("LAYERFS_TEST_PIECE_ROOT") {
+        let bytes = vec![42; 4096];
+        let step = StepFrame::on("shop", StoreStep::Write { offset: 0, bytes })
+            .placement(&std::env::var("LAYERFS_TEST_PIECE_OWNER").unwrap());
+        setrlimit(Resource::RLIMIT_CORE, 0, 0).unwrap();
+        setrlimit(Resource::RLIMIT_FSIZE, 1024, 1024).unwrap();
+        let result = layerfs_store::backend::sqlite::step_run::run(Path::new(&root), &step);
+        panic!("expected the writer to be interrupted, got {result:?}");
+    }
+    let (home, guest) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    let op = stopped_at(&home, "store.move", &push, "send");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "transfer_crash::interrupted_first_piece_can_be_retried",
+            "--nocapture",
+        ])
+        .env("LAYERFS_TEST_PIECE_OWNER", op.get_text("id").unwrap())
+        .env("LAYERFS_TEST_PIECE_ROOT", &guest)
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(nix::libc::SIGXFSZ));
+    let incoming = paths::store_file(&guest, "shop").with_extension("sqlite.incoming");
+    if let Ok(meta) = incoming.metadata() {
+        if !meta.created().is_ok_and(|t| t >= std::time::UNIX_EPOCH) {
+            // Without stable birth times, never claim a killed writer's file.
+            let saved = std::fs::read(&incoming).unwrap();
+            assert!(call(&home, "store.move", &push).is_err());
+            assert_eq!(std::fs::read(&incoming).unwrap(), saved);
+            std::fs::remove_file(&incoming).unwrap();
+        }
+    }
+    assert_eq!(
+        read(&home).unwrap().get_text("text"),
+        Some("the retained bytes\n")
+    );
+    call_ok(&home, "store.move", &push);
+    assert_eq!(record(&home).get_text("machine"), Some("box"));
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(guest).unwrap();
+}
+
+#[test]
+fn foreign_staging_never_acquires_a_new_cleanup_owner() {
+    let (home, guest) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    let incoming = paths::store_file(&guest, "shop").with_extension("sqlite.incoming");
+    std::fs::create_dir_all(incoming.parent().unwrap()).unwrap();
+    let before = record(&home).get("leftovers").cloned();
+    for contents in [b"".as_slice(), b"independent"] {
+        std::fs::write(&incoming, contents).unwrap();
+        for _ in 0..2 {
+            assert_eq!(call(&home, "store.move", &push).unwrap_err().0, "Conflict");
+            assert_eq!(record(&home).get("leftovers"), before.as_ref());
+            assert_eq!(std::fs::read(&incoming).unwrap(), contents);
+        }
+    }
+    call_ok(&home, "store.remove", &[("store", t("shop"))]);
+    assert_eq!(std::fs::read(&incoming).unwrap(), b"independent");
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(guest).unwrap();
+}
+
+#[test]
+fn an_interrupted_send_cannot_authorize_removing_an_unrelated_target() {
+    let (home, guest) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    let op = stopped_at(&home, "store.move", &push, "send");
+    assert_eq!(op.get_text("phase"), Some("send"));
     let settled = layerfs_store::admin::record::settle::settle_dead(&home, "shop")
         .unwrap()
         .unwrap();
-    assert!(settled.leftovers().is_empty());
+    let pending = settled.leftovers();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, "partial");
+    assert_eq!(pending[0].on, "box");
+    assert_eq!(Some(pending[0].by.as_str()), op.get_text("id"));
     let destination = paths::store_file(&guest, "shop");
     std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
     std::fs::write(&destination, b"independent").unwrap();
@@ -322,7 +412,7 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     let bytes = std::fs::read(paths::store_file(&home, "shop")).unwrap();
     let push = [("store", t("shop")), ("machine", t("box"))];
 
-    // stopped as install starts: nothing is in place yet, certain
+    // The install event precedes the install boundary. Only staging may exist.
     let op = stopped_at(&home, "store.move", &push, "install");
     assert_eq!(op.get_text("phase"), Some("send"));
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(false)));
@@ -350,7 +440,7 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
             leftovers: None,
         },
     );
-    // a gone process's certain intent holds nothing: the next push goes
+    // The next push can clean this partial copy and proceed.
     call_ok(&home, "store.move", &push);
     assert_eq!(record(&home).get_text("machine"), Some("box"));
     assert_settled_invariants(

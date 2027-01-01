@@ -4,7 +4,8 @@ use super::cache::*;
 use super::checkpoint::wal_remaining;
 use crate::admin::open::lease::Lease;
 use crate::admin::open::service::{self as direct, Completion, Route, Slot};
-use layerfs_home::reply::outcome::{refused, with_next};
+use crate::Result;
+use layerfs_home::reply::outcome::{refused, unavailable, with_next};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -14,13 +15,12 @@ use std::time::Duration;
 static REAPER_STARTED: OnceLock<()> = OnceLock::new();
 static START_REAPER: Mutex<()> = Mutex::new(());
 
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic
         .downcast_ref::<&str>()
         .copied()
         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("reaper panicked")
-        .to_owned()
 }
 
 fn record_reaper_failure(what: &str, panic: &(dyn std::any::Any + Send)) {
@@ -30,7 +30,7 @@ fn record_reaper_failure(what: &str, panic: &(dyn std::any::Any + Send)) {
     crate::admin::fault::record_reaper_failure(message);
 }
 
-fn run_reap_step(what: &str, step: impl FnOnce()) {
+fn run_reap_step(what: &str, step: impl FnOnce() -> usize) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
         OPEN.clear_poison();
         record_reaper_failure(what, &*panic);
@@ -46,16 +46,11 @@ fn reaper_idle() -> Duration {
 }
 
 fn reap_tick() {
+    use crate::backend::postgresql::{pool, reader};
     let idle = reaper_idle();
-    run_reap_step("store cache", || {
-        close_idle(idle);
-    });
-    run_reap_step("postgresql reader", || {
-        crate::backend::postgresql::reader::close_idle(idle);
-    });
-    run_reap_step("postgresql pool", || {
-        crate::backend::postgresql::pool::close_idle(idle);
-    });
+    run_reap_step("store cache", || close_idle(idle));
+    run_reap_step("postgresql reader", || reader::close_idle(idle));
+    run_reap_step("postgresql pool", || pool::close_idle(idle));
 }
 
 fn wait_reaper_tick() {
@@ -69,7 +64,7 @@ fn wait_reaper_tick() {
 /// Stores, the PostgreSQL host sessions ([`crate::backend::postgresql::reader`]) and
 /// a host worker's held PostgreSQL read sessions
 /// ([`crate::backend::postgresql::pool`]) unused for [`IDLE`].
-pub(crate) fn reaper() -> Result<(), SdkRefusal> {
+pub(crate) fn reaper() -> Result<()> {
     if REAPER_STARTED.get().is_some() {
         return Ok(());
     }
@@ -85,12 +80,7 @@ pub(crate) fn reaper() -> Result<(), SdkRefusal> {
             wait_reaper_tick();
             reap_tick();
         })
-        .map_err(|error| {
-            refused(
-                "Unavailable",
-                format!("could not start the Store reaper ({error})"),
-            )
-        })?;
+        .map_err(|error| unavailable(format!("could not start the Store reaper ({error})")))?;
     let _ = REAPER_STARTED.set(());
     Ok(())
 }
@@ -100,7 +90,7 @@ pub(crate) fn reaper() -> Result<(), SdkRefusal> {
 #[derive(Clone)]
 pub struct CloseReport {
     pub closed: bool,
-    pub checkpoint: Result<Option<bool>, SdkRefusal>,
+    pub checkpoint: Result<Option<bool>>,
     pub wal_remaining: Option<bool>,
 }
 
@@ -138,14 +128,12 @@ pub(super) fn start_close(open: &mut Cache, path: &Path) -> Closing {
     }
 }
 
-pub(super) fn finish_close(
-    path: &Path,
-    Closing {
+pub(super) fn finish_close(path: &Path, closing: Closing) -> Result<CloseReport> {
+    let Closing {
         entry,
         owner,
         pending,
-    }: Closing,
-) -> Result<CloseReport, SdkRefusal> {
+    } = closing;
     direct::transition(
         || {
             let closed = direct::release(path, owner);
@@ -154,11 +142,7 @@ pub(super) fn finish_close(
             Ok(CloseReport {
                 closed: true,
                 checkpoint: entry.checkpoint.expect("no checkpoint during close"),
-                wal_remaining: if entry.sqlite {
-                    wal_remaining(path)
-                } else {
-                    None
-                },
+                wal_remaining: entry.sqlite.then(|| wal_remaining(path)).flatten(),
             })
         },
         |result| {
@@ -169,28 +153,18 @@ pub(super) fn finish_close(
     )
 }
 
-pub(super) fn release_lease(
-    lease: Option<Lease>,
-    owner: Route,
-    path: &Path,
-) -> Result<(), SdkRefusal> {
-    match owner {
-        Route::Direct => {
-            drop(lease);
-            Ok(())
-        }
-        Route::Host => {
-            let mut lease =
-                lease.ok_or_else(|| refused("Failed", "the host Store entry lost its lease"))?;
-            if !lease.release_file()? {
-                return Err(in_use(path, "leased"));
-            }
-            Ok(())
+pub(super) fn release_lease(lease: Option<Lease>, owner: Route, path: &Path) -> Result<()> {
+    if owner == Route::Host {
+        let mut lease =
+            lease.ok_or_else(|| refused("Failed", "the host Store entry lost its lease"))?;
+        if !lease.release_file()? {
+            return Err(in_use(path, "leased"));
         }
     }
+    Ok(())
 }
 
-pub(super) fn finish_idle(path: &Path, closing: Closing) -> Result<CloseReport, SdkRefusal> {
+pub(super) fn finish_idle(path: &Path, closing: Closing) -> Result<CloseReport> {
     let host = closing.owner == Route::Host;
     let outcome = finish_close(path, closing);
     if host {
@@ -224,7 +198,7 @@ pub fn close_idle(idle: Duration) -> usize {
 /// As in [`close_idle`], with one outcome per settled Store. A final drain
 /// also awaits entries whose physical close is already underway, and
 /// closes every idle held PostgreSQL session, read or write.
-pub fn close_idle_report(idle: Duration) -> Vec<(PathBuf, Result<CloseReport, SdkRefusal>)> {
+pub fn close_idle_report(idle: Duration) -> Vec<(PathBuf, Result<CloseReport>)> {
     if idle.is_zero() {
         crate::backend::postgresql::pool::close_idle(Duration::ZERO);
     }
@@ -242,10 +216,7 @@ pub fn close_idle_report(idle: Duration) -> Vec<(PathBuf, Result<CloseReport, Sd
     };
     names
         .into_iter()
-        .filter_map(|path| {
-            let result = close_if_idle(&path, idle)?;
-            Some((path, result))
-        })
+        .filter_map(|path| close_entry(&path, Some(idle)).map(|result| (path, result)))
         .collect()
 }
 
@@ -253,67 +224,42 @@ pub(super) fn is_idle(entry: &Entry, idle: Duration) -> bool {
     entry.calls == 0 && entry.last.elapsed() >= idle
 }
 
-pub(super) fn close_if_idle(
-    path: &Path,
-    idle: Duration,
-) -> Option<Result<CloseReport, SdkRefusal>> {
+// Explicit closes report busy entries. An idle sweep skips them, while
+// a final drain also waits for opens and joins closes in progress.
+fn close_entry(path: &Path, idle: Option<Duration>) -> Option<Result<CloseReport>> {
     loop {
         let mut open = cache();
         match &open.get(path)?.state {
-            Slot::Ready(entry) if is_idle(entry, idle) => {
-                if entry.checkpoint.is_none() {
-                    wait_changed(open);
+            Slot::Ready(entry) if idle.is_some_and(|age| !is_idle(entry, age)) => return None,
+            Slot::Ready(entry) if entry.calls > 0 => return Some(Err(in_use(path, "active"))),
+            Slot::Ready(entry) if entry.checkpoint.is_none() => wait_changed(open),
+            Slot::Ready(_) => {
+                let closing = start_close(&mut open, path);
+                drop(open);
+                return Some(if idle.is_some() {
+                    finish_idle(path, closing)
                 } else {
-                    let closing = start_close(&mut open, path);
-                    drop(open);
-                    return Some(finish_idle(path, closing));
-                }
+                    finish_close(path, closing)
+                });
             }
-            Slot::Opening(pending) if idle.is_zero() => {
-                let pending = pending.clone();
-                drop(open);
-                if pending.wait().is_err() {
-                    return None;
-                }
-            }
-            Slot::Closing(pending) if idle.is_zero() => {
-                let pending = pending.clone();
-                drop(open);
-                return Some(pending.wait());
-            }
-            _ => return None,
+            Slot::Opening(_) if idle.is_none() => return Some(Err(in_use(path, "opening"))),
+            _ if idle.is_some_and(|age| !age.is_zero()) => return None,
+            Slot::Opening(pending) => pending.clone().wait_after(open).ok()?,
+            Slot::Closing(pending) => return Some(pending.clone().wait_after(open)),
         }
     }
 }
 
 /// Releases the cached Store at `path`, if present, and reports whether an
 /// entry closed. Move and remove need its file closed.
-pub fn close(path: &Path) -> Result<bool, SdkRefusal> {
+pub fn close(path: &Path) -> Result<bool> {
     close_report(path).map(|report| report.closed)
 }
 
 /// Releases the cached Store at `path` and reports its checkpoint and close.
-pub fn close_report(path: &Path) -> Result<CloseReport, SdkRefusal> {
+pub fn close_report(path: &Path) -> Result<CloseReport> {
     crate::backend::postgresql::reader::forget(path);
-    loop {
-        let mut open = cache();
-        match open.get(path).map(|cached| &cached.state) {
-            None => return Ok(CloseReport::absent()),
-            Some(Slot::Opening(_)) => return Err(in_use(path, "opening")),
-            Some(Slot::Ready(entry)) if entry.calls > 0 => return Err(in_use(path, "active")),
-            Some(Slot::Ready(entry)) if entry.checkpoint.is_none() => wait_changed(open),
-            Some(Slot::Closing(pending)) => {
-                let pending = pending.clone();
-                drop(open);
-                return pending.wait();
-            }
-            Some(Slot::Ready(_)) => {
-                let closing = start_close(&mut open, path);
-                drop(open);
-                return finish_close(path, closing);
-            }
-        }
-    }
+    close_entry(path, None).unwrap_or_else(|| Ok(CloseReport::absent()))
 }
 
 pub(super) fn in_use(path: &Path, state: &str) -> SdkRefusal {

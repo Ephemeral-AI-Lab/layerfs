@@ -36,6 +36,7 @@ fn commit_rescued(
                 message: None,
                 expected: None,
             },
+            None,
         )));
     });
     match receive.recv_timeout(wait) {
@@ -159,7 +160,7 @@ fn drain_request_moves_revision() {
     let rig = rig::Rig::new("wbf-drain-request");
     let a = rig.mount_writeback(1);
     let b = rig.mount(2);
-    let revision = |token| rig.harness.status(token).local.expect("local").revision;
+    let revision = |token| rig.harness.local(token).revision;
     let held = rw(&root(&a).join("status.bin"));
     put(&held, 0, &bytes_seeded(8, 3 * PAGE + 9));
     let before = revision(a.token);

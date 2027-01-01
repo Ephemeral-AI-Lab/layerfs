@@ -28,10 +28,10 @@ pub use codec::{
 };
 pub use id::{IdentityHasher, IdentityMap, IdentityStream, ObjectId, DIGEST_BYTES, OBJECT_DOMAIN};
 pub use inode_leaf::{
-    decode_inode_value, decode_pooled_body, decode_pooled_value, encode_inode_value,
-    encode_pooled_value, pooled_body, pooled_physical_length, rebuild_leaf, InodeKind, InodeLeaf,
-    InodeLeafRow, InodeValue, PooledRow, INODE_VALUE_BYTES, LEAF_ROW_BYTES, MAXIMUM_LEAF_ROWS,
-    POOLED_PREFIX_BYTES, POOLED_ROW_BYTES, POOLED_VALUE_CANONICAL_BYTES,
+    decode_inode_value, decode_pooled_body, encode_inode_value, pooled_body,
+    pooled_physical_length, rebuild_leaf, InodeKind, InodeLeaf, InodeLeafRow, InodeValue,
+    PooledRow, INODE_VALUE_BYTES, LEAF_ROW_BYTES, MAXIMUM_LEAF_ROWS, POOLED_PREFIX_BYTES,
+    POOLED_ROW_BYTES,
 };
 pub use lru::ObjectLru;
 pub use output::{DiscardingConsumer, FinalizedConsumer, FinalizedObject, ObjectParts, ObjectRole};

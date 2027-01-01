@@ -9,6 +9,7 @@ pub mod branch;
 pub mod commit;
 #[doc(hidden)]
 pub mod file;
+mod page;
 pub mod project;
 #[doc(hidden)]
 pub mod unknown;

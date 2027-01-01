@@ -12,17 +12,17 @@
 //! with its owner released. A delete records its `op` on the record
 //! it deletes: success removes the entry with it, a certain failure drops
 //! the `op`, an uncertain one keeps it marked uncertain.
+use crate::admin::record::intent::{beside, Beside};
 use crate::data::project::delete::run::Intent;
 use crate::data::project::init::sqlite::make_entry;
 use crate::data::project::record::project::ProjectRecord;
+use crate::Result;
 use layerfs_history::LayerStackId;
 use layerfs_home::disk::paths;
 use layerfs_home::lock::home;
 use layerfs_home::record::intent::{Op, FIELD};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The operation name an Init records.
 pub const INIT: &str = "project.init";
@@ -83,7 +83,7 @@ impl Pin {
 pub struct Claim {
     pub prior: Option<Op>,
     pub(crate) stack: Option<LayerStackId>,
-    id: String,
+    op: Op,
 }
 
 /// Begins operation `call` (a delete) at `phase` on the record of project
@@ -103,8 +103,8 @@ pub fn begin(home: &Path, store: &str, name: &str, call: &str, phase: &str) -> R
     // A refused delete must leave an interrupted Init recoverable. Carry
     // its one claim through a crash during the lookup, never a chain of
     // delete claims. Only a receipt can authorize retrying admission.
-    let prior = held.and_then(|op| match op.name() {
-        INIT => Some(op),
+    let prior = held.as_ref().and_then(|op| match op.name() {
+        INIT => Some(op.clone()),
         DELETE => Op::decode(op.args().get("init")?).filter(|saved| saved.name() == INIT),
         _ => None,
     });
@@ -113,17 +113,28 @@ pub fn begin(home: &Path, store: &str, name: &str, call: &str, phase: &str) -> R
         None => SdkValue::Null,
     };
     let op = Op::begin(call, phase, args)?;
-    let claim = Claim {
-        prior,
-        stack: record.stack_id(),
-        id: op.id().to_owned(),
-    };
+    let stack = record.stack_id();
     holding(record, &op).write(home)?;
-    Ok(Some(Pin::Claimed(claim)))
+    if let Some(old) = held.filter(|op| op.name() == DELETE) {
+        Op::clear_ended_in_process(old.id());
+    }
+    Ok(Some(Pin::Claimed(Claim { prior, stack, op })))
 }
 
-/// Pin a local Stack in the existing identity field before the transaction.
-/// Worker and PostgreSQL installs learn their Stack in the reply.
+/// Under the home lock only this process's matching Init may transition.
+fn owned_init(
+    home: &Path,
+    store: &str,
+    name: &str,
+    id: &str,
+) -> Result<Option<(ProjectRecord, Op)>> {
+    Ok(ProjectRecord::read(home, store, name)?.and_then(|record| {
+        let op = record.op()?;
+        (op.name() == INIT && op.id() == id && op.mine()).then_some((record, op))
+    }))
+}
+
+/// Pin the proposed Stack in the existing identity field before dispatch.
 pub fn install(
     home: &Path,
     store: &str,
@@ -132,12 +143,8 @@ pub fn install(
     stack: Option<LayerStackId>,
 ) -> Result<ProjectRecord> {
     let _lock = home::take(home)?;
-    let changed = || layerfs_home::reply::outcome::refused("Conflict", "Init claim changed");
-    let record = ProjectRecord::read(home, store, name)?.ok_or_else(changed)?;
-    let op = record
-        .op()
-        .filter(|op| op.id() == claim.id() && op.name() == INIT && op.mine())
-        .ok_or_else(changed)?;
+    let (record, op) = owned_init(home, store, name, claim.id())?
+        .ok_or_else(|| layerfs_home::reply::outcome::refused("Conflict", "Init claim changed"))?;
     let record = match stack {
         Some(id) => record.with(
             "stack",
@@ -168,6 +175,7 @@ pub fn publish(
                 "Init claim changed after install",
             ));
         }
+        crate::admin::stage::stage!("project.init", "Publishing", false);
         project.write(home)
     };
     write().map_err(|mut error| {
@@ -199,7 +207,7 @@ impl Claim {
         }
         record
             .op()
-            .filter(|op| op.name() == DELETE && op.id() == self.id && op.mine())
+            .filter(|op| op.name() == DELETE && op.id() == self.op.id() && op.mine())
     }
 
     fn current(&self, home: &Path, store: &str, name: &str) -> Result<(ProjectRecord, Op)> {
@@ -227,6 +235,17 @@ impl Claim {
         name: &str,
         unknown: Option<&str>,
     ) -> Result<()> {
+        self.settle(home, store, name, unknown)
+            .inspect_err(|error| {
+                // A failed home write cannot keep this process Busy with itself.
+                // A replacement already owns a different operation.
+                if error.code != "Conflict" {
+                    self.op.end_in_process();
+                }
+            })
+    }
+
+    fn settle(&self, home: &Path, store: &str, name: &str, unknown: Option<&str>) -> Result<()> {
         let _lock = home::take(home)?;
         let (record, op) = self.current(home, store, name)?;
         if let Some(init) = &self.prior {
@@ -249,22 +268,16 @@ impl Claim {
 /// logged its lost reply already. Keep its exact copy and Stack identity.
 fn release_init(home: &Path, store: &str, name: &str, id: &str) -> Result<()> {
     let _lock = home::take(home)?;
-    let Some(record) = ProjectRecord::read(home, store, name)? else {
-        return Ok(());
-    };
-    match record.op() {
-        Some(op) if op.name() == INIT && op.id() == id && op.mine() => {
-            holding(record, &op.unowned()).write(home)
-        }
-        _ => Ok(()),
+    if let Some((record, op)) = owned_init(home, store, name, id)? {
+        holding(record, &op.unowned()).write(home)?;
     }
+    Ok(())
 }
 
 /// Retire only this Init, even when another caller shares the same PID.
 pub fn abandon(home: &Path, store: &str, name: &str, claim: &Op) -> Result<()> {
     let _lock = home::take(home)?;
-    let held = ProjectRecord::read(home, store, name)?.and_then(|record| record.op());
-    if held.is_some_and(|op| op.name() == INIT && op.id() == claim.id() && op.mine()) {
+    if owned_init(home, store, name, claim.id())?.is_some() {
         remove_entry(home, store, name)?;
     }
     Ok(())
@@ -337,27 +350,20 @@ pub fn settle_init<T>(
     outcome: Result<T>,
     local: bool,
 ) -> Result<T> {
-    let Err(refusal) = outcome else {
-        return outcome;
-    };
-    if refusal.detail.get("settle").is_some() {
-        return Err(match release_init(home, store, name, claim.id()) {
+    outcome.map_err(|refusal| {
+        let (action, result) = if refusal.detail.get("settle").is_some() {
+            (Beside::Mark, release_init(home, store, name, claim.id()))
+        } else {
+            (
+                Beside::Settle,
+                settle_refused(home, store, name, claim, &refusal, local),
+            )
+        };
+        match result {
             Ok(()) => refusal,
-            Err(failure) => crate::admin::record::intent::beside(
-                refusal,
-                crate::admin::record::intent::Beside::Mark,
-                &failure,
-            ),
-        });
-    }
-    match settle_refused(home, store, name, claim, &refusal, local) {
-        Ok(()) => Err(refusal),
-        Err(failure) => Err(crate::admin::record::intent::beside(
-            refusal,
-            crate::admin::record::intent::Beside::Settle,
-            &failure,
-        )),
-    }
+            Err(failure) => beside(refusal, action, &failure),
+        }
+    })
 }
 
 /// [`settle_init`] for a refused Init: settles its claim by `refusal`.
@@ -370,13 +376,7 @@ fn settle_refused(
     local: bool,
 ) -> Result<()> {
     let _lock = home::take(home)?;
-    let Some(record) = ProjectRecord::read(home, store, name)? else {
-        return Ok(());
-    };
-    let Some(op) = record
-        .op()
-        .filter(|op| op.name() == INIT && op.id() == claim.id() && op.mine())
-    else {
+    let Some((record, op)) = owned_init(home, store, name, claim.id())? else {
         return Ok(());
     };
     if (op.phase() == "send" && refusal.code == "Unknown")
@@ -422,16 +422,9 @@ pub(crate) fn record_staged(
     machine: &str,
     copy: &str,
 ) -> Result<()> {
+    use crate::admin::record::settle::record_init_staged;
     let now = layerfs_home::disk::now_ms();
-    let Err(refusal) = crate::admin::record::settle::record_init_staged(
-        home,
-        store,
-        machine,
-        op.id(),
-        now,
-        name,
-        copy,
-    ) else {
+    let Err(refusal) = record_init_staged(home, store, machine, op.id(), now, name, copy) else {
         return Ok(());
     };
     release_init(home, store, name, op.id())?;

@@ -195,7 +195,7 @@ fn quiet(harness: &Harness, token: WorkspaceToken) -> bool {
 fn quiet_within(harness: &Harness, token: WorkspaceToken, limit: Duration) -> bool {
     let mut last = None;
     within(limit, || {
-        let work = harness.status(token).kernel.unwrap().work.unwrap();
+        let work = harness.mount_work(token);
         let now = (work.active, work.completed);
         let settled = work.active == 0 && last == Some(now);
         last = Some(now);
@@ -529,11 +529,11 @@ fn a_create_with_no_serial_range_under_a_held_store_writer_is_eagain_with_no_eff
         let status = fx.harness.status(token);
         (
             quiet,
-            status
-                .local
+            fx.harness
+                .try_local(token)
                 .map(|local| (local.revision, local.dirty_inodes)),
-            status.local_failure.map(|refusal| brief(&refusal)),
-            status.kernel.and_then(|kernel| kernel.work),
+            status.local.is_none(),
+            crate::mounted::mount_work(&fx.harness.service, token),
         )
     };
 
@@ -625,7 +625,7 @@ fn a_create_with_no_serial_range_under_a_held_store_writer_is_eagain_with_no_eff
     );
     expect!(
         checks,
-        work_held.is_some_and(|work| work.retained == 0 && work.terminal == 0),
+        work_held.is_some_and(|work| work.terminal == 0),
         "the refused create left the connection retained or terminal: {work_held:?}"
     );
 

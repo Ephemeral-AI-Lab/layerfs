@@ -70,6 +70,9 @@ fn a_warm_hit_checks_the_current_fence_and_binding() {
         &home.0, "shop"
     ));
     let lease_path = paths::lease_dir(&home.0, "shop").join(std::process::id().to_string());
+    let users = home.0.join("store/.shop.users.lock");
+    let exclusive = || layerfs_home::lock::entity::try_current(&users, true).unwrap();
+    assert!(exclusive().is_none());
     let lease = std::fs::read_to_string(lease_path).unwrap();
     assert_eq!(lease.split_ascii_whitespace().last(), Some("host-worker"));
 
@@ -103,6 +106,7 @@ fn a_warm_hit_checks_the_current_fence_and_binding() {
     })
     .unwrap();
     assert!(report.closed);
+    assert!(exclusive().is_some());
     assert_eq!(report.wal_remaining, Some(false));
     assert!(!layerfs_store::admin::open::lease::held_here(
         &home.0, "shop"

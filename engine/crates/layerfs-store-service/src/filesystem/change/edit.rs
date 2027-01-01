@@ -33,7 +33,7 @@ impl Mutation<'_> {
             return Err(args::refuse("NotFile", message, SdkValue::Null));
         }
         let shown = preview.as_ref().is_some_and(|preview| preview.open());
-        let before = shown.then(|| self.text(&file)).flatten();
+        let before = if shown { self.text(path, &file)? } else { None };
         let mut lines = MatchLines::default();
         let (found, occurrences) = match &before {
             Some(text) => {
@@ -96,19 +96,21 @@ impl Mutation<'_> {
         Ok(occurrences)
     }
 
-    /// The text of `file`, unless it is longer than one read answers, not
-    /// UTF-8 without NUL or not readable.
-    fn text(&self, file: &ViewStat) -> Option<String> {
+    /// Only a file larger than a window needs the streaming scan. A
+    /// failed read or invalid text ends this edit on the first attempt.
+    fn text(&self, path: &str, file: &ViewStat) -> Result<Option<String>> {
         if file.logical_len > EDIT_WINDOW as u64 {
-            return None;
+            return Ok(None);
         }
-        let bytes = self
-            .read(file.serial, 0, file.logical_len as u32)
-            .ok()
-            .filter(|bytes| bytes.len() as u64 == file.logical_len)?;
-        String::from_utf8(bytes)
-            .ok()
-            .filter(|text| !text.contains('\0'))
+        let bytes = self.read(file.serial, 0, file.logical_len as u32)?;
+        if bytes.len() as u64 != file.logical_len {
+            return Err(args::failed("edit shortened"));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| binary(path))?;
+        if text.contains('\0') {
+            return Err(binary(path));
+        }
+        Ok(Some(text))
     }
 
     /// Where `old` occurs in the text `file` at `path`, and how often, read

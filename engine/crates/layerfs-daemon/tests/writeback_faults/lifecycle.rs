@@ -5,7 +5,7 @@ use layerfs_protocol::daemon::{Reply, WorkspaceToken};
 use std::{fs, sync::mpsc, time::Duration};
 
 fn revision(rig: &rig::Rig, token: WorkspaceToken) -> i64 {
-    rig.harness.status(token).local.expect("local row").revision
+    rig.harness.local(token).revision
 }
 fn bounded_unmount(rig: &rig::Rig, token: WorkspaceToken, what: &str) -> Result<Success, Failure> {
     let service = rig.harness.service.clone();

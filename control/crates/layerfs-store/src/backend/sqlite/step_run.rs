@@ -32,6 +32,63 @@ pub(super) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+// Publish a new transfer name only after its proof is in the step lock.
+// An interrupted unnamed write vanishes on close. Never replace an
+// existing path or overwrite the proof of an existing transfer.
+#[cfg(target_os = "linux")]
+fn first_piece(
+    file: &Path,
+    incoming: &Path,
+    owner: &str,
+    lock: &EntityLock,
+    bytes: &[u8],
+) -> Result<Option<std::fs::File>, SdkRefusal> {
+    use nix::fcntl::{AtFlags, AT_FDCWD};
+    use std::os::fd::AsRawFd;
+
+    let mut handle = match std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_TMPFILE | libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(file.parent().unwrap())
+    {
+        Ok(handle) => handle,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EISDIR)) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(failed(e)),
+    };
+    let fd = format!("/proc/self/fd/{}", handle.as_raw_fd());
+    let meta = handle.metadata().map_err(failed)?;
+    if !meta.created().is_ok_and(|t| t >= std::time::UNIX_EPOCH)
+        || !Path::new(&fd).try_exists().map_err(failed)?
+    {
+        return Ok(None);
+    }
+    if copy::exists(incoming)? {
+        return Err(refused("Exists", "a staged copy already exists"));
+    }
+    handle.write_all(bytes).map_err(failed)?;
+    lock.remember(&copy::incoming(file, owner, meta)?)?;
+    nix::unistd::linkat(
+        AT_FDCWD,
+        fd.as_str(),
+        AT_FDCWD,
+        incoming,
+        AtFlags::AT_SYMLINK_FOLLOW,
+    )
+    .map_err(|e| create_error(e.into()))?;
+    Ok(Some(handle))
+}
+
+fn create_error(error: std::io::Error) -> SdkRefusal {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        refused("Exists", "a staged copy already exists")
+    } else {
+        failed(error)
+    }
+}
+
 fn length(path: &Path) -> Result<u64, SdkRefusal> {
     match std::fs::metadata(path) {
         Ok(meta) => Ok(meta.len()),
@@ -172,20 +229,28 @@ pub fn run_observed_stoppable(
         // whether the file is here, its size with its write-ahead log and
         // any partial incoming copy, and the free bytes where it is (or
         // would be)
-        StoreStep::Stat => Ok(SdkValue::map([
-            ("exists", SdkValue::Bool(file.is_file())),
-            ("guarded_copy", SdkValue::Bool(true)),
-            (
-                "free",
-                SdkValue::Int(free(&file)?.min(i64::MAX as u64) as i64),
-            ),
-            ("bytes", SdkValue::Int(length(&file)? as i64)),
-            (
-                "wal_bytes",
-                SdkValue::Int(length(&with_suffix(&file, "-wal"))? as i64),
-            ),
-            ("incoming_bytes", SdkValue::Int(length(&incoming)? as i64)),
-        ])),
+        StoreStep::Stat => {
+            let partial = match std::fs::symlink_metadata(&incoming) {
+                Ok(meta) => Some(meta.len()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(failed(e)),
+            };
+            Ok(SdkValue::map([
+                ("exists", SdkValue::Bool(file.is_file())),
+                ("guarded_copy", SdkValue::Bool(true)),
+                (
+                    "free",
+                    SdkValue::Int(free(&file)?.min(i64::MAX as u64) as i64),
+                ),
+                ("bytes", SdkValue::Int(length(&file)? as i64)),
+                (
+                    "wal_bytes",
+                    SdkValue::Int(length(&with_suffix(&file, "-wal"))? as i64),
+                ),
+                ("incoming", SdkValue::Bool(partial.is_some())),
+                ("incoming_bytes", SdkValue::Int(partial.unwrap_or(0) as i64)),
+            ]))
+        }
         // an empty Store at the file's place, by the identity the caller's
         // record holds; nothing is left when it cannot be made, and a
         // folder another caller made is never this step's to remove
@@ -229,9 +294,7 @@ pub fn run_observed_stoppable(
         )])),
         // the compaction record beside the Store only: a live read shows
         // its op and phase without opening the Store database or an artifact
-        StoreStep::CompactOp => {
-            Ok(crate::admin::maintenance::compact::recorded_run(&file).unwrap_or_default())
-        }
+        StoreStep::CompactOp => crate::admin::maintenance::compact::recorded_run(&file),
         // snapshot: the idle Store's bytes, sha256 and history heads. A Store
         // nobody holds has no write-ahead log left unless a process crashed;
         // if a crashed opener left one, checkpoint and close it first.
@@ -355,8 +418,19 @@ pub fn run_observed_stoppable(
             if file.parent().unwrap().is_symlink() {
                 return Err(refused("Conflict", "linked Store directory"));
             }
+            let acknowledge = |handle| {
+                crate::admin::stage::close_piece(handle).map_err(failed)?;
+                Ok(SdkValue::map([(
+                    "bytes",
+                    SdkValue::Int((offset + bytes.len() as u64) as i64),
+                )]))
+            };
             let previous = if offset == 0 {
                 layerfs_home::disk::private_dir(&paths::store_dir(root, store))?;
+                #[cfg(target_os = "linux")]
+                if let Some(handle) = first_piece(&file, &incoming, owner, locked(), bytes)? {
+                    return acknowledge(handle);
+                }
                 None
             } else {
                 let proof = fingerprint(&file, owner, "incoming")?;
@@ -369,7 +443,7 @@ pub fn run_observed_stoppable(
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .mode(0o600)
                 .open(&incoming)
-                .map_err(failed)?;
+                .map_err(create_error)?;
             let meta = handle.metadata().map_err(failed)?;
             if meta.len() != offset {
                 return Err(refused(
@@ -386,19 +460,18 @@ pub fn run_observed_stoppable(
                     return Err(refused("Conflict", "staging changed while opening"));
                 }
                 handle.seek(SeekFrom::Start(offset)).map_err(failed)?;
+            } else if stable {
+                locked().remember(&proof)?;
             }
             let written = handle.write_all(bytes);
             if !stable {
                 let meta = handle.metadata().map_err(failed)?;
                 locked().remember(&copy::incoming(&file, owner, meta)?)?;
-            } else if offset == 0 {
-                locked().remember(&proof)?;
             }
             written.map_err(failed)?;
-            Ok(SdkValue::map([(
-                "bytes",
-                SdkValue::Int((offset + bytes.len() as u64) as i64),
-            )]))
+            // File::drop discards errors reported by close. Never acknowledge
+            // such a piece or retry a close against a possibly reused fd.
+            acknowledge(handle)
         }
         // verify: the staged copy's sha256 and heads are the snapshot's
         StoreStep::Verify {

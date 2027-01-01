@@ -1,10 +1,9 @@
-//! #768: a killed backend at every step (`fault_proxy::steps`, a run's
-//! turn of them) of one repeated Workspace mount, and of one unmount (the
-//! owner's release, #768 step C), on PostgreSQL (`support/mount_sweep.rs`
-//! states the invariants). The proxy holds message `N` and every later
-//! reply of that connection, terminates its backend, then delivers what
-//! the server sent before it ended. Needs `LAYERFS_TEST_POSTGRES_URL`;
-//! NOT_RUN without it.
+//! #768: a killed backend at every step (`fault_proxy::steps`) of one
+//! repeated Workspace mount, and of one unmount (the owner's release, #768
+//! step C), on PostgreSQL (`support/mount_sweep.rs` states the
+//! invariants). The proxy holds message `N` and every later reply of that
+//! connection, terminates its backend, then delivers what the server sent
+//! before it ended. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 use crate::fault_proxy;
 use crate::mount_sweep;
 

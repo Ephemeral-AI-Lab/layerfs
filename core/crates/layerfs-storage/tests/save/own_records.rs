@@ -2,7 +2,7 @@
 //! (`save/publish/unsettled.rs`): it can read each of them, also where not the
 //! base lost but the one below it, and each is sent with the depth it has on
 //! the stored chain. `root_to_restore.rs` has the cases where the base lost.
-use crate::overlapped_waves::{payloads, Peered, Step};
+use crate::overlapped_waves::{payloads, Peered};
 use crate::unsettled_bases::{
     all_read_back, cap, chain, chunk, chunk_cap, empty, noted_as_first_wave_loses, on,
     other_stores, unlike_chunks, version,
@@ -117,7 +117,7 @@ fn on_a_root_that_deepened(seal: usize) -> Result<bool, String> {
     let late = on(chunk(cap + 2), theirs.last().unwrap());
 
     let (handle, script) = Peered::new(store.clone());
-    script.steps.lock().unwrap().push_back(Step::Gate);
+    *script.gated.lock().unwrap() = Some(base.id());
     let storage = Storage::new(handle).unwrap();
     let mut files = payloads(200, 0).into_iter();
     let mut objects = Vec::new();
@@ -170,12 +170,12 @@ fn a_save_reads_its_own_chunk_whose_base_deepened() {
 fn several_on_bases_that_lost(apart: usize) {
     let store = empty();
     let (handle, script) = Peered::new(store.clone());
-    script.steps.lock().unwrap().push_back(Step::Gate);
     let storage = Storage::new(handle).unwrap();
     let mut files = payloads(300, 0).into_iter();
     let mut objects = Vec::new();
     let (cap, chunks) = (cap(), chunk_cap());
     let (file, base) = (version(cap), chunk(chunks));
+    *script.gated.lock().unwrap() = Some(file.id());
     let edits: Vec<_> = (1..=6).map(|at| on(chunk(chunks + at), &base)).collect();
     let mut theirs = chain(cap);
     theirs.push(chunk(0));
@@ -250,12 +250,12 @@ fn a_save_reads_several_chunks_of_many_groups_on_a_chunk_that_lost() {
 fn a_save_reads_files_of_two_groups_on_a_file_that_lost() {
     let store = empty();
     let (handle, script) = Peered::new(store.clone());
-    script.steps.lock().unwrap().push_back(Step::Gate);
     let storage = Storage::new(handle).unwrap();
     let mut files = payloads(300, 0).into_iter();
     let mut chunks = unlike_chunks(64, 1_500).into_iter();
     let mut objects = Vec::new();
     let base = version(cap());
+    *script.gated.lock().unwrap() = Some(base.id());
     let noted = [1, 2].map(|at| on(version(cap() + at), &base));
     let edit = on(chunk(21), &chunk(20));
     let save = storage.begin_save().unwrap();
@@ -313,7 +313,6 @@ fn small_bytes(nth: usize, at: usize) -> Vec<u8> {
 fn a_file_sealed_with_one_stored_again_is_checked_too() {
     let store = empty();
     let (handle, script) = Peered::new(store.clone());
-    script.steps.lock().unwrap().push_back(Step::Gate);
     let storage = Storage::new(handle).unwrap();
     let mut files = payloads(300, 0).into_iter();
     let mut chunks = unlike_chunks(64, 1_500).into_iter();
@@ -329,6 +328,7 @@ fn a_file_sealed_with_one_stored_again_is_checked_too() {
         theirs.push(on(other(at), theirs.last().unwrap()));
     }
     let bases = [version(cap()), other(cap())];
+    *script.gated.lock().unwrap() = Some(bases[0].id());
     let sealed = on(version(cap() + 1), &bases[0]);
     let waits = on(other(cap() + 1), &bases[1]);
     let save = storage.begin_save().unwrap();

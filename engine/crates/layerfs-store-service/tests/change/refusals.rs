@@ -392,6 +392,36 @@ fn direct_paths_over_4096_bytes_name_the_length() {
         );
     }
 
+    // Multi-byte UTF-8 paths are checked by UTF-8 byte length, not char count.
+    let utf8_dir = deep_path("u", 4086);
+    let utf8_exact = format!("{utf8_dir}/中中中");
+    assert_eq!(utf8_exact.len(), 4096);
+    assert!(utf8_exact.chars().count() < 4096);
+    fixture.call(
+        "file.write",
+        vec![
+            ("branch", t("feat")),
+            ("path", t(&utf8_exact)),
+            ("content", t("utf8\n")),
+        ],
+    );
+    let utf8_read = fixture.call(
+        "file.read",
+        vec![("branch", t("feat")), ("path", t(&utf8_exact))],
+    );
+    assert_eq!(utf8_read.get_text("text"), Some("utf8\n"));
+    let utf8_over = format!("{utf8_dir}/中中中a");
+    assert_eq!(utf8_over.len(), 4097);
+    assert!(utf8_over.chars().count() < 4096);
+    let r = refused(&fixture, "file.write", &utf8_over);
+    assert_eq!(
+        (r.code.as_str(), r.message.as_str()),
+        (
+            "InvalidInput",
+            "path is 4097 bytes, over the 4096-byte path length limit",
+        ),
+    );
+
     // Store `file.*` calls enforce the 4,096-byte bound with no 256-component cap.
     let deep_257 = format!("/{}", vec!["a"; 257].join("/"));
     assert_eq!(deep_257.len(), 514);
@@ -408,6 +438,35 @@ fn direct_paths_over_4096_bytes_name_the_length() {
         vec![("branch", t("feat")), ("path", t(&deep_257))],
     );
     assert_eq!(deep_read.get_text("text"), Some("deep\n"));
+
+    // Guards the pre-existing VFS `outside()` 256-component cap on cross-parent
+    // directory `file.mv` (`rename.rs:61`; passes on `main` too).
+    let parent_257 = format!("/{}/p", vec!["a"; 256].join("/"));
+    assert_eq!(parent_257.len(), 514);
+    fixture.call(
+        "file.mkdir",
+        vec![("branch", t("feat")), ("path", t(&parent_257))],
+    );
+    fixture.call(
+        "file.mkdir",
+        vec![("branch", t("feat")), ("path", t("/mvdir"))],
+    );
+    let to_257 = format!("{parent_257}/d");
+    assert_eq!(to_257.len(), 516);
+    let r = fixture
+        .try_call(
+            "file.mv",
+            vec![
+                ("branch", t("feat")),
+                ("from", t("/mvdir")),
+                ("to", t(&to_257)),
+            ],
+        )
+        .expect_err("cross-parent directory mv into 257-component parent is refused");
+    assert_eq!(
+        (r.code.as_str(), r.message.as_str()),
+        ("InvalidInput", "the change is not valid here")
+    );
 
     fixture.cleanup();
 }
@@ -515,6 +574,30 @@ fn folder_move_and_copy_refuse_paths_over_4096_bytes() {
         );
     }
 
+    // `file.cp --at main` from `/` (`prefix == 0`): longest entry under `/` is
+    // `/onlydir/empty_sub` (18 bytes), so 4,079 + 18 = 4,097 is refused.
+    let grand = parent.rsplit_once('/').expect("parent").0;
+    let to_root_over = format!("{grand}/{}", "r".repeat(4079 - grand.len() - 1));
+    assert_eq!(to_root_over.len(), 4079);
+    let expected_root_over = format!(
+        "a path below {to_root_over} would be 4097 bytes, over the 4096-byte path length limit"
+    );
+    let r = fixture
+        .try_call(
+            "file.cp",
+            vec![
+                ("branch", t("feat")),
+                ("from", t("/")),
+                ("to", t(&to_root_over)),
+                ("at", t("main")),
+            ],
+        )
+        .expect_err("cp --at main from root over 4096 bytes is refused");
+    assert_eq!(
+        (r.code.as_str(), r.message.as_str()),
+        ("InvalidInput", expected_root_over.as_str())
+    );
+
     // An overlay-staged file in `file.apply` is also checked before `mv`.
     let r = fixture
         .try_call(
@@ -605,6 +688,122 @@ fn folder_move_and_copy_refuse_paths_over_4096_bytes() {
         vec![("branch", t("feat")), ("path", t("/back/sub/f.txt"))],
     );
     assert_eq!(back.get_text("text"), Some("hello\n"));
+
+    // Exact 4,096-byte `file.cp --at main` from `/` succeeds (`4078 + 18 = 4096`).
+    let to_root_exact = format!("{grand}/{}", "e".repeat(4078 - grand.len() - 1));
+    assert_eq!(to_root_exact.len(), 4078);
+    fixture.call(
+        "file.cp",
+        vec![
+            ("branch", t("feat")),
+            ("from", t("/")),
+            ("to", t(&to_root_exact)),
+            ("at", t("main")),
+        ],
+    );
+    let root_copied = fixture.call(
+        "file.read",
+        vec![
+            ("branch", t("feat")),
+            ("path", t(&format!("{to_root_exact}/src/sub/f.txt"))),
+        ],
+    );
+    assert_eq!(root_copied.get_text("text"), Some("hello\n"));
+
+    fixture.cleanup();
+}
+
+/// `check_moved_paths` follows continuation pages past `PAGE_ROWS` (1,024) and
+/// checks UTF-8 byte lengths on descendants.
+#[test]
+fn folder_move_checks_continuation_pages_and_utf8_byte_length() {
+    let fixture = Fixture::new("folder-path-paging-and-utf8", |source| {
+        let paged = source.join("paged");
+        fs::create_dir_all(&paged).unwrap();
+        // 1,024 short names fill page 1 (`PAGE_ROWS = 1024`); the last entry
+        // sorts onto page 2 and is the only entry exceeding 4,096 bytes.
+        for i in 0..1024u32 {
+            fs::write(paged.join(format!("f{i:04}")), b"").unwrap();
+        }
+        fs::write(paged.join("z_over_limit_15"), b"last\n").unwrap();
+        let utf8 = source.join("utf8");
+        fs::create_dir_all(&utf8).unwrap();
+        fs::write(utf8.join("中中中"), b"u\n").unwrap();
+        1028
+    });
+    fixture.fork("feat");
+    let t = SdkValue::text;
+
+    let parent = deep_path("p", 4070);
+    fixture.call(
+        "file.mkdir",
+        vec![("branch", t("feat")), ("path", t(&parent))],
+    );
+
+    // Page 1 names (`/f0000`..`/f1023`, 6 bytes) stay at 4,087 bytes, while
+    // page 2's `/z_over_limit_15` (16 bytes) reaches 4,081 + 16 = 4,097 bytes.
+    let to_paged_over = format!("{parent}/paged_0001");
+    assert_eq!(to_paged_over.len(), 4081);
+    let expected_paged = format!(
+        "a path below {to_paged_over} would be 4097 bytes, over the 4096-byte path length limit"
+    );
+    let r = fixture
+        .try_call(
+            "file.mv",
+            vec![
+                ("branch", t("feat")),
+                ("from", t("/paged")),
+                ("to", t(&to_paged_over)),
+            ],
+        )
+        .expect_err("mv with overflowing entry on page 2 is refused");
+    assert_eq!(
+        (r.code.as_str(), r.message.as_str()),
+        ("InvalidInput", expected_paged.as_str())
+    );
+
+    // Multi-byte UTF-8 descendant `/utf8/中中中` (suffix 10 bytes, 4 chars):
+    // 4,087 + 10 = 4,097 bytes (4,091 chars <= 4,096) is refused by byte length.
+    let to_utf8_over = format!("{parent}/utf8_over_000001");
+    assert_eq!(to_utf8_over.len(), 4087);
+    assert!(to_utf8_over.chars().count() + 4 <= 4096);
+    let expected_utf8 = format!(
+        "a path below {to_utf8_over} would be 4097 bytes, over the 4096-byte path length limit"
+    );
+    let r = fixture
+        .try_call(
+            "file.mv",
+            vec![
+                ("branch", t("feat")),
+                ("from", t("/utf8")),
+                ("to", t(&to_utf8_over)),
+            ],
+        )
+        .expect_err("mv with multi-byte UTF-8 descendant over 4096 bytes is refused");
+    assert_eq!(
+        (r.code.as_str(), r.message.as_str()),
+        ("InvalidInput", expected_utf8.as_str())
+    );
+
+    // Exact 4,096-byte multi-page move (`4080 + 16 = 4096`) succeeds.
+    let to_paged_exact = format!("{parent}/paged_000");
+    assert_eq!(to_paged_exact.len(), 4080);
+    fixture.call(
+        "file.mv",
+        vec![
+            ("branch", t("feat")),
+            ("from", t("/paged")),
+            ("to", t(&to_paged_exact)),
+        ],
+    );
+    let last_read = fixture.call(
+        "file.read",
+        vec![
+            ("branch", t("feat")),
+            ("path", t(&format!("{to_paged_exact}/z_over_limit_15"))),
+        ],
+    );
+    assert_eq!(last_read.get_text("text"), Some("last\n"));
 
     fixture.cleanup();
 }

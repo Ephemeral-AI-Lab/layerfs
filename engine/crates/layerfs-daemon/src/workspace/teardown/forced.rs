@@ -3,110 +3,65 @@
 //! A held Commit inherits final cleanup, never the mount or permission to publish again.
 use super::super::{
     kernel::Kernel,
-    receipts::KernelFailure,
     registry::{bound_mut, Binding},
     Failure, Service, Success,
 };
 #[cfg(target_os = "linux")]
-use super::{
-    super::fuse::dispatcher::{work, Attached},
-    kernel_detach::{abort_disposition, still_mounted_refusal},
-};
+use super::kernel_detach::{abort_disposition, still_mounted_refusal};
 #[cfg(target_os = "linux")]
 use crate::store::BoundWorkspace;
-use crate::workspace::registry::Work;
+use crate::workspace::registry::{Detach, Work};
 #[cfg(target_os = "linux")]
-use layerfs_fuse::session::SessionFacts;
-use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, WorkspaceToken};
-#[cfg(target_os = "linux")]
-use layerfs_protocol::daemon::{DetachDisposition, ForcedFacts, MountPhase};
+use layerfs_fuse::session::KernelSession;
+use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, Reply, WorkspaceToken};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 const ADMISSION: &str = "force:admission";
-
-fn refused(code: ControlCode, phase: &'static str, detail: &'static str) -> Failure {
-    Failure::Kernel(Box::new(KernelFailure {
-        code,
-        phase,
-        detail: detail.into(),
-        evidence: None,
-    }))
-}
+/// Phase of a detach that did not establish the mount gone: a FUSE mount
+/// still in `/proc/self/mountinfo`, or an NFS client unmount that did not
+/// detach. The mount stays with the entry, revoked.
+pub(crate) const STILL_MOUNTED: &str = "unmount:still_mounted";
 
 /// Decide fresh admission under the registry lock, before revocation.
-/// Retained custody takes precedence even over an active mount.
-fn fresh_commit(value: &Binding, token: WorkspaceToken) -> Result<CommitKnowledge, Failure> {
-    let leaving = || {
-        refused(
-            ControlCode::Busy,
-            ADMISSION,
-            "terminal unmount already admitted",
-        )
-    };
-    match &value.kernel {
-        Kernel::ExportKept(kept) => Err(Failure::Retained(Box::new(kept.custody(token)))),
-        _ if matches!(value.work, Work::Mount) => Err(refused(
+fn fresh_commit(value: &Binding) -> Result<CommitKnowledge, Failure> {
+    if matches!(value.work, Work::Mount) {
+        return Err(Failure::kernel(
             ControlCode::Busy,
             ADMISSION,
             "Workspace control operation active",
-        )),
-        Kernel::Attaching => Err(refused(
+        ));
+    }
+    if value.attaching() {
+        return Err(Failure::kernel(
             ControlCode::Unknown,
             ADMISSION,
             "original Attach outcome retained",
-        )),
-        #[cfg(target_os = "linux")]
-        Kernel::Ready(_) => Ok(value.closing_commit()),
-        // Logical release needs no abort. NFS aborts by forced client unmount.
-        Kernel::Unattached | Kernel::Exported(_) => Ok(value.closing_commit()),
-        #[cfg(target_os = "linux")]
-        Kernel::Leaving(_) => Err(leaving()),
-        Kernel::ExportLeaving(_) => Err(leaving()),
+        ));
     }
+    Ok(value.closing_commit())
 }
 
 impl Service {
-    /// A refused Attach has no discovery record to own pending cleanup.
-    /// Claim only an idle logical binding and wait for Close before replying.
-    pub(crate) fn release_unattached(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        let workspace = self.claim_unattached(token, false)?;
-        self.finish_unattached(token, workspace)
-    }
-
-    pub(crate) fn claim_unattached(
-        &self,
-        token: WorkspaceToken,
-        refused_attach: bool,
-    ) -> Result<std::sync::Arc<crate::store::BoundWorkspace>, Failure> {
-        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        let value = bound_mut(&mut entries, token)?;
-        if refused_attach {
-            super::super::registry::attachable(token, value)?;
-            if value.attached {
-                return Err(refused(
+    /// Closes the binding a refused attach left idle and never served, and
+    /// waits for it. One that does not close stays for an unmount.
+    pub(crate) fn roll_back(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        let workspace = {
+            let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            let value = bound_mut(&mut entries, token)?;
+            if !matches!(value.kernel, Kernel::Unattached)
+                || value.work != Work::Idle
+                || value.retirement.is_some()
+            {
+                return Err(Failure::kernel(
                     ControlCode::Busy,
                     ADMISSION,
-                    "previously served binding",
+                    "binding in use",
                 ));
             }
-        }
-        if !matches!(value.kernel, Kernel::Unattached)
-            || value.work != Work::Idle
-            || value.retirement.is_some()
-        {
-            return Err(refused(ControlCode::Busy, ADMISSION, "binding in use"));
-        }
-        let workspace = value.workspace.clone();
-        value.revoke();
-        Ok(workspace)
-    }
-
-    pub(crate) fn finish_unattached(
-        &self,
-        token: WorkspaceToken,
-        workspace: std::sync::Arc<crate::store::BoundWorkspace>,
-    ) -> Result<Success, Failure> {
+            value.revoke();
+            value.workspace.clone()
+        };
         self.guard_custody(token, || {
             self.close_logical(token, &workspace, CommitKnowledge::Absent)
         })
@@ -117,9 +72,7 @@ impl Service {
     /// Lost replies can be reconciled with the same generation only.
     pub(crate) fn revoke_for_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         let ticket = self.stage_unmount(token)?;
-        Ok(Success::reply(layerfs_protocol::daemon::Reply::Revoked(
-            token, ticket,
-        )))
+        Ok(Success::reply(Reply::Revoked(token, ticket)))
     }
 
     pub(crate) fn stage_unmount(&self, token: WorkspaceToken) -> Result<u64, Failure> {
@@ -128,57 +81,42 @@ impl Service {
         // A delayed phase two from an earlier connection must never claim
         // the new attempt. Rotate only an unused ticket or a proven refusal.
         let previous = value.retirement.as_ref().map_or(0, |r| r.ticket);
-        let ticket = previous
-            .checked_add(1)
-            .ok_or_else(|| refused(ControlCode::Failed, ADMISSION, "detach ticket exhausted"))?;
-        // A previously authorized dispatch can finish while the original
-        // detach is failing. Carry its result into this generation's retry.
-        let latest = |commit: &CommitKnowledge| match (commit, &value.published) {
-            (CommitKnowledge::Unknown, Some(done)) => {
-                CommitKnowledge::Published(Box::new(done.clone()))
-            }
-            _ => commit.clone(),
-        };
-        let commit = match &value.retirement {
-            Some(retired) if retired.staged.is_some() => {
-                latest(retired.staged.as_ref().expect("staged"))
-            }
-            #[cfg(target_os = "linux")]
-            Some(retired)
-                if retired.retry.is_some() && matches!(value.kernel, Kernel::Ready(_)) =>
-            {
-                latest(retired.retry.as_ref().expect("retryable"))
-            }
-            Some(retired) => match &value.kernel {
-                // An interrupted logical release never owned a kernel mount.
+        let ticket = previous.checked_add(1).ok_or_else(|| {
+            Failure::kernel(ControlCode::Failed, ADMISSION, "detach ticket exhausted")
+        })?;
+        let commit = match value.retirement.as_ref().map(|r| &r.detach) {
+            Some(Detach::Staged(commit)) => value.latest(commit),
+            Some(Detach::Retryable(commit)) if value.kernel.mounted() => value.latest(commit),
+            Some(_) => match &value.kernel {
+                // No kernel ever served this binding, and its last close
+                // ended: a failed one (a Mount's rollback too) may run again.
                 Kernel::Unattached
-                    if retired.ticket == 0 && matches!(value.work, Work::Broken { .. }) =>
+                    if !value.attach_started
+                        && matches!(value.work, Work::Idle | Work::Broken { .. }) =>
                 {
                     value.closing_commit()
                 }
-                Kernel::ExportKept(kept) if kept.restartable() => {
-                    latest(&kept.forced.as_ref().expect("restartable").commit)
-                }
-                Kernel::ExportKept(kept) => {
-                    return Err(Failure::Retained(Box::new(kept.custody(token))))
+                // A client unmount whose outcome is unknown is never resent.
+                Kernel::Exported(_) if matches!(value.work, Work::Broken { .. }) => {
+                    return Err(Failure::kernel(
+                        ControlCode::Unknown,
+                        ADMISSION,
+                        "forced client unmount outcome unknown",
+                    ))
                 }
                 _ => {
-                    return Err(refused(
+                    return Err(Failure::kernel(
                         ControlCode::Busy,
                         ADMISSION,
                         "detach already admitted",
                     ))
                 }
             },
-            None => fresh_commit(value, token)?,
+            None => fresh_commit(value)?,
         };
         let retired = value.revoke();
-        #[cfg(target_os = "linux")]
-        {
-            retired.retry = None;
-        }
         retired.ticket = ticket;
-        retired.staged = Some(commit);
+        retired.detach = Detach::Staged(commit);
         Ok(ticket)
     }
 
@@ -193,96 +131,81 @@ impl Service {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
         let commit = value.check_detach(ticket)?;
-        if matches!(value.kernel, Kernel::Unattached) {
-            let workspace = value.workspace.clone();
-            value.revoke();
-            drop(entries);
-            return self.guard_custody(token, || {
-                let pending = Success::reply(layerfs_protocol::daemon::Reply::UnmountPending(
-                    token,
-                    commit.clone(),
-                ));
-                self.after_detach(token, inline, pending, move |service| {
-                    service.close_logical(token, &workspace, commit)
+        let workspace = value.workspace.clone();
+        // Consume the ticket and take its exact owner in one critical section.
+        // Only FUSE moves a session. The entry keeps observing an NFS export.
+        match &mut value.kernel {
+            Kernel::Unattached => {
+                value.revoke();
+                drop(entries);
+                self.guard_custody(token, || {
+                    let pending = Success::reply(Reply::UnmountPending(token, commit.clone()));
+                    self.after_detach(token, inline, pending, move |service| {
+                        service.close_logical(token, &workspace, commit)
+                    })
                 })
-            });
+            }
+            Kernel::Exported(exported) => {
+                let exported = exported.clone();
+                value.revoke();
+                drop(entries);
+                self.guard_custody(token, || {
+                    self.force_export(token, inline, workspace, exported, commit)
+                })
+            }
+            #[cfg(target_os = "linux")]
+            Kernel::Ready(attached) => {
+                let session = attached.session.take().ok_or_else(|| {
+                    Failure::kernel(
+                        ControlCode::Busy,
+                        ADMISSION,
+                        "terminal unmount already admitted",
+                    )
+                })?;
+                value.revoke();
+                drop(entries);
+                self.guard_custody(token, || {
+                    self.force_admitted(token, inline, workspace, session, commit)
+                })
+            }
         }
-        if self.export.is_some() {
-            drop(entries);
-            // The export owner rechecks the ticket when taking custody.
-            return self.force_export(token, inline, ticket);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let attached = super::kernel_detach::take(&mut value.kernel)?;
-            let retired = value.revoke();
-            retired.retry = None;
-            let workspace = value.workspace.clone();
-            drop(entries);
-            self.guard_custody(token, || {
-                self.force_admitted(token, inline, workspace, attached, commit)
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        Err(refused(
-            ControlCode::Invalid,
-            ADMISSION,
-            "kernel serving requires Linux",
-        ))
     }
-}
 
-#[cfg(target_os = "linux")]
-impl Service {
+    #[cfg(target_os = "linux")]
     fn force_admitted(
         &self,
         token: WorkspaceToken,
         inline: bool,
         workspace: Arc<BoundWorkspace>,
-        attached: Box<Attached>,
+        session: KernelSession,
         commit: CommitKnowledge,
     ) -> Result<Success, Failure> {
-        let mount = attached.session.mount();
-        let observer = attached.session.observer();
-        let Attached { session, ready } = *attached;
+        let mount = session.mount();
         let mut drained = match session.force_unmount() {
             Ok(drained) => drained,
             Err(still_mounted) => {
                 let detail = still_mounted.to_string();
-                let restored = Box::new(Attached {
-                    session: still_mounted.session,
-                    ready,
-                });
                 // Keep both the target reservation and revocation. Only a
                 // later unmount may take this stopped session for a new detach.
                 let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                 let value = bound_mut(&mut entries, token)?;
-                value.retirement.as_mut().expect("revoked").retry = Some(commit);
-                value.kernel = Kernel::Ready(restored);
+                let Kernel::Ready(attached) = &mut value.kernel else {
+                    unreachable!("detach owns this binding")
+                };
+                attached.session = Some(still_mounted.session);
+                value.retirement.as_mut().expect("revoked").detach = Detach::Retryable(commit);
                 return Err(still_mounted_refusal(detail));
             }
         };
-        let facts = ForcedFacts {
-            abort: abort_disposition(drained.forced.and_then(|forced| forced.abort)),
-            detach: DetachDisposition::Detached,
-            commit,
-            fenced: drained.forced.map_or(0, |forced| forced.terminal_replies),
-        };
-        self.leaving(token, MountPhase::Draining);
+        let abort = abort_disposition(drained.forced.abort);
         let pending_drain = drained.pending.is_some();
-        // The mount is released, so its last counters come from the receipt.
-        let work = work(&SessionFacts {
-            work: Ok(drained.work),
-            opcodes: drained.opcodes,
-            ..observer.facts()
-        });
-        let pending = Success::detached(token, &facts, work);
+        let pending = Success::detached(token, abort, &commit);
         self.after_detach(token, inline && !pending_drain, pending, move |service| {
             if let Some(pending) = drained.pending.take() {
                 pending.finish();
             }
             service.revoke_kernel(&workspace, mount)?;
-            service.close_forced(token, &workspace, Some(drained), facts, work)
+            service.close_forced(token, &workspace, Some(drained), abort, commit)
         })
     }
 }

@@ -25,6 +25,63 @@ dead intents must first be reconciled. Removal and local compaction no
 longer save and restore a preceding intent on failure. An ordinary lease
 still checks live ownership only.
 
+## Which evidence must survive an interruption
+
+The [Store lifecycle inventory](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/473)
+counts situations a caller must distinguish. It includes compatibility
+cases. Several situations can share one implementation.
+
+| Original rows | Evidence and the decision it supports |
+| --- | --- |
+| 1–4 | A live owner excludes incompatible work. A lost answer, a dead owner and a local end that failed to publish each require evidence before another maintenance call can proceed. |
+| 5 | The worker-close fence reserves the handoff while the exact worker gives up its cache. A free lock alone does not reserve the next turn. |
+| 6 | Store status exposes `last_op`. Backup uses its link and attempt for transfer decisions. Completing a different operation must preserve the history. |
+| 7–8, 13 | A whole copy and a partial transfer require different deletion proofs. Legacy `incoming_on` and unretired transfer hints identify a location only. |
+| 12 | A remote Init staging copy can outlive its owner. Cleanup needs its project, machine and copy identity. |
+| 14–15 | A live lease from an older process still protects its Store. A stale lease can be removed only after checking the process identity. |
+| 16–17 | An unknown result and a committed answer that failed delivery have different eviction rules. |
+| 18–19 | Restore checks the installed inode. Backup records the digest of the object being sent. Neither fact proves the other. |
+| 20–22 | A live project claim excludes conflicting work. A dead Init and a missing index field share a catalog lookup, but only the former carries an operation identity. |
+| 24–25 | Before a delete is marked, retry must verify the original Stack. After marking, retry only finishes the matching entries. |
+| 27–30 | Backup, worker Init, export and restore each have a resource lock. They protect different files, including destinations outside the home. |
+| 31 | The engine owns compaction recovery and its accounting, including PostgreSQL `gc_op`. |
+
+These are 26 cases. New operations no longer write the three separate
+backup, restore and compaction leftover records (9–11), publish a Stack
+without its initial main branch (23), or need a final delete marker (26).
+Readers still recognize older records. Do not drop the compatibility
+readers while an older home or worker can still supply them.
+
+## Compatibility and migration
+
+A records-only probe defers upgrade or compaction when it needs a worker
+or PostgreSQL. An explicit call propagates the error. A live local
+compaction still refuses both kinds of probe. Publication still compares
+the full record under lock, including fields this version does not know.
+
+Ordinary opens read older Store operation records in place. Only explicit
+maintenance may reconcile a previous intent. Keep an unmatched
+`last_op` even when the current operation succeeds. A duplicate
+`incoming_on` may disappear in the write that records the matching
+partial. A bare location or an old transfer without its original copy
+identity is a hint, never permission to delete a file. A legacy leftover
+retains its kind and identity through cleanup.
+
+Opening a home can update its layout marker. LayerFS checks native names
+for layout 3 and upgrades the marker of compatible layout 3 and 4 homes
+to layout 5. An older CLI can refuse the upgraded home.
+
+The CLI, Node and MCP interfaces still carry operation details. The
+[dsh-layerfs progress display](https://github.com/Ephemeral-AI-Lab/dsh-layerfs/blob/7aa9eaa050440d6f39289774661fa749f4d0c5f9/src/client/storage/JobProgress.tsx#L157-L158)
+reads the live operation name and phase. Doctor uses leftover identities.
+Keep `detail.recorded` and `detail.settle` for uncertain responses and
+secondary errors. A stopped call can already have committed. Once the entry
+and deletion receipt are gone, another delete answers `NotFound` while
+the project remains absent. Check the name before another deletion.
+A new project can reuse it. The
+[plugin's removal hook](https://github.com/Ephemeral-AI-Lab/dsh-layerfs/blob/7aa9eaa050440d6f39289774661fa749f4d0c5f9/src/host/routes/projects.ts#L1250-L1257)
+runs its success callback only after the deletion returns successfully.
+
 ## Backup and restore
 
 A backup advertises the candidate digest before upload. Its commit point

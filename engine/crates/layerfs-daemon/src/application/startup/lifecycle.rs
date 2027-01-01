@@ -1,5 +1,5 @@
 //! One startup lifecycle owner, Store transfer and bounded connection admission.
-use super::super::connection::slots::{SlotClass, SlotCounts, Slots};
+use super::super::connection::slots::{SlotCounts, Slots};
 use super::super::table::Table;
 use super::super::ApplicationError;
 use super::session::SessionRead;
@@ -285,24 +285,9 @@ impl Application {
     /// The startup facts under the state lock, and the Store session as far
     /// as the lock knows it; [`finished`] completes it after the lock.
     pub(super) fn observation(&self, state: &State) -> (DaemonStatus, SessionRead) {
-        let startup = &state.startup;
-        let store_sqlite = startup
-            .installed
-            .as_ref()
-            .map(|v| v.opened.sqlite_version.clone())
-            .or_else(|| startup.existing.as_ref().map(|v| v.sqlite_version.clone()))
-            .or_else(|| {
-                startup
-                    .install_failure
-                    .as_ref()
-                    .and_then(|f| f.opened.as_ref())
-                    .map(|v| v.sqlite_version.clone())
-            });
         let status = DaemonStatus {
             instance: self.instance,
-            phase: startup.phase,
-            overlay_sqlite: Some(self.owner.profile().sqlite_version.clone()),
-            store_sqlite,
+            phase: state.startup.phase,
             store_session: StoreSession::Unknown,
             build: self.build.clone(),
         };
@@ -311,12 +296,12 @@ impl Application {
     pub(crate) fn hello(
         &self,
         request: HelloRequest,
-        class: SlotClass,
+        reserved: bool,
     ) -> Result<DaemonStatus, crate::workspace::Failure> {
         use crate::workspace::Failure;
         use layerfs_protocol::daemon::ControlCode;
         let mut state = self.state.lock();
-        if class == SlotClass::Reserved
+        if reserved
             && matches!(
                 state.startup.phase,
                 DaemonPhase::InstallPending | DaemonPhase::Installing
@@ -352,7 +337,7 @@ impl Application {
         // The reserved slot closes after one request, so the caller is told
         // now: what it would send after that could not be told from a
         // request that was lost.
-        if class == SlotClass::Reserved && status.phase == DaemonPhase::ControlReady {
+        if reserved && status.phase == DaemonPhase::ControlReady {
             status.phase = DaemonPhase::Recovery;
         }
         Ok(finished(status, session))

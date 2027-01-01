@@ -279,8 +279,9 @@ fn only_a_dial_no_server_answered_is_not_connected() {
     use layerfs_store::backend::postgresql::open::not_connected;
     let refused = failed_check("postgres://lfs@127.0.0.1:1/db?connect_timeout=5");
     assert!(not_connected(&refused), "{refused}");
-    let unresolved =
-        failed_check("postgres://lfs@layerfs-no-such-host.invalid/db?connect_timeout=5");
+    // An empty label is no name: the resolver refuses it before it asks a
+    // server, and some networks answer every name they are asked.
+    let unresolved = failed_check("postgres://lfs@layerfs..invalid/db?connect_timeout=5");
     assert!(not_connected(&unresolved), "{unresolved}");
     assert!(not_connected(
         "no connection to the server was made (it refused the connection, did not answer, or closed it)"

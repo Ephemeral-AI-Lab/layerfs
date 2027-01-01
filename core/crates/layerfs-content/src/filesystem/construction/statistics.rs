@@ -62,20 +62,11 @@ pub const LENGTH_WINDOW: usize = 1024;
 /// The lengths of the regular files the changed rows name are asked a window
 /// at a time, so a Store answers them from its catalogue in one demand instead
 /// of one payload read per file.
-pub fn logical_size_after_with(
-    reader: &dyn AuthenticatedObjects,
-    before: FilesystemRootId,
-    after: FilesystemRootId,
-    known: u64,
-    lengths: &mut dyn FnMut(&[ObjectId]) -> ContentResult<Vec<u64>>,
-) -> ContentResult<u64> {
-    logical_size_and_directories(reader, before, after, known, lengths, None)
-}
-
-/// [`logical_size_after_with`], noting in `directories` every directory
-/// whose listing the change rewrote, from the same difference walk (#810
-/// F4): a Commit's binding hints then need no second walk over the two
-/// inode tables ([`crate::compare::tree::directory_bindings`]).
+///
+/// The same walk notes in `directories` every directory whose listing the
+/// change rewrote (#810 F4): the binding hints of a Commit or merge then need
+/// no second walk over the two inode tables
+/// ([`crate::compare::tree::directory_bindings`]).
 pub fn logical_size_and_directories(
     reader: &dyn AuthenticatedObjects,
     before: FilesystemRootId,

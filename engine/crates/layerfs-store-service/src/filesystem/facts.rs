@@ -118,7 +118,7 @@ pub fn value_bytes(value: &SdkValue) -> usize {
         SdkValue::Null => 4,
         SdkValue::Bool(_) => 5,
         SdkValue::Int(n) => 9usize.max(n.to_string().len()),
-        SdkValue::Text(s) => (5 + s.len()).max(string_bytes(s)),
+        SdkValue::Text(s) => text_bytes(s),
         SdkValue::Bytes(b) => 5 + b.len(),
         SdkValue::List(items) => 5 + items.iter().map(|v| value_bytes(v) + 1).sum::<usize>(),
         SdkValue::Map(fields) => {
@@ -128,6 +128,11 @@ pub fn value_bytes(value: &SdkValue) -> usize {
                 .sum::<usize>()
         }
     }
+}
+
+/// The same charge as a text value, also for a cursor the page may never send.
+pub(super) fn text_bytes(text: &str) -> usize {
+    (5 + text.len()).max(string_bytes(text))
 }
 
 fn string_bytes(text: &str) -> usize {

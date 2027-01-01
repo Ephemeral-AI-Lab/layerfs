@@ -36,7 +36,7 @@ use layerfs_history::{
 };
 use layerfs_overlay::{Resources, StoredCounts};
 use layerfs_protocol::daemon::{
-    Activity, ControlCode, MountPhase, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+    Activity, ControlCode, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use model::{assert_same, Flat, FILE};
 use mounted::{mount_entry, COMMAND};
@@ -122,7 +122,7 @@ fn eventually(mut condition: impl FnMut() -> bool) -> bool {
 fn quiet(rig: &Rig, token: WorkspaceToken) -> bool {
     let mut last = None;
     eventually(|| {
-        let work = rig.harness.status(token).kernel.unwrap().work.unwrap();
+        let work = rig.harness.mount_work(token);
         let now = (work.active, work.completed);
         let settled = work.active == 0 && last == Some(now);
         last = Some(now);
@@ -712,7 +712,7 @@ fn a_caller_blocked_on_a_full_pipe_neither_blocks_commit_nor_is_touched_by_unmou
     let status = rig.harness.status(token);
     assert_eq!(status.activity, Activity::Idle);
     let kernel_status = status.kernel.unwrap();
-    assert_eq!(kernel_status.phase, MountPhase::Ready);
+    assert!(kernel_status.mounted);
     assert!(!kernel_status.detached);
     assert_eq!(
         kernel_status.ready.unwrap().receipt,
@@ -782,27 +782,34 @@ fn a_caller_blocked_on_a_full_pipe_neither_blocks_commit_nor_is_touched_by_unmou
 
 // ---------------------------------------------------------------- FP-24
 
-/// Binds a new Workspace of any Branch.
-fn bind_on(rig: &Rig, tag: u8, branch: BranchId) -> (WorkspaceToken, BranchSnapshot) {
+/// Mounts a new Workspace of any Branch.
+fn mount_on(rig: &Rig, tag: u8, branch: BranchId) -> (ReadyMount, BranchSnapshot) {
     match rig
         .harness
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, binding } => (token, binding),
+        Reply::Mounted {
+            binding,
+            ready: Some(ready),
+            ..
+        } => (*ready, binding),
         other => panic!("{other:?}"),
     }
 }
 /// A Branch's current root, which must be `root`, walked completely through
-/// a fresh bind of a new Workspace that is closed again. Reads the Store
-/// only: no mount and no Workspace of the test is consulted.
+/// a fresh mount of a new Workspace that is closed again. Reads the Store
+/// only: no other Workspace of the test is consulted.
 fn published_on(rig: &Rig, tag: u8, branch: BranchId, root: ObjectId) -> Flat {
-    let (token, binding) = bind_on(rig, tag, branch);
+    let (ready, binding) = mount_on(rig, tag, branch);
+    let token = ready.token;
     assert_eq!(
         binding.effective_root, root,
         "a fresh bind selects the published root"
@@ -811,8 +818,7 @@ fn published_on(rig: &Rig, tag: u8, branch: BranchId, root: ObjectId) -> Flat {
     let flat = model::canonical(operation.client(), root);
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
-    let closed = rig.harness.release(token).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    rig.harness.unmount(&ready);
     flat
 }
 /// A Branch as History holds it now, read from the Store.
@@ -823,20 +829,17 @@ fn branch_now(rig: &Rig, branch: BranchId) -> BranchSnapshot {
         .unwrap()
         .expect("the Branch")
 }
-/// What a refused request must leave alone: the registry's epoch, activity,
+/// What a refused request must leave alone: the registry's activity,
 /// binding and retained publication, the engine row and the kernel phase.
 fn standing(status: &WorkspaceStatus) -> String {
     let kernel = status.kernel.as_ref().unwrap();
     format!(
-        "epoch={} saturated={} activity={:?} binding={:?} published={:?} local={:?} local_failure={:?} phase={:?} detached={}",
-        status.epoch,
-        status.epoch_saturated,
+        "activity={:?} binding={:?} published={:?} local={:?} phase={:?} detached={}",
         status.activity,
         status.binding,
         status.published,
         status.local,
-        status.local_failure,
-        kernel.phase,
+        kernel.mounted,
         kernel.detached
     )
 }
@@ -913,8 +916,7 @@ fn simultaneous_mounts_over_related_roots_are_isolated_and_a_stale_token_never_r
 
     // F on the fork, D on the Branch at its committed descendant; A is still
     // mounted at the base. Three kernel mounts of one daemon.
-    let (token_f, bound_f) = bind_on(&rig, 2, fork);
-    let f = rig.harness.attach(token_f);
+    let (f, bound_f) = mount_on(&rig, 2, fork);
     let guard_f = Mounted(f.directory.clone());
     let d = rig.mount(4);
     let guard_d = Mounted(d.directory.clone());
@@ -1039,14 +1041,17 @@ fn simultaneous_mounts_over_related_roots_are_isolated_and_a_stale_token_never_r
     let requests = |token: WorkspaceToken| {
         [
             Request::Status(token),
-            Request::Commit(layerfs_protocol::daemon::CommitControl {
-                caller: None,
-                token,
-                force: false,
-                message: None,
-                expected: None,
-            }),
-            Request::Attach(token),
+            Request::Commit(
+                layerfs_protocol::daemon::CommitControl {
+                    caller: None,
+                    token,
+                    force: false,
+                    message: None,
+                    expected: None,
+                },
+                None,
+            ),
+            Request::Drain(token),
             Request::RevokeForUnmount(token),
         ]
     };
@@ -1064,12 +1069,6 @@ fn simultaneous_mounts_over_related_roots_are_isolated_and_a_stale_token_never_r
         ControlCode::Missing,
         "the unmounted Workspace's token",
     );
-    assert!(matches!(
-        rig.harness
-            .service
-            .execute_control(&Request::Locate(k.token.workspace)),
-        Err(Failure::Rejected(ControlCode::Missing, _))
-    ));
     // Its identity with a live namespace is not redirected to that namespace.
     for ready in [&a, &f, &d] {
         refused(

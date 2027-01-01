@@ -3,7 +3,7 @@ use super::{
     super::{registry::Entry, Service},
     list::activity,
 };
-use layerfs_protocol::daemon::{Activity, MountPhase, Reply, StoreSession};
+use layerfs_protocol::daemon::{Activity, Reply, StoreSession};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -55,27 +55,30 @@ impl Service {
         if offset > entries.len() {
             return refused("InvalidInput", "diagnostic offset beyond registry");
         }
+        // one Workspace's entry, for a mount whose answer was lost
+        let wanted = call.args.get_text("workspace");
         let rows = entries
             .iter()
+            .map(|(id, entry)| (layerfs_store_service::lookup::hex(&id.to_bytes()), entry))
+            .filter(|(id, _)| wanted.is_none_or(|wanted| wanted == id))
             .skip(offset)
             .take(PAGE)
             .map(|(id, entry)| {
-                let (state, mounted, broken) = match entry {
-                    Entry::Binding => ("binding", false, None),
+                let (state, mounted, broken, namespace) = match entry {
+                    Entry::Binding => ("binding", false, None, SdkValue::Null),
                     Entry::Bound(binding) => (
                         activity(binding.activity()),
-                        binding.kernel.block().phase == layerfs_protocol::daemon::MountPhase::Ready,
+                        binding.mount_status().mounted,
                         binding.broken(),
+                        SdkValue::Int(binding.workspace.route().namespace()),
                     ),
                 };
                 SdkValue::map([
-                    (
-                        "workspace",
-                        SdkValue::text(layerfs_store_service::lookup::hex(&id.to_bytes())),
-                    ),
+                    ("workspace", SdkValue::text(id)),
                     ("activity", SdkValue::text(state)),
                     ("mounted", SdkValue::Bool(mounted)),
                     ("broken", SdkValue::opt_text(broken)),
+                    ("namespace", namespace),
                 ])
             })
             .collect::<Vec<_>>();
@@ -107,20 +110,13 @@ impl Service {
     }
 
     /// Whether a bound Workspace keeps custody of an outcome it could not
-    /// settle (`Uncertain`) outside a kernel attach or teardown: a Commit
-    /// or close whose Store outcome is unknown. A kernel's own custody
-    /// (`Attaching`, `Retained`) and a broken Workspace's are the
-    /// Workspace's, not the Store session's. None when the registry is
-    /// poisoned.
+    /// settle. An unfinished attach and a broken Workspace are local.
     fn store_custody_uncertain(&self) -> Option<bool> {
         let entries = self.entries.lock().ok()?;
         Some(entries.values().any(|entry| match entry {
             Entry::Bound(binding) => {
                 binding.activity() == Activity::Uncertain
-                    && !matches!(
-                        binding.kernel.block().phase,
-                        MountPhase::Attaching | MountPhase::Retained
-                    )
+                    && !binding.attaching()
                     && binding.broken().is_none()
             }
             Entry::Binding => false,

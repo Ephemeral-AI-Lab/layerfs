@@ -9,12 +9,11 @@
 
 use crate::admin::record::intent;
 use crate::admin::record::leftovers;
-use crate::admin::record::settle::{self, Decided, Kind, Settled};
+use crate::admin::record::settle::{self, Kind};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::Related;
 use layerfs_home::disk::now_ms;
 use layerfs_home::record::intent::{self as op, Op};
-use layerfs_home::record::settle::Decision;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, with_fix};
 use layerfs_machine::record::machine::MachineRecord;
@@ -38,34 +37,31 @@ pub struct Leftover {
     pub on: String,
 }
 
-/// Decides a dead owner's `store.move` intent from the Store record's
-/// `machine` truth without byte I/O (#225 R2): the source still named is
-/// `Before`, the target named is `After`; a record naming neither cannot
-/// tell.
-pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
+/// Only a move still on its source can imply a new residue. Publication
+/// already records the old copy. An unknown route cannot authorize cleanup.
+pub(crate) fn residue(record: &StoreRecord, op: &Op) -> Result<Option<settle::Leftover>> {
     let Ok(machine) = record.machine() else {
-        return Ok(Decision::CannotTell(settle::busy(
+        return Err(settle::busy(
             record.name(),
             op,
             "its record does not identify the active machine",
-        )));
+        ));
     };
     // A legacy marker with no arguments settles as stopped without
     // authorizing any cleanup. Preserve a present but unreadable route.
     if op.to_record().get("args").is_none() {
-        return Ok(Decision::Before(Settled::kept(record)));
+        return Ok(None);
     }
     let (from, to) = match (op.args().get_text("from"), op.args().get_text("to")) {
         (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() && from != to => (from, to),
         _ => {
-            return Ok(Decision::CannotTell(settle::busy(
+            return Err(settle::busy(
                 record.name(),
                 op,
                 "its record does not identify both sides of the move",
-            )))
+            ));
         }
     };
-    let cleared = record.clone().without(op::FIELD);
     if machine == from {
         let kind = if matches!(op.phase(), "send" | "verify") {
             Some(Kind::Partial)
@@ -80,33 +76,21 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
         } else {
             None
         };
-        let left = kind
-            .map(|kind| settle::Leftover {
-                kind,
-                on: to.to_owned(),
-                by: op.id().to_owned(),
-                at: now_ms(),
-            })
-            .into_iter()
-            .collect();
-        return Ok(Decision::Before(Settled {
-            record: cleared,
-            left,
+        return Ok(kind.map(|kind| settle::Leftover {
+            kind,
+            on: to.to_owned(),
+            by: op.id().to_owned(),
+            at: now_ms(),
         }));
     }
     if machine == to {
-        // Publication already recorded the original copy. Legacy transfer
-        // hints remain visible but cannot give a cleanup op deletion rights.
-        return Ok(Decision::After(Settled {
-            record: cleared,
-            left: Vec::new(),
-        }));
+        return Ok(None);
     }
-    Ok(Decision::CannotTell(settle::busy(
+    Err(settle::busy(
         record.name(),
         op,
         &format!("its record names machine {machine}, neither {from} nor {to}"),
-    )))
+    ))
 }
 
 fn push_unique(found: &mut Vec<Leftover>, item: Leftover) {
@@ -133,22 +117,17 @@ pub fn leftover(record: &StoreRecord) -> Vec<Leftover> {
         .as_ref()
         .filter(|op| intent::is_move(op.name()) && op.phase() != intent::WORKER_CLOSE)
     {
-        if let (Some(from), Some(to), Ok(Decision::Before(settled) | Decision::After(settled))) = (
+        if let (Some(from), Some(to), Ok(Some(item))) = (
             op.args().get_text("from"),
             op.args().get_text("to"),
-            settle(record, op),
+            residue(record, op),
         ) {
-            for item in settled.left {
-                push_unique(
-                    &mut found,
-                    Leftover {
-                        call: intent::MOVE.to_owned(),
-                        from: from.to_owned(),
-                        to: to.to_owned(),
-                        on: item.on,
-                    },
-                );
-            }
+            found.push(Leftover {
+                call: intent::MOVE.to_owned(),
+                from: from.to_owned(),
+                to: to.to_owned(),
+                on: item.on,
+            });
         }
     }
     collect_recorded(record, &machine, &mut found);

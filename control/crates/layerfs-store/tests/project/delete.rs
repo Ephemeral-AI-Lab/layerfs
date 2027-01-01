@@ -179,7 +179,7 @@ impl Effects for Fake {
         admission: Admission,
         deleted_ms: i64,
         pending_retry: bool,
-    ) -> Result<Deletion, SdkRefusal> {
+    ) -> Result<(Deletion, bool), SdkRefusal> {
         if let Some(refusal) = &self.mark_refusal {
             return Err(refusal.clone());
         }
@@ -190,10 +190,11 @@ impl Effects for Fake {
             .expect("the intent is durable before the marker")
             .state;
         self.states.push(state);
-        Ok(self
+        let deletion = self
             .outcomes
             .pop_front()
-            .expect("one fake outcome per marker attempt"))
+            .expect("one fake outcome per marker attempt");
+        Ok((deletion, false))
     }
 
     fn settle(&mut self, stack: LayerStackId) -> Result<(), SdkRefusal> {
@@ -484,6 +485,34 @@ fn an_interrupted_lookup_keeps_the_init_until_delete_admission() {
 }
 
 #[test]
+fn a_failed_claim_settlement_does_not_leave_this_process_busy() {
+    use layerfs_store::data::project::record::intent::{begin, DELETE};
+
+    let home = home("failed-claim-settle");
+    project_record(&home, "shop", "app", stack(26));
+    let claim = begin(&home, "shop", "app", DELETE, "mark")
+        .unwrap()
+        .unwrap();
+    let path = paths::project_record(&home, "shop", "app");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"malformed").unwrap();
+    claim
+        .claim()
+        .unwrap()
+        .finish(&home, "shop", "app", None)
+        .unwrap_err();
+    std::fs::write(path, bytes).unwrap();
+    let next = begin(&home, "shop", "app", DELETE, "mark")
+        .unwrap()
+        .unwrap();
+    next.claim()
+        .unwrap()
+        .finish(&home, "shop", "app", None)
+        .unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn late_delete_cleanup_cannot_change_another_claim_in_the_same_process() {
     use layerfs_store::data::project::record::intent::{begin, DELETE, INIT};
     for replacement in [INIT, DELETE] {
@@ -764,6 +793,40 @@ fn a_corrupt_entry_after_publication_keeps_the_confirmed_receipt() {
 }
 
 #[test]
+fn a_home_lock_failure_after_release_keeps_the_commit_and_retry_identity() {
+    let home = home("lock-after-marker");
+    let (store, project, stack) = ("shop", "app", stack(6));
+    project_record(&home, store, project, stack);
+    let mut fake = Fake::new(
+        &home,
+        store,
+        project,
+        vec![
+            Deletion::Marked { deleted_ms: 44 },
+            Deletion::Retired { deleted_ms: 44 },
+        ],
+    );
+    let lock = home.join("layerfs.lock");
+    if lock.is_file() {
+        std::fs::remove_file(&lock).unwrap();
+    }
+    std::fs::create_dir(&lock).unwrap();
+    let first = delete_with(&home, store, project, Some(stack), &mut fake).unwrap();
+    assert_eq!(first.get_int("deleted_ms"), Some(44));
+    assert!(!first.get_bool("home_entry_removed"));
+    let pending = Intent::read(&home, store, project).unwrap().unwrap();
+    assert_eq!(pending.state, IntentState::Pending);
+    assert_eq!(pending.op, Some(fake.admitted[0].op));
+    std::fs::remove_dir(lock).unwrap();
+    let retry = delete_with(&home, store, project, Some(stack), &mut fake).unwrap();
+    assert!(retry.get_bool("home_entry_removed"));
+    assert_eq!(fake.admitted[0], fake.admitted[1]);
+    assert_eq!(fake.admitted, fake.released);
+    assert_eq!(Intent::read(&home, store, project).unwrap(), None);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_home_removal_failure_is_success_false_and_leaves_a_marked_intent() {
     let home = home("residue");
     let (store, project, stack) = ("shop", "app", stack(6));
@@ -879,6 +942,40 @@ fn a_misplaced_receipt_cannot_drive_a_delete() {
 }
 
 #[test]
+fn only_one_orphan_retry_can_hold_an_admission_and_it_does_not_rewrite_the_receipt() {
+    use layerfs_store::data::project::delete::run::delete_pinned;
+    use layerfs_store::data::project::record::intent::Pin;
+    use std::os::unix::fs::MetadataExt;
+
+    let home = home("orphan-lock");
+    let (store, project, old) = ("shop", "app", stack(8));
+    let mut saved = intent(&home, store, project, old, 44);
+    saved.op = Some([12; 16]);
+    Intent::write(&home, &saved).unwrap();
+    let path = Intent::path(&home, store, project);
+    let file = std::fs::File::open(&path).unwrap();
+    let pin = Pin::Retry(saved.clone());
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    let run = |fake: &mut Fake| delete_pinned(&home, store, project, Some(old), Some(&pin), fake);
+    let held = layerfs_home::lock::entity::try_current(&path, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run(&mut fake).unwrap_err().code, "Busy");
+    assert!(fake.admitted.is_empty() && fake.released.is_empty());
+    drop(held);
+    fake.mark_refusal = Some(refused("Unknown", "lost answer"));
+    assert_eq!(run(&mut fake).unwrap_err().code, "Unknown");
+    assert_eq!(fake.admitted, [Admission::new(old, [12; 16])]);
+    assert_eq!(fake.released, fake.admitted);
+    assert_eq!(Intent::read(&home, store, project).unwrap(), Some(saved));
+    assert_eq!(
+        file.metadata().unwrap().ino(),
+        path.metadata().unwrap().ino()
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn an_unclaimed_retry_cannot_admit_a_new_stack_after_receipt_cleanup() {
     use layerfs_store::data::project::delete::run::delete_pinned;
     let home = home("displaced-retry");
@@ -977,6 +1074,24 @@ fn an_untracked_record_with_no_stack_is_no_such_project() {
 }
 
 #[test]
+fn a_corrupt_admission_id_cannot_be_replaced_by_a_fresh_one() {
+    let home = home("malformed-op");
+    let (store, project, id) = ("shop", "app", stack(12));
+    project_record(&home, store, project, id);
+    Intent::write(&home, &intent(&home, store, project, id, 5)).unwrap();
+    let path = Intent::path(&home, store, project);
+    let value = layerfs_home::disk::read_record(&path).unwrap().unwrap();
+    let bad = layerfs_home::disk::with_field(value, "op_id", SdkValue::Int(12));
+    write_record(&path, &bad).unwrap();
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    let result = delete_with(&home, store, project, Some(id), &mut fake);
+    assert_eq!(result.unwrap_err().code, "InvalidInput");
+    assert!(fake.admitted.is_empty());
+    assert_eq!(layerfs_home::disk::read_record(&path).unwrap(), Some(bad));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn the_intent_moves_pending_marked_done_and_unlinks() {
     let home = home("intent");
     let (store, project, stack) = ("shop", "app", stack(10));
@@ -1018,6 +1133,36 @@ fn the_intent_moves_pending_marked_done_and_unlinks() {
     // unlinking an absent intent is not an error
     Intent::unlink(&home, store, project).unwrap();
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn worker_cleanup_leaves_claims_and_a_hinted_name_without_an_id_alone() {
+    use layerfs_store::data::project::record::intent::{begin, INIT};
+    let root = home("worker-claimed");
+    let store = "shop";
+    let first = stack(13);
+    project_record(&root, store, "app", first);
+    begin(&root, store, "app", INIT, "install").unwrap();
+    let path = paths::project_record(&root, store, "app");
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(
+        remove_worker_entry(&root, store, first, Some("app")).unwrap(),
+        None
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    let other = paths::project_record(&root, store, store);
+    write_record(&other, &SdkValue::map([("name", t(store))])).unwrap();
+    assert_eq!(
+        remove_worker_entry(&root, store, first, Some(store)).unwrap(),
+        None
+    );
+    assert!(other.is_file());
+    assert_eq!(
+        remove_worker_entry(&root, store, first, None).unwrap(),
+        None
+    );
+    assert!(other.is_file());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1081,7 +1226,7 @@ fn a_hintless_worker_delete_keeps_a_same_named_project_of_another_stack() {
 }
 
 #[test]
-fn a_hintless_worker_delete_falls_back_to_the_store_name_without_a_stack() {
+fn a_hintless_worker_delete_prefers_the_entry_with_the_requested_stack() {
     let root = home("worker-entry-nostack");
     let store = "shop";
     write_record(
@@ -1120,7 +1265,7 @@ fn a_hintless_worker_delete_keeps_a_store_named_project_of_another_stack_when_no
 }
 
 #[test]
-fn a_hintless_worker_delete_falls_back_only_when_no_entry_names_the_stack() {
+fn a_worker_never_removes_a_store_named_entry_without_proof_of_identity() {
     let root = home("worker-entry-nostack-only");
     let store = "shop";
     write_record(
@@ -1133,12 +1278,24 @@ fn a_hintless_worker_delete_falls_back_only_when_no_entry_names_the_stack() {
     )
     .unwrap();
     std::fs::create_dir_all(paths::project_dir(&root, store, store)).unwrap();
-    let removed = remove_worker_entry(&root, store, stack(22), None).unwrap();
-    assert_eq!(removed.as_deref(), Some("shop"));
-    assert!(
-        !paths::project_dir(&root, store, store).exists(),
-        "a record with no Stack id still matches the Store name"
-    );
+    let path = paths::project_record(&root, store, store);
+    let legacy = layerfs_home::disk::read_record(&path).unwrap().unwrap();
+    let tagged =
+        layerfs_home::disk::with_field(legacy.clone(), "stack", t(&hex(stack(22).as_slice())));
+    for entry in [
+        legacy.clone(),
+        layerfs_home::disk::with_field(legacy, "stack", t("invalid")),
+        layerfs_home::disk::with_field(tagged.clone(), "name", t("other")),
+        layerfs_home::disk::with_field(tagged, "manifest", SdkValue::Bytes(vec![1])),
+    ] {
+        write_record(&path, &entry).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for hint in [None, Some(store)] {
+            let removed = remove_worker_entry(&root, store, stack(22), hint).unwrap();
+            assert_eq!(removed, None);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

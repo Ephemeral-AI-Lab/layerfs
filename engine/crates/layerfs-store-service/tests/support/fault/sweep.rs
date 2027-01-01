@@ -39,10 +39,8 @@
 use super::adversary::{
     self, commit, verdict, wait_until, write, Node, Service, TestStore, Tree, Verdict,
 };
-use super::fault_proxy::{steps, this_turn, Fault, FaultProxy, Window};
-use layerfs_content::filesystem::{
-    name::path::LogicalPath, read::FilesystemRead, root::FilesystemRootId,
-};
+use super::fault_proxy::{steps, take::part, Fault, FaultProxy, Take, Window};
+use layerfs_content::filesystem::{tree::entries::TreeTable, FilesystemRootId};
 use layerfs_history::{CommitId, ForkSource};
 use layerfs_persistence::Handles;
 use layerfs_storage::Storage;
@@ -276,13 +274,12 @@ fn spread_base(store: &TestStore) -> ForkSource {
     {
         let storage = Storage::new(handles.storage.clone()).unwrap();
         let reader = storage.reader().unwrap();
-        let mut filesystem = FilesystemRead::new(&reader, FilesystemRootId(record.root)).unwrap();
+        let tree = TreeTable::open(&reader, FilesystemRootId(record.root)).unwrap();
         let mut admin = store.admin();
         for directory in SPREAD_DIRECTORIES {
-            let page = filesystem
-                .stat(&LogicalPath::new(directory.trim_start_matches('/')).unwrap())
-                .unwrap()
-                .content_root;
+            let serial = tree.at(&reader, directory).unwrap().expect(directory);
+            let value = tree.value(&reader, serial).unwrap().expect(directory);
+            let page = value.content_root;
             let bytes: Option<i32> = admin
                 .query_one(
                     "SELECT octet_length(ancestors) FROM object_location WHERE object_id = $1",
@@ -510,20 +507,20 @@ fn check(
 /// Which server messages of the flight a sweep faults.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Positions {
-    /// The steps of the flight ([`steps`]) that are due in this run
-    /// ([`turn`](super::fault_proxy::turn)).
-    Turn,
-    /// Every step of the flight: the sweep each change runs.
-    Every,
-    /// The writer's messages while the lane is held that are due: after the lane
+    /// The steps of the flight ([`steps`]).
+    Steps,
+    /// One of the two parts of those steps, for a sweep that is too long for
+    /// one test ([`part`]).
+    Part(usize),
+    /// The writer's messages while the lane is held: after the lane
     /// connection's first replies (its `BEGIN` batch with the lane row) and
     /// before its last (the lane's release).
     InLaneWriter,
 }
 
-/// The sweep: `fault` at every step of the `flight` Commit that `positions`
-/// selects.
-pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
+/// The sweep: `fault` at the steps of the `flight` Commit that `positions`
+/// selects, those that `take` takes.
+pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions, take: Take) {
     let seeded = seed(flight);
     let seeded: Vec<(&str, &[u8])> = seeded
         .iter()
@@ -612,8 +609,8 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut unfired = Vec::new();
     let selected: Vec<u64> = match positions {
-        Positions::Turn => this_turn(tag, steps(&clean.window.log, fault)),
-        Positions::Every => steps(&clean.window.log, fault),
+        Positions::Steps => steps(&clean.window.log, fault),
+        Positions::Part(nth) => part(nth, steps(&clean.window.log, fault)),
         Positions::InLaneWriter => {
             let log = &clean.window.log;
             let writer = log[0].0;
@@ -624,9 +621,10 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
                     .position(|(c, _)| *c == writer)
                     .expect("the writer inside the lane");
             let released = log.iter().rposition(|(c, _)| *c == writer).unwrap();
-            this_turn(tag, lane_held as u64..=released as u64)
+            (lane_held as u64..=released as u64).collect()
         }
     };
+    let selected = take.of(tag, selected);
     println!(
         "FAULT_POSITIONS {{\"tag\":\"{tag}\",\"positions\":\"{positions:?}\",\"selected\":{},\"from\":{},\"to\":{}}}",
         selected.len(),

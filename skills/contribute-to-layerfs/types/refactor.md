@@ -16,7 +16,7 @@ Beside what [every change brings](../SKILL.md#pick-the-type):
 | What | Detail |
 | --- | --- |
 | the existing tests, passing | no check weakened; each deleted test listed, with what still covers it |
-| the layout before and after | [type block](../templates/pr-block/refactor.md), in the listing format of the root `AGENTS.md` |
+| the layout before and after | a `diff` block in the listing format of the root `AGENTS.md`; it counts as the diagram, and the table below it says what got easier |
 | moves in their own git commit | before any other change; the trailers go on the last commit |
 
 A change in behaviour found on the way is a separate issue of its own type.

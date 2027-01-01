@@ -133,8 +133,6 @@ fn serve(stream: std::net::TcpStream, model: &SdkValue, stall: bool) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),
@@ -335,10 +333,10 @@ fn sandbox_daemons(home: &Path, daemons: &[(&str, SocketAddr)], id: Option<&str>
     }
 }
 
-/// A capacity model at 32 open of 32 limit.
+/// A capacity model at 31 open of 32 limit.
 fn busy() -> SdkValue {
     CapacityModel {
-        open: 32,
+        open: 31,
         limit: 32,
     }
     .to_sdk()
@@ -359,7 +357,7 @@ fn a_running_sandbox_s_get_shows_its_daemon_capacity() {
     };
     let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys, vec!["open", "limit"], "{capacity:?}");
-    assert_eq!(capacity.get_int("open"), Some(32), "{capacity:?}");
+    assert_eq!(capacity.get_int("open"), Some(31), "{capacity:?}");
     assert_eq!(capacity.get_int("limit"), Some(32), "{capacity:?}");
     // a daemon that answered carries no down counts (#649)
     assert!(got.get("down").is_none(), "{got:?}");

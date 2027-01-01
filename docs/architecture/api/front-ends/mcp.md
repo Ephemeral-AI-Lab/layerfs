@@ -112,7 +112,7 @@ Each call belongs to exactly one bucket: `work` (listed by both profiles) or
 table entry (`form.profile`: `agent` is `work`, `full` is `admin`), and
 [`profiles.js`](../../../../api/mcp/src/profiles.js) reads only that; it names
 calls only to give some a longer line in the table below. 17 calls are in
-`work` and 66 in `admin` only.
+`work` and 75 in `admin` only.
 
 | Bucket | Calls |
 | --- | --- |

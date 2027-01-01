@@ -16,4 +16,3 @@ mod settle;
 mod shortened;
 #[path = "../support/silent_server.rs"]
 mod silent_server;
-mod url_parse;

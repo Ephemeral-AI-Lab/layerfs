@@ -368,10 +368,73 @@ fn settling_a_returned_rebuild_preserves_the_sidecar_without_copying_it_into_hom
     let before = std::fs::read(&path).unwrap();
     let record = settle::settle_dead(&home, "s").unwrap().unwrap();
     assert!(record.op().is_none());
+    assert_eq!(record.field("last_op"), None);
+    assert!(record.leftovers().is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // A legacy home recorded its own progress. A different engine phase
+    // must neither replace that history nor authorize sidecar cleanup.
+    let old = intent::mark(&home, "s", intent::COMPACT, "build", SdkValue::Null)
+        .unwrap()
+        .unwrap();
+    intent::leave(&home, "s", &old, "legacy lost answer").unwrap();
+    let record = settle::settle_dead(&home, "s").unwrap().unwrap();
+    assert!(record.op().is_none());
     let last = record.field("last_op").unwrap();
-    assert_eq!(last.get_text("phase"), Some("install"));
+    assert_eq!(last.get_text("phase"), Some("build"));
     assert!(record.leftovers().is_empty());
     assert_eq!(std::fs::read(path).unwrap(), before);
     assert_eq!(live(&home).get_text("state"), Some("ready"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn lost_compaction_reply_with_no_engine_record_does_not_invent_a_stop() {
+    use layerfs_store::admin::record::{intent, settle};
+
+    let home = store_home();
+    let op = intent::mark(&home, "s", intent::COMPACT, "mark", SdkValue::Null)
+        .unwrap()
+        .unwrap();
+    intent::leave(&home, "s", &op, "lost reply after cleanup").unwrap();
+    let record = settle::settle_dead(&home, "s").unwrap().unwrap();
+    assert!(record.op().is_none());
+    assert_eq!(record.field("last_op"), None);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn an_invariant_marker_proves_neither_a_stop_nor_an_install() {
+    use layerfs_store::admin::record::{intent, settle};
+
+    let home = store_home();
+    let op = intent::mark(&home, "s", intent::COMPACT, "mark", SdkValue::Null)
+        .unwrap()
+        .unwrap();
+    intent::leave(&home, "s", &op, "lost reply").unwrap();
+    let path = sidecar(&home, "compact", std::process::id());
+    let before = std::fs::read(&path).unwrap();
+    let record = settle::settle_dead(&home, "s").unwrap().unwrap();
+    assert!(record.op().is_none());
+    assert_eq!(record.field("last_op"), None);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn unreadable_compaction_evidence_cannot_resolve_an_unknown_run() {
+    use layerfs_store::admin::record::{intent, settle};
+
+    let home = store_home();
+    let op = intent::mark(&home, "s", intent::COMPACT, "mark", SdkValue::Null)
+        .unwrap()
+        .unwrap();
+    intent::leave(&home, "s", &op, "lost reply").unwrap();
+    let path = sidecar(&home, "install", 1);
+    std::fs::write(&path, b"truncated").unwrap();
+    let record = settle::settle_dead(&home, "s").unwrap().unwrap();
+    assert_eq!(record.op().unwrap().id(), op.id());
+    assert_eq!(record.field("last_op"), None);
+    assert_eq!(std::fs::read(path).unwrap(), b"truncated");
     std::fs::remove_dir_all(home).unwrap();
 }

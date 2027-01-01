@@ -3,8 +3,9 @@
 //! and settling those of a machine incarnation proven dead.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::service::with_service;
+use crate::Result;
 use layerfs_home::reply::outcome::failed;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 
 /// Ends the mount intent Workspace `workspace` of Branch `branch` left in
@@ -18,7 +19,7 @@ pub fn end_mount(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
     workspace: [u8; 32],
-) -> Result<usize, SdkRefusal> {
+) -> Result<usize> {
     discard(args, &[(branch, workspace)])
 }
 
@@ -26,36 +27,58 @@ pub fn end_mount(
 /// session. Rows already released or marked uncertain are not selected, so a
 /// retry after any completed prefix is a no-op for that prefix. Other
 /// Workspaces, Branches and the Store's committed contents are not touched.
-pub fn discard(
-    args: &OpenArgs,
-    bound: &[(layerfs_history::BranchId, [u8; 32])],
-) -> Result<usize, SdkRefusal> {
+pub fn discard(args: &OpenArgs, bound: &[(layerfs_history::BranchId, [u8; 32])]) -> Result<usize> {
     if bound.is_empty() {
         return Ok(0);
     }
     with_service(args, |service| {
-        let catalog = service.store.history();
-        let scope = layerfs_history::GcScopeKind::Branch;
         let mut ended = 0;
         for (branch, workspace) in bound {
-            let intents = catalog
-                .gc_intents(scope, branch.as_slice())
-                .map_err(failed)?;
-            let left = intents.iter().filter(|intent| {
-                intent.kind == layerfs_history::GcIntentKind::Mount
-                    && intent.workspace == Some(*workspace)
-            });
-            for intent in left {
-                layerfs_store_service::history::gc_admission::release_or_mark(
-                    catalog,
-                    &intent.op_id,
-                )
-                .map_err(failed)?;
-                ended += 1;
-            }
+            ended += discard_one(service.store.history(), *branch, *workspace)?;
         }
         Ok(ended)
     })
+}
+
+/// [`discard`] in a PostgreSQL Store, of Workspaces bound by project and
+/// Branch name, for a caller whose own answer waits for it: on one session,
+/// which closes at a reach check's limit whatever the server does
+/// (`reader::writes_in_time`). What is not ended by then stays for the
+/// Store's admission.
+pub fn discard_in_time<'a>(
+    args: &OpenArgs,
+    bound: impl Iterator<Item = ([u8; 32], &'a str, &'a str)>,
+) -> Result<()> {
+    use crate::backend::postgresql::reader;
+    let _lease = crate::admin::open::service::lease_of(args)?;
+    let handles = reader::writes_in_time(args)?;
+    for (workspace, project, branch) in bound {
+        // a Branch removed since holds no mount
+        if let Ok((branch, _)) = reader::branch_on(&handles, (project, branch)) {
+            discard_one(&handles.history, branch, workspace)?;
+        }
+    }
+    Ok(())
+}
+
+/// How many mount rows of `workspace` on `branch` it ended in `catalog`.
+fn discard_one(
+    catalog: &dyn layerfs_history::HistoryCatalog,
+    branch: layerfs_history::BranchId,
+    workspace: [u8; 32],
+) -> Result<usize> {
+    let scope = layerfs_history::GcScopeKind::Branch;
+    let intents = (catalog.gc_intents(scope, branch.as_slice())).map_err(failed)?;
+    let left = intents.iter().filter(|intent| {
+        intent.kind == layerfs_history::GcIntentKind::Mount && intent.workspace == Some(workspace)
+    });
+    let mut ended = 0;
+    for intent in left {
+        layerfs_store_service::history::gc_admission::release_or_mark(catalog, &intent.op_id)
+            .map_err(failed)?;
+        ended += 1;
+    }
+    Ok(ended)
 }
 
 /// Settles the intents at `machine` the ordered `incarnation` proves dead,
@@ -68,7 +91,7 @@ pub fn reconcile_machine(
     store: &str,
     machine: &str,
     incarnation: &str,
-) -> Result<SdkValue, SdkRefusal> {
+) -> Result<SdkValue> {
     // The host holds the Store's lease while it sends the call, as
     // `store_call` does; a Store an operation is moving is left, never retried.
     let (_lease, record) = crate::admin::open::lease::claim(home, store)?;

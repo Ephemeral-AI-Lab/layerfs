@@ -19,18 +19,17 @@
 //! call runs on a broken connection and none is retried.
 use crate::admin::open::args::{OpenArgs, PgSelection};
 use crate::admin::record::store::StoreRecord;
+use crate::Result;
 use layerfs_history::HistoryCatalog as _;
 use layerfs_home::reply::outcome::failed;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{invalid_input, refused, unavailable};
 use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 use std::path::PathBuf;
 
-type Result<T> = std::result::Result<T, SdkRefusal>;
-
 mod held {
     use super::*;
-    use layerfs_persistence::{PostgresCheck, PostgresHandles};
+    use layerfs_persistence::PostgresHandles;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -48,16 +47,14 @@ mod held {
     }
 
     /// A new session dialled with `postgresql`; `Ok(None)` when the schema
-    /// there records another binding than `record`'s. It closes `within`,
+    /// there records another binding than `record`'s. It closes at `until`
     /// when given, whatever it waits for then.
     pub fn open(
         record: &StoreRecord,
         postgresql: &PgSelection,
-        within: Option<Duration>,
+        until: Option<Instant>,
     ) -> Result<Option<PostgresHandles>> {
-        let url = postgresql.url()?;
-        let schema = postgresql.schema()?;
-        let sync = postgresql.setting()?;
+        let selection = light(postgresql, until)?;
         // the server is reached first, as a reach check needs; a
         // record without a full identity is refused after, unless its
         // binding already differs (the cursor key pages nothing here)
@@ -65,14 +62,14 @@ mod held {
         let cursor = identity
             .as_ref()
             .map_or([1; 32], |identity| identity.cursor_key);
-        let mut selection = crate::backend::postgresql::open::selection(url, &schema, &sync)
-            .with_check(PostgresCheck::Light);
-        selection.closes_after = within;
         let (binding, handles) =
             PostgresHandles::attach_read_only(&selection, cursor).map_err(|error| {
                 crate::backend::postgresql::open::no_session(&error).unwrap_or_else(|| {
                     let said = crate::words::persistence(&error);
-                    refused("Failed", format!("reading schema {schema}: {said}"))
+                    refused(
+                        "Failed",
+                        format!("reading schema {}: {said}", selection.schema),
+                    )
                 })
             })?;
         if record.binding() != Some(binding.as_slice()) {
@@ -95,11 +92,13 @@ mod held {
 
     /// The held session, checked locally and, once its connection has been
     /// silent as long as `PostgresStorage::usable` says (30 s by default),
-    /// with one empty query; or a new one.
+    /// with one empty query; or a new one. With `until`, either closes then,
+    /// whatever it waits for, unless the caller takes that back.
     pub fn session(
         key_path: &Path,
         record: &StoreRecord,
         postgresql: &PgSelection,
+        until: Option<Instant>,
     ) -> Result<Option<Arc<PostgresHandles>>> {
         let id = key(key_path, postgresql)?;
         let kept = HELD
@@ -111,13 +110,16 @@ mod held {
                 held.handles.clone()
             });
         if let Some(handles) = kept {
+            if let Some(at) = until {
+                handles.storage.closes_at(at);
+            }
             if handles.storage.usable() {
                 return Ok(Some(handles));
             }
             HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         }
         crate::admin::open::close::reaper()?;
-        let Some(handles) = open(record, postgresql, None)? else {
+        let Some(handles) = open(record, postgresql, until)? else {
             return Ok(None);
         };
         let handles = Arc::new(handles);
@@ -138,11 +140,26 @@ mod held {
     }
 }
 
+/// A light-checked session dialled with `postgresql`, which closes at `until`
+/// when given, whatever it waits for then.
+fn light(
+    postgresql: &PgSelection,
+    until: Option<std::time::Instant>,
+) -> Result<layerfs_persistence::PostgresSelection> {
+    let (url, schema) = (postgresql.url()?, postgresql.schema()?);
+    let selection =
+        crate::backend::postgresql::open::selection(url, &schema, &postgresql.setting()?);
+    Ok(layerfs_persistence::PostgresSelection {
+        check: layerfs_persistence::PostgresCheck::Light,
+        closes_at: until,
+        ..selection
+    })
+}
+
 fn another(store: &str) -> SdkRefusal {
-    refused(
-        "Unavailable",
-        format!("the PostgreSQL server holds another Store than {store}"),
-    )
+    unavailable(format!(
+        "the PostgreSQL server holds another Store than {store}"
+    ))
 }
 
 /// The schema's binding was another Store's.
@@ -180,27 +197,47 @@ pub fn reach_in_time(
     postgresql: &PgSelection,
     project: &str,
 ) -> Result<std::result::Result<bool, OtherStore>> {
-    let limit = layerfs_persistence::postgresql_dial_limit(postgresql.url()?)
-        + layerfs_machine::test_wait(
-            "LAYERFS_TEST_LOGIN_CHECK_MS",
-            layerfs_persistence::READER_CHECK_TIMEOUT,
-        );
+    let limit = own_limit(postgresql)?;
     let asked = std::time::Instant::now();
-    let reached = match held::open(record, postgresql, Some(limit)) {
+    let reached = match held::open(record, postgresql, Some(asked + limit)) {
         Ok(Some(handles)) => holds(&handles, project).map(Ok),
         Ok(None) => Ok(Err(OtherStore)),
         Err(refusal) => Err(refusal),
     };
     reached.map_err(|refusal| match asked.elapsed() < limit {
         true => refusal,
-        false => refused(
-            "Unavailable",
-            format!(
-                "it took the login and did not answer the check within {} s",
-                limit.as_secs()
-            ),
-        ),
+        false => unavailable(format!(
+            "it took the login and did not answer the check within {} s",
+            limit.as_secs()
+        )),
     })
+}
+
+/// How long a session of its own is open at most ([`reach_in_time`]).
+fn own_limit(postgresql: &PgSelection) -> Result<std::time::Duration> {
+    let answer = layerfs_machine::test_wait(
+        "LAYERFS_TEST_LOGIN_CHECK_MS",
+        layerfs_persistence::READER_CHECK_TIMEOUT,
+    );
+    Ok(layerfs_persistence::postgresql_dial_limit(postgresql.url()?) + answer)
+}
+
+/// A writable session of its own of the PostgreSQL Store `args` names,
+/// bounded as [`reach_in_time`]'s is: whatever is asked on it after the limit
+/// is refused at once.
+pub(crate) fn writes_in_time(args: &OpenArgs) -> Result<layerfs_persistence::PostgresHandles> {
+    let (record, postgresql) = named(args)?;
+    let identity = crate::admin::record::identity::identity_in(&record)?;
+    let selection = light(
+        postgresql,
+        Some(std::time::Instant::now() + own_limit(postgresql)?),
+    )?;
+    layerfs_persistence::PostgresHandles::open_writable(
+        &selection,
+        &identity.binding,
+        identity.cursor_key,
+    )
+    .map_err(failed)
 }
 
 /// The id and head of Branch `name` of project `project`, read on this
@@ -213,9 +250,18 @@ pub(crate) fn branch(
     key: &Path,
     record: &StoreRecord,
     postgresql: &PgSelection,
+    named: (&str, &str),
+) -> Result<(layerfs_history::BranchId, Option<layerfs_history::CommitId>)> {
+    let handles =
+        held::session(key, record, postgresql, None)?.ok_or_else(|| another(record.name()))?;
+    branch_on(&handles, named)
+}
+
+/// [`branch`] on the session of `handles`.
+pub(crate) fn branch_on(
+    handles: &layerfs_persistence::PostgresHandles,
     (project, name): (&str, &str),
 ) -> Result<(layerfs_history::BranchId, Option<layerfs_history::CommitId>)> {
-    let handles = held::session(key, record, postgresql)?.ok_or_else(|| another(record.name()))?;
     use layerfs_store_service::lookup;
     let stack = lookup::project_in(project, |wanted| {
         (handles.history.layer_stack_named(wanted)).map_err(lookup::history)
@@ -226,36 +272,37 @@ pub(crate) fn branch(
     Ok((branch.id, branch.head_commit))
 }
 
-/// The newest Commit of `branch`, read on the held session; `None` when it
-/// has none.
+/// How long [`head`] waits for the server, a dial included.
+const HEAD: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The newest Commit of `branch`, read in one round trip on the held
+/// session; `None` when it has none. Missing or retired Branch refuses
+/// `NoSuchBranch`. A server that has not answered within [`HEAD`] is not
+/// waited for: a status tells what its Workspace holds without it.
 pub fn head(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
 ) -> Result<Option<layerfs_history::CommitId>> {
-    let page = held_of(args)?
-        .history
-        .commit_history(&layerfs_history::CommitHistoryRequest {
-            branch,
-            start: None,
-            cursor: None,
-            limit: 1,
-        })
-        .map_err(failed)?;
-    Ok(page.records.first().map(|record| record.id))
+    let key = PathBuf::from(args.store_path.as_deref().unwrap_or(""));
+    let (record, postgresql) = named(args)?;
+    let until = std::time::Instant::now() + HEAD;
+    let held = held::session(&key, &record, postgresql, Some(until))?
+        .ok_or_else(|| another(record.name()))?;
+    let found = held.history.branch(branch);
+    held.storage.stays_open(until);
+    let record = (found.map_err(failed)?)
+        .ok_or_else(|| layerfs_home::reply::outcome::refused("NoSuchBranch", "Branch not found"))?;
+    Ok(record.head_commit)
 }
 
-/// The held session of the call's Store, opened if this process holds none.
-fn held_of(args: &OpenArgs) -> Result<std::sync::Arc<layerfs_persistence::PostgresHandles>> {
-    let key = PathBuf::from(args.store_path.as_deref().unwrap_or(""));
+/// The record of the call's Store and what it dials.
+fn named(args: &OpenArgs) -> Result<(StoreRecord, &PgSelection)> {
     let store = args.store.as_deref().unwrap_or("");
     let record = StoreRecord::from_record(store, args.store_record.clone().unwrap_or_default());
     let postgresql = args.postgresql.as_ref().ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            "a PostgreSQL Sandbox call carries its server's resolved postgresql value",
-        )
+        invalid_input("a PostgreSQL Sandbox call carries its server's resolved postgresql value")
     })?;
-    held::session(&key, &record, postgresql)?.ok_or_else(|| another(store))
+    Ok((record, postgresql))
 }
 
 /// Closes every held session unused for at least `idle`; how many.

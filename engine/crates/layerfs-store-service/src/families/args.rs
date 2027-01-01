@@ -119,12 +119,7 @@ fn context_target(args: &SdkValue) -> Option<(HistoryName, String, ContextTarget
     use crate::history::resolve::FULL;
     let project = HistoryName::new(args.get_text("project")?).ok()?;
     let name = match args.get_text("commit") {
-        Some(text)
-            if text.len() == FULL
-                && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            text
-        }
+        Some(text) if text.len() == FULL && text.bytes().all(|c| c.is_ascii_hexdigit()) => text,
         Some(_) => return None,
         None => args.get_text("branch")?,
     };
@@ -172,12 +167,7 @@ pub fn pinned(
     use crate::history::resolve::{commit, FULL};
     match args.get_text("commit") {
         // a full id opens by itself, a Commit or a publication of main
-        Some(text)
-            if text.len() == FULL
-                && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            Ok(None)
-        }
+        Some(text) if text.len() == FULL && text.bytes().all(|c| c.is_ascii_hexdigit()) => Ok(None),
         Some(text) => Ok(Some(commit(&service.store, stack, text)?.text())),
         None => Ok(None),
     }

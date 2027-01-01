@@ -1,4 +1,5 @@
 //! `store.remove`: a sqlite Store deleted wherever it is, with its projects.
+use crate::admin::open::lease;
 use crate::admin::record::leftovers::{pending_cleanups, Pending};
 use crate::admin::record::settle::Kind;
 use crate::admin::record::store::{self, StoreRef};
@@ -107,8 +108,9 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     let local_file = paths::store_file(home, name);
     let mut local_proof = None;
     let mut displaced = false;
-    let removed = settle(home, name, related, &op).and_then(|lease| {
-        drop(lease);
+    // Keep the external guard through the final local unlink.
+    let users = settle(home, name, related, &op);
+    let removed = users.as_ref().map_err(Clone::clone).and_then(|_| {
         stage!("store.remove", "BeforeDelete", false);
         phase = "remove";
         {
@@ -507,6 +509,7 @@ fn forget_on_nameless(
     }
     now.require_settled()?;
     (related.store_idle)(home, name)?;
+    let _users = lease::exclude_locked(home, name)?;
     let leftovers: std::collections::BTreeSet<String> =
         crate::backend::sqlite::move_leftover::leftover(&now)
             .into_iter()

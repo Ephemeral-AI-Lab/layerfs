@@ -23,13 +23,6 @@ impl Failure {
                 super::kernel::bounded(&failed.detail),
                 None,
             ),
-            Self::Retained(custody) => (
-                ControlCode::Unknown,
-                None,
-                "kernel teardown".into(),
-                custody.detail.clone(),
-                None,
-            ),
             Self::Poisoned => (
                 ControlCode::Unknown,
                 None,
@@ -165,10 +158,9 @@ impl Failure {
             published,
         }
     }
-    /// True when this failure itself carries unresolved custody. Retained
-    /// kernel custody stays in the registry entry, not in the reply's carrier.
+    /// True when this failure itself carries unresolved custody.
     pub(crate) fn uncertain(&self) -> bool {
-        !matches!(self, Self::Retained(_)) && self.wire().code == ControlCode::Unknown
+        self.wire().code == ControlCode::Unknown
     }
 }
 fn history(error: &HistoryError) -> (ControlCode, Option<MovedState>) {

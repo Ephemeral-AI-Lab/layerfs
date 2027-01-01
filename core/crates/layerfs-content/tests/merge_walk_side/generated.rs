@@ -295,8 +295,7 @@ struct Merged {
 
 impl Merged {
     fn of(pool: &Pool, outcome: &MergeOutcome) -> Self {
-        let mut read = FilesystemRead::new(pool, outcome.root).expect("reader");
-        let serials: BTreeMap<String, u64> = entries(&mut read).into_iter().collect();
+        let serials: BTreeMap<String, u64> = entries(pool, outcome.root).into_iter().collect();
         let shown = dump(pool, outcome.root);
         let held = shown.iter().map(|entry| {
             let parts: Vec<&str> = entry.splitn(6, ' ').collect();

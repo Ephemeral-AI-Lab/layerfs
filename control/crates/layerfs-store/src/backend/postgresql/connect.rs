@@ -17,15 +17,16 @@ use crate::admin::record::store::{StoreKind, StoreRecord};
 use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::status::listing;
 use crate::Related;
+use crate::Result;
 use layerfs_home::disk::{self, paths, with_field};
 use layerfs_home::names::StoreName;
-use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
+use layerfs_home::reply::outcome::{
+    conflict, exists, failed, invalid_input, not_found, shell_word, with_fix, Outcome,
+};
 use layerfs_persistence::diagnostic::ConnectionStep;
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The one schema a 2.0 PostgreSQL Store lives in.
 pub const SCHEMA: &str = "layerfs";
@@ -95,10 +96,9 @@ pub fn synchronous_commit(sync: &str) -> Result<()> {
     ) {
         return Ok(());
     }
-    Err(refused(
-        "InvalidInput",
-        format!("synchronous_commit is off, local, remote_write, on or remote_apply, not {sync}"),
-    ))
+    Err(invalid_input(format!(
+        "synchronous_commit is off, local, remote_write, on or remote_apply, not {sync}"
+    )))
 }
 
 /// Refuses `Exists` when a PostgreSQL Store of this home other than `name`
@@ -110,13 +110,10 @@ pub fn unclaimed_by_others(home: &Path, name: &str, binding: &[u8]) -> Result<()
             continue;
         }
         if record.binding() == Some(binding) {
-            return Err(refused(
-                "Exists",
-                format!(
-                    "Store {} connects the same database (the id in its schema {SCHEMA} is the same)",
-                    record.name()
-                ),
-            ));
+            return Err(exists(format!(
+                "Store {} connects the same database (the id in its schema {SCHEMA} is the same)",
+                record.name()
+            )));
         }
     }
     Ok(())
@@ -190,7 +187,7 @@ pub fn answer(record: &StoreRecord, outcome: &str, projects: Option<&[String]>) 
 /// A given user or password that is empty, refused.
 fn given<'a>(value: Option<&'a str>, what: &str) -> Result<Option<&'a str>> {
     match value {
-        Some("") => Err(refused("InvalidInput", format!("the {what} is empty"))),
+        Some("") => Err(invalid_input(format!("the {what} is empty"))),
         other => Ok(other),
     }
 }
@@ -204,10 +201,7 @@ pub fn prepare(home_dir: &Path, request: &StoreConnect) -> Result<Option<Update>
         return Ok(None);
     };
     if record.kind()? != StoreKind::Postgresql {
-        return Err(refused(
-            "Exists",
-            format!("a sqlite Store named {name} exists"),
-        ));
+        return Err(exists(format!("a sqlite Store named {name} exists")));
     }
     update(home_dir, request).map(Some)
 }
@@ -236,9 +230,7 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
     refuse_url(name, given_url, true)?;
     target(given_url)?;
     let needs = |what: &str| {
-        refused(
-            "InvalidInput",
-            format!("connecting Store {name} needs its login: --user <user> --password-stdin (no {what} was given)"),
+        invalid_input(format!("connecting Store {name} needs its login: --user <user> --password-stdin (no {what} was given)"),
         )
     };
     let user = given(request.user.as_deref(), "user")?.ok_or_else(|| needs("user"))?;
@@ -247,7 +239,7 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
     let sync = request.synchronous_commit.as_deref().unwrap_or("local");
     synchronous_commit(sync)?;
     if paths::store_record(home_dir, name).exists() {
-        return Err(refused("Exists", format!("a Store named {name} exists")));
+        return Err(exists(format!("a Store named {name} exists")));
     }
     let record = StoreRecord::connected(name, given_url, user, SCHEMA, sync).in_home(home_dir);
     let probe = selection_at(&record, with_login(given_url, user, password)?);
@@ -309,7 +301,7 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
     };
     let lock = layerfs_home::lock::home::take(home_dir)?;
     if paths::store_record(home_dir, name).exists() {
-        return Err(refused("Exists", format!("a Store named {name} exists")));
+        return Err(exists(format!("a Store named {name} exists")));
     }
     unclaimed_by_others(home_dir, name, &binding)?;
     // a folder no record names is swept as `store.create` sweeps it, so the
@@ -446,10 +438,9 @@ fn update(home_dir: &Path, request: &StoreConnect) -> Result<Update> {
     record.unblocked()?;
     let user = given(request.user.as_deref(), "user")?.or(record.text("user"));
     let user = user.map(str::to_owned).ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            format!("Store {name}'s record names no user: give it with --user"),
-        )
+        invalid_input(format!(
+            "Store {name}'s record names no user: give it with --user"
+        ))
     })?;
     let new_password = given(request.password.as_deref(), "password")?;
     let saved = login::read(home_dir, name)?;
@@ -457,12 +448,9 @@ fn update(home_dir: &Path, request: &StoreConnect) -> Result<Update> {
         (Some(password), _) => password.to_owned(),
         (None, Some(saved)) => saved.password().to_owned(),
         (None, None) => {
-            return Err(refused(
-                "InvalidInput",
-                format!(
+            return Err(invalid_input(format!(
                 "Store {name}'s password is not saved in this home: give it with --password-stdin"
-            ),
-            ))
+            )))
         }
     };
     if let Some(sync) = &request.synchronous_commit {
@@ -551,10 +539,9 @@ impl Update {
         let binding = self.record.binding();
         let current = StoreRecord::read(home_dir, name)?.filter(|r| r.binding() == binding);
         let Some(current) = current else {
-            return Err(refused(
-                "Conflict",
-                format!("Store {name} changed while its connection was checked; connect it again"),
-            ));
+            return Err(conflict(format!(
+                "Store {name} changed while its connection was checked; connect it again"
+            )));
         };
         current.unblocked()?;
         crate::admin::open::close::close(&current.postgresql_key(home_dir, name))?;
@@ -643,24 +630,24 @@ pub fn disconnect(home_dir: &Path, name: &StoreName, related: Related) -> Outcom
     let lock = layerfs_home::lock::home::take(home_dir)?;
     let store = crate::admin::record::store::lock(home_dir, name)?;
     let record = StoreRecord::read(home_dir, name)?
-        .ok_or_else(|| refused("NotFound", format!("no Store named {name}")))?;
+        .ok_or_else(|| not_found(format!("no Store named {name}")))?;
     if record.kind()? != StoreKind::Postgresql {
-        return Err(refused(
-            "InvalidInput",
-            format!("Store {name} is a sqlite Store; `layerfs store remove {name}` deletes it"),
-        ));
+        return Err(invalid_input(format!(
+            "Store {name} is a sqlite Store; `layerfs store remove {name}` deletes it"
+        )));
     }
     // leases, and Sandboxes: a Sandbox's daemon dials the server from its
     // machine, which holds no lease in this home (#535 §7.4)
     (related.store_idle)(home_dir, name)?;
     crate::admin::open::close::close(&record.postgresql_key(home_dir, name))?;
+    let users = crate::admin::open::lease::exclude_locked(home_dir, name)?;
     crate::data::project::export::sweep_dead_staging(home_dir, name, record.binding());
     std::fs::remove_dir_all(paths::store_dir(home_dir, name)).map_err(failed)?;
     login::forget(home_dir, name)?;
     layerfs_home::record::generation::moved(home_dir);
     // the worker's retire reads the record without a lock; it is sent once
     // this call's locks are released, so no call waits on them meanwhile
-    drop((store, lock));
+    drop((users, store, lock));
     crate::admin::host_worker::postgresql::retire(home_dir, name, record.login_revision());
     Ok(disconnected(name))
 }
@@ -695,7 +682,10 @@ pub fn compact_status(record: &StoreRecord) -> SdkValue {
     let Ok(url) = url(record) else {
         return SdkValue::Null;
     };
-    match layerfs_persistence::postgresql_compact_status(&url, SCHEMA) {
+    let Ok(schema) = crate::admin::maintenance::upgrade::postgresql_schema(record) else {
+        return SdkValue::Null;
+    };
+    match layerfs_persistence::postgresql_compact_status(&url, &schema) {
         Ok(Some(op)) => crate::admin::maintenance::compact_report::compact_status(&op.status()),
         _ => SdkValue::Null,
     }

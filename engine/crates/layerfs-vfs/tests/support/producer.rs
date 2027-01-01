@@ -209,7 +209,9 @@ pub fn hold(b: &Bench, serial: u64) -> OpenFile {
         });
     assert!(opened.result.is_ok(), "{:?}", opened.result);
     let file = opened.open_candidate.unwrap();
-    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, serial, 1, None)
+        .unwrap();
     file
 }
 pub fn unhold(b: &Bench, file: OpenFile) {
@@ -235,7 +237,9 @@ pub fn look(b: &Bench, serial: u64) -> u64 {
 }
 pub fn unlook(b: &Bench, serial: u64) {
     let mount = b.overlay.retained_kernel_mount().unwrap().unwrap();
-    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, serial, 1, None)
+        .unwrap();
 }
 /// Bounded maintenance until idle.
 pub fn drain(b: &Bench) {

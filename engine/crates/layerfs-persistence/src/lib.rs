@@ -31,7 +31,7 @@ pub use backend::postgresql::session::connection::{
 pub use backend::postgresql::session::first::FirstRead;
 pub use backend::postgresql::session::reopen::one_call;
 pub use backend::sqlite::acquisition::AcquisitionProvider;
-pub use backend::sqlite::compact::{compact_op_status, CompactOpStatus};
+pub use backend::sqlite::compact::{checked_compact_op_status, compact_op_status, CompactOpStatus};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use backend::sqlite::lifecycle::headroom::STORE_HEADROOM_BYTES;
 pub use backend::sqlite::lifecycle::heads::{heads_digest, read_heads};

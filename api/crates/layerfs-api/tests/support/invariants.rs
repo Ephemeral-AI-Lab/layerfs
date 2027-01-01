@@ -475,7 +475,9 @@ fn assert_no_disk_leftovers(root: &Path, store: &str) {
             let name = entry.file_name();
             let s = name.to_string_lossy();
             assert!(
-                !s.starts_with(".restore-") && !s.ends_with(".uploading"),
+                !s.starts_with(".restore-")
+                    && !s.ends_with(".uploading")
+                    && !s.starts_with(".lfs-rebuild-"),
                 "I5 staging entry remained: {}",
                 entry.path().display()
             );

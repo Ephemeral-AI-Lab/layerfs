@@ -7,7 +7,7 @@
 //! proves that it can go. NOT_RUN without
 //! `LAYERFS_TEST_POSTGRES_URL`.
 use crate::adversary::{Service, TestStore};
-use crate::fault_proxy::{assert_reached, steps, this_turn, Fault, FaultProxy};
+use crate::fault_proxy::{assert_reached, steps, Fault, FaultProxy, Take};
 use crate::rt::{self, t};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::{Owner, OwnerConfig, StoreService};
@@ -77,7 +77,7 @@ fn postgresql_calls_that_lose_their_connection_give_their_slots_back() {
     service.stop();
     // By the armed call's code, change index and what the next write answers.
     let mut answers = BTreeMap::<(String, Option<i64>, String), Vec<u64>>::new();
-    for n in this_turn("lost-slots", steps(&window.log, Fault::Drop)) {
+    for n in Take::Whole.of("lost-slots", steps(&window.log, Fault::Drop)) {
         let service = one_slot(&store, &proxied);
         proxy.arm(Some((n, Fault::Drop)));
         let refusal = never_commits(&service);

@@ -85,16 +85,11 @@ fn revisions(
     service: &StoreService,
     name: &str,
     file: &str,
-    size: Option<i64>,
+    size: Option<usize>,
     batching: Batching,
 ) -> Result<SdkValue, SdkRefusal> {
     let stack = stack(service);
     let (reader, snap) = root::open(&service.store, &stack, name)?;
-    let args = SdkValue::Map(
-        size.map(|size| ("pageSize".to_owned(), SdkValue::Int(size)))
-            .into_iter()
-            .collect(),
-    );
     revision::list(
         &service.store,
         &reader,
@@ -102,7 +97,7 @@ fn revisions(
         revision::Request {
             path: file,
             traversal: "provenance",
-            page: query::result_page(&args)?,
+            limit: size.unwrap_or(50),
             branch: rt::BRANCH,
             continuation: None,
             stack: stack.id,

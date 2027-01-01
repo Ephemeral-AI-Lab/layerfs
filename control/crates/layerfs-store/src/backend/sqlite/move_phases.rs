@@ -61,6 +61,13 @@ fn unchanged(name: &str, to: &str) -> SdkValue {
     ])
 }
 
+#[derive(Default)]
+struct Transfer {
+    written: Option<Op>,
+    // Local to this call. A killed caller still recovers from the send marker.
+    partial: bool,
+}
+
 fn transfer(
     home: &Path,
     events: &mut Events<'_>,
@@ -69,9 +76,9 @@ fn transfer(
     related: Related,
 ) -> Outcome {
     let home = home.to_path_buf();
-    let call = intent::MOVE;
-    let mut written = None;
-    let result = run(&home, events, name, target, call, &mut written, related);
+    let mut transfer = Transfer::default();
+    let result = run(&home, events, name, target, &mut transfer, related);
+    let written = transfer.written;
     let mut settled = Ok(());
     if let (Err((phase, refusal)), Some(op)) = (&result, &written) {
         let stopped = refusal.code == "Stopped";
@@ -85,7 +92,8 @@ fn transfer(
         // its target's partial copy in `leftovers` and drops the intent that
         // named that machine, so the doctor reports it and the next move or
         // remove deletes it there (§7.3 P6; #225 §5.9)
-        let leftover_kind = if !uncertain && matches!(*phase, "send" | "verify" | "install") {
+        let partial = transfer.partial && matches!(*phase, "send" | "verify" | "install");
+        let leftover_kind = if !uncertain && partial {
             Some(Kind::Partial)
         } else if stopped && *phase == "record" {
             Some(Kind::StoreCopy)
@@ -159,8 +167,7 @@ fn run(
     events: &mut Events<'_>,
     name: &str,
     target: &str,
-    call: &str,
-    written: &mut Option<Op>,
+    transfer: &mut Transfer,
     related: Related,
 ) -> Phased<SdkValue> {
     let home = home.to_path_buf();
@@ -231,7 +238,7 @@ fn run(
     )?;
     let (mut source, mut target_side) = at("check", reach(&home, name, &from, &to))?;
     let args = SdkValue::map([("from", SdkValue::text(&from)), ("to", SdkValue::text(&to))]);
-    let op = at("check", Op::begin(call, "check", args))?;
+    let op = at("check", Op::begin(intent::MOVE, "check", args))?;
     let binding = record
         .binding()
         .ok_or_else(|| ("check", refused("InvalidInput", "Store record binding")))?;
@@ -268,7 +275,7 @@ fn run(
         )
         .map_err(|r| stop_check(r, Some(&from))),
     )?;
-    let op = written.insert(op);
+    let op = transfer.written.insert(op);
     let _lease = at(
         "check",
         settle_stoppable(&home, name, related, op, Some(&stop_flag))
@@ -293,7 +300,7 @@ fn run(
     phases(
         &home,
         events,
-        written,
+        transfer,
         name,
         (&from, &mut source, binding),
         (&to, &mut target_side),
@@ -352,6 +359,15 @@ fn reach(home: &Path, name: &str, from: &str, to: &str) -> Result<(Executor, Exe
             format!("machine {to} already holds a Store file named {name}"),
         ));
     }
+    // Cleanup has already had its chance. Never assign a fresh owner
+    // to unresolved staging, including an empty file. Older workers
+    // reported only the length.
+    if there.get_bool("incoming") || there.get_int("incoming_bytes").unwrap_or(0) > 0 {
+        return Err(refused(
+            "Conflict",
+            "the destination has unresolved staging",
+        ));
+    }
     let size = |field| held.get_int(field).unwrap_or(0).max(0) as u64;
     let bytes = size("bytes").saturating_add(size("wal_bytes"));
     let Some(free) = there.get_int("free") else {
@@ -379,29 +395,6 @@ type Phased<T> = std::result::Result<T, (&'static str, SdkRefusal)>;
 
 fn at<T>(phase: &'static str, result: Result<T>) -> Phased<T> {
     result.map_err(|refusal| (phase, refusal))
-}
-
-/// Enters `phase`: shown as progress (with `bytes` done and total while
-/// sending) and written to the record's `op`.
-fn enter(
-    home: &Path,
-    events: &mut Events<'_>,
-    op: &mut Op,
-    name: &str,
-    phase: &'static str,
-    where_machine: &str,
-    bytes: Option<(u64, u64)>,
-) -> Phased<()> {
-    let stop_flag = events.stop().share();
-    progress(events, phase, bytes);
-    let home = home.to_path_buf();
-    advance_stop(&home, name, op, phase, Some(&stop_flag)).map_err(|r| {
-        if r.code == "Stopped" {
-            (phase, stopped(Some(phase), false, Some(where_machine)))
-        } else {
-            (phase, r)
-        }
-    })
 }
 
 /// Completes the incomplete project records of Store `name` from the Store
@@ -510,65 +503,87 @@ fn entries_where_held(home: &Path, name: &str) -> Result<()> {
 fn phases(
     home: &Path,
     events: &mut Events<'_>,
-    written: &mut Option<Op>,
+    transfer: &mut Transfer,
     name: &str,
     (from, source, binding): (&str, &mut Executor, &[u8]),
     (to, target): (&str, &mut Executor),
 ) -> Phased<SdkValue> {
-    let op = written.as_mut().expect("move admitted");
-    let stop_here = |phase: &'static str, committed: bool, machine: &str| {
+    let op = transfer.written.as_mut().expect("move admitted");
+    let stop_here = |phase: &'static str| {
+        let committed = phase == "retire";
+        let machine = if committed { to } else { from };
         (phase, stopped(Some(phase), committed, Some(machine)))
     };
-    let map_step = |phase: &'static str, committed: bool, machine: &str, res: Result<SdkValue>| {
-        res.map_err(|r| {
+    let phase_error = |phase| {
+        move |r: SdkRefusal| {
             if r.code == "Stopped" {
-                stop_here(phase, committed, machine)
+                stop_here(phase)
             } else {
                 (phase, r)
             }
-        })
+        }
     };
     if events.stopped() {
-        return Err(stop_here("check", false, from));
+        return Err(stop_here("check"));
     }
     let home = home.to_path_buf();
     // the Store's record travels with the snapshot: a crashed opener's
     // leftover write-ahead log is checkpointed through its binding
-    let store_record = at("snapshot", StoreRecord::of(&home, name))?;
-    if store_record.binding() != Some(binding)
-        || store_record.field(op::FIELD) != Some(op.to_record())
-    {
-        return Err(("snapshot", refused("Conflict", "move ownership changed")));
-    }
+    let owned = |phase| {
+        let record = at(phase, StoreRecord::of(&home, name))?;
+        if record.binding() != Some(binding)
+            || record.sqlite_machine() != Some(from)
+            || record.field(op::FIELD) != Some(op.to_record())
+        {
+            return Err((phase, refused("Conflict", "move ownership changed")));
+        }
+        Ok(record)
+    };
+    let store_record = owned("snapshot")?;
     progress(events, "snapshot", None);
     if events.stopped() {
-        return Err(stop_here("snapshot", false, from));
+        return Err(stop_here("snapshot"));
     }
-    let snapshot = map_step(
+    let snapshot = step_observed(
+        &home,
+        events,
         "snapshot",
-        false,
-        from,
-        step_observed(
-            &home,
-            events,
-            "snapshot",
-            source,
-            &StepFrame {
-                store: name.to_owned(),
-                store_record: Some(store_record.into_record()),
-                step: StoreStep::Snapshot,
-            }
-            .placement(op.id()),
-        ),
-    )?;
-    let total = snapshot.get_int("bytes").unwrap_or(0) as u64;
+        source,
+        &StepFrame {
+            store: name.to_owned(),
+            store_record: Some(store_record.into_record()),
+            step: StoreStep::Snapshot,
+        }
+        .placement(op.id()),
+    )
+    .map_err(phase_error("snapshot"))?;
+    let total = snapshot
+        .get_int("bytes")
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| ("snapshot", refused("Failed", "missing snapshot length")))?;
     stage!("store.move", "AfterSnapshot", events.stopped());
+    if events.stopped() {
+        return Err(stop_here("snapshot"));
+    }
     // send, in pieces through this process
     let mut offset = 0u64;
-    enter(&home, events, op, name, "send", from, Some((0, total)))?;
+    // Only send can create staging. A dead snapshot must not require
+    // contacting the target just to remove the untouched local Store.
+    {
+        let _lock = store::lock_stoppable(&home, name, Some(events.stop_flag()))
+            .map_err(phase_error("snapshot"))?;
+        let record = owned("snapshot")?;
+        let next = op.clone().at("send");
+        record
+            .with(op::FIELD, next.to_record().clone())
+            .write(&home)
+            .map_err(phase_error("snapshot"))?;
+        *op = next;
+    }
+    progress(events, "send", Some((0, total)));
     loop {
         if events.stopped() {
-            return Err(stop_here("send", false, from));
+            return Err(stop_here("send"));
         }
         let mut piece = at(
             "send",
@@ -587,33 +602,39 @@ fn phases(
             ),
         )?;
         if events.stopped() {
-            return Err(stop_here("send", false, from));
+            return Err(stop_here("send"));
         }
         let bytes = match take_field(&mut piece, "bytes") {
             Some(SdkValue::Bytes(bytes)) => bytes,
-            _ => Vec::new(),
+            _ => return Err(("send", refused("Failed", "missing snapshot bytes"))),
         };
-        if bytes.is_empty() && offset > 0 {
-            break;
-        }
         let len = bytes.len() as u64;
-        at(
-            "send",
-            super::family::dispatch_step(
-                &home,
-                target,
-                std::borrow::Cow::Owned(
-                    StepFrame::on(name, StoreStep::Write { offset, bytes }).placement(op.id()),
-                ),
+        if len != CHUNK.min(total - offset) {
+            return Err(("send", refused("Failed", "snapshot length changed")));
+        }
+        let write = super::family::dispatch_step(
+            &home,
+            target,
+            std::borrow::Cow::Owned(
+                StepFrame::on(name, StoreStep::Write { offset, bytes }).placement(op.id()),
             ),
-        )?;
+        );
+        // Only a collision on the first write proves we created nothing.
+        // Older workers also answer Exists if a Store appears mid-transfer.
+        if offset == 0 {
+            transfer.partial = !matches!(&write, Err(r) if r.code == "Exists");
+        }
+        let ack = at("send", write)?;
         offset += len;
+        if ack.get_int("bytes") != Some(offset as i64) {
+            return Err(("send", refused("Unknown", "unconfirmed staged bytes")));
+        }
         progress(events, "send", Some((offset, total)));
         stage!("store.move", "DuringSend", events.stopped());
         if events.stopped() {
-            return Err(stop_here("send", false, from));
+            return Err(stop_here("send"));
         }
-        if offset == total || len < CHUNK {
+        if offset == total {
             break;
         }
     }
@@ -621,7 +642,7 @@ fn phases(
     // verify, install
     progress(events, "verify", None);
     if events.stopped() {
-        return Err(stop_here("verify", false, from));
+        return Err(stop_here("verify"));
     }
     let text = |field| snapshot.get_text(field).map(str::to_owned);
     let digest = StoreStep::Verify {
@@ -629,39 +650,41 @@ fn phases(
         sha256: text("sha256"),
         heads: text("heads"),
     };
-    map_step(
+    let verified = step_observed(
+        &home,
+        events,
         "verify",
-        false,
-        from,
-        step_observed(
-            &home,
-            events,
-            "verify",
-            target,
-            &StepFrame::on(name, digest).placement(op.id()),
-        ),
-    )?;
+        target,
+        &StepFrame::on(name, digest).placement(op.id()),
+    )
+    .map_err(phase_error("verify"))?;
+    for key in ["bytes", "sha256", "heads"] {
+        if verified.get(key).is_none() || verified.get(key) != snapshot.get(key) {
+            return Err(("verify", refused("Failed", "unconfirmed Store digest")));
+        }
+    }
     stage!("store.move", "AfterVerify", events.stopped());
     if events.stopped() {
-        return Err(stop_here("install", false, from));
+        return Err(stop_here("install"));
     }
     // install puts the target's copy in place, which no step undoes with
     // certainty: from here until the record names the target a crash leaves
     // both copies, so the intent is written uncertain before it (H4–H6); the
     // next move deletes the copy the record does not name
-    enter(&home, events, op, name, "install", from, None)?;
-    map_step(
+    progress(events, "install", None);
+    advance_stop(&home, name, op, "install", Some(events.stop_flag()))
+        .map_err(phase_error("install"))?;
+    let installed = step_observed(
+        &home,
+        events,
         "install",
-        false,
-        from,
-        step_observed(
-            &home,
-            events,
-            "install",
-            target,
-            &StepFrame::on(name, StoreStep::Install).placement(op.id()),
-        ),
-    )?;
+        target,
+        &StepFrame::on(name, StoreStep::Install).placement(op.id()),
+    )
+    .map_err(phase_error("install"))?;
+    if installed.get_text("installed").is_none_or(str::is_empty) {
+        return Err(("install", refused("Unknown", "unconfirmed installation")));
+    }
     stage!("store.move", "AfterInstall", events.stopped());
     // record: the Store is on `to` from here on. The same write records
     // that the source's copy is not yet retired and keeps `op`, certain, at
@@ -669,7 +692,7 @@ fn phases(
     // use on `to` and a copy the next move deletes first
     progress(events, "record", None);
     if events.stopped() {
-        return Err(stop_here("record", false, from));
+        return Err(stop_here("record"));
     }
     if matches!(source, Executor::Local) || matches!(target, Executor::Local) {
         complete_records(&home, name, op.name());
@@ -755,13 +778,13 @@ fn phases(
     // with the project entries a worker keeps there
     progress(events, "retire", None);
     if events.stopped() {
-        return Err(stop_here("retire", true, to));
+        return Err(stop_here("retire"));
     }
     let now = at("retire", StoreRecord::of(&home, name))?;
     // No later record can grant the original move new deletion rights.
     if now.sqlite_machine() != Some(to) || now.binding() != Some(binding) {
         // This record can no longer identify the owner or settle our move.
-        *written = None;
+        transfer.written = None;
         let mut cause = refused(
             "Conflict",
             "move authority changed before source retirement",
@@ -783,18 +806,14 @@ fn phases(
         Executor::Local => StoreStep::Retire,
         Executor::Worker(_) => StoreStep::Remove,
     };
-    map_step(
+    step_observed(
+        &home,
+        events,
         "retire",
-        true,
-        to,
-        step_observed(
-            &home,
-            events,
-            "retire",
-            source,
-            &StepFrame::on(name, retire).placement(op.id()),
-        ),
-    )?;
+        source,
+        &StepFrame::on(name, retire).placement(op.id()),
+    )
+    .map_err(phase_error("retire"))?;
     stage!("store.move", "AfterRetire", events.stopped());
     // the source's copy is gone: no stop is read from here on, and the
     // bookkeeping that says so runs to its end (S2, B4); a record that

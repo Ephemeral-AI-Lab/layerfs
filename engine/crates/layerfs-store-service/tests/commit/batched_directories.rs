@@ -274,9 +274,9 @@ fn directory_rewrites_are_batched_sqlite() {
         &store,
         Pins {
             // #1409 (pages carried through the Commit): 41, 46 and 35 before.
-            add: (8, 40),
-            again: (10, 44),
-            remove: (8, 34),
+            add: (8, 41),
+            again: (10, 45),
+            remove: (8, 35),
         },
     );
 }

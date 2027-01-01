@@ -84,13 +84,14 @@ impl Op {
     /// to its caller to end there): [`StoreUrl::Unused`].
     pub fn store_url(self) -> StoreUrl {
         match self {
-            Self::Mount | Self::Commit | Self::Status => StoreUrl::Dialled,
+            Self::Mount | Self::Status => StoreUrl::Dialled,
             Self::SandboxClose => StoreUrl::Cleanup,
             Self::SandboxCreate
             | Self::ListWorkspaces
             | Self::Capacity
             | Self::Exec
             | Self::ExecCancel
+            | Self::Commit
             | Self::Unmount => StoreUrl::Unused,
         }
     }
@@ -153,6 +154,9 @@ pub enum Call {
         force: bool,
         held: Option<Vec<String>>,
     },
+    /// A non-forced sandbox.close for an interrupted create. Never forget
+    /// a runtime or close a replacement with a different generation.
+    CloseClaim(String),
     /// `sandbox.list_workspaces`, with the Workspace `path` it may name.
     ListWorkspaces { path: Option<String> },
     /// `backend.daemon.connection_failures`: its daemon's control-capacity
@@ -239,7 +243,7 @@ impl Call {
     pub fn op(&self) -> Op {
         match self {
             Self::Create { .. } => Op::SandboxCreate,
-            Self::Close { .. } => Op::SandboxClose,
+            Self::Close { .. } | Self::CloseClaim(_) => Op::SandboxClose,
             Self::ListWorkspaces { .. } => Op::ListWorkspaces,
             Self::Capacity => Op::Capacity,
             Self::Mount { .. } => Op::Mount,
@@ -415,7 +419,4 @@ pub struct Started {
     pub network: Option<String>,
     /// Its daemon's endpoint in the machine and control keys (a worker's).
     pub control: Option<SdkValue>,
-    /// True when `serve::create` returned an already-committed runtime matching
-    /// the caller's `place` during takeover (no second runtime was started).
-    pub existing: bool,
 }

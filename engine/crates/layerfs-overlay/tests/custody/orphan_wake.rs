@@ -1,7 +1,4 @@
-//! An orphan parked behind a captured generation is woken when nothing awaits
-//! that generation any more: not by a capture that settles while a captured
-//! reader still holds it, and then by the reader's last release. The layer a
-//! forgotten file leaves in a captured generation waits and wakes the same way.
+//! Cleanup of all layers waits for capture settlement and every reader release.
 use crate::support::fixture as payload_support;
 
 use layerfs_overlay::*;
@@ -22,7 +19,7 @@ fn idle(db: &Overlay) -> bool {
     }
     false
 }
-/// Parked and ready maintenance items now.
+/// Held and ready maintenance items now.
 fn waiting(db: &Overlay) -> (u64, u64) {
     let counts = db.resources().unwrap().counts;
     (
@@ -68,12 +65,7 @@ fn unlink(db: &Overlay, file: &File, open: bool) -> Option<OpenFile> {
 /// generation, settles the capture, then releases the reader. Everything is
 /// observed first and asserted last, so the custody is released also when
 /// the old code fails an assertion.
-fn settle_while_held(
-    label: &str,
-    settle: impl FnOnce(&Overlay, Capture),
-    seed: u8,
-    settled_parked: u64,
-) {
+fn settle_while_held(label: &str, settle: impl FnOnce(&Overlay, Capture), seed: u8) {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([seed; 32]).unwrap();
@@ -81,7 +73,7 @@ fn settle_while_held(
     let (reader, open) = (reader.unwrap(), unlink(&db, &file, true).unwrap());
     kernel_close_open_file(&db, open).unwrap();
     assert!(idle(&db), "close parks the sealed layer cleanup");
-    assert_eq!(waiting(&db), (1, 0));
+    assert_eq!(waiting(&db), (3, 0));
 
     settle(&db, capture);
     let ends = idle(&db);
@@ -100,8 +92,8 @@ fn settle_while_held(
     );
     assert_eq!(
         held,
-        (settled_parked, 0),
-        "{label}: the sealed layer cleanup stays parked"
+        (4, 0),
+        "{label}: all three layers and the capture task stay held"
     );
     assert_eq!(
         kept, 1,
@@ -118,7 +110,7 @@ fn settle_while_held(
     assert_eq!(
         after_release,
         (0, 0),
-        "{label}: the release woke the parked cleanup"
+        "{label}: the release resumed cleanup"
     );
     assert_eq!(
         (
@@ -137,7 +129,6 @@ fn install_does_not_wake_an_orphan_while_a_captured_reader_holds_its_generation(
         "install",
         |db, capture| db.install(capture, [153; 32]).unwrap(),
         161,
-        2,
     );
 }
 
@@ -147,7 +138,6 @@ fn a_failed_capture_does_not_wake_an_orphan_while_a_captured_reader_holds_its_ge
         "failed capture",
         |db, capture| db.resolve_failed_capture(capture).unwrap(),
         162,
-        2,
     );
 }
 
@@ -171,7 +161,7 @@ fn a_released_reader_does_not_wake_an_orphan_while_the_capture_still_awaits_its_
     let end = db.resources().unwrap();
 
     assert!(ends, "a release before the install: the drain does not end");
-    assert_eq!(before, (1, 0), "the cleanup stays parked until the install");
+    assert_eq!(before, (3, 0), "the cleanup stays parked until the install");
     assert_eq!(cells, 1, "the sealed payload waits for the install");
     assert!(installed);
     assert_eq!(
@@ -197,7 +187,7 @@ fn install_wakes_an_orphan_that_only_the_capture_held_back() {
     let (file, capture, _) = sealed(&db, false);
     let open = unlink(&db, &file, true).unwrap();
     kernel_close_open_file(&db, open).unwrap();
-    let parked = idle(&db) && waiting(&db) == (1, 0);
+    let parked = idle(&db) && waiting(&db) == (3, 0);
     let cells = db.resources().unwrap().counts.payload_cells;
 
     db.install(capture, [166; 32]).unwrap();
@@ -304,15 +294,15 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         lookup_and_unlink(&db, mount, source, 70, 64);
-        assert_eq!(db.deferred_orphan_counts(), (1, 1));
+        assert_eq!(db.deferred_orphan_count(), 1);
         db.release_base_source(source).unwrap();
 
         let capture = db.capture().unwrap();
         db.install(capture, [170; 32]).unwrap();
         assert!(idle(&db));
-        assert_eq!(db.deferred_orphan_counts().0, 1);
+        assert_eq!(db.deferred_orphan_count(), 1);
 
-        db.kernel_forget(mount, 70, 1).unwrap();
+        db.kernel_forget_owner(mount, 70, 1, None).unwrap();
         assert!(idle(&db));
         let end = db.resources().unwrap();
         assert_eq!(end.open.orphan_files, 0);
@@ -329,7 +319,7 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         lookup_and_unlink(&db, mount, source, 71, 64);
-        assert_eq!(db.deferred_orphan_counts(), (1, 1));
+        assert_eq!(db.deferred_orphan_count(), 1);
         db.release_base_source(source).unwrap();
 
         let capture = db.capture().unwrap();
@@ -337,10 +327,10 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         assert!(idle(&db));
         // Folding the failed capture touches the held orphan through put_inode_domain,
         // materializing its generation=-1 row cleanly.
-        assert_eq!(db.deferred_orphan_counts().0, 0);
+        assert_eq!(db.deferred_orphan_count(), 0);
         assert_eq!(db.resources().unwrap().open.orphan_files, 1);
 
-        db.kernel_forget(mount, 71, 1).unwrap();
+        db.kernel_forget_owner(mount, 71, 1, None).unwrap();
         assert!(idle(&db));
         let end = db.resources().unwrap();
         assert_eq!(end.open.orphan_files, 0);
@@ -348,7 +338,7 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         db.close().unwrap();
     }
 
-    // 3) `generation_held` path: FORGET while a captured reader holds the orphan's
+    // 3) `maintenance_held` path: FORGET while a captured reader holds the orphan's
     // generation must fall back to the normal release path and park until release.
     {
         let temp = Temp::new();
@@ -357,14 +347,14 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         lookup_and_unlink(&db, mount, source, 72, 64);
-        assert_eq!(db.deferred_orphan_counts(), (1, 1));
+        assert_eq!(db.deferred_orphan_count(), 1);
         db.release_base_source(source).unwrap();
 
         let capture = db.capture().unwrap();
         let reader = db.acquire_captured_reader(capture, 1).unwrap();
 
         // FORGET while generation 1 is held by both capture and captured reader.
-        db.kernel_forget(mount, 72, 1).unwrap();
+        db.kernel_forget_owner(mount, 72, 1, None).unwrap();
         assert!(idle(&db));
         assert_eq!(db.resources().unwrap().open.orphan_files, 0);
         // The tombstone in gen 1 is held until capture settles and reader leaves.
@@ -433,7 +423,7 @@ fn forgotten_before_the_reader(
         .unwrap();
     db.reply_attempted(publication).unwrap();
     db.release_base_source(source).unwrap();
-    db.kernel_forget(mount, 7, 1).unwrap();
+    db.kernel_forget_owner(mount, 7, 1, None).unwrap();
     let parked = idle(&db);
 
     let reader = db.acquire_captured_reader(capture, 1).unwrap();

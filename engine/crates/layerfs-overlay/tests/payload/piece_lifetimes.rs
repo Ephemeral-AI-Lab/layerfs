@@ -366,7 +366,16 @@ fn a_closed_workspace_retains_its_pieces_until_file_disposal() {
     scatter(&mut file, &content, 150);
     db.close().unwrap();
     db.release_base_source(closed_source).unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert!(db.retained_kernel_mount().unwrap().is_none());
     assert_eq!(
         rows(&db, ()).0,
         150,

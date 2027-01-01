@@ -5,7 +5,7 @@ use super::requests::FileApply;
 use super::write::{answer, base, mode, of_change, on_main};
 use super::Change;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -37,10 +37,9 @@ fn not_text_mode(value: &SdkValue) -> SdkRefusal {
         SdkValue::Map(_) => "a map".to_owned(),
         SdkValue::Text(_) | SdkValue::Null => "text".to_owned(),
     };
-    refused(
-        "InvalidInput",
-        format!("`mode` is octal text of four digits, 0000 to 7777, such as 0644; not {given}"),
-    )
+    invalid_input(format!(
+        "`mode` is octal text of four digits, 0000 to 7777, such as 0644; not {given}"
+    ))
 }
 
 /// One change of `file.apply` as the Store takes it: its fields under the
@@ -57,13 +56,10 @@ pub(crate) fn owned_change(mut fields: Vec<(String, SdkValue)>) -> Result<SdkVal
     let mut removal = false;
     for (name, value) in &mut fields {
         if !CHANGE_FIELDS.contains(&name.as_str()) {
-            return Err(refused(
-                "InvalidInput",
-                format!(
-                    "`{name}` is not a change field; a change uses {}",
-                    CHANGE_FIELDS.join(", ")
-                ),
-            ));
+            return Err(invalid_input(format!(
+                "`{name}` is not a change field; a change uses {}",
+                CHANGE_FIELDS.join(", ")
+            )));
         }
         match (name.as_str(), &*value) {
             ("content", SdkValue::Bytes(_)) => "bytes".clone_into(name),
@@ -96,9 +92,7 @@ pub(crate) fn owned_change(mut fields: Vec<(String, SdkValue)>) -> Result<SdkVal
 /// `from`, which the Store calls `from` and `at`.
 fn copy_fields(fields: &mut [(String, SdkValue)]) -> Result<(), SdkRefusal> {
     if !fields.iter().any(|(name, _)| name == "path") {
-        return Err(refused(
-            "InvalidInput",
-            "a cp change names the path copied as `path`, and the Branch or Commit it is copied as as `from`",
+        return Err(invalid_input("a cp change names the path copied as `path`, and the Branch or Commit it is copied as as `from`",
         ));
     }
     for (name, _) in fields.iter_mut() {

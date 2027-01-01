@@ -1,5 +1,5 @@
 //! `branch.publish`.
-use crate::families::args::{project, text, Answer};
+use crate::families::args::{text, Answer};
 use crate::{history::branch, lookup, StoreService};
 use layerfs_protocol::sdk::SdkValue;
 
@@ -8,8 +8,9 @@ use layerfs_protocol::sdk::SdkValue;
 /// main is not at `expected`, or moved since the Branch forked unless
 /// `force` asks for the overwrite.
 pub fn publish(service: &StoreService, args: &SdkValue) -> Answer {
-    let stack = project(service, args)?;
-    let named = lookup::branch(&service.store, &stack, text(args, "branch")?)?;
+    let stack = lookup::project_to_move(&service.store, text(args, "project")?)?;
+    let named = lookup::branch(&service.store, &stack, text(args, "branch")?)
+        .map_err(|error| lookup::before("publication", error))?;
     branch::publish(
         &service.store,
         &stack,
