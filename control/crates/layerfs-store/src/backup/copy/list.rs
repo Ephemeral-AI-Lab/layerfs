@@ -67,9 +67,12 @@ pub fn list_stores(driver: &dyn Driver) -> Result<Vec<Copy>, RemoteError> {
             .is_none_or(|m| !m.contains_key(pieces::BYTES))
         {
             let piece = format!("{}.piece-", entry.name);
-            let pieced: u64 = listed
+            // The driver lists in name order: seek once, then visit only
+            // the adjacent names with this copy's piece prefix.
+            let start = listed.partition_point(|other| other.name.as_str() < piece.as_str());
+            let pieced: u64 = listed[start..]
                 .iter()
-                .filter(|other| other.name.starts_with(&piece))
+                .take_while(|other| other.name.starts_with(&piece))
                 .map(|other| other.bytes)
                 .sum();
             if pieced > 0 {

@@ -2,6 +2,7 @@ mod copies;
 #[path = "../../src/backup/copy/guard.rs"]
 mod guard;
 mod guard_tests;
+mod list_ordered;
 mod load_stop;
 mod progress;
 mod restore_install;

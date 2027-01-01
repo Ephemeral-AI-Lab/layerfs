@@ -364,6 +364,9 @@ impl Driver for S3Client {
                 });
             }
             if xml_text(&text, "IsTruncated").as_deref() != Some("true") {
+                if !found.is_sorted_by(|a, b| a.name <= b.name) {
+                    found.sort_by(|a, b| a.name.cmp(&b.name));
+                }
                 return Ok(found);
             }
             token = Some(
