@@ -71,55 +71,52 @@ impl State<'_> {
             }
         }
         self.read_back()?;
-        let members: Members = self
-            .packer
-            .ready()
-            .iter()
-            .flat_map(|p| &p.members)
-            .map(|(l, m)| (l.object_id, (*l, m.references.clone(), m.measured, m.depth)))
+        // Sealed packs own the reference lists until registration. Only
+        // the location, base and depth need to travel with a publication.
+        let wave = || self.packer.ready().iter().flat_map(|p| &p.members);
+        let members: Members = wave()
+            .map(|(l, m)| (l.object_id, (*l, m.measured, m.depth)))
             .collect();
-        let external: Vec<_> = members
-            .values()
-            .flat_map(|(_, refs, ..)| refs.iter().copied())
+        let mut external: Vec<_> = wave()
+            .flat_map(|(_, m)| m.references.iter().copied())
             .filter(|id| !members.contains_key(id))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .collect();
+        external.sort_unstable();
+        external.dedup();
         // Located and checked a cache's worth at a time, so each check finds
         // its id still located rather than locating it alone again.
-        let mut available = BTreeSet::new();
         for slice in external.chunks(crate::policy::READ_OBJECT_LIMIT) {
             self.storage.source.locate(slice)?;
             for id in slice.iter().copied() {
                 if self.storage.source.location(id, i64::MAX)?.is_none() {
-                    let parent = members
-                        .iter()
-                        .find(|(_, (_, refs, ..))| refs.contains(&id))
-                        .map(|(id, _)| *id)
+                    let parent = wave()
+                        .filter(|(_, m)| m.references.contains(&id))
+                        .map(|(l, _)| l.object_id)
+                        .min()
                         .ok_or(StorageError::Integrity("closure parent"))?;
                     return Err(StorageError::MissingDependency {
                         object: parent,
                         reference: id,
                     });
                 }
-                available.insert(id);
             }
         }
         let mut counts = BTreeMap::new();
         let mut dependents = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
         let mut frontier = BTreeSet::new();
-        for (id, (_, refs, ..)) in &members {
-            let unresolved: Vec<_> = refs
-                .iter()
-                .filter(|id| !available.contains(id))
-                .copied()
-                .collect();
-            counts.insert(*id, unresolved.len());
-            if unresolved.is_empty() {
-                frontier.insert(*id);
+        for (location, member) in wave() {
+            let id = location.object_id;
+            let mut count = 0usize;
+            for reference in &member.references {
+                if members.contains_key(reference) {
+                    dependents.entry(*reference).or_default().push(id);
+                    count += 1;
+                }
             }
-            for reference in unresolved {
-                dependents.entry(reference).or_default().push(*id);
+            if count == 0 {
+                frontier.insert(id);
+            } else {
+                counts.insert(id, count);
             }
         }
         let mut order = Vec::with_capacity(members.len());
@@ -161,7 +158,7 @@ impl State<'_> {
                 .push(crate::location::InodeValueRow { ordinal, value });
         }
         for id in order {
-            let (location, _, measured, depth) = &members[&id];
+            let (location, measured, depth) = &members[&id];
             let sealed = self
                 .packer
                 .sealed(location.pack_id)
@@ -580,10 +577,8 @@ impl State<'_> {
     }
 }
 
-/// Each registered member's location, references, the place of its base and
-/// its depth, 0 for a FULL record.
-pub(super) type Members =
-    BTreeMap<ObjectId, (ObjectLocation, Vec<ObjectId>, Option<BasePlace>, u8)>;
+/// Location, base place and depth (zero for a FULL record).
+pub(super) type Members = BTreeMap<ObjectId, (ObjectLocation, Option<BasePlace>, u8)>;
 
 /// A captured wave sent on the publication peer, not yet acknowledged.
 pub(crate) struct InFlight {
@@ -632,7 +627,7 @@ pub(crate) fn counted(
             outcome.canonical_bytes += row.canonical_length as u64;
             if members
                 .get(&row.object_id)
-                .is_some_and(|member| member.3 > 0)
+                .is_some_and(|member| member.2 > 0)
             {
                 outcome.prefix_records += 1;
             } else {

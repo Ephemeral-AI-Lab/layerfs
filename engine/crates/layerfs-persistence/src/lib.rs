@@ -73,7 +73,7 @@ pub use postgres::config::{
 pub use storage::local_disk::{local_filesystem, one_kernel, NotLocal, LOCAL_NAMES};
 pub(crate) use storage::publication;
 pub use storage::spill::merge_records::{
-    MergeRecords, MergeRecordsWork, MergeScratch, BUFFER_BYTES, MERGE_LEASE, RESIDENT_BYTES,
+    MergeRecords, MergeRecordsWork, MergeScratch, MERGE_LEASE, RESIDENT_BYTES,
 };
 pub use storage::spill::sort::unnamed_file;
 pub use storage_provider::StorageProvider;

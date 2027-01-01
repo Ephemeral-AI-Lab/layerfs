@@ -136,7 +136,7 @@ pub struct CapturedNamespaceWork {
     pub update_capture_ns: u64,
     pub update_emit_ns: u64,
     /// Content's own state in the same scope: calls, keys read or changed
-    /// (one statement each in the overlay) and their time in nanoseconds.
+    /// in the private index and their time in nanoseconds.
     pub backing_calls: u64,
     pub backing_keys: u64,
     pub backing_ns: u64,

@@ -5,6 +5,7 @@ use super::{
     wire::{self, Tally},
 };
 use crate::filesystem::construction::{
+    input::view::OperationInput,
     reference_count::reduce::{FinalChange, ReferenceWork},
     serial_state::{RebuiltRoots, RecordPass},
 };
@@ -192,6 +193,12 @@ impl<'s, 'b, 'r> IndexedRows<'s, 'b, 'r> {
                 false => existing_row(touched, bases.next().flatten())?,
             };
             self.rows.push_back(row);
+        }
+        // Only the joined serials are final. The values iterator may have
+        // peeked ahead, and fresh membership used those same sealed rows.
+        if let (OperationInput::Streamed(input), Some(&last)) = (self.reducer.input, serials.last())
+        {
+            input.retire_inodes_through(last)?;
         }
         Ok(())
     }

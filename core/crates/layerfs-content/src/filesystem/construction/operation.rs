@@ -360,7 +360,10 @@ fn run_body<'b>(
     }
     let mut validation = ValidationWork::default();
     let topology = phases.phase("validate", || {
-        checked::check_operation(objects.base_reader(), input, state, &mut validation)
+        let topology =
+            checked::check_operation(objects.base_reader(), input, state, &mut validation)?;
+        state.retire_topology()?;
+        Ok(topology)
     })?;
     // Validation met every name and refused a directory bound twice. Only where
     // it met fewer new directories than there are is one left out, and only
@@ -732,7 +735,10 @@ fn run_body<'b>(
     // cleanup failure fails the operation before any root object exists, so a
     // successful result always means the ordering resources were released.
     *cleanup_attempted = true;
-    phases.phase("cleanup", || reducer.release())?;
+    phases.phase("cleanup", || {
+        reducer.release()?;
+        state.retire_construction()
+    })?;
     let root = match topology.base {
         Some(root) => root.with_inode_table(inode_table),
         None => FilesystemRoot::new(

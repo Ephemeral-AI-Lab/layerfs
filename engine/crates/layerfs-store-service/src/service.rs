@@ -141,9 +141,8 @@ impl StoreService {
     }
 
     /// Serves Store calls over `opened`; the overlay owner starts over
-    /// `template` when the first file-changing call needs it. Merges spill
-    /// past their resident bound to the template's folder, this process's
-    /// own (never the Store).
+    /// `template` when the first file-changing call needs it. PostgreSQL Saves
+    /// can cache private packs in the template's folder.
     fn later(opened: OpenedStore, template: &Path) -> Self {
         if let Some(folder) = template.parent() {
             opened

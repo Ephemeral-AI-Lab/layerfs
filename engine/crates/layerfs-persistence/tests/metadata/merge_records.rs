@@ -1,14 +1,9 @@
-//! #355: merge build records, kept by the merging process. Each merge sees
-//! only its own records and guarded batches apply whole or not at all.
-//! Records stay resident up to `RESIDENT_BYTES` (#364) and touch no file;
-//! past it they move to a private, nameless SQLite file of that one merge
-//! in the spill directory, behind a bounded write-back buffer, and go with
-//! the merge. A spilled merge answers exactly as a resident one.
+//! Guarded private construction records, pack spills and legacy lease cleanup.
 use crate::support;
 use layerfs_content::{
     EditRecordApply, EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
 };
-use layerfs_persistence::{MergeRecords, MergeScratch, BUFFER_BYTES, RESIDENT_BYTES};
+use layerfs_persistence::{MergeRecords, MergeScratch, RESIDENT_BYTES};
 use layerfs_storage::port::PersistenceError;
 use std::path::Path;
 use support::*;
@@ -24,24 +19,6 @@ fn put(n: u8, value: &[u8]) -> EditRecordChange {
         value: Some(value.to_vec()),
     }
 }
-
-/// Batches of 64 KiB values past `RESIDENT_BYTES`, then a key window: the
-/// merge's records are then all in its spill file.
-fn spill_to_file(records: &mut MergeRecords, kind: u32) -> u8 {
-    let big = vec![7; BUFFER_BYTES / 4];
-    let count = (RESIDENT_BYTES / big.len() + 1) as u8;
-    for n in 0..count {
-        let change = EditRecordChange {
-            key: key(kind, n),
-            expected: EditRecordExpected::Missing,
-            value: Some(big.clone()),
-        };
-        records.apply(vec![change]).unwrap();
-    }
-    records.keys_after(kind, None).unwrap();
-    count
-}
-
 /// The names in `directory`.
 fn names(directory: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(directory)
@@ -53,12 +30,12 @@ fn names(directory: &Path) -> Vec<String> {
 }
 
 #[test]
-fn records_are_private_guarded_and_spill_to_a_nameless_file() {
+fn records_are_private_guarded_and_use_no_file() {
     let t = Temp::new("merge-records");
     let scratch = MergeScratch::local(t.path().to_path_buf());
     assert_eq!(scratch.directory(), Some(t.path()));
-    let mut a = scratch.begin();
-    let mut b = scratch.begin();
+    let mut a = scratch.begin(RESIDENT_BYTES);
+    let mut b = scratch.begin(RESIDENT_BYTES);
     assert_eq!(
         a.apply(vec![put(1, b"one"), put(2, b"two"), put(3, b"")])
             .unwrap(),
@@ -104,38 +81,36 @@ fn records_are_private_guarded_and_spill_to_a_nameless_file() {
     b.apply(vec![put(9, b"b")]).unwrap();
     assert!(b.keys_after(1, None).unwrap().len() == 1);
     assert!(names(t.path()).is_empty(), "resident records open no file");
-    // Past the resident bytes every record goes to the spill file at once
-    // (one flush), and the key window flushes the record after it (two);
-    // then a batch flushes once the buffer is full, without a key window.
-    let mut c = scratch.begin();
-    spill_to_file(&mut c, 1);
-    let spilled = c.work();
-    assert_eq!((spilled.spills, spilled.flushes), (1, 2), "{spilled:?}");
-    assert!(
-        spilled.spill_peak_bytes >= RESIDENT_BYTES as u64,
-        "{spilled:?}"
-    );
-    assert!(names(t.path()).is_empty(), "the spill file has no name");
-    let big = vec![9; BUFFER_BYTES / 4];
-    for n in 0..4 {
-        c.apply(vec![put(200 + n, &big)]).unwrap();
+}
+
+#[test]
+fn consumed_pages_return_capacity_without_losing_lookahead_or_other_kinds() {
+    let mut rows = MergeRecords::memory(64 * 1024);
+    for kind in [0, 1, 2] {
+        for first in [0, 64, 128] {
+            let page = (first..first + 64)
+                .map(|n| EditRecordChange {
+                    key: key(kind, n),
+                    ..put(n, &[n; 16])
+                })
+                .collect();
+            assert_eq!(rows.apply(page).unwrap(), EditRecordApply::Applied);
+        }
     }
-    assert_eq!(c.work().flushes, 3, "a full buffer flushes");
-    assert_eq!(
-        c.get_many(&[key(1, 200), key(1, 250)]).unwrap(),
-        vec![Some(big), None]
-    );
-    assert_eq!(c.keys_after(1, Some([199; 32])).unwrap().len(), 4);
-    let file = c.end();
-    assert!(file.reads > 0 && file.spills == 1, "{file:?}");
-    assert!(a.failure().is_none());
-    let work = a.end();
-    assert!(
-        work.reads == 0 && work.spills == 0 && work.flushes == 0 && work.spill_ns == 0,
-        "a resident merge reads no statement and opens no file: {work:?}"
-    );
-    b.end();
-    assert!(names(t.path()).is_empty());
+    let before = rows.remaining_bytes();
+    rows.release_prefix(key(1, 80)).unwrap();
+    assert!(rows.remaining_bytes() > before);
+    assert_eq!(rows.get(key(1, 63)).unwrap(), None);
+    assert_eq!(rows.get(key(1, 81)).unwrap(), Some(vec![81; 16]));
+    rows.release_prefix(key(1, 127)).unwrap();
+    assert_eq!(rows.get(key(1, 127)).unwrap(), None);
+    assert_eq!(rows.keys_after(1, Some([127; 32])).unwrap()[0], [128; 32]);
+    rows.release_kinds(1, 1).unwrap();
+    assert!(rows.keys_after(1, None).unwrap().is_empty());
+    for kind in [0, 2] {
+        assert_eq!(rows.get(key(kind, 0)).unwrap(), Some(vec![0; 16]));
+        assert_eq!(rows.get(key(kind, 191)).unwrap(), Some(vec![191; 16]));
+    }
 }
 
 /// The spill directory's leftover names: `MergeScratch::sweep` removes the
@@ -170,410 +145,6 @@ fn a_sweep_removes_only_leftover_spill_names_and_a_scratch_none() {
         vec![".layerfs-mark-1-00-0", "overlay.sqlite"]
     );
 }
-
-/// The child of the kill test: spills, says so, then waits to be killed.
-#[test]
-fn spill_child() {
-    let Some(directory) = std::env::var_os("LAYERFS_MERGE_SPILL_CHILD") else {
-        return;
-    };
-    let scratch = MergeScratch::local(directory.into());
-    let mut records = scratch.begin();
-    spill_to_file(&mut records, 1);
-    assert_eq!(records.work().spills, 1);
-    println!("MERGE_SPILLED");
-    std::io::Write::flush(&mut std::io::stdout()).unwrap();
-    let mut byte = [0];
-    std::io::Read::read_exact(&mut std::io::stdin(), &mut byte).unwrap();
-    drop(records);
-}
-
-/// A process killed mid-merge leaves nothing in the spill directory.
-#[test]
-fn a_killed_merge_leaves_no_file() {
-    use std::io::BufRead;
-    let t = Temp::new("merge-records-kill");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "merge_records::spill_child", "--nocapture"])
-        .env("LAYERFS_MERGE_SPILL_CHILD", t.path())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    loop {
-        line.clear();
-        assert!(
-            output.read_line(&mut line).unwrap() > 0,
-            "the child ended before it spilled"
-        );
-        if line.contains("MERGE_SPILLED") {
-            break;
-        }
-    }
-    child.kill().unwrap();
-    assert!(!child.wait().unwrap().success());
-    assert!(names(t.path()).is_empty(), "{:?}", names(t.path()));
-}
-
-/// Every answer of one record call, for comparing two merges and a model.
-#[derive(Debug, PartialEq)]
-enum Answer {
-    Apply(EditRecordApply),
-    Values(Vec<Option<Vec<u8>>>),
-    Contains(bool),
-    Keys(Vec<[u8; 32]>),
-}
-
-/// One step of a mixed sequence over kind 1: puts, guarded replacements and
-/// deletions, refused guards, reads and key windows.
-fn step(records: &mut MergeRecords, n: u32) -> Answer {
-    let k = (n.wrapping_mul(37) % 150) as u8;
-    let value = vec![(n % 251) as u8; (n % 97) as usize];
-    match n % 7 {
-        0 | 1 => Answer::Apply(records.apply(vec![put(k, &value)]).unwrap()),
-        2 => {
-            let current = records.get(key(1, k)).unwrap();
-            let expected = match current {
-                Some(bytes) => EditRecordExpected::ExactBytes(bytes),
-                None => EditRecordExpected::Missing,
-            };
-            let value = (n % 3 != 0).then_some(value);
-            Answer::Apply(
-                records
-                    .apply(vec![EditRecordChange {
-                        key: key(1, k),
-                        expected,
-                        value,
-                    }])
-                    .unwrap(),
-            )
-        }
-        // A guard that is wrong whenever the record exists.
-        3 => Answer::Apply(
-            records
-                .apply(vec![
-                    EditRecordChange {
-                        key: key(1, k),
-                        expected: EditRecordExpected::ExactBytes(b"never".to_vec()),
-                        value: None,
-                    },
-                    put(k + 1, b"x"),
-                ])
-                .unwrap(),
-        ),
-        4 => Answer::Values(
-            records
-                .get_many(&[key(1, k), key(1, k / 2), key(1, 255)])
-                .unwrap(),
-        ),
-        5 => Answer::Contains(records.get(key(1, k)).unwrap().is_some()),
-        _ => Answer::Keys(if n % 2 == 0 {
-            records.keys_after(1, Some([k; 32])).unwrap()
-        } else {
-            records.keys_after(1, None).unwrap()
-        }),
-    }
-}
-
-/// The records of kind 1 at the end, read as whole key windows.
-fn all(records: &mut MergeRecords) -> Vec<([u8; 32], Option<Vec<u8>>)> {
-    let (mut out, mut after) = (Vec::new(), None);
-    loop {
-        let page = records.keys_after(1, after).unwrap();
-        if page.is_empty() {
-            return out;
-        }
-        after = page.last().copied();
-        for k in page {
-            out.push((k, records.get(EditRecordKey { kind: 1, key: k }).unwrap()));
-        }
-    }
-}
-
-#[test]
-fn a_merge_past_the_resident_bound_answers_as_a_resident_one() {
-    let t = Temp::new("merge-records-spill");
-    let scratch = MergeScratch::local(t.path().to_path_buf());
-    let mut resident = scratch.begin();
-    let mut backed = scratch.begin();
-    // Past RESIDENT_BYTES on another kind: every later call of `backed`
-    // reads and writes its spill file; `resident` stays in memory.
-    spill_to_file(&mut backed, 9);
-    for n in 0..3_000 {
-        let (a, b) = (step(&mut resident, n), step(&mut backed, n));
-        assert_eq!(a, b, "step {n}");
-    }
-    let (a, b) = (all(&mut resident), all(&mut backed));
-    assert!(!a.is_empty());
-    assert_eq!(a, b);
-    let (a, b) = (resident.end(), backed.end());
-    assert_eq!(
-        (a.reads, a.spills),
-        (0, 0),
-        "the resident merge read no row"
-    );
-    assert!(
-        b.reads > 0 && b.flushes > 0 && b.spills == 1,
-        "the backed merge used its file: {b:?}"
-    );
-    assert!(names(t.path()).is_empty());
-}
-
-/// Different kinds share the resident budget. A replacement charges only
-/// its growth, and the first byte reaching the limit opens the spill file.
-#[test]
-fn co_resident_kinds_spill_at_the_exact_byte_limit() {
-    let t = Temp::new("merge-records-limit");
-    let scratch = MergeScratch::local(t.path().to_path_buf());
-    let mut records = scratch.begin();
-    // The backing charges 48 bytes per key in addition to the payload.
-    let step = 64 * 1024;
-    let payload = vec![7; step - 48];
-    for n in 1..RESIDENT_BYTES / step {
-        let change = put(u8::try_from(n).unwrap(), &payload);
-        let applied = records.apply(vec![change]).unwrap();
-        assert_eq!(applied, EditRecordApply::Applied);
-    }
-    let other = key(2, 1);
-    let mut expected = EditRecordExpected::Missing;
-    for len in payload.len() - 1..=payload.len() + 1 {
-        let value = vec![8; len];
-        let change = EditRecordChange {
-            key: other,
-            expected,
-            value: Some(value.clone()),
-        };
-        let applied = records.apply(vec![change]).unwrap();
-        assert_eq!(applied, EditRecordApply::Applied);
-        assert_eq!(records.work().spills, u64::from(len >= payload.len()));
-        assert_eq!(records.get(other).unwrap().as_ref(), Some(&value));
-        expected = EditRecordExpected::ExactBytes(value);
-    }
-    assert_eq!(records.get(key(1, 1)).unwrap(), Some(payload));
-    assert_eq!(records.end().spills, 1);
-    assert!(names(t.path()).is_empty());
-}
-
-/// A key of `kind` numbered `n`, in key order.
-fn wide(kind: u32, n: u32) -> EditRecordKey {
-    let mut key = [0; 32];
-    key[..4].copy_from_slice(&n.to_be_bytes());
-    EditRecordKey { kind, key }
-}
-
-/// Every spill statement reads the `(kind, key)` index: a spilled merge that
-/// ran point reads, both key windows, puts and deletes counts no full-scan
-/// step, no sort and no automatic index, at two sizes (a scan would count
-/// at least one step per row, and grow with the merge).
-#[test]
-fn every_spill_statement_reads_the_key_index() {
-    let t = Temp::new("merge-records-plan");
-    let scratch = MergeScratch::local(t.path().to_path_buf());
-    for size in [2_000u32, 40_000] {
-        let mut records = scratch.begin();
-        spill_to_file(&mut records, 9);
-        for start in (0..size).step_by(500) {
-            let changes = (start..(start + 500).min(size))
-                .map(|n| EditRecordChange {
-                    key: wide(1, n),
-                    expected: EditRecordExpected::Missing,
-                    value: Some(n.to_le_bytes().to_vec()),
-                })
-                .collect();
-            assert_eq!(records.apply(changes).unwrap(), EditRecordApply::Applied);
-        }
-        // Deletes and replacements, guarded by the stored values.
-        for start in (0..size).step_by(300) {
-            let changes = (start..(start + 300).min(size))
-                .filter(|n| n % 3 != 1)
-                .map(|n| EditRecordChange {
-                    key: wide(1, n),
-                    expected: EditRecordExpected::ExactBytes(n.to_le_bytes().to_vec()),
-                    value: (n % 3 == 2).then(|| vec![1; 8]),
-                })
-                .collect();
-            assert_eq!(records.apply(changes).unwrap(), EditRecordApply::Applied);
-        }
-        // The window over the whole kind (the buffer written first), then point
-        // reads, of the file.
-        let (mut after, mut walked) = (None, 0);
-        loop {
-            let page = records.keys_after(1, after).unwrap();
-            let Some(last) = page.last() else { break };
-            walked += page.len();
-            after = Some(*last);
-        }
-        assert_eq!(walked, (0..size).filter(|n| n % 3 != 0).count());
-        let probes: Vec<_> = (0..size).step_by(97).map(|n| wide(1, n)).collect();
-        let values: Vec<_> = probes
-            .chunks(64)
-            .flat_map(|keys| records.get_many(keys).unwrap())
-            .collect();
-        for (key, value) in probes.iter().zip(&values) {
-            let n = u32::from_be_bytes(key.key[..4].try_into().unwrap());
-            let wanted = match n % 3 {
-                0 => None,
-                1 => Some(n.to_le_bytes().to_vec()),
-                _ => Some(vec![1; 8]),
-            };
-            assert_eq!(value, &wanted, "record {n}");
-        }
-        assert!(records.get(wide(1, 1)).unwrap().is_some());
-        assert!(records.get(wide(1, size + 1)).unwrap().is_none());
-        let work = records.end();
-        assert!(
-            work.spills == 1 && work.flushes > 1 && work.reads > 0,
-            "the merge ran on its file: {work:?}"
-        );
-        assert_eq!(
-            (
-                work.spill_scan_steps,
-                work.spill_sorts,
-                work.spill_auto_indexes
-            ),
-            (0, 0, 0),
-            "{size} records: {work:?}"
-        );
-    }
-    assert!(names(t.path()).is_empty());
-}
-
-/// Two spilled merges on two threads in one directory: each answers as its
-/// own resident model, and neither sees the other's records.
-#[test]
-fn concurrent_spilled_merges_are_isolated() {
-    let t = Temp::new("merge-records-threads");
-    let scratch = MergeScratch::local(t.path().to_path_buf());
-    let run = |offset: u32| {
-        let scratch = scratch.clone();
-        move || {
-            let mut model = scratch.begin();
-            let mut backed = scratch.begin();
-            spill_to_file(&mut backed, 9);
-            for n in offset..offset + 1_500 {
-                assert_eq!(step(&mut model, n), step(&mut backed, n), "step {n}");
-            }
-            let records = all(&mut backed);
-            assert_eq!(all(&mut model), records);
-            (records, backed.end())
-        }
-    };
-    let (one, two) = std::thread::scope(|scope| {
-        let one = scope.spawn(run(0));
-        let two = scope.spawn(run(100_000));
-        (one.join().unwrap(), two.join().unwrap())
-    });
-    assert!(one.1.spills == 1 && two.1.spills == 1);
-    assert_ne!(one.0, two.0, "the two merges hold different records");
-    assert!(names(t.path()).is_empty());
-}
-
-/// Applies records past the resident bound until a call is refused: the
-/// first failure, which ends every later call of the merge.
-fn spill_refused(scratch: &MergeScratch) -> Option<PersistenceError> {
-    let mut records = scratch.begin();
-    records.apply(vec![put(1, b"held")]).unwrap();
-    let big = vec![7; BUFFER_BYTES / 4];
-    let mut outcome = Ok(EditRecordApply::Applied);
-    for n in 0..(RESIDENT_BYTES / big.len() + 1) as u8 {
-        outcome = records.apply(vec![EditRecordChange {
-            key: key(2, n),
-            expected: EditRecordExpected::Missing,
-            value: Some(big.clone()),
-        }]);
-        if outcome.is_err() {
-            break;
-        }
-    }
-    assert!(outcome.is_err(), "the spill is refused");
-    assert!(records.get(key(1, 1)).is_err(), "the first failure ends it");
-    let failure = records.failure().cloned();
-    assert_eq!(records.end().spills, 0);
-    failure
-}
-
-/// A spill directory that is missing, or that this user cannot write,
-/// refuses the merge at its first spill, naming the directory; the next
-/// merge in a good directory runs.
-#[test]
-fn an_unusable_spill_directory_refuses_the_merge() {
-    use std::os::unix::fs::PermissionsExt;
-    let t = Temp::new("merge-records-refused");
-    let missing = t.join("missing");
-    let Some(PersistenceError::Refused { status }) =
-        spill_refused(&MergeScratch::local(missing.clone()))
-    else {
-        panic!("a missing directory refuses");
-    };
-    assert!(
-        status.starts_with("Unsupported: ") && status.contains(&missing.display().to_string()),
-        "{status}"
-    );
-    let Some(PersistenceError::Refused { status }) = spill_refused(&MergeScratch::default()) else {
-        panic!("no directory refuses");
-    };
-    assert!(
-        status.contains("without a merge spill directory"),
-        "{status}"
-    );
-    // A read-only directory: refused at the create, unless this user is
-    // one the mode does not stop (root).
-    let locked = t.join("locked");
-    std::fs::create_dir(&locked).unwrap();
-    let scratch = MergeScratch::local(locked.clone());
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-    if std::fs::write(locked.join("probe"), b"").is_ok() {
-        eprintln!("NOT_RUN: a read-only directory does not stop this user");
-    } else {
-        let Some(PersistenceError::Refused { status }) = spill_refused(&scratch) else {
-            panic!("a read-only directory refuses");
-        };
-        assert!(
-            status.starts_with("Unavailable: the merge spill in "),
-            "{status}"
-        );
-    }
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut good = MergeScratch::local(t.path().to_path_buf()).begin();
-    spill_to_file(&mut good, 1);
-    assert!(good.failure().is_none());
-    assert_eq!(good.end().spills, 1);
-}
-
-/// A tmpfs directory is never used for a spill: the merge is refused.
-#[test]
-fn a_tmpfs_spill_directory_is_refused() {
-    // Chosen by filesystem type, not by its name in words: a folder this
-    // kernel holds (in RAM) that is not a local disk.
-    let tmpfs = ["/dev/shm", "/run/user", "/tmp"].into_iter().find(|path| {
-        let path = Path::new(path);
-        layerfs_persistence::one_kernel(path)
-            && layerfs_persistence::local_filesystem(path).is_err()
-    });
-    if cfg!(target_os = "linux") && Path::new("/dev/shm").is_dir() {
-        assert_eq!(tmpfs, Some("/dev/shm"), "/dev/shm is a tmpfs on Linux");
-    }
-    let Some(tmpfs) = tmpfs else {
-        eprintln!("NOT_RUN: no tmpfs folder here");
-        return;
-    };
-    let directory = Path::new(tmpfs).join(format!("layerfs-merge-tmpfs-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let scratch = MergeScratch::local(directory.clone());
-    assert_eq!(scratch.directory(), None);
-    let Some(PersistenceError::Refused { status }) = spill_refused(&scratch) else {
-        panic!("a tmpfs directory refuses");
-    };
-    assert!(
-        status.starts_with("Unsupported: ") && status.contains("on filesystem tmpfs (0x1021994)"),
-        "{status}"
-    );
-    assert!(names(&directory).is_empty());
-    std::fs::remove_dir_all(&directory).unwrap();
-}
-
 /// #414: a Save's pack spill is a nameless file of the same container in
 /// the same folder: each open is its own empty file, it answers the bytes
 /// put exactly, its bytes count in the process budget until it drops, a
@@ -779,4 +350,147 @@ fn a_writable_open_removes_only_idle_merge_rows_an_older_build_left() {
         (vec![2], vec![2]),
         "only the idle owner and its records are gone"
     );
+}
+
+#[test]
+fn full_serial_pages_charge_only_their_packed_payload_and_index() {
+    let mut records = MergeRecords::memory(1 << 20);
+    let page = |widths: [usize; 64]| {
+        (0..64)
+            .map(|n| {
+                let mut entry = put(n, &vec![n; widths[n as usize]]);
+                entry.key.key[..31].fill(0);
+                entry
+            })
+            .collect()
+    };
+    let charge = |records: &mut MergeRecords, width| {
+        assert_eq!(
+            records.apply(page(width)).unwrap(),
+            EditRecordApply::Applied
+        );
+        let used = records.work().pending_allocated_bytes;
+        records.release_kinds(1, 1).unwrap();
+        assert_eq!(records.remaining_bytes(), 1 << 20);
+        used
+    };
+    let index = charge(&mut records, [0; 64]);
+    for width in [8, 17, 81, 511, 512] {
+        assert_eq!(charge(&mut records, [width; 64]), index + 64 * width as u64);
+    }
+    let mut mixed = [81; 64];
+    mixed[62] = 82;
+    assert_eq!(charge(&mut records, mixed), index + 64 * 81 + 1);
+}
+
+#[test]
+fn a_split_returns_the_left_pages_unused_half() {
+    let released = |width: usize| {
+        let mut records = MergeRecords::memory(1 << 20);
+        let entry = |n| put(n, &vec![n; width]);
+        let full = (0..64).map(|n| entry(2 * n)).collect();
+        assert_eq!(records.apply(full).unwrap(), EditRecordApply::Applied);
+        // Insert in the right half. The left page stays at 32 entries.
+        records.apply(vec![entry(65)]).unwrap();
+        let before = records.remaining_bytes();
+        records.release_prefix(key(1, 62)).unwrap();
+        assert_eq!(records.get(key(1, 62)).unwrap(), None);
+        assert_eq!(records.get(key(1, 64)).unwrap(), Some(vec![64; width]));
+        assert_eq!(records.get(key(1, 65)).unwrap(), Some(vec![65; width]));
+        records.remaining_bytes() - before
+    };
+    let index = released(0);
+    for width in [17, 81] {
+        assert_eq!(released(width), index + 32 * width);
+    }
+}
+
+#[test]
+fn capacity_is_terminal_and_scopes_release_their_charge() {
+    let mut empty = MergeRecords::memory(0);
+    assert_eq!(empty.apply(vec![]).unwrap(), EditRecordApply::Applied);
+    assert!(empty.apply(vec![put(1, b"")]).is_err());
+    assert!(
+        matches!(empty.failure(),Some(PersistenceError::Refused{status}) if status.starts_with("Capacity: "))
+    );
+    let cause = empty.failure().cloned();
+    assert!(empty.get(key(1, 1)).is_err());
+    assert!(empty.entries_after(1, None).is_err());
+    assert!(empty.release_kinds(1, 1).is_err());
+    assert_eq!(empty.failure().cloned(), cause);
+    let mut records = MergeRecords::memory(96 * 1024);
+    for kind in 0..=2 {
+        let mut ch = put(1, &vec![11; 24 * 1024]);
+        ch.key.kind = kind;
+        assert_eq!(records.apply(vec![ch]).unwrap(), EditRecordApply::Applied);
+    }
+    let left = records.remaining_bytes();
+    records.release_kinds(0, 1).unwrap();
+    assert!(records.remaining_bytes() >= left + 48 * 1024);
+    assert_eq!(records.get(key(2, 1)).unwrap(), Some(vec![11; 24 * 1024]));
+    records.release_kinds(2, u32::MAX).unwrap();
+    assert_eq!(records.remaining_bytes(), 96 * 1024);
+    assert_eq!(records.work().pending_allocated_bytes, 0);
+    assert!(records.work().peak_allocated_bytes >= 72 * 1024);
+    assert!(records
+        .apply(vec![EditRecordChange {
+            key: key(3, 2),
+            ..put(2, b"ok")
+        }])
+        .is_ok());
+}
+#[test]
+fn exceeding_capacity_mid_batch_exposes_no_partial_index() {
+    let mut r = MergeRecords::memory(16 * 1024);
+    let mut ch = put(1, b"first");
+    ch.key.kind = 8;
+    let mut big = put(2, &vec![0; 16 * 1024]);
+    big.key.kind = 8;
+    assert!(r.apply(vec![ch, big]).is_err());
+    assert!(r.keys_after(8, None).is_err());
+    assert_eq!(r.work().pending_allocated_bytes, 0);
+}
+
+#[test]
+fn consuming_a_sealed_chunk_refunds_the_last_slot() {
+    let mut records = MergeRecords::memory(70 * 1024);
+    records.apply(vec![put(1, &vec![42; 65536])]).unwrap();
+    assert_eq!(records.take(key(1, 1)).unwrap(), Some(vec![42; 65536]));
+    assert_eq!(records.take(key(1, 1)).unwrap(), None);
+    assert_eq!(records.remaining_bytes(), 70 * 1024);
+    assert_eq!(
+        records.entries_after(1, None).unwrap(),
+        Some((Vec::new(), true))
+    );
+}
+
+#[test]
+fn serial_rows_expand_for_wide_keys_and_keep_full_order_through_a_split() {
+    let mut r = MergeRecords::memory(8192);
+    let serial = |n| {
+        let mut k = key(1, 0);
+        k.key[31] = n;
+        k
+    };
+    let put_at = |k| EditRecordChange {
+        key: k,
+        ..put(0, b"")
+    };
+    r.apply((0..64).map(|i| put_at(serial(2 * i))).collect())
+        .unwrap();
+    assert!(r.work().pending_allocated_bytes < 1024);
+    assert_eq!(r.take(serial(126)).unwrap(), Some(vec![]));
+    let mut wide = serial(1);
+    wide.key[23] = 1;
+    r.apply(vec![put_at(wide)]).unwrap();
+    r.apply(vec![put_at(serial(1))]).unwrap();
+    assert_eq!(r.get(serial(1)).unwrap(), Some(vec![]));
+    assert_eq!(
+        r.keys_after(1, Some(serial(122).key)).unwrap(),
+        vec![serial(124).key, wide.key]
+    );
+    assert_eq!(r.take(wide).unwrap(), Some(vec![]));
+    assert_eq!(r.get(serial(1)).unwrap(), Some(vec![]));
+    r.release_kinds(1, 1).unwrap();
+    assert_eq!(r.remaining_bytes(), 8192);
 }

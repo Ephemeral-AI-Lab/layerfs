@@ -14,7 +14,7 @@
 //! other schema mismatch is `Integrity` (`store upgrade` converts versions 6
 //! and 7).
 //! A merge's records never reach the server: they stay in the merging
-//! process and spill to a private local file (`storage/spill/merge_rows.rs`).
+//! process in a bounded index (`storage/spill/merge_records.rs`).
 use super::session::{connection::Session, first::Ahead, transaction::Transaction};
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;

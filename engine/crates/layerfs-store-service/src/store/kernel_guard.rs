@@ -7,7 +7,7 @@
 //! file: the platform, the Store's own directory (a real `0700` directory
 //! owned by this user) and the type of the filesystem holding it, from an
 //! allowlist of local filesystems ([`layerfs_persistence::local_filesystem`],
-//! the check a merge's spill folder passes too). Anything else is
+//! the check a Save's pack folder passes too). Anything else is
 //! `Unsupported` with its reason; there is no other route to fall back to.
 use std::path::Path;
 
