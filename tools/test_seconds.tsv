@@ -171,6 +171,7 @@ layerfs-daemon	store	commit::busy_missing_dependency_and_read_failure_leave_no_s
 layerfs-daemon	store	commit::history_busy_after_save_has_no_stage_and_counts_only_acknowledged_save_writes	1.1
 layerfs-daemon	store	lane_merge::a_large_hidden_folder_leaves_the_lane_step_its_base	1.3
 layerfs-daemon	store	read_pause::a_pause_after_a_large_read_has_the_heap_trimmed_once	3.0
+layerfs-daemon	store	reader_lifecycle::prefill_wait_uses_single_deadline_across_unrelated_wakeups	1.0
 layerfs-daemon	store	shared_cache_pressure::eviction_changes_no_byte_and_keeps_exact_accounts	0.8
 layerfs-daemon	writeback	merge::a_lookup_after_the_held_check_defers_the_install_to_the_next_commit	5.4
 layerfs-daemon	writeback_faults	concurrency::writers_and_commit_loop	2.5
