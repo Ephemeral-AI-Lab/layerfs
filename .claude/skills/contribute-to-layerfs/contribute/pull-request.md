@@ -39,9 +39,16 @@ Follow develop-in-layerfs
 steps 1 to 6, under the tag. Before it, run the
 [mini benchmark](../guides/mini-bench.md#when-to-run-one) if the change needs
 one: its script and `result.json` are part of the change. Its step 3, the gate on `<task>` after `main`
-was merged in, is the **final checks**: the evidence lists every
-`workspace exec` on a mount of `<task>` after the last change to
-`<task>`. A fix after the gate is a change: gate again.
+was merged in, is the **final checks** step. Mount the latest `<task>` or sync the existing
+mount with `workspace commit`. The log records start times to the second. When a check
+could overlap a sync, remount the Branch and run the check again. Mark each check for just that command.
+
+```bash
+LAYERFS_LOGS_TAG="$LAYERFS_LOGS_TAG:check" layerfs workspace exec <ws> '<command>'
+```
+
+For the Rust helper, leave the base tag exported. It marks builds, lint and tests.
+Use `rb run $B <task> '<command>' --check` for other checks. Repeat after any further change.
 
 When the change adds a new feature (`feat`) to the `layerfs` repository,
 include a concise patch entry in `HISTORY.md` under `New feature log`.
@@ -198,7 +205,7 @@ record.
 | --- | --- |
 | `make`: no call carries the tag | the tag was not set, or was dropped: [the tag](../SKILL.md#the-tag); work again under it |
 | `make`: no tagged call changed the Branch | the edits were made without the tag, or `--project` or `--branch` is wrong |
-| `make`: no `workspace exec` after the last change | run the final checks on a mount of `<task>` (deliver step 3) |
+| `make`: no `workspace exec` after the last change | mark the checks with `:check` on a fresh mount of `<task>` (deliver step 3) |
 | `make`: a path is in the diff but not under the tree | `--tree` is not the mount of `<task>-pub` |
 | `check`: a file is changed by the pull request but not in the evidence | the GitHub base is not `U`: sync `main` from upstream, then deliver and make the evidence again |
 | `check`: a trailer differs | the head commit is not the one made with this evidence: commit again with `trailers.txt` |

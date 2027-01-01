@@ -436,12 +436,13 @@ class ExplanationTests(unittest.TestCase):
 class FinalCheckTests(unittest.TestCase):
     """Which `workspace exec` calls count as the final checks (#1289)."""
 
-    PROJECT, BRANCH = "s/p", "task"
+    TAG, CHECK = "gh:layerfs:7", "gh:layerfs:7:check"
 
     def lines(self, merge_outcome):
         mount = {"call": "workspace.mount", "workspace": "box:task", "argv": ["workspace", "mount", "s/p", "task"]}
         edit = {"call": "file.edit", "commit": "c1", "argv": ["file", "edit", "s/p", "task", "/a"]}
         check = {"call": "workspace.exec", "workspace": "box:task", "exit_code": 0, "logged_at": "t3"}
+        check["tag"] = self.CHECK
         merge = {
             "call": "branch.merge",
             "outcome": merge_outcome,
@@ -450,17 +451,89 @@ class FinalCheckTests(unittest.TestCase):
             "logged_at": "t4",
         }
         edit["logged_at"] = "t1"
-        return [edit, mount, check, merge]
+        return [dict(edit, tag=self.TAG), dict(mount, tag=self.TAG), check, dict(merge, tag=self.TAG)]
 
     def test_an_unchanged_merge_keeps_the_checks_before_it(self):
-        last, runs = evidence.final_checks(self.lines("unchanged"), self.PROJECT, self.BRANCH)
-        self.assertEqual(last, "t1")
+        last, runs = evidence.final_checks(self.lines("unchanged"), "s/p", "task", self.CHECK)
+        self.assertEqual(last["logged_at"], "t1")
         self.assertEqual([run["at"] for run in runs], ["t3"])
 
+    def test_missing_exit_is_unknown_even_on_a_successful_call(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        lines = [edit, mount, dict(check, outcome="ok", exit_code=None)]
+        _, runs = evidence.final_checks(lines, "s/p", "task", self.CHECK)
+        self.assertEqual(evidence.ran(runs), [])
+        self.assertEqual(runs[0]["outcome"], "unknown")
+
     def test_a_merge_that_moved_the_branch_needs_new_checks(self):
-        last, runs = evidence.final_checks(self.lines("merged"), self.PROJECT, self.BRANCH)
-        self.assertEqual(last, "t4")
+        last, runs = evidence.final_checks(self.lines("merged"), "s/p", "task", self.CHECK)
+        self.assertEqual(last["logged_at"], "t4")
         self.assertEqual(runs, [])
+
+    def test_one_stream_keeps_same_second_order_and_only_this_issues_calls(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        edit["logged_at"] = check["logged_at"] = "2027-01-01T00:00:00Z"
+        ordinary = dict(check, tag=self.TAG, exit_code=2)
+        failed = dict(check, exit_code=1)
+        unrelated = [dict(check, tag=tag) for tag in ("gh:layerfs:70", "gh:layerfs:8:check", self.CHECK + ":later")]
+        first = {"items": [failed, *unrelated, ordinary, dict(edit, tag=self.CHECK)], "next_cursor": "c2", "skipped": 1}
+        second = {"items": [mount, edit, check, mount], "skipped": 2}
+        with mock.patch.object(evidence, "layerfs", side_effect=[{"items": [edit]}, first, second]) as call:
+            lines, history, skipped = evidence.call_log("me", self.TAG, pr=True)
+        self.assertEqual(history, lines)
+        words = ("me", "home", "log", "--since", "1798761600000", "--detail", "--limit", "1000")
+        self.assertEqual(call.call_args_list[1:], [mock.call(*words), mock.call(*words, "--cursor", "c2")])
+        self.assertEqual((lines, skipped), ([mount, check, edit, mount, ordinary, failed], 3))
+        _, runs = evidence.final_checks(lines, "s/p", "task", self.CHECK)
+        self.assertEqual([run["exit_code"] for run in runs], [1])
+        self.assertEqual(evidence.notes_on({"kind": "pr", "final_checks": runs}), ["final check 1 on box:task ended 1"])
+
+    def test_issue_keeps_reproduction_failures(self):
+        edit, _, check, _ = self.lines("unchanged")
+        failed = dict(check, exit_code=1)
+        with mock.patch.object(evidence, "layerfs", return_value={"items": [failed, edit]}):
+            lines, _, _ = evidence.call_log("me", self.TAG)
+        self.assertEqual([x["exit_code"] for x in evidence.failures(lines)], [1])
+
+    def test_an_untagged_remount_invalidates_a_handle_without_ids(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        edit["logged_at"] = "2027-01-01T00:00:00Z"
+        items = [check, dict(mount, tag=None), mount, edit]
+        with mock.patch.object(evidence, "layerfs", side_effect=[{"items": [edit]}, {"items": items}]):
+            lines, history, _ = evidence.call_log("me", self.TAG, pr=True)
+        self.assertEqual(lines, [edit, mount, check])
+        self.assertEqual(evidence.final_checks(history, "s/p", "task", self.CHECK), (edit, []))
+
+    def test_a_mounted_branch_needs_sync_after_a_file_edit(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        sync = {"call": "workspace.commit", "workspace": "box:task", "commit": "c1", "outcome": "unchanged"}
+        sync.update(logged_at="2027-01-01T00:00:02Z", duration_ms=1000)
+        overlap = dict(check, logged_at="2027-01-01T00:00:01Z")
+        ambiguous = dict(check, logged_at="2027-01-01T00:00:04Z")
+        lines = [mount, edit, check, sync, overlap, ambiguous, dict(check, logged_at="2027-01-01T00:00:05Z")]
+        last, runs = evidence.final_checks(lines, "s/p", "task", self.CHECK)
+        self.assertEqual(last, edit)
+        self.assertEqual([run["at"] for run in runs], ["2027-01-01T00:00:05Z"])
+
+    def test_unmount_and_handle_reuse_end_the_old_mount(self):
+        edit, mount, check, _ = self.lines("unchanged")
+        unmount = {"call": "workspace.unmount", "workspace": "box:task", "tag": self.TAG}
+        other = dict(mount, argv=["workspace", "mount", "s/p", "other"])
+        lines = [
+            edit,
+            mount,
+            dict(unmount, error="Busy"),
+            check,
+            unmount,
+            dict(check, logged_at="unmounted"),
+            other,
+            dict(check, logged_at="other"),
+            dict(mount, workspace_id="new"),
+            dict(check, logged_at="old", workspace_id="old"),
+            dict(check, logged_at="new", workspace_id="new"),
+        ]
+        _, runs = evidence.final_checks(lines, "s/p", "task", self.CHECK)
+        self.assertEqual([run["at"] for run in runs], ["t3", "new"])
 
 
 class PlanTests(unittest.TestCase):
@@ -989,19 +1062,31 @@ class RefusedFinalCheckTests(unittest.TestCase):
         self.assertEqual(notes, ["final check 1 on box:task ended Busy", "final check 2 on box:task ended 1"])
 
     def test_make_refuses_when_every_exec_was_refused(self):
+        self.assert_make_refused({"error": "Busy"}, "c1", "ran to an exit code")
+
+    def test_make_refuses_an_ordinary_exec_or_a_missing_result(self):
+        self.assert_make_refused({"tag": "gh:layerfs:7", "exit_code": 0}, "c1", "ran to an exit code")
+        self.assert_make_refused({}, "c1", "ran to an exit code")
+
+    def test_make_refuses_a_branch_that_moved_without_a_tagged_write(self):
+        self.assert_make_refused({"exit_code": 0}, "c2", "last tagged change c1 differs from Branch head c2")
+
+    def assert_make_refused(self, result, head, reason):
         mount = {"call": "workspace.mount", "workspace": "box:task", "argv": ["workspace", "mount", "s/p", "task"]}
         edit = {"call": "file.edit", "commit": "c1", "argv": ["file", "edit", "s/p", "task", "/a"], "logged_at": "t1"}
-        refused = {"call": "workspace.exec", "workspace": "box:task", "error": "Busy", "logged_at": "t2"}
+        run = {"call": "workspace.exec", "workspace": "box:task", "tag": "gh:layerfs:7:check", "logged_at": "t2"}
+        mount["tag"] = edit["tag"] = "gh:layerfs:7"
+        run.update(result)
         with tempfile.TemporaryDirectory() as out:
             args = argparse.Namespace(
                 tag="gh:layerfs:7", caller="me", kind="pr", project="s/p", branch="task", tree=".", base="main", out=out
             )
             with (
-                mock.patch.object(evidence, "call_log", return_value=([edit, mount, refused], 0)),
+                mock.patch.object(evidence, "call_log", return_value=([edit, mount, run], [edit, mount, run], 0)),
                 mock.patch.object(evidence, "environment", return_value={}),
-                mock.patch.object(evidence, "layerfs", return_value={"commit": "c1"}),
+                mock.patch.object(evidence, "layerfs", return_value={"commit": head}),
                 mock.patch.object(evidence, "changed_files", return_value={"a.py": "1"}) as changed,
-                self.assertRaisesRegex(evidence.Refused, "ran to an exit code"),
+                self.assertRaisesRegex(evidence.Refused, reason),
             ):
                 evidence.make(args)
         changed.assert_not_called()

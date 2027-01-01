@@ -2,8 +2,8 @@
 """Write and check the LayerFS evidence block of an issue or pull request.
 
 The evidence comes from the home's call log, read with `layerfs home log
---tag <tag>`: every call made for one GitHub issue carries the log tag
-`gh:<repo>:<number>` (LAYERFS_LOGS_TAG). Nothing in it is typed by hand.
+--tag <tag>`. Set LAYERFS_LOGS_TAG to `gh:<repo>:<number>` for the issue.
+Append `:check` only for `workspace exec` calls to report as final checks.
 
     evidence.py make --tag gh:layerfs:1234 --kind issue --out <dir>
     evidence.py make --tag gh:layerfs:1234 --project lab/layerfs \
@@ -40,7 +40,7 @@ import platform
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 FORMAT = 1
@@ -165,7 +165,7 @@ def layerfs(caller, *words):
     return answer
 
 
-def pages(caller, *words):
+def pages(caller, *words, keep=None):
     """Every item of a paged `layerfs` answer, in the order answered."""
     items, cursor, skipped = [], None, 0
     while True:
@@ -173,18 +173,37 @@ def pages(caller, *words):
         answer = layerfs(caller, *words, "--limit", "1000", *extra)
         if "error" in answer:
             raise Refused(f"layerfs {' '.join(words)}: {answer['error']}")
-        items.extend(answer.get("items", []))
+        items.extend(item for item in answer.get("items", []) if keep is None or keep(item))
         skipped += answer.get("skipped") or 0
         cursor = answer.get("next_cursor")
         if not cursor:
             return items, skipped
 
 
-def call_log(caller, tag):
-    """The tagged calls, oldest first."""
-    items, skipped = pages(caller, "home", "log", "--tag", tag, "--detail")
-    items.reverse()
-    return items, skipped
+def call_log(caller, tag, pr=False):
+    """Keep log order even when a change, remount and check share a second."""
+    check_tag = tag + ":check"
+
+    def tagged(line):
+        return line.get("tag") == tag or (line.get("tag") == check_tag and line.get("call") == "workspace.exec")
+
+    if pr:
+        # Docker can omit workspace IDs. A handle may be unmounted or reused
+        # under any tag. Bound the scan to this issue's lifetime.
+        base, _ = pages(caller, "home", "log", "--tag", tag)
+        if not base:
+            return [], [], 0
+        since = int(datetime.strptime(base[-1]["logged_at"], STAMP).replace(tzinfo=timezone.utc).timestamp()) * 1000
+        scope = ["--since", str(since)]
+    else:
+        scope = ["--tag", tag.rsplit(":", 1)[0] + ":"]
+
+    def keep(line):
+        return tagged(line) or pr and line.get("call") in ("workspace.mount", "workspace.unmount")
+
+    history, skipped = pages(caller, "home", "log", *scope, "--detail", keep=keep)
+    history.reverse()
+    return [line for line in history if tagged(line)], history, skipped
 
 
 def refused(line):
@@ -235,19 +254,7 @@ def spread(values):
     }
 
 
-def mounts_of(lines):
-    """Each line's index mapped to what its Workspace handle was mounted from."""
-    mounted, at = {}, {}
-    for index, line in enumerate(lines):
-        argv = line.get("argv") or []
-        if line.get("call") == "workspace.mount" and not refused(line) and len(argv) > 3:
-            mounted[line.get("workspace")] = (argv[2], argv[3])
-        if line.get("workspace"):
-            at[index] = mounted.get(line["workspace"])
-    return at
-
-
-def changes_branch(line, project, branch, mount):
+def changes_branch(line, project, branch, on_branch):
     """Whether a line saved a change onto project/branch. A write that
     answered `unchanged` (a merge that found nothing to bring in) left the
     head where it was: the checks before it ran on the same tree."""
@@ -260,9 +267,7 @@ def changes_branch(line, project, branch, mount):
     if call == "branch.merge" and len(argv) > 4:
         target = argv[argv.index("--into") + 1] if "--into" in argv else argv[3]
         return argv[2] == project and target == branch
-    if call == "workspace.commit":
-        return mount == (project, branch)
-    return False
+    return call == "workspace.commit" and on_branch
 
 
 def summarize(lines):
@@ -300,32 +305,65 @@ def summarize(lines):
     }
 
 
-def final_checks(lines, project, branch):
-    """The `workspace exec` calls on the Branch after its last change."""
-    mounts = mounts_of(lines)
-    last = max(
-        (i for i, line in enumerate(lines) if changes_branch(line, project, branch, mounts.get(i))),
-        default=None,
-    )
-    if last is None:
-        return None, []
-    runs = [
-        {
-            "workspace": line.get("workspace"),
-            "exit_code": line.get("exit_code"),
-            "outcome": line.get("error") or line.get("outcome"),
-            "duration_ms": line.get("duration_ms"),
-            "at": line.get("logged_at"),
-        }
-        for i, line in enumerate(lines)
-        if i > last and line.get("call") == "workspace.exec" and mounts.get(i) == (project, branch)
-    ]
-    return lines[last].get("logged_at"), runs
+def final_checks(lines, project, branch, check_tag):
+    """The last change and the designated checks on its Branch since then."""
+    mounted, last, runs = {}, None, []
+    for line in lines:
+        call, ws = line.get("call"), line.get("workspace")
+        if ws and call in ("workspace.mount", "workspace.unmount") and not refused(line):
+            mounted.pop(ws, None)
+            if (
+                call == "workspace.mount"
+                and line.get("tag") == check_tag.removesuffix(":check")
+                and (line.get("argv") or [])[2:4] == [project, branch]
+            ):
+                mounted[ws] = (line.get("workspace_id"), last and last["commit"], "")
+        # A handle can be reused by another issue outside this log selection.
+        uid = line.get("workspace_id")
+        mount_id, synced, after = mounted.get(ws, (None, None, ""))
+        on_branch = ws in mounted and (not uid or not mount_id or uid == mount_id)
+        if changes_branch(line, project, branch, on_branch):
+            last = line
+            runs.clear()
+        if not on_branch or not last:
+            continue
+        # A file edit or merge leaves an existing mount behind until its next commit.
+        if call == "workspace.commit" and not refused(line) and line.get("commit") == last["commit"]:
+            # The log is appended on completion but timestamps mark the start,
+            # rounded down to seconds. An overlapping exec may have seen the old tree.
+            if not line.get("logged_at") or line.get("duration_ms") is None:
+                mounted.pop(ws)
+                continue
+            start = datetime.strptime(line["logged_at"], STAMP)
+            # Both the start second and elapsed milliseconds are truncated.
+            end = start + timedelta(seconds=1, milliseconds=line["duration_ms"])
+            mounted[ws] = (mount_id, last["commit"], end.strftime(STAMP))
+        elif (
+            synced == last["commit"]
+            and call == "workspace.exec"
+            and line.get("tag") == check_tag
+            and (line.get("logged_at") or "") > after
+        ):
+            runs.append(
+                {
+                    "workspace": ws,
+                    "exit_code": None if refused(line) else line.get("exit_code"),
+                    "outcome": line.get("error")
+                    or ("unknown" if line.get("exit_code") is None and not refused(line) else line.get("outcome")),
+                    "duration_ms": line.get("duration_ms"),
+                    "at": line.get("logged_at"),
+                }
+            )
+    return last, runs
+
+
+def exited(run):
+    return type(run.get("exit_code")) is int and run.get("outcome") in (None, "ok")
 
 
 def ran(runs):
     """The final checks that ran to an exit code: a refused `workspace exec` ran nothing."""
-    return [run for run in runs if type(run.get("exit_code")) is int]
+    return [run for run in runs if exited(run)]
 
 
 def failures(lines):
@@ -539,12 +577,13 @@ def trailers(evidence):
 
 
 def make(args):
-    if not TAG.match(args.tag) or len(args.tag.encode()) > 128:
-        raise Refused(f"the tag must look like gh:<repo>:<number> (at most 128 bytes), not {args.tag!r}")
+    if not TAG.fullmatch(args.tag) or len(args.tag.encode()) > 122:
+        raise Refused(f"the tag must look like gh:<repo>:<number> (at most 122 bytes before :check), not {args.tag!r}")
     caller = args.caller or os.environ.get("LAYERFS_CALLER")
     if not caller:
         raise Refused("pass --caller or set LAYERFS_CALLER")
-    lines, skipped = call_log(caller, args.tag)
+    check_tag = args.tag + ":check"
+    lines, history, skipped = call_log(caller, args.tag, args.kind == "pr")
     if not lines:
         raise Refused(f"no call carries the tag {args.tag}: set LAYERFS_LOGS_TAG before working")
     if skipped:
@@ -567,15 +606,17 @@ def make(args):
         head = layerfs(caller, "branch", "get", args.project, args.branch)
         if "error" in head:
             raise Refused(f"branch get {args.project} {args.branch}: {head['error']}")
-        last_change, runs = final_checks(lines, args.project, args.branch)
-        if last_change is None:
+        last_change, runs = final_checks(history, args.project, args.branch, check_tag)
+        if not last_change or not last_change.get("logged_at"):
             raise Refused(f"no tagged call changed {args.project} {args.branch}")
+        if last_change["commit"] != head["commit"]:
+            raise Refused(f"last tagged change {last_change['commit']} differs from Branch head {head['commit']}")
         if not ran(runs):
             raise Refused(
-                "no `workspace exec` ran to an exit code on the Branch after its last change: run the final checks"
+                f"no `workspace exec` ran to an exit code after the last change with LAYERFS_LOGS_TAG={check_tag}"
             )
         evidence["work"] = {"project": args.project, "branch": args.branch, "head": head["commit"]}
-        evidence["last_change_at"] = last_change
+        evidence["last_change_at"] = last_change["logged_at"]
         evidence["final_checks"] = runs
         evidence["files"] = changed_files(caller, args.project, args.branch, args.base, tree)
         if not evidence["files"]:
@@ -937,7 +978,7 @@ def notes_on(evidence):
     notes = []
     runs = evidence.get("final_checks") if evidence.get("kind") == "pr" else []
     for number, run in enumerate(runs, 1):
-        if run.get("exit_code") != 0:
+        if not exited(run) or run["exit_code"] != 0:
             ended = run.get("outcome") if run.get("exit_code") is None else run["exit_code"]
             notes.append(f"final check {number} on {run['workspace']} ended {ended}")
     return notes

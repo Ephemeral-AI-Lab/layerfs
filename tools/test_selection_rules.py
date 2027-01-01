@@ -140,7 +140,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
                     self.assertTrue(test_selection.among((package, name, one), faults), f"no run takes {file} {one}")
         self.assertTrue(test_selection.Change(["engine/crates/layerfs-daemon/src/lib.rs"], self.meta).reaches_faults())
         step = "engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs"
-        for path in ("tools/run_tests.py", "tools/test_container/Dockerfile", step):
+        for path in ("tools/run_tests.py", "tools/test_container/Dockerfile", step, *test_selection.RUST_HELPERS):
             self.assertTrue(test_selection.Change([path], self.meta).reaches_faults(), path)
         self.assertFalse(test_selection.Change(["engine/crates/layerfs-vfs/src/lib.rs"], self.meta).reaches_faults())
 
