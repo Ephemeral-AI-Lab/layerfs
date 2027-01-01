@@ -1,0 +1,155 @@
+{
+  "issue": "layerfs-project#406",
+  "phase": "Phase 1 (SYMMETRY SymAll + CanonicalIdle dead-local reset, fixed workers=1)",
+  "java_opts": [
+    "-XX:+UseParallelGC",
+    "-Xmx2g"
+  ],
+  "rows": [
+    {
+      "case": "commit-head-2w-mc3",
+      "spec": "commit-head/CommitHead.tla",
+      "baseline": {
+        "wall_s": 1.2095,
+        "cpu_user_s": 3.5659,
+        "cpu_sys_s": 0.2345,
+        "max_rss_kb": 209692,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 3185,
+        "states_distinct": 1505
+      },
+      "optimized": {
+        "wall_s": 1.1903,
+        "cpu_user_s": 2.8011,
+        "cpu_sys_s": 0.2001,
+        "max_rss_kb": 164144,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 409,
+        "states_distinct": 107
+      },
+      "distinct_reduction_x": 14.07,
+      "generated_reduction_x": 7.79,
+      "wall_speedup_x": 1.02
+    },
+    {
+      "case": "commit-head-3w-mc3",
+      "spec": "commit-head/CommitHead.tla",
+      "baseline": {
+        "wall_s": 4.7251,
+        "cpu_user_s": 10.8677,
+        "cpu_sys_s": 0.6514,
+        "max_rss_kb": 773460,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 234593,
+        "states_distinct": 106321
+      },
+      "optimized": {
+        "wall_s": 1.6067,
+        "cpu_user_s": 4.2043,
+        "cpu_sys_s": 0.1909,
+        "max_rss_kb": 243596,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 4193,
+        "states_distinct": 933
+      },
+      "distinct_reduction_x": 113.96,
+      "generated_reduction_x": 55.95,
+      "wall_speedup_x": 2.94
+    },
+    {
+      "case": "commit-head-3w-r3-mc3",
+      "spec": "commit-head/CommitHead.tla",
+      "baseline": {
+        "wall_s": 12.4336,
+        "cpu_user_s": 21.9357,
+        "cpu_sys_s": 1.0616,
+        "max_rss_kb": 994996,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 837805,
+        "states_distinct": 383341
+      },
+      "optimized": {
+        "wall_s": 1.1949,
+        "cpu_user_s": 3.9562,
+        "cpu_sys_s": 0.2545,
+        "max_rss_kb": 332148,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 5769,
+        "states_distinct": 1169
+      },
+      "distinct_reduction_x": 327.92,
+      "generated_reduction_x": 145.23,
+      "wall_speedup_x": 10.41
+    },
+    {
+      "case": "mount-holders-2m",
+      "spec": "mount-holders/MountHolders.tla",
+      "baseline": {
+        "wall_s": 1.2574,
+        "cpu_user_s": 4.0953,
+        "cpu_sys_s": 0.2552,
+        "max_rss_kb": 253352,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 10561,
+        "states_distinct": 2768
+      },
+      "optimized": {
+        "wall_s": 1.273,
+        "cpu_user_s": 3.4771,
+        "cpu_sys_s": 0.3368,
+        "max_rss_kb": 205332,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 2867,
+        "states_distinct": 720
+      },
+      "distinct_reduction_x": 3.84,
+      "generated_reduction_x": 3.68,
+      "wall_speedup_x": 0.99
+    },
+    {
+      "case": "mount-holders-3m",
+      "spec": "mount-holders/MountHolders.tla",
+      "baseline": {
+        "wall_s": 1.7569,
+        "cpu_user_s": 5.078,
+        "cpu_sys_s": 0.3504,
+        "max_rss_kb": 605232,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 106641,
+        "states_distinct": 28080
+      },
+      "optimized": {
+        "wall_s": 1.3803,
+        "cpu_user_s": 5.0337,
+        "cpu_sys_s": 0.3228,
+        "max_rss_kb": 295548,
+        "meta_disk_bytes": 0,
+        "cache_bytes": 0,
+        "threads": 1,
+        "states_generated": 10043,
+        "states_distinct": 2510
+      },
+      "distinct_reduction_x": 11.19,
+      "generated_reduction_x": 10.62,
+      "wall_speedup_x": 1.27
+    }
+  ]
+}

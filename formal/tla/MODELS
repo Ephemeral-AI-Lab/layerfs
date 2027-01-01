@@ -1,0 +1,36 @@
+# <spec> <cfg> <expected>
+# expected is `pass` or `violates:<InvariantName>`
+commit-head/CommitHead.tla commit-head/CommitHeadSafe.cfg pass
+commit-head/CommitHead.tla commit-head/CommitHeadSafe3WBase.cfg pass
+commit-head/CommitHead.tla commit-head/CommitHeadSafe3WOpt.cfg pass
+commit-head/CommitHead.tla commit-head/CommitHeadSinceRegions.cfg violates:StrictSamePathRefusal
+commit-head/CommitHead.tla commit-head/CommitHeadFileExpectedWindow.cfg violates:FileExpectedIsCas
+commit-head/CommitHead.tla commit-head/CommitHeadUnguardedClobber.cfg violates:NoLostUpdate
+commit-head/CommitHead.tla commit-head/CommitHeadNoLaneOnly.cfg pass
+commit-head/CommitHead.tla commit-head/CommitHeadNoAdvOnly.cfg pass
+commit-head/CommitHead.tla commit-head/CommitHeadNoLaneNoAdv.cfg violates:NoLostUpdate
+commit-head/CommitHead.tla commit-head/CommitHeadBrokenCreate.cfg violates:CreateNoSilentClobber
+commit-head/CommitHead.tla commit-head/CommitHeadBrokenWsExpected.cfg violates:StrictExpectedHolds
+save-waves/SaveWaves.tla save-waves/SaveWavesSafe2.cfg pass
+save-waves/SaveWaves.tla save-waves/SaveWavesSafe3.cfg pass
+save-waves/SaveWaves.tla save-waves/SaveWavesSafe4.cfg pass
+save-waves/SaveWaves.tla save-waves/SaveWavesMutOutOfOrder.cfg violates:DepsBeforeRef
+save-waves/SaveWaves.tla save-waves/SaveWavesMutIgnoreCancel.cfg violates:NoOrphanAfterCancel
+save-waves/SaveWaves.tla save-waves/SaveWavesMutReleaseHeldEarly.cfg violates:HeldUntilLostChecked
+save-waves/SaveWaves.tla save-waves/SaveWavesMutDropUncertain.cfg violates:UnknownSetsUncertain
+save-waves/SaveWaves.tla save-waves/SaveWavesMutNoLandOnFallback.cfg violates:SendOrderCommit
+mount-holders/MountHolders.tla mount-holders/MountHoldersSqliteSafe.cfg pass
+mount-holders/MountHolders.tla mount-holders/MountHoldersSqlite3WBase.cfg pass
+mount-holders/MountHolders.tla mount-holders/MountHoldersSqlite3WOpt.cfg pass
+mount-holders/MountHolders.tla mount-holders/MountHoldersPgSafe.cfg pass
+mount-holders/MountHolders.tla mount-holders/MountHoldersPgForgetGone.cfg violates:NoSilentLeakedHolder
+mount-holders/MountHolders.tla mount-holders/MountHoldersMutPre1349Reclaim.cfg violates:ReclaimedClearedSqlite
+mount-holders/MountHolders.tla mount-holders/MountHoldersMutPre1422Doctor.cfg violates:DoctorNamesRemedyForEnded
+mount-holders/MountHolders.tla mount-holders/MountHoldersMutReleaseLive.cfg violates:LiveMountProtected
+mount-holders/MountHolders.tla mount-holders/MountHoldersMutSharedDead.cfg violates:NoClonedHomeRelease
+merge-tx/MergeTx.tla merge-tx/MergeTxSafe.cfg pass
+merge-tx/MergeTx.tla merge-tx/MergeTxSafe4Base.cfg pass
+merge-tx/MergeTx.tla merge-tx/MergeTxSafe4Opt.cfg pass
+merge-tx/MergeTx.tla merge-tx/MergeTxMutCycleFallback.cfg violates:AtMostOneFallback
+merge-tx/MergeTx.tla merge-tx/MergeTxMutDropMergeBase.cfg violates:PublishedFoldKeepsBase
+merge-tx/MergeTx.tla merge-tx/MergeTxMutSkipRecheck.cfg violates:NoStaleWritebackInstall
