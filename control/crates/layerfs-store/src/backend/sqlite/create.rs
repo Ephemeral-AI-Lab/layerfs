@@ -212,5 +212,4 @@ fn forget(home: &Path, name: &str, op: &Op, made: bool) {
         true => std::fs::remove_dir_all(paths::store_dir(home, name)),
         false => std::fs::remove_file(paths::store_record(home, name)),
     };
-    layerfs_home::record::generation::moved(home);
 }

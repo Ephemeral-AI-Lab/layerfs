@@ -290,10 +290,7 @@ pub fn remove_entry(home: &Path, store: &str, name: &str) -> Result<()> {
     let _lock = home::take(home)?;
     let entry = paths::project_dir(home, store, name);
     match std::fs::remove_dir_all(&entry) {
-        Ok(()) => {
-            layerfs_home::record::generation::moved_above(&entry);
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(layerfs_home::reply::outcome::failed(error)),
     }

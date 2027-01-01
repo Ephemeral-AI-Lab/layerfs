@@ -39,7 +39,8 @@ pub enum Layout {
     Empty,
     /// A folder holding a home's own data (`store/`, `machine/`,
     /// `sandbox/`, `backup/`, `secret/`, `trace/`, `log/`, `incoming/`,
-    /// `generation`) and no `layerfs.json`: a home that lost its marker.
+    /// and a legacy `generation` file) and no `layerfs.json`: a home that
+    /// lost its marker.
     /// It is refused ([`data_without_marker`]) until
     /// `layerfs home init --adopt` writes one, and never written before
     /// (layerfs-project#752, c6).
@@ -49,7 +50,7 @@ pub enum Layout {
     /// `layerfs.json` that is neither a home's data nor a machine's worker
     /// root. Refused ([`foreign`]) and never written.
     Foreign,
-    /// A LayerFS root, not a home ([`is_container`]): no `layerfs.json`,
+    /// A LayerFS root, not a home ([`classify`]): no `layerfs.json`,
     /// only folders, none of them one of LayerFS's own names ([`OWN`]), as
     /// `~/.layerfs` holding `home/` and client folders such as `dsh/` is.
     /// Refused ([`container`]) with a fix that names it as the root, and
@@ -71,6 +72,8 @@ enum Unmarked {
     Empty,
     /// A home's own data beside nothing foreign.
     Data,
+    /// A LayerFS root ([`Layout::Container`]).
+    Container,
     /// Anything else.
     Foreign,
 }
@@ -135,11 +138,11 @@ fn unmarked(home: &Path) -> Result<Layout, SdkRefusal> {
     if worker_root_shape(home) {
         return Ok(Layout::WorkerRoot);
     }
-    match classify(home).and_then(|unmarked| Ok((unmarked, is_container(home)?))) {
-        Ok((Unmarked::Empty, _)) => Ok(Layout::Empty),
-        Ok((Unmarked::Data, _)) => Ok(Layout::DataWithoutMarker),
-        Ok((Unmarked::Foreign, true)) => Ok(Layout::Container),
-        Ok((Unmarked::Foreign, false)) => Ok(Layout::Foreign),
+    match classify(home) {
+        Ok(Unmarked::Empty) => Ok(Layout::Empty),
+        Ok(Unmarked::Data) => Ok(Layout::DataWithoutMarker),
+        Ok(Unmarked::Container) => Ok(Layout::Container),
+        Ok(Unmarked::Foreign) => Ok(Layout::Foreign),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Layout::Empty),
         Err(error) => Err(unreadable(home, &error)),
     }
@@ -171,7 +174,8 @@ pub const INTEGRATION: [&str; 4] = ["runtime", "job", "stat", "preset"];
 /// The top-level entries a home of this build keeps: the data the layout
 /// owns. A folder with no `layerfs.json` holding any of them is a home
 /// that lost its marker, not an empty or a foreign folder
-/// (layerfs-project#752, c6). `generation` is a file; the rest are folders.
+/// (layerfs-project#752, c6). `generation` is a legacy file; the rest are
+/// folders.
 const DATA: [&str; 9] = [
     "store",
     "machine",
@@ -192,33 +196,41 @@ const RECORDED: [&str; 3] = ["machine", "store", "sandbox"];
 /// What a folder with no `layerfs.json` holds, from one `read_dir` pass:
 /// [`Unmarked::Empty`] when every entry is one a new home may hold before
 /// its marker ([`own_name`]); [`Unmarked::Data`] when the entries are those
-/// or a [`DATA`] entry, every data entry is a folder (`generation` may be a
-/// file), and at least one entity record decodes ([`has_record`]): names
-/// alone such as `log/` or `backup/` prove nothing; [`Unmarked::Foreign`]
-/// otherwise. Any IO error is the caller's (a home listing the system
-/// refuses is [`unreadable`]).
+/// or a [`DATA`] entry, every data entry is a folder but a legacy
+/// `generation`, which is a file, and at least one entity record decodes
+/// ([`has_record`]): names alone such as `log/` or `backup/` prove nothing.
+/// Otherwise [`Unmarked::Container`] when it holds only folders (and
+/// macOS's `.DS_Store`), at least one, none of them one of LayerFS's own
+/// names ([`OWN`]): a LayerFS root, whose home is its `home/` and whose
+/// other folders are its clients' (`dsh/`, `connect/`); else
+/// [`Unmarked::Foreign`]. Any IO error is the caller's (a home listing the
+/// system refuses is [`unreadable`]).
 fn classify(home: &Path) -> std::io::Result<Unmarked> {
-    let mut data = false;
+    let (mut data, mut foreign, mut container) = (false, false, None);
     for entry in std::fs::read_dir(home)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if name == ".DS_Store" {
+            continue;
+        }
+        let folder = entry.file_type()?.is_dir() && !OWN.contains(&name.as_ref());
+        container = Some(container.unwrap_or(true) && folder);
         if own_name(&entry, &name) {
             continue;
         }
-        if DATA.contains(&name.as_ref()) {
-            if name != "generation" && !entry.path().is_dir() {
-                return Ok(Unmarked::Foreign);
-            }
-            data = true;
-            continue;
+        // `generation` is a file; every other data entry is a folder
+        let data_entry = (name == "generation") != entry.path().is_dir();
+        match DATA.contains(&name.as_ref()) && data_entry {
+            true => data = true,
+            false => foreign = true,
         }
-        return Ok(Unmarked::Foreign);
     }
-    Ok(match (data, data && has_record(home)) {
-        (_, true) => Unmarked::Data,
-        (true, false) => Unmarked::Foreign,
-        (false, _) => Unmarked::Empty,
+    Ok(match (foreign, data) {
+        (false, true) if has_record(home) => Unmarked::Data,
+        (false, false) => Unmarked::Empty,
+        _ if container == Some(true) => Unmarked::Container,
+        _ => Unmarked::Foreign,
     })
 }
 
@@ -319,27 +331,6 @@ pub fn data_without_marker(home: &Path) -> SdkRefusal {
         ),
     );
     with_fix(refusal, data_without_marker_fix())
-}
-
-/// Whether `home`, with no `layerfs.json`, is a LayerFS root rather than
-/// a home: it holds only folders (and macOS's `.DS_Store`), at least one,
-/// and none of them is one of LayerFS's own names ([`OWN`]). Its home is
-/// its `home/`; its other folders are its clients' (`dsh/`, `connect/`).
-fn is_container(home: &Path) -> std::io::Result<bool> {
-    let mut any = false;
-    for entry in std::fs::read_dir(home)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == ".DS_Store" {
-            continue;
-        }
-        if OWN.contains(&name.as_ref()) || !entry.file_type()?.is_dir() {
-            return Ok(false);
-        }
-        any = true;
-    }
-    Ok(any)
 }
 
 /// The fix for a LayerFS root used as a home: name it as the root.

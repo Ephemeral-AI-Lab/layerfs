@@ -70,8 +70,9 @@ pub fn write_record(path: &Path, value: &SdkValue) -> Result<(), SdkRefusal> {
     write_record_as(path, value, false)
 }
 
-/// [`write_record`]; when `secret`, the copy and the text it makes of
-/// `value` are overwritten before they are freed ([`crate::secret::wipe`]).
+/// [`write_record`]; when `secret`, the text it prints of `value` is
+/// overwritten before it is freed ([`crate::secret::wipe`]). `value` is
+/// borrowed and never copied whole: the writer wipes only the text it made.
 pub(crate) fn write_record_as(
     path: &Path,
     value: &SdkValue,
@@ -95,15 +96,14 @@ pub(crate) fn write_record_as(
         .mode(0o600)
         .open(&temporary)
         .map_err(failed)?;
-    let copy = to_hex(value.clone());
-    let text = json::print(&copy);
+    // printed straight from the borrowed `value`: no copy of it to wipe
+    let text = json::print_hex(value);
     // the line's end is written apart: `text` never grows into a new buffer
     let written = (file.write_all(text.as_bytes()))
         .and_then(|()| file.write_all(b"\n"))
         .map_err(failed);
     drop(file);
     if secret {
-        crate::secret::wipe::value(copy);
         crate::secret::wipe::text(text);
     }
     match written.and_then(|()| fs::rename(&temporary, path).map_err(failed)) {
@@ -112,19 +112,6 @@ pub(crate) fn write_record_as(
             let _ = fs::remove_file(&temporary);
             Err(refusal)
         }
-    }
-}
-
-pub(crate) fn to_hex(value: SdkValue) -> SdkValue {
-    match value {
-        SdkValue::Bytes(bytes) => {
-            SdkValue::map([("hex", SdkValue::Text(layerfs_protocol::sdk::hex(&bytes)))])
-        }
-        SdkValue::List(items) => SdkValue::List(items.into_iter().map(to_hex).collect()),
-        SdkValue::Map(fields) => {
-            SdkValue::Map(fields.into_iter().map(|(n, v)| (n, to_hex(v))).collect())
-        }
-        other => other,
     }
 }
 
@@ -151,13 +138,9 @@ use layerfs_protocol::sdk::unhex;
 pub const RECORD_VERSION: i64 = 1;
 
 /// Writes entity record `value` at `path` ([`write_record`]) with its
-/// version first, `"v": 1`. When `path` is one of a home's records, the
-/// home's generation moves ([`super::generation::recorded`]): the one place
-/// a record write moves it, so a record writer adds no call of its own.
+/// version first, `"v": 1`.
 pub fn write_entity(path: &Path, value: &SdkValue) -> Result<(), SdkRefusal> {
-    write_record(path, &versioned(value))?;
-    super::generation::recorded(path);
-    Ok(())
+    write_record(path, &versioned(value))
 }
 
 /// `value` (a record) with `"v": 1` as its first field.

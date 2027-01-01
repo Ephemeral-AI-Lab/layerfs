@@ -5,7 +5,6 @@
 //! again under a name replaces the secret whole, by one rename. Nothing
 //! here logs or shows a value; a secret's value has no `Debug`.
 use crate::names::name;
-use crate::record::generation;
 use crate::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::{Path, PathBuf};
@@ -41,21 +40,16 @@ pub fn read_secret(home: &Path, kind: &str, secret: &str) -> Result<Option<SdkVa
 }
 
 /// Saves `value` as secret `name` of kind `kind`, replacing the one there
-/// whole (0600, in 0700 folders), and moves the home's `generation`.
+/// whole (0600, in 0700 folders).
 pub fn save_secret(home: &Path, kind: &str, secret: &str, value: &SdkValue) -> Result<()> {
     crate::record::file::write_record_as(&file(home, kind, secret)?, value, true)?;
-    generation::moved(home);
     Ok(())
 }
 
-/// Removes secret `name` of kind `kind`: whether there was one. A removal
-/// moves the home's `generation`.
+/// Removes secret `name` of kind `kind`: whether there was one.
 pub fn remove_secret(home: &Path, kind: &str, secret: &str) -> Result<bool> {
     match std::fs::remove_file(file(home, kind, secret)?) {
-        Ok(()) => {
-            generation::moved(home);
-            Ok(true)
-        }
+        Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(failed(error)),
     }

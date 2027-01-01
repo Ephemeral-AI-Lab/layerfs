@@ -101,9 +101,8 @@ says hello to its worker, all at the same time, within 10 s, starting
 nothing; the state, its companion, `message` and `observed_at` then come
 from the probe, and `unknown` means the probe did not answer
 ([`list.rs`](../../../../control/crates/layerfs-machine/src/status/list.rs)). The
-record is written only when the state word or reason changed (which moves
-the home's `generation`); `observed_at` is kept in `observed.json` beside
-the record, which does not.
+record is written only when the state word or reason changed;
+`observed_at` is kept in `observed.json` beside the record.
 
 The long row: `backend` is the Sandbox backend on this host (`process`,
 `namespaces`, also on `docker`, or `-` for a removed platform); `supports`

@@ -12,7 +12,7 @@ call to list or remove it. `home.doctor` is one of
 
 | | |
 | --- | --- |
-| Source | [`crates/layerfs-api/src/families/home`](../../../../api/crates/layerfs-api/src/families/home) (one file per call), [`src/home/get.rs`](../../../../control/crates/layerfs-inspect/src/home/get.rs), [`src/home/relocate.rs`](../../../../control/crates/layerfs-inspect/src/home/relocate.rs), [`src/tree/build.rs`](../../../../control/crates/layerfs-inspect/src/tree/build.rs), [`src/log/calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs), [`layerfs-home/src/record/generation.rs`](../../../../control/crates/layerfs-home/src/record/generation.rs) |
+| Source | [`crates/layerfs-api/src/families/home`](../../../../api/crates/layerfs-api/src/families/home) (one file per call), [`src/home/get.rs`](../../../../control/crates/layerfs-inspect/src/home/get.rs), [`src/home/relocate.rs`](../../../../control/crates/layerfs-inspect/src/home/relocate.rs), [`src/tree/build.rs`](../../../../control/crates/layerfs-inspect/src/tree/build.rs), [`src/log/calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs) |
 | Runs by default | the caller's process; `doctor` also asks each running machine's worker. `init`, `get`, `doctor` and `move` are not opened by the dispatcher (`Call.opens` is false): `init` opens the home itself, the others never do. `get`, `log`, `clear_log` and `move` are `quiet`: they write no call-log line |
 | Design | [Home](../../control/home/README.md), [opening a home](../../control/home/README.md#opening-a-home), [Doctors](../../control/doctor/README.md) |
 | Clients | `layerfs.home` is this family (`layerfs.home.get()`, `layerfs.home.init()`); a client's home is the one given to `client()` and is no field of it |
@@ -20,8 +20,8 @@ call to list or remove it. `home.doctor` is one of
 ## Calls
 
 ```text
- home.get        reads layerfs.json, the folder's mode, the generation file,
-                 bundle.json, the host machine's record and the daemon file -> changes nothing
+ home.get        reads layerfs.json, the folder's mode, bundle.json, the host
+                 machine's record and the daemon file -> changes nothing
    --with platforms   the platforms this computer supports
    --with tree        the home's records: machines > Stores, Sandboxes; buckets
  home.init       home::open (create an empty home; an older one refused),
@@ -42,7 +42,7 @@ call to list or remove it. `home.doctor` is one of
 | Call | Short form | Long form |
 | --- | --- | --- |
 | [`home.init`](#homeinit) | `{ home }` + `unchanged` when true, and `id`, `id_source`, `warnings` for an adopted home | `{ home, unchanged, outcome, layout, version, id, id_source, warnings }` |
-| [`home.get`](#homeget) | `{ home, state, version }` + `generation`, `reason`, `fix` when news | `{ home, state, version, generation, reason, fix, message, layout, mode, bundle, daemon, cache }` |
+| [`home.get`](#homeget) | `{ home, state, version }` + `reason`, `fix` when news | `{ home, state, version, reason, fix, message, layout, mode, bundle, daemon, cache }` |
 | [`home.log`](#homelog) | `{ items }` + `next_cursor` when there is a next page | `{ items, next_cursor, skipped }` |
 | [`home.clear_log`](#homeclear_log) | `{ ok: true }` | `{ ok, outcome: "cleared", line_count }` |
 | [`home.doctor`](#homedoctor) | `{ ok: true }` or `{ id: "home", … }` with paths to findings | `{ id: "home", status, observed_at, took_ms, … }` with all walked nodes |
@@ -71,13 +71,13 @@ empty or missing folder is created (0700, `layerfs.json`, `machine/macos-host/` 
 and `machine/docker/` with the `machine` feature). A current home is left
 as it is. `outcome` is `created`, `unchanged` or `adopted`; `version` is
 this build's version and `layout` the home's layout. It writes one call-log
-line, and the records it writes move the generation. Nothing is converted
-(owner, 2026-11-19).
+line. Nothing is converted (owner, 2026-11-19).
 
 A home that lost its `layerfs.json` is not empty and not foreign: its own
 data (`store/`, `machine/`, `sandbox/`, `backup/`, `secret/`, `trace/`,
-`log/`, `incoming/`, `generation`, with at least one machine, Store or
-Sandbox record that decodes) is there without a marker. Every call
+`log/`, `incoming/`, and a legacy `generation` file, with at least one
+machine, Store or Sandbox record that decodes) is there without a marker.
+Every call
 on it is refused `Unsupported` with the fix `layerfs home init --adopt`,
 writing nothing; with `--adopt` the call takes the home lock, detects the
 folder again, writes `layerfs.json` only and audits it read only. The id is
@@ -124,8 +124,8 @@ Node    await layerfs.home.get({ with })
 
 | Answer | Keys |
 | --- | --- |
-| short | `home`, `state`, `version`; when set: `generation`, `reason`, `fix` |
-| long | `home, state, version, generation, reason, fix, message, layout, mode, bundle, daemon, cache` |
+| short | `home`, `state`, `version`; when set: `reason`, `fix` |
+| long | `home, state, version, reason, fix, message, layout, mode, bundle, daemon, cache` |
 | `--with platforms` | adds `host`, `items` |
 | `--with tree` | adds `machines`, `stores`, `buckets` |
 | call | writes no call-log line; MCP `admin` |
@@ -139,7 +139,6 @@ and it answers for a home that does not exist yet, creating nothing.
 | `home` | the home's path |
 | `state`, `reason`, `fix` | `ready`, or `broken` with why and the one shell line that fixes it ([`state.rs`](../../../../control/crates/layerfs-home/src/reply/state.rs)): `missing` (no folder, or one holding only `layerfs.lock`, the integration folders `runtime/`, `job/`, `stat/`, `preset/` and `.DS_Store`; `layerfs home init`; or a home whose data is there but whose `layerfs.json` is missing, `layerfs home init --adopt`), `outdated` (a folder that is not a LayerFS 2.0 home: a `layerfs.json` of another layout, or other files and no `layerfs.json`; `mv <home> <home>.old && layerfs home init`), `unsupported` (a machine's worker root, its data disk's content; `unset LAYERFS_ROOT`, never `mv` or `home init`), `failed` (a `layerfs.json` this build cannot read; `message` says why; no fix line) |
 | `version` | this build's version |
-| `generation` | the home's [generation](../../control/home/README.md#the-generation-counter): a number that moves when a record is written or removed and never for a read. Null unless the home is ready |
 | `message` | a sentence saying what is wrong, null when ready |
 | `layout`, `mode` | the layout `layerfs.json` records, and the folder's permission bits as text (`"0700"`); `layout` is null for a missing or foreign home, `mode` when there is no folder. Whether the mode is owner-only is the doctor's finding, not this call's |
 | `bundle` | The Linux bundle this build would deploy: `{ path, source, present, commit, dirty, matches }`; `source` is `runtime` (the build's own, `bundle/linux-<arch>` beside the `bin/` the running `layerfs` sits in, links resolved) or `env:LAYERFS_BUILD` (the build folder the internal setting names, for a process that sits in no build folder, such as node or a test binary; a `layerfs` with a sealed bundle beside it ignores it); there is no cache place; `commit` and `dirty` from `bundle.json` `source` |
@@ -203,11 +202,11 @@ Run on macOS (`macos-host`) with a debug build:
 
 ```console
 $ layerfs home get
-{"home":"/tmp/demo/home","state":"ready","version":"2.0.0","generation":2}
+{"home":"/tmp/demo/home","state":"ready","version":"2.0.0"}
 $ layerfs home get --with tree
-{"home":"/tmp/demo/home","state":"ready","version":"2.0.0","generation":43,"tree":{"machines":[{"machine":"docker","platform":"docker","state":"stopped"},{"machine":"macos-host","platform":"host","stores":[{"store":"shop","engine":"sqlite","projects":["api"]}]}],"stores":[],"buckets":[]}}
+{"home":"/tmp/demo/home","state":"ready","version":"2.0.0","tree":{"machines":[{"machine":"docker","platform":"docker","state":"stopped"},{"machine":"macos-host","platform":"host","stores":[{"store":"shop","engine":"sqlite","projects":["api"]}]}],"stores":[],"buckets":[]}}
 $ layerfs home get --with platforms
-{"home":"/tmp/demo/home","state":"ready","version":"2.0.0","generation":43,"platforms":{"host":"macos","items":[{"platform":"host","ready":true},{"platform":"docker","ready":true},{"platform":"apple-container","ready":true},{"platform":"lima","ready":true}]}}
+{"home":"/tmp/demo/home","state":"ready","version":"2.0.0","platforms":{"host":"macos","items":[{"platform":"host","ready":true},{"platform":"docker","ready":true},{"platform":"apple-container","ready":true},{"platform":"lima","ready":true}]}}
 $ layerfs home get --with live
 layerfs: home.get: --with names `live`; this call takes platforms, tree
 ```

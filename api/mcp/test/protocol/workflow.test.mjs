@@ -124,8 +124,11 @@ test("a real workflow, refusals, progress, scope and the two profiles", async ()
     // a migrated call (call surface 2.0) takes `detail` and its sections
     const homeGet = listed.tools.find((tool) => tool.name === "home_get");
     assert.deepEqual(homeGet.inputSchema.properties.with.items.enum, ["platforms", "tree"]);
-    assert.deepEqual(Object.keys(await run("home_get", {})), ["home", "state", "version", "generation"]);
+    const short = await run("home_get", {});
+    assert.deepEqual(Object.keys(short), ["home", "state", "version"]);
+    assert.equal(Object.hasOwn(short, "generation"), false);
     const long = await run("home_get", { detail: true, with: ["tree"] });
+    assert.equal(Object.hasOwn(long, "generation"), false);
     assert.deepEqual(Object.keys(long).slice(-4), ["bundle", "daemon", "cache", "tree"]);
     assert.ok(long.tree.machines.some((machine) => machine.machine === hostMachine));
     assert.ok(long.tree.stores.some((store) => store.store === "shop" && store.machine === hostMachine));

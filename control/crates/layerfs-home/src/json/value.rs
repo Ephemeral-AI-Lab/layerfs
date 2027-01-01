@@ -43,7 +43,7 @@ pub fn parse(text: &str) -> Result<SdkValue, JsonError> {
 
 /// One JSON line for `value`, with no newline.
 pub fn print(value: &SdkValue) -> String {
-    let mut out = String::with_capacity(size(value, false));
+    let mut out = String::with_capacity(size(value, &|n| n.div_ceil(3) * 4 + 13));
     write_value(&mut out, value, &mut Form::Print);
     out
 }
@@ -52,33 +52,45 @@ pub fn print(value: &SdkValue) -> String {
 /// byte value prints as `{"attachment": i}` and is added to `attachments`,
 /// `i` its place there (a worker frame with attachments).
 pub fn write_attached<'v>(out: &mut String, value: &'v SdkValue, attachments: &mut Vec<&'v [u8]>) {
-    out.reserve(size(value, true));
+    out.reserve(size(value, &|_| 36));
     write_value(out, value, &mut Form::Attached(attachments));
+}
+
+/// One JSON line for `value` as a record keeps it, with no newline: every
+/// byte value prints as `{"hex": "..."}`, which a record read turns back
+/// into bytes. Nothing of `value` is copied but into the line.
+pub fn print_hex(value: &SdkValue) -> String {
+    // a byte value's hex fits what is reserved
+    let mut out = String::with_capacity(size(value, &|n| n * 2 + 10));
+    write_value(&mut out, value, &mut Form::Hex);
+    out
 }
 
 /// How byte values print.
 enum Form<'a, 'v> {
     /// As text when they are UTF-8, else as base64.
     Print,
+    /// As `{"hex": "..."}`, lowercase.
+    Hex,
     /// As `{"attachment": i}`, the bytes added to the list.
     Attached(&'a mut Vec<&'v [u8]>),
 }
 
-/// About how long `value` prints, to reserve once.
-fn size(value: &SdkValue, attached: bool) -> usize {
+/// About how long `value` prints, to reserve once; a byte value of `n`
+/// bytes prints in `bytes(n)`.
+fn size(value: &SdkValue, bytes: &dyn Fn(usize) -> usize) -> usize {
     match value {
         SdkValue::Null | SdkValue::Bool(_) | SdkValue::Int(_) => 20,
         SdkValue::Text(s) => s.len() + 2,
-        SdkValue::Bytes(_) if attached => 36,
-        SdkValue::Bytes(b) => b.len().div_ceil(3) * 4 + 13,
+        SdkValue::Bytes(b) => bytes(b.len()),
         SdkValue::List(items) => {
-            let each = items.iter().map(|item| size(item, attached) + 1);
+            let each = items.iter().map(|item| size(item, bytes) + 1);
             each.sum::<usize>() + 2
         }
         SdkValue::Map(fields) => {
             let each = fields
                 .iter()
-                .map(|(name, item)| name.len() + 4 + size(item, attached));
+                .map(|(name, item)| name.len() + 4 + size(item, bytes));
             each.sum::<usize>() + 2
         }
     }
@@ -96,6 +108,13 @@ fn write_value<'v>(out: &mut String, value: &'v SdkValue, form: &mut Form<'_, 'v
             (Form::Attached(attachments), _) => {
                 let _ = write!(out, "{{\"attachment\":{}}}", attachments.len());
                 attachments.push(b);
+            }
+            (Form::Hex, _) => {
+                out.push_str("{\"hex\":\"");
+                for byte in b.iter() {
+                    let _ = write!(out, "{byte:02x}");
+                }
+                out.push_str("\"}");
             }
             (Form::Print, Ok(s)) => quote(out, s),
             _ => {

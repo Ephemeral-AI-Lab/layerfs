@@ -449,7 +449,6 @@ pub fn create(
         check_name_free(&home, &id, name, takeover)?;
         if takeover {
             clear_but_lock(&home, name)?;
-            layerfs_home::record::generation::moved(&home);
         }
         let incarnation = layerfs_home::record::token::ordered_token(&id, "worker", &[]);
         let record = record.with_incarnation(&incarnation);
@@ -464,14 +463,12 @@ pub fn create(
         Err(refusal) => {
             let _lock = lock::take(&home)?;
             let _ = clear_but_lock(&home, name);
-            layerfs_home::record::generation::moved(&home);
             return Err(refusal);
         }
     };
     if let Err(stopped) = phases.checkpoint("bundle", name) {
         let _lock = lock::take(&home)?;
         let _ = clear_but_lock(&home, name);
-        layerfs_home::record::generation::moved(&home);
         return Err(stopped);
     }
     let op = enter(&home, name, op, "boot", &mut phases)?;
@@ -480,7 +477,6 @@ pub fn create(
         Err(refusal) => {
             let _lock = lock::take(&home)?;
             let _ = clear_but_lock(&home, name);
-            layerfs_home::record::generation::moved(&home);
             return Err(refusal);
         }
     };
@@ -557,7 +553,6 @@ fn finish(
         Err(error) => {
             // the folder itself goes with the create's `Claim`, under its lock
             clear_but_lock(home, name)?;
-            layerfs_home::record::generation::moved(home);
             Err(refusal(error))
         }
     }

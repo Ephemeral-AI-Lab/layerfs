@@ -431,7 +431,6 @@ fn remove_store_dir(
         let stays = format!("its step lock {} stays", path.display());
         lock.remove(&path).map_err(|refusal| (refusal, stays))?;
     }
-    layerfs_home::record::generation::moved(home);
     Ok(())
 }
 

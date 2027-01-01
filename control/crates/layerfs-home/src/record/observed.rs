@@ -1,9 +1,8 @@
 //! When a thing's state was last observed (call surface 2.0, review fix 1):
 //! `observed.json` beside its record, written by a live read (`machine get
 //! --with live`) each time its probe answers. It is not a record: writing
-//! it never moves the home's [`generation`](super::generation), so a client
-//! that polls a live read is not told to read every record again. A
-//! records-only read answers it as `observed_at`.
+//! it changes no entity record. A records-only read answers it as
+//! `observed_at`.
 use super::file::{read_record, with_field, write_record};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::{Path, PathBuf};
@@ -24,7 +23,7 @@ pub fn read(record: &Path) -> Option<i64> {
 
 /// Notes that the thing whose record is at `record` was observed at `ms`,
 /// keeping what else the file holds (a PostgreSQL Store's reach
-/// observations, spec v23). The generation does not move.
+/// observations, spec v23).
 pub fn write(record: &Path, ms: i64) -> Result<(), SdkRefusal> {
     merge(record, "at", SdkValue::Int(ms))
 }

@@ -10,20 +10,10 @@ use layerfs_protocol::sdk::SdkValue;
 /// Its answer: `state` always, with `reason` and `fix` when it is broken.
 const FORM: Form = Form::of(
     &["home", "state", "version"],
-    &["generation", "reason", "fix"],
+    &["reason", "fix"],
     &[
-        "home",
-        "state",
-        "version",
-        "generation",
-        "reason",
-        "fix",
-        "message",
-        "layout",
-        "mode",
-        "bundle",
-        "daemon",
-        "cache",
+        "home", "state", "version", "reason", "fix", "message", "layout", "mode", "bundle",
+        "daemon", "cache",
     ],
 );
 

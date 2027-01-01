@@ -1063,7 +1063,7 @@ fn home_get_answers_in_its_row_s_shape() {
     let short = call(&home, "home.get", &[]).unwrap();
     let long = call(&home, "home.get", &[DETAIL]).unwrap();
     check_answer(&pending, said, &short, &long);
-    assert_eq!(keys(&short), ["home", "state", "version", "generation"]);
+    assert_eq!(keys(&short), ["home", "state", "version"]);
     assert_eq!(short.get_text("state"), Some("ready"));
     // a section answers only when asked for, in both forms
     assert!(long.get("tree").is_none() && long.get("platforms").is_none());

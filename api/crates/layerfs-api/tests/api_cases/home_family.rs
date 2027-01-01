@@ -4,8 +4,8 @@
 //! home and leaves a current one alone; a folder that is not a LayerFS 2.0
 //! home is refused with the fix that moves it aside, and never written.
 //! Both answer in the call surface's forms (2.0): `home.get` its `state`
-//! with `reason` and `fix`, the build's `version` and the home's
-//! `generation`; `home.init` its `outcome` and the build's `version`.
+//! with `reason` and `fix` and the build's `version`; `home.init` its
+//! `outcome` and the build's `version`.
 use layerfs_protocol::sdk::SdkValue;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -72,7 +72,7 @@ fn get_answers_for_a_missing_home_and_creates_nothing() {
     assert!(got.get_text("message").unwrap().contains("no LayerFS home"));
     assert_eq!(got.get("layout"), Some(&SdkValue::Null));
     assert_eq!(got.get("mode"), Some(&SdkValue::Null));
-    assert_eq!(got.get("generation"), Some(&SdkValue::Null));
+    assert_eq!(got.get("generation"), None);
     // the short form says the same in fewer keys
     let short = call(&home, "home.get");
     assert_eq!(keys(&short), ["home", "state", "version", "reason", "fix"]);
@@ -277,15 +277,16 @@ fn a_home_the_system_refuses_to_read_is_failed_with_no_move_aside() {
 }
 
 #[test]
-fn the_generation_moves_when_a_record_is_written_or_removed_and_not_on_a_read() {
+fn home_get_answers_no_generation_and_record_writes_make_no_counter_file() {
     let home = place();
     call(&home, "home.init");
-    let generation = |home: &Path| get(home).get_int("generation").unwrap();
-    let start = generation(&home);
-    // reads move nothing
+    // reads change nothing and answer no generation
+    let got = get(&home);
+    assert_eq!(got.get("generation"), None);
+    assert_eq!(call(&home, "home.get").get("generation"), None);
     call(&home, "store.list");
     call(&home, "home.log");
-    assert_eq!(generation(&home), start);
+    assert!(!home.join("generation").exists());
     let named = SdkValue::map([("name", SdkValue::text("shop"))]);
     layerfs_api::call(
         Some(root(&home)),
@@ -294,11 +295,12 @@ fn the_generation_moves_when_a_record_is_written_or_removed_and_not_on_a_read() 
         &mut |_| {},
     )
     .unwrap();
-    let created = generation(&home);
-    assert!(created > start, "{created} after {start}");
+    assert_eq!(get(&home).get("generation"), None);
+    assert!(!home.join("generation").exists());
     let removed = SdkValue::map([("store", SdkValue::text("shop"))]);
     layerfs_api::call(Some(root(&home)), "store.remove", removed, &mut |_| {}).unwrap();
-    assert!(generation(&home) > created);
+    assert_eq!(get(&home).get("generation"), None);
+    assert!(!home.join("generation").exists());
     let _ = std::fs::remove_dir_all(root(&home));
 }
 
@@ -540,4 +542,41 @@ fn home_init_adopt_short_form_names_the_id_and_a_current_home_is_unchanged() {
     }
     assert_eq!(std::fs::read(home.join("layerfs.json")).unwrap(), marker);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A home an earlier build counted in keeps its legacy `generation` file
+/// byte for byte through record and secret writes and removals and through
+/// `home.move`, and `home.get` never answers a `generation` field.
+#[test]
+fn a_legacy_generation_file_is_carried_byte_for_byte_and_never_answered() {
+    let home = place();
+    call(&home, "home.init");
+    let seeded: &[u8] = b"4182\n\x00 legacy";
+    std::fs::write(home.join("generation"), seeded).unwrap();
+    let unanswered = |home: &Path| {
+        assert_eq!(get(home).get("generation"), None);
+        assert_eq!(call(home, "home.get").get("generation"), None);
+    };
+    unanswered(&home);
+    let record = home.join("machine/legacy/record.json");
+    let named = SdkValue::map([("name", SdkValue::text("legacy"))]);
+    layerfs_api::home::write_entity(&record, &named).unwrap();
+    let secret = SdkValue::map([("password", SdkValue::Bytes(vec![0, 1, 2]))]);
+    layerfs_api::home::secrets::save_secret(&home, "store", "shop", &secret).unwrap();
+    assert!(layerfs_api::home::secrets::remove_secret(&home, "store", "shop").unwrap());
+    std::fs::remove_file(&record).unwrap();
+    unanswered(&home);
+    assert_eq!(std::fs::read(home.join("generation")).unwrap(), seeded);
+    // the move carries it as one of the home's own entries
+    let to = place();
+    std::fs::create_dir_all(root(&to)).unwrap();
+    let args = SdkValue::map([("to", SdkValue::text(to.display().to_string()))]);
+    layerfs_api::call(Some(root(&home)), "home.move", args, &mut |_| {})
+        .unwrap_or_else(|r| panic!("home.move: {}: {}", r.code, r.message));
+    assert!(!home.join("generation").exists());
+    assert_eq!(std::fs::read(to.join("generation")).unwrap(), seeded);
+    unanswered(&to);
+    assert_eq!(std::fs::read(to.join("generation")).unwrap(), seeded);
+    let _ = std::fs::remove_dir_all(root(&home));
+    let _ = std::fs::remove_dir_all(root(&to));
 }

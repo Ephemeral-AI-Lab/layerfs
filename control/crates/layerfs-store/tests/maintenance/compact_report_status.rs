@@ -58,7 +58,7 @@ fn store_home() -> PathBuf {
     write_entity(&paths::store_record(&home, "s"), &record).unwrap();
     private_dir(&paths::store_dir(&home, "s")).unwrap();
     std::fs::write(paths::store_file(&home, "s"), b"").unwrap();
-    // a home's mark, so its generation counts record writes
+    // a home's mark, as every home has
     std::fs::write(home.join("layerfs.json"), b"{}").unwrap();
     home
 }
@@ -303,12 +303,12 @@ fn a_returned_leftover_is_ready_and_never_busy() {
 #[test]
 fn a_live_read_shows_the_sidecar_phase_and_state_and_remembers_a_leftover() {
     let home = store_home();
-    let generation = || layerfs_home::record::generation::read(&home);
+    let record_bytes = || std::fs::read(paths::store_record(&home, "s")).unwrap();
 
-    // No op: ready, no phases; the observation moves no generation.
-    let before = generation();
+    // No op: ready, no phases; the observation writes no record.
+    let before = record_bytes();
     let idle = live(&home);
-    assert_eq!(generation(), before);
+    assert_eq!(record_bytes(), before);
     assert_eq!(idle.get_text("state"), Some("ready"));
     assert_eq!(
         idle.get("live").unwrap().get("phases"),
@@ -338,9 +338,9 @@ fn a_live_read_shows_the_sidecar_phase_and_state_and_remembers_a_leftover() {
     // A gone owner leaves a dead sidecar: under D1, live read derives `ready`
     // and leaves the record unchanged.
     sidecar(&home, "build", 99_999_999);
-    let before = generation();
+    let before = record_bytes();
     let leftover = live(&home);
-    assert_eq!(generation(), before, "a dead sidecar writes nothing");
+    assert_eq!(record_bytes(), before, "a dead sidecar writes nothing");
     assert_eq!(leftover.get_text("state"), Some("ready"));
     assert_eq!(leftover.get_text("reason"), None);
     let records = recorded(&home);

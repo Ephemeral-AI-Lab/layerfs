@@ -644,7 +644,6 @@ pub fn disconnect(home_dir: &Path, name: &StoreName, related: Related) -> Outcom
     crate::data::project::export::sweep_dead_staging(home_dir, name, record.binding());
     std::fs::remove_dir_all(paths::store_dir(home_dir, name)).map_err(failed)?;
     login::forget(home_dir, name)?;
-    layerfs_home::record::generation::moved(home_dir);
     // the worker's retire reads the record without a lock; it is sent once
     // this call's locks are released, so no call waits on them meanwhile
     drop((users, store, lock));

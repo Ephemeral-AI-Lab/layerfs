@@ -133,7 +133,6 @@ pub fn relocate(home: &Path, to: &Path) -> Outcome {
             ),
         )
     })?;
-    layerfs_home::record::generation::moved(&to_real);
     let mut left = left_entries(&from_real, &names)?;
     // the new home itself, when it sits in the old folder, did not stay behind
     if to_real.parent() == Some(from_real.as_path()) {
@@ -438,7 +437,8 @@ fn rewrite_records(moved: &Moved, home: &Path) -> Result<Vec<String>> {
 }
 
 /// Rewrites one run folder's `owner` marker (a regular file, never
-/// followed) when it names a moved path: a new 0600 file renamed over it.
+/// followed) when it names a moved path: a new 0600 file renamed over it,
+/// removed again when it could not be written or renamed.
 fn rewrite_owner(moved: &Moved, owner: &Path) -> Result<bool> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -457,9 +457,15 @@ fn rewrite_owner(moved: &Moved, owner: &Path) -> Result<bool> {
         .mode(0o600)
         .open(&temp)
         .map_err(failed)?;
-    file.write_all(new.as_bytes()).map_err(failed)?;
-    drop(file);
-    std::fs::rename(&temp, owner).map_err(failed)?;
+    let written = (file.write_all(new.as_bytes())).and_then(|()| {
+        drop(file);
+        std::fs::rename(&temp, owner)
+    });
+    if let Err(error) = written {
+        // a temporary left behind would refuse this process's next rewrite
+        let _ = std::fs::remove_file(&temp);
+        return Err(failed(error));
+    }
     Ok(true)
 }
 

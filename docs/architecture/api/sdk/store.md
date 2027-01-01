@@ -174,8 +174,7 @@ check from the machine, `store doctor` each reach (this
 computer's measured with the same check), and a Sandbox create on a machine
 `{ at, ok: true }` after its reply. A writer takes the Store's lock after its
 Store I/O and writes nothing once the record is gone; a live read's `at`
-merges without a lock, as a read takes none. None of it moves the home's
-`generation`. A record without a `user`, or whose password this home does
+merges without a lock, as a read takes none. A record without a `user`, or whose password this home does
 not hold, has no state of its own: a call that dials it is refused
 `InvalidInput` with `store connect <store> <url> --password-stdin` as its
 fix ([`login.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/login.rs)
@@ -199,9 +198,9 @@ worker does not answer. A dead compaction record does not mark the Store
 `broken` `unresolved` (it reads `ready`). The read observes only: it never
 settles a dead `op` into `last_op` and writes no `attempt` (R4; the next call
 taking the Store's record does that under lock). The record is written only
-when what the read found wrong changed, which moves the home's `generation`;
+when what the read found wrong changed;
 `observed_at` goes to `store/<store>/observed.json` (keeping the reaches
-there), which does not. The `live`
+there). The `live`
 section: `holders` (pids of other live processes holding the Store's lease;
 [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs)),
 `phases` (a running compaction's phases), `behind` (the buckets whose backup

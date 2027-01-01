@@ -2,7 +2,7 @@
 //! line and rotates the file at its size bound, and [`log_swept`] records
 //! what a sweep removed.
 use crate::json;
-use crate::record::file::{now_ms, private_dir, to_hex};
+use crate::record::file::{now_ms, private_dir};
 use crate::reply::outcome::failed;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::fs;
@@ -30,7 +30,7 @@ pub fn log_line(home: &Path, name: &str, value: &SdkValue) -> Result<(), SdkRefu
         .mode(0o600)
         .open(&path)
         .map_err(failed)?;
-    let mut text = json::print(&to_hex(value.clone()));
+    let mut text = json::print_hex(value);
     text.push('\n');
     file.write_all(text.as_bytes()).map_err(failed)?;
     let size = file.metadata().map_or(0, |meta| meta.len());
