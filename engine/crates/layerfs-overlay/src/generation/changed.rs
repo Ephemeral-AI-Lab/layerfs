@@ -42,33 +42,13 @@ impl Overlay {
         }
         let parent = integer(parent)?;
         let state = self.live()?;
-        let other = sealed(&state);
-        self.changed(
+        let mut names = self.changed(
             &state,
             rows,
             |generation, rows| {
-                // While a sealed generation is retained, ask the opposite live
-                // generation for any bound inode whose kind is absent beside
-                // the entry row.
-                let fallback = other.map(|sealed| {
-                    if generation == state.active {
-                        sealed.0
-                    } else {
-                        state.active.0
-                    }
-                });
-                let fallback_id = fallback.unwrap_or(generation.0);
-                let all_params: [&dyn rusqlite::ToSql; 4] =
-                    [&generation.0, &parent, &name, &fallback_id];
-                let (statement, parameters): (&str, &[&dyn rusqlite::ToSql]) = if fallback.is_none()
-                {
-                    (sql::CHANGED_NAMES, &all_params[..3])
-                } else {
-                    (sql::CHANGED_NAMES_OTHER, &all_params[..])
-                };
                 self.query_rows(
-                    (StatementKind::Capture, statement),
-                    parameters,
+                    (StatementKind::Capture, sql::CHANGED_NAMES),
+                    &[&generation.0, &parent, &name],
                     24 + name.len() as u64,
                     rows,
                     |row| {
@@ -86,8 +66,47 @@ impl Overlay {
                 let inherited = lower.inherited;
                 (DirectoryEntry { inherited, ..upper }, kind, had)
             },
-        )
+        )?;
+        if sealed(&state).is_some() {
+            self.missing_kinds(&state, &mut names)?;
+        }
+        Ok(names)
     }
+
+    /// Only the returned bindings need a fallback. A missing same-generation
+    /// row leaves at most one live inode row, in the other generation.
+    fn missing_kinds(
+        &self,
+        state: &WorkspaceState,
+        names: &mut [ChangedName],
+    ) -> OverlayResult<()> {
+        let mut serials = Vec::new();
+        let mut slots = Vec::new();
+        for (entry, kind, _) in names {
+            if let (Some(serial), None) = (entry.serial, &kind) {
+                if self.touched.borrow().inode(integer(serial)?) {
+                    serials.push(serial);
+                    slots.push(kind);
+                }
+            }
+        }
+        if serials.is_empty() {
+            return Ok(());
+        }
+        let requested = inode::serials_json(&serials)?;
+        let kinds = self.query(
+            StatementKind::Inode,
+            sql::CHANGED_KINDS,
+            &[&requested, &state.installed, &state.active.0],
+            requested.len() as u64 + 16,
+            |row| Ok((row.get::<_, u16>(0)?, inode::kind(row, 1)?)),
+        )?;
+        for (index, kind) in kinds {
+            *slots[usize::from(index)] = Some(kind);
+        }
+        Ok(())
+    }
+
     /// The first changed inodes after `after`, in the windows of
     /// [`Self::changed_names`], each with the mode it has in the installed base.
     pub fn changed_inodes(&self, after: u64, rows: usize) -> OverlayResult<Vec<(Inode, u16)>> {

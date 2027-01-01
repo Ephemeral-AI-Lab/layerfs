@@ -5,7 +5,8 @@ use crate::support;
 
 use layerfs_content::file::cdc::{cut_candidates, MAXIMUM_CHUNK_BYTES, MINIMUM_CHUNK_BYTES};
 use layerfs_content::file::mapping::{chunk_id, encode_chunk_object, ChunkIdentity, Extent};
-use layerfs_content::{apply_edits, Edit, EditRequest, FileView, ObjectId};
+use layerfs_content::{Edit, FileView, ObjectId};
+use support::edits::{apply_edits, EditRequest};
 use support::{
     build_file, disabled_scope, edits::Edits, edits::Parts, noise, read_back, MemoryStore,
 };

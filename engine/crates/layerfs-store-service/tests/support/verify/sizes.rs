@@ -46,9 +46,7 @@
 //! on every backend is printed (`FAIL ...` lines, with the exact refusal),
 //! then the test fails listing them all. A panic inside a cell is caught
 //! and reported the same way.
-#[allow(dead_code)]
-#[path = "../../../../../../core/crates/layerfs-storage/tests/support/take.rs"]
-mod take;
+use super::take;
 pub use take::Take;
 
 use super::adversary::{

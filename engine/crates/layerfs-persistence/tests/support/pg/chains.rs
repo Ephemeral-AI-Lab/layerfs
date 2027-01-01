@@ -3,10 +3,12 @@
 //! delta bases, the reference chain of a stored row decoded from record
 //! headers, and the counted cost of a cold read.
 #![allow(dead_code)]
+#[path = "../../../../../../core/crates/layerfs-content/tests/support/versions.rs"]
+mod versions;
+
 use layerfs_content::{
-    construct_bytes_with_predecessor, encode_whole_file_payload, AdvisoryPredecessors,
-    ConstructionPolicy, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
-    PredecessorBase,
+    encode_whole_file_payload, AdvisoryPredecessors, ConstructionPolicy, ContentResult,
+    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole, PredecessorBase,
 };
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{PostgresHandles, PostgresSelection, SqlWork};
@@ -17,6 +19,7 @@ use layerfs_storage::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+pub use versions::construct_version;
 
 pub const BINDING: &[u8] = b"postgresql-ancestor-lists";
 pub const CURSOR: [u8; 32] = [75; 32];
@@ -223,7 +226,7 @@ impl Files {
             .zip(&self.roots)
             .map(|(bytes, base)| {
                 layerfs_telemetry::timer::Timing::disabled("test.construct", |scope| {
-                    construct_bytes_with_predecessor(
+                    construct_version(
                         policy,
                         &policy.capacities(),
                         bytes,

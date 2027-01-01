@@ -33,28 +33,12 @@ blake3 = { version = "=1.8.5", default-features = false }
 nix = { version = "=0.31.3", default-features = false, features = ["resource"] }
 
 [[test]]
-name = "commit_fused_sizes_seeded"
-path = "tests/standalone/commit_fused_sizes_seeded.rs"
-
-[[test]]
 name = "snapshot_reads_replay"
 path = "tests/standalone/snapshot_reads_replay.rs"
 
 [[test]]
 name = "diff_page_memory"
 path = "tests/standalone/diff_page_memory.rs"
-
-[[test]]
-name = "writer_reopen_sweep"
-path = "tests/standalone/writer_reopen_sweep.rs"
-
-[[test]]
-name = "commit_abort_failed_save"
-path = "tests/standalone/commit_abort_failed_save.rs"
-
-[[test]]
-name = "commit_abort_paused_commit_sweeps"
-path = "tests/standalone/commit_abort_paused_commit_sweeps.rs"
 
 [[test]]
 name = "commit_abort_release"

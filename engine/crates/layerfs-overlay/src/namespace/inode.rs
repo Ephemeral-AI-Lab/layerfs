@@ -8,6 +8,19 @@ use crate::{
     OverlayResult, Publication, StatementKind, WorkspaceState,
 };
 
+/// Encode the serials of one bounded page for SQLite's json_each.
+pub(crate) fn serials_json(serials: &[u64]) -> OverlayResult<String> {
+    let mut out = String::from("[");
+    for (index, &serial) in serials.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        out.push_str(&integer(serial)?.to_string());
+    }
+    out.push(']');
+    Ok(out)
+}
+
 pub(crate) fn kind(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<InodeKind> {
     match row.get::<_, i64>(column)? {
         1 => Ok(InodeKind::File),

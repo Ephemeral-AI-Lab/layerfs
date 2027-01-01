@@ -10,7 +10,7 @@ use crate::support;
 use layerfs_content::filesystem::tree::attribute::value::emit_value;
 use layerfs_content::filesystem::{
     build_filesystem, update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemObjects,
-    FilesystemRead, FilesystemResources, FilesystemRootId, InodeUpdate, LogicalPath, PathName,
+    FilesystemResources, FilesystemRootId, InodeUpdate, PathName,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
@@ -18,7 +18,7 @@ use layerfs_content::{
 };
 use support::filesystem::{
     count_role, resources, synthetic, value, with_objects, FailingReader, RecordingBacking,
-    Session, TempDir, TreeStore,
+    Session, TempDir, TreeReader, TreeStore,
 };
 
 fn name(value: &str) -> PathName {
@@ -142,10 +142,10 @@ fn a_read_failure_at_each_boundary_publishes_no_root_and_keeps_the_old_one() {
             "budget {budget}: no root may be published after a failed read"
         );
         // The earlier successful root is untouched and still readable.
-        let mut read = FilesystemRead::new(&session.store, FilesystemRootId(session.root))
+        let read = TreeReader::new(&session.store, FilesystemRootId(session.root))
             .expect("old root still loads");
         assert_eq!(
-            read.list(&LogicalPath::new("d").unwrap(), None, 64, 8192)
+            read.list("d", None, 64, 8192)
                 .expect("old listing")
                 .entries
                 .len(),
@@ -324,9 +324,8 @@ fn a_malformed_or_unauthenticated_demanded_page_is_rejected_without_a_root() {
     }
 
     // The earlier successful root is still readable through its own provider.
-    let mut read =
-        FilesystemRead::new(&session.store, FilesystemRootId(session.root)).expect("old root");
-    assert!(read.stat(&LogicalPath::root()).is_ok());
+    let read = TreeReader::new(&session.store, FilesystemRootId(session.root)).expect("old root");
+    assert!(read.stat("").is_ok());
 }
 
 /// One refused input: a label, its directory changes, values and new identities.
@@ -402,12 +401,9 @@ fn invalid_input_is_refused_before_anything_is_emitted() {
             0,
             "{label}: a refused input must emit nothing at all"
         );
-        let mut read =
-            FilesystemRead::new(&session.store, FilesystemRootId(session.root)).expect("old root");
-        assert!(
-            read.stat(&LogicalPath::root()).is_ok(),
-            "{label}: old root intact"
-        );
+        let read =
+            TreeReader::new(&session.store, FilesystemRootId(session.root)).expect("old root");
+        assert!(read.stat("").is_ok(), "{label}: old root intact");
     }
 }
 
@@ -767,10 +763,10 @@ fn a_branch_that_misstates_its_summary_is_refused_by_the_tree_engine() {
             "{damage}: a refused operation publishes no root"
         );
 
-        let mut read =
-            FilesystemRead::new(&session.store, FilesystemRootId(session.root)).expect("old root");
+        let read =
+            TreeReader::new(&session.store, FilesystemRootId(session.root)).expect("old root");
         assert!(
-            read.stat(&LogicalPath::new("d").expect("path")).is_ok(),
+            read.stat("d").is_ok(),
             "{damage}: the earlier root is untouched"
         );
     }

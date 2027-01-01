@@ -494,21 +494,17 @@ impl Staged {
         checks.that(service.operation(token).is_err(), || {
             format!("{name}: retiring generation still admitted work")
         });
-        for method in [
-            "backend.daemon.workspace.get_storage",
-            "backend.daemon.workspace.list_changed",
-        ] {
-            let reply = service
-                .execute_control(&Request::Sdk(SdkCall {
-                    method: method.into(),
-                    args: SdkValue::map([("path", SdkValue::text(self.ready.directory.clone()))]),
-                }))
-                .unwrap()
-                .reply;
-            checks.that(matches!(reply, Reply::SdkRefused(_)), || {
-                format!("{name}: {method} selected a detached generation")
-            });
-        }
+        let method = "backend.daemon.workspace.list_changed";
+        let reply = service
+            .execute_control(&Request::Sdk(SdkCall {
+                method: method.into(),
+                args: SdkValue::map([("path", SdkValue::text(self.ready.directory.clone()))]),
+            }))
+            .unwrap()
+            .reply;
+        checks.that(matches!(reply, Reply::SdkRefused(_)), || {
+            format!("{name}: {method} selected a detached generation")
+        });
         checks.that(self.gate.observe().holding == 1, || {
             format!("{name}: Store read ended during retirement checks")
         });

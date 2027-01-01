@@ -391,20 +391,7 @@ pub fn lines_bounded(
     budget: u64,
     visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
 ) -> Result<Scan, SdkRefusal> {
-    lines_in(reader, entry, None, prefix, from, budget, visit)
-}
-
-/// Scan a file whose root may already have been prefetched.
-pub(super) fn lines_in(
-    reader: &dyn AuthenticatedObjects,
-    entry: &EntryFacts,
-    view: Option<FileView>,
-    prefix: usize,
-    from: u64,
-    budget: u64,
-    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
-) -> Result<Scan, SdkRefusal> {
-    lines_in_from(reader, entry, view, 0, 1, prefix, from, budget, visit)
+    lines_in_from(reader, entry, None, 0, 1, prefix, from, budget, visit)
 }
 
 /// Scan a file starting at known `(start_offset, start_line)` line boundary.

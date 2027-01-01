@@ -4,10 +4,12 @@
   run_tests.py quick     after each edit: the tests of the parts you changed, and a
                          few basic checks of the whole product
   run_tests.py default   once before a merge: everything but the load tests
+  run_tests.py fault     panic, crash, timeout and wire tests, including Node suites
   run_tests.py load      the load tests, before a release or when asked
 
-A whole default or load run is two commands: this one, and the same with `--mount`.
-With Docker, tools/test_container.py runs both, and sets up all that is asked for below.
+A whole default, fault or load run is two commands: this one, and the same with `--mount`.
+tools/test_container.py sets up PostgreSQL and mounts. Its stock image lacks Node
+and the host daemon. For all fault cases, see docs/develop/test-speed.md.
 
 `quick` asks git what differs from where this tree left `origin/main`, new files too.
 `--changed FILE` names the changed files instead, one path a line, `-` for stdin:
@@ -65,14 +67,20 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ci_tests  # noqa: E402
+import test_selection
 
-ROOT = ci_tests.ROOT
+ROOT = test_selection.ROOT
 LIMIT = 120
 # What core/crates/layerfs-storage/tests/support/take.rs prints for a listed test.
 LEFT_OUT = re.compile(r"STEPS .*: \d+ of \d+, (\d+) left out;")
 # not `field=NOT_RUN`: that is a value which was not measured, of a test that ran
-SAYS_NOT_RUN = re.compile(r"^(?:test \S+ \.\.\. )?(.*(?<![=\w])NOT[_ ]RUN\b.*|SKIPPED\b.*|skipped: .*)", re.MULTILINE)
+SAYS_NOT_RUN = re.compile(
+    r"^(?:test \S+ \.\.\. )?(.*(?<![=\w\"'])(?:NOT[_ ]RUN|SKIPPED)(?![=\w\"'])(?!\s*=)(?!:\s*0\s*$).*)",
+    re.MULTILINE | re.IGNORECASE,
+)
+TAP_TEST_RE = re.compile(r"^\s*(not ok|ok) \d+ - (.+)$", re.MULTILINE)
+TAP_DIRECTIVE_RE = re.compile(r" # ((?:SKIP|TODO)\b.*)$", re.IGNORECASE)
+ONE_PASS = re.compile(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", re.MULTILINE)
 PASS, FAIL, INCOMPLETE = 0, 1, 2
 VERDICT = {PASS: "PASS", FAIL: "FAIL", INCOMPLETE: "INCOMPLETE"}
 # What a test may need that the container of tools/test_container.py does not have, by
@@ -90,7 +98,7 @@ ELSEWHERE = {
     r"|_ARM must be|LAYERFS_BENCH_|LFS354_MODE",
     "nothing more: a part of another test, or a check that does not apply": r"runs only inside the crash test's child"
     r"|\(Store is on |compares (exact )?store\.sqlite bytes|no worker had the trial",
-    "the other half (`BOTH_HALVES` in ci_tests.py)": r"^not root: the Root view|a reader that is not root",
+    "the other half (`BOTH_HALVES` in test_selection.py)": r"^not root: the Root view|a reader that is not root",
     "a fault switch (`default --fault`)": FAULT,
 }
 # These change something for the whole container, and tests beside them would notice: the
@@ -119,7 +127,7 @@ MOUNTS_IT_ITSELF = "control_root::a_private_control_tree_is_mounted_once_reused_
 
 def git(*words):
     words = ["git", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), *words]
-    done = subprocess.run(words, capture_output=True, text=True)
+    done = subprocess.run(words, check=False, capture_output=True, text=True)
     return done.stdout if done.returncode == 0 else None
 
 
@@ -184,10 +192,9 @@ def build(binaries, features=()):
     if features:
         words += ["--features", ",".join(sorted(features))]
         env["CARGO_TARGET_DIR"] = str(Path(env.get("CARGO_TARGET_DIR") or ROOT / "target") / "fault")
-    done = subprocess.run(words, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
-    if done.returncode:
-        raise SystemExit(f"the build failed ({done.returncode}): nothing ran")
-    names = {package["manifest_path"]: package["name"] for package in ci_tests.metadata()["packages"]}
+    done = subprocess.run(words, check=False, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True, timeout=1800)
+    done.check_returncode()
+    names = {package["manifest_path"]: package["name"] for package in test_selection.metadata()["packages"]}
     found = {}
     for line in done.stdout.splitlines():
         message = json.loads(line) if line.startswith("{") else {}
@@ -245,16 +252,20 @@ def workers(root=Path("/")):
 
 
 def listed(program, *more):
-    done = subprocess.run([program[1], "--list", *more], cwd=program[0], capture_output=True, text=True, check=True)
+    done = subprocess.run(
+        [program[1], "--list", *more], cwd=program[0], capture_output=True, text=True, check=True, timeout=30
+    )
     return re.findall(r"^(.*): test$", done.stdout, re.MULTILINE)
 
 
 class Runner:
-    def __init__(self, programs, jobs, mount=False, ignored=False, fault=False, all_steps=False):
+    def __init__(self, programs, jobs, mount=False, ignored=False, fault=False, all_steps=False, strict=False):
         self.programs, self.jobs, self.mount, self.ignored, self.fault = programs, jobs, mount, ignored, fault
         self.all_steps = all_steps
+        self.strict = strict
+        self.env = {}
         self.lock, self.free = threading.Lock(), list(range(jobs))
-        self.known = ci_tests.recorded()
+        self.known = test_selection.recorded()
         self.slow = {}  # place: when its slow test began
         self.passed, self.failed, self.took = 0, [], {}
         self.missing = []  # each required test that did not run, and why
@@ -283,7 +294,17 @@ class Runner:
             time.sleep(0.2)
 
     def command(self, key):
-        words = [self.programs[key[:2]][1], "--exact", key[2], "--nocapture", *(["--ignored"] if self.ignored else [])]
+        if key[0] == "node":
+            words = ["node", "--test", "--test-reporter=tap"]
+            if key[1] == test_selection.MCP and sys.platform == "linux":
+                # Only the live workspace_cancel case needs a private mount.
+                flag = "--test-name-pattern" if self.mount else "--test-skip-pattern"
+                words.append(f"{flag}=^workspace_cancel ")
+            words.append(key[1])
+        else:
+            words = [self.programs[key[:2]][1], "--exact", key[2], "--nocapture"]
+            if self.ignored:
+                words.append("--ignored")
         if not self.mount:
             return words
         if key[1] == "fuse_user":  # mounts as an ordinary user, through fusermount3
@@ -302,7 +323,8 @@ class Runner:
                 self.slow.pop(place, None)
 
     def at(self, place, key):
-        env = {**os.environ, "LAYERFS_CALLER": "cargo", **({ci_tests.ALL_STEPS: "1"} if self.all_steps else {})}
+        env = {**os.environ, "LAYERFS_CALLER": "cargo", **({test_selection.ALL_STEPS: "1"} if self.all_steps else {})}
+        env.update(self.env)
         if "LAYERFS_TEST_POSTGRES_URL" in env:
             env["LAYERFS_TEST_POSTGRES_URL"] = env["LAYERFS_TEST_POSTGRES_URL"].replace("DBNAME", f"lfs_test_{place}")
         began = time.monotonic()
@@ -333,27 +355,54 @@ class Runner:
             run.wait()
             said.seek(0)
             out = said.read().decode(errors="replace")
+        if key[0] == "node":
+            with self.lock:
+                self.tap(key, code, out)
+            return
         says = [line.strip() for line in SAYS_NOT_RUN.findall(out)]
+        passed = "1 passed" in out
+        if self.strict:
+            passed = f"test {key[2]} ... " in out and ONE_PASS.search(out)
+            if left := sum(map(int, LEFT_OUT.findall(out))):
+                says.append(f"{left} sweep steps left out, use --all-steps")
         with self.lock:
             self.took[key] = time.monotonic() - began
             for steps in LEFT_OUT.findall(out):
                 self.not_run["steps of long tests; `--all-steps` takes them"] += int(steps)
-            if code != 0 or "1 passed" not in out:
+            if code != 0 or not passed:
                 self.failed.append(key)
                 print(f"FAILED {' '.join(key)} ({code})\n" + "\n".join(out.strip().splitlines()[-30:]), flush=True)
+            elif says and self.strict:
+                self.missing.append((key, says[0]))
             elif says:
                 self.skip(key, says)
             else:
                 self.passed += 1
 
-    def run(self, keys):
+    def tap(self, key, code, output):
+        results = TAP_TEST_RE.findall(output)
+        before = len(self.failed)
+        for status, text in results:
+            if directive := TAP_DIRECTIVE_RE.search(text):
+                self.missing.append(((*key[:2], text[: directive.start()]), directive[1]))
+            elif status == "not ok":
+                self.failed.append((*key[:2], text))
+            else:
+                self.passed += 1
+        if not results or code != 0 and len(self.failed) == before:
+            self.failed.append(key)
+        if len(self.failed) != before:
+            print(f"FAILED {key[1]} ({code})\n" + "\n".join(output.splitlines()[-30:]), flush=True)
+
+    def run(self, keys, *, serial=()):
         known = self.known
+        alone = {key for key in keys if key in serial or test_selection.among(key, ALONE)}
         # the longest first, so that none is left to run alone at the end
-        together = sorted((key for key in keys if not ci_tests.among(key, ALONE)), key=lambda key: -known.get(key, 0))
+        together = sorted((key for key in keys if key not in alone), key=lambda key: -known.get(key, 0))
         with ThreadPoolExecutor(self.jobs) as pool:
             list(pool.map(self.one, together))
         for key in keys:
-            if ci_tests.among(key, ALONE):
+            if key in alone:
                 self.one(key)
 
 
@@ -369,7 +418,7 @@ def tool_tests(runner):
     words = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"]
     env = {**os.environ, "PYTHONWARNINGS": "ignore"}
     with tempfile.TemporaryFile("w+") as out:  # a pipe would wait for what a test left behind
-        code = subprocess.run(words, cwd=ROOT, env=env, stdout=out, stderr=out).returncode
+        code = subprocess.run(words, check=False, cwd=ROOT, env=env, stdout=out, stderr=out).returncode
         out.seek(0)
         said = out.read()
     print(said, end="", flush=True)
@@ -380,7 +429,8 @@ def tool_tests(runner):
 
 def options():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("tier", choices=["quick", "default", "load"])
+    parser.add_argument("tier", choices=["quick", "default", "load", "fault"])
+    parser.add_argument("--include-wide", action="store_true", help="fault: include wide PostgreSQL sweeps")
     parser.add_argument("--changed", metavar="FILE", help="quick, --fault: a list of the changed files, `-` for stdin")
     parser.add_argument("--mount", action="store_true", help="only the tests that mount FUSE; as root, in a container")
     parser.add_argument("--fault", action="store_true", help="default: only the tests that need a fault switch")
@@ -389,14 +439,154 @@ def options():
     parser.add_argument("--show", action="store_true", help="say what would run, and build nothing")
     parser.add_argument("--record", metavar="FILE", help="write the seconds of each slow test")
     args = parser.parse_args()
-    if ci_tests.ALL_STEPS in os.environ:
-        raise SystemExit(f"unset {ci_tests.ALL_STEPS}, which is for one program run by hand: here it is `--all-steps`")
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.include_wide and args.tier != "fault":
+        parser.error("--include-wide goes with fault")
+    if test_selection.ALL_STEPS in os.environ:
+        raise SystemExit(
+            f"unset {test_selection.ALL_STEPS}, which is for one program run by hand: here it is `--all-steps`"
+        )
     can_mount = os.geteuid() == 0 and Path("/dev/fuse").exists() and shutil.which("unshare")
-    if args.mount and not args.show and not can_mount:
+    if args.mount and args.tier != "fault" and not args.show and not can_mount:
         raise SystemExit("--mount needs root and /dev/fuse, and changes the network: run it in a container of its own")
     if args.fault and args.tier != "default":
         parser.error("--fault goes with default")
     return args
+
+
+def fault_tests(args, runner):
+    """The same runner, with exact names instead of discovering the tier from --list."""
+    selected, missing = test_selection.fault_plan(args.mount, args.include_wide)
+    if args.mount and not (
+        sys.platform == "linux"
+        and os.geteuid() == 0
+        and os.access("/dev/fuse", os.R_OK | os.W_OK)
+        and os.environ.get("LAYERFS_TEST_NETWORK_ALONE") == "1"
+        and Path("/sys/fs/cgroup/cgroup.controllers").is_file()
+        and all(shutil.which(tool) for tool in ("unshare", "mount", "mountpoint", "mknod"))
+    ):
+        missing.update(dict.fromkeys(selected, "requires an isolated privileged Linux test container"))
+        selected = set()
+    suites = [test_selection.MCP] if args.mount else list(test_selection.FAULT_JS)
+    for path in suites.copy():
+        if args.mount and not (test_selection.FAULT_HOST_MOUNT & selected):
+            why = "requires an isolated Linux container and LAYERFS_BUILD"
+        elif not shutil.which("node"):
+            why = "requires Node.js"
+        elif path == test_selection.MCP and not any(
+            (ROOT / p / "node_modules/@modelcontextprotocol/sdk").is_dir() for p in ("api/mcp", "api", ".")
+        ):
+            why = "requires @modelcontextprotocol/sdk"
+        else:
+            continue
+        missing["node", path, "suite"] = why
+        suites.remove(path)
+    runner.missing.extend(missing.items())
+    keys = sorted(selected)
+    for path in suites:
+        runner.programs["node", path] = (ROOT, "node")
+        keys.append(("node", path, "suite"))
+    if args.show:
+        for key in keys:
+            print("ADMIT", *key)
+        for key, why in sorted(missing.items()):
+            print("NOT_RUN", *key, why)
+        print(f"fault plan: admitted={len(keys)} not_run={len(missing)}")
+        return None
+
+    for binaries, features in test_selection.fault_builds(selected):
+        runner.programs.update(build(binaries, features))
+    for key in selected:
+        if key[:2] not in runner.programs:
+            runner.missing.append((key, "the build left this program out"))
+            keys.remove(key)
+    if suites:
+        try:
+            prepare_node(runner, suites)
+        except (OSError, subprocess.SubprocessError) as error:
+            for key in [key for key in keys if key[0] == "node"]:
+                if isinstance(error, OSError):
+                    runner.missing.append((key, str(error)))
+                else:
+                    runner.failed.append(key)
+                keys.remove(key)
+            print(f"Node setup: {error}", flush=True)
+    return keys, False
+
+
+def prepare_node(runner, suites):
+    """Build the native prerequisites once, or use the caller's matching artifacts."""
+    debug = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target").resolve() / "debug"
+    cargo = ["cargo", "+1.85.1", "build", "--locked"]
+    if not os.environ.get("LAYERFS_NATIVE"):
+        subprocess.run(["node", "api/scripts/native-addon.mjs", "--debug"], cwd=ROOT, check=True, timeout=1800)
+        if output := os.environ.get("LAYERFS_NATIVE_OUTPUT"):
+            runner.env["LAYERFS_NATIVE"] = str((ROOT / output).resolve())
+    if not runner.mount and not os.environ.get("LAYERFS_TEST_ADDON"):
+        subprocess.run([*cargo, "-p", "layerfs-node", "--example", "test_addon"], cwd=ROOT, check=True, timeout=1800)
+    if test_selection.MCP in suites and not os.environ.get("LAYERFS_CLI"):
+        subprocess.run([*cargo, "-p", "layerfs-cli", "--bin", "layerfs"], cwd=ROOT, check=True, timeout=1800)
+        runner.env["LAYERFS_CLI"] = str(debug / "layerfs")
+
+
+def tier_tests(args, runner):
+    # 1. what the tier takes
+    meta = test_selection.metadata()
+    change = None
+    if args.tier == "quick":
+        paths, since = changed_files(args.changed)
+        change = test_selection.Change(paths, meta)
+        print(explain(change, since), flush=True)
+    binaries, wanted = test_selection.picked(args.tier, meta, change)
+    if args.fault:
+        # an empty list says nothing about what changed
+        paths = changed_files(args.changed)[0] if args.changed else []
+        if paths and not test_selection.Change(paths, meta).reaches_faults():
+            print("default --fault: PASS, nothing to run: the change reaches no part that has a fault switch")
+            return None
+        binaries = sorted({key[:2] for key in test_selection.FAULT_TESTS})
+        wanted = functools.partial(test_selection.among, keys=test_selection.FAULT_TESTS)
+    mounts, both = set(test_selection.mount_targets(meta)), set(test_selection.BOTH_HALVES)
+    if args.mount:
+        there = {key[:2] for key in mounts | both}
+        binaries = sorted(there if binaries is None else there & set(binaries))
+    if args.show:
+        print(f"programs to build: {'all' if binaries is None else len(binaries)}")
+        return None
+
+    # 2. build it, and ask the programs for their tests
+    programs = build(binaries, set(test_selection.FAULT_TESTS.values()) if args.fault else ())
+    with ThreadPoolExecutor(args.jobs) as pool:
+        names = dict(zip(programs, pool.map(listed, programs.values())))
+        by_hand = dict(zip(programs, pool.map(lambda program: set(listed(program, "--ignored")), programs.values())))
+    load, slow = set(test_selection.load_targets(meta)), set(test_selection.slow_tests(meta))
+    # a basic check or a load test that no program has is a list that lies
+    promised = load if args.tier == "load" else test_selection.BASIC
+    gone = sorted(key for key in promised if key[:2] in names and key[2] not in names[key[:2]])
+    if gone:
+        raise SystemExit(f"listed tests that do not exist: {gone}")
+    runner.programs = programs
+    keys = []
+    for key in ((*binary, test) for binary, tests in names.items() for test in tests):
+        if not wanted(key):
+            if change and key in slow and change.takes(key):
+                runner.not_run["slow tests of what you changed; `default` runs them"] += 1
+        elif args.tier != "load" and key[2] in by_hand[key[:2]]:
+            runner.not_run["that are off by default: load tests or tests run by hand"] += 1
+        elif test_selection.among(key, mounts) != args.mount and not test_selection.among(key, both):
+            runner.not_run["that need no mount (without --mount)" if args.mount else "that mount FUSE (--mount)"] += 1
+        else:
+            keys.append(key)
+    expected = {key[:2] for key in test_selection.test_targets(meta)} if binaries is None else set(binaries)
+    runner.missing += [((*key, "every test"), "the build left this program out") for key in expected - set(programs)]
+    for need, tests in test_selection.not_compiled(meta, names, args.fault).items():
+        if need is None:
+            runner.missing += [(key, "in the source, and its program does not have it") for key in tests]
+        elif binaries is None or args.fault and not args.mount:
+            runner.not_run[f"that were not compiled here and need {need}"] += len(tests)
+
+    return keys, not args.mount and not args.fault and (args.tier == "default" or change and change.tools)
 
 
 def main():
@@ -406,77 +596,37 @@ def main():
     if url and "DBNAME" not in url and args.jobs > 1:
         raise SystemExit("LAYERFS_TEST_POSTGRES_URL: write DBNAME for the database, so each worker has its own")
 
-    # 1. what the tier takes
-    meta = ci_tests.metadata()
-    change = None
-    if args.tier == "quick":
-        paths, since = changed_files(args.changed)
-        change = ci_tests.Change(paths, meta)
-        print(explain(change, since), flush=True)
-    binaries, wanted = ci_tests.picked(args.tier, meta, change)
-    if args.fault:
-        # an empty list says nothing about what changed
-        paths = changed_files(args.changed)[0] if args.changed else []
-        if paths and not ci_tests.Change(paths, meta).reaches_faults():
-            print("default --fault: PASS, nothing to run: the change reaches no part that has a fault switch")
-            return PASS
-        binaries = sorted({key[:2] for key in ci_tests.FAULT_TESTS})
-        wanted = functools.partial(ci_tests.among, keys=ci_tests.FAULT_TESTS)
-    mounts, both = set(ci_tests.mount_targets(meta)), set(ci_tests.BOTH_HALVES)
-    if args.mount:
-        there = {key[:2] for key in mounts | both}
-        binaries = sorted(there if binaries is None else there & set(binaries))
-    if args.show:
-        print(f"programs to build: {'all' if binaries is None else len(binaries)}")
-        return PASS
-    print(why, flush=True)
-
-    # 2. build it, and ask the programs for their tests
+    runner = Runner({}, args.jobs, args.mount, args.tier == "load", args.fault, args.all_steps, args.tier == "fault")
     began = time.monotonic()
-    programs = build(binaries, set(ci_tests.FAULT_TESTS.values()) if args.fault else ())
+    print(why, flush=True)
+    try:
+        plan = fault_tests(args, runner) if runner.strict else tier_tests(args, runner)
+    except OSError as error:
+        runner.missing.append((("test setup",), str(error)))
+        plan = [], False
+    except (subprocess.SubprocessError, json.JSONDecodeError) as error:
+        runner.failed.append(("test setup", str(error)))
+        plan = [], False
+    if plan is None:
+        return PASS
+    keys, tools_needed = plan
+    programs = runner.programs
     built = time.monotonic()
-    with ThreadPoolExecutor(args.jobs) as pool:
-        names = dict(zip(programs, pool.map(listed, programs.values())))
-        by_hand = dict(zip(programs, pool.map(lambda program: set(listed(program, "--ignored")), programs.values())))
-    load, slow = set(ci_tests.load_tests(meta)), set(ci_tests.slow_tests(meta))
-    # a basic check or a load test that no program has is a list that lies
-    promised = load if args.tier == "load" else ci_tests.BASIC
-    gone = sorted(key for key in promised if key[:2] in names and key[2] not in names[key[:2]])
-    if gone:
-        raise SystemExit(f"listed tests that do not exist: {gone}")
-    runner = Runner(programs, args.jobs, args.mount, args.tier == "load", fault=args.fault, all_steps=args.all_steps)
-    keys = []
-    for key in ((*binary, test) for binary, tests in names.items() for test in tests):
-        if not wanted(key):
-            if change and key in slow and change.takes(key):
-                runner.not_run["slow tests of what you changed; `default` runs them"] += 1
-        elif args.tier != "load" and key[2] in by_hand[key[:2]]:
-            runner.not_run["that are off by default: load tests or tests run by hand"] += 1
-        elif ci_tests.among(key, mounts) != args.mount and not ci_tests.among(key, both):
-            runner.not_run["that need no mount (without --mount)" if args.mount else "that mount FUSE (--mount)"] += 1
-        else:
-            keys.append(key)
-    expected = {key[:2] for key in ci_tests.test_targets(meta)} if binaries is None else set(binaries)
-    runner.missing += [((*key, "every test"), "the build left this program out") for key in expected - set(programs)]
-    for need, tests in ci_tests.not_compiled(meta, names, args.fault).items():
-        if need is None:
-            runner.missing += [(key, "in the source, and its program does not have it") for key in tests]
-        elif binaries is None or args.fault and not args.mount:
-            runner.not_run[f"that were not compiled here and need {need}"] += len(tests)
 
     # 3. run it
     steps = ", every step of the long tests" if args.all_steps else ""
     print(f"{args.tier}: {len(keys)} tests of {len(programs)} programs, {args.jobs} at once{steps}", flush=True)
-    runner.run(sorted(keys))
+    serial = test_selection.FAULT_SERIAL | test_selection.FAULT_POSTGRES if runner.strict else set()
+    runner.run(sorted(keys), serial=serial | {key for key in keys if key[0] == "node"})
     tools = 0
-    if not args.mount and not args.fault and (args.tier == "default" or change and change.tools):
+    if tools_needed:
         tools = tool_tests(runner)
     if args.record:
         Path(args.record).write_text(
             "".join(
                 f"{chr(9).join(key)}\t{took:.1f}\n"
                 for key, took in sorted(runner.took.items())
-                if took >= ci_tests.SLOW_SECONDS
+                if took >= test_selection.SLOW_SECONDS
             )
         )
 

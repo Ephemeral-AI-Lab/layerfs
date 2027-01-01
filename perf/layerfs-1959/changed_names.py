@@ -3,17 +3,19 @@
 
     python3 perf/layerfs-1959/changed_names.py <main_tree> <change_tree> [<main_commit> <change_commit>]
 
-Builds a tiny release Rust driver against each exported LayerFS tree's
+Builds a tiny release Rust driver against each mounted LayerFS tree's
 `engine/crates/layerfs-overlay` crate (reusing a scratch Cargo target dir),
 then runs 3 alternating pairs on throwaway overlay SQLite databases:
 - `small`: 512 sealed changed names whose inode rows live in the active generation
 - `large`: 5,120 sealed changed names (10x larger) whose inode rows live in active
+- untouched and mixed: two disjoint windows of untouched bindings or half removals
 - `opposite`: 1 changed name without a sealed generation (unsealed fast path)
 
-Reports median wall time, CPU time, peak memory (`VmHWM`), disk added, exact
+Times one fresh database build and 50 scans together. Reports median wall time,
+whole-process CPU time, peak memory (`VmHWM`), disk added, exact
 `DatabaseWork` statement counts (`overlay_capture_statements`,
 `overlay_inode_statements`, `overlay_sqlite_statements`, `overlay_full_scan_steps`),
-and verifies byte-identical answers across both builds.
+and compares the complete ordered answers in a separate instrumented scan.
 """
 import json
 import os
@@ -30,8 +32,7 @@ from statistics import median
 
 CASE = "overlay_changed_names_fallback"
 GOAL = "time_ms"
-SIZES = {"small": 512, "large": 5120, "opposite": 1}
-ITEM = "name"
+SIZES = {"small": 512, "large": 5120, "opposite": 1, "untouched": 10240, "mixed": 10240}
 ITEMS_KEY = "names"
 
 PAIRS = 3
@@ -73,144 +74,97 @@ fn file_inode(serial: u64) -> Inode {
     }
 }
 
-fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
-    for &b in bytes {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(0x100000001b3);
+fn scan(db: &Overlay, mut visit: impl FnMut(&layerfs_overlay::ChangedName)) -> usize {
+    let mut cursor: Option<(u64, Vec<u8>)> = None;
+    let mut seen = 0;
+    loop {
+        let after = cursor.as_ref().map(|(p, n)| (*p, n.as_slice()));
+        let page = db.changed_names(after, CHANGED_ROWS).unwrap();
+        let Some(last) = page.last() else { return seen };
+        for row in &page {
+            visit(row);
+        }
+        seen += page.len();
+        cursor = Some((last.0.parent, last.0.name.clone()));
     }
 }
 
 fn main() {
+    use std::io::Write;
     let args: Vec<String> = env::args().collect();
-    if args.len() != 4 {
-        eprintln!("usage: driver <db_path> <count> <sealed:0|1>");
-        std::process::exit(2);
-    }
     let db_path = PathBuf::from(&args[1]);
     let count: usize = args[2].parse().unwrap();
-    let sealed: bool = args[3] == "1";
-
+    let case = args[3].as_str();
+    let split = matches!(case, "untouched" | "mixed");
+    // Charge the whole workload, including the writes supplying its pages.
+    let t0 = Instant::now();
     let db = Overlay::create(&db_path, ProfileConfig::default()).unwrap();
+    db.measure(false);
     db.open_workspace([5; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
-
-    // Setup (unmeasured): bind `count` names in gen 1 (respecting COMPOUND_DIRECTORY_ENTRIES=2);
-    // if `sealed`, capture gen 1 and write all `count` inode rows in gen 2 so every name's kind
-    // lives in the other generation. For unsealed (`opposite`), write both in gen 1.
-    for chunk_start in (0..count).step_by(2) {
-        let chunk_end = (chunk_start + 2).min(count);
-        let entries: Vec<_> = (chunk_start..chunk_end)
-            .map(|i| bind(1, format!("f_{i:06}"), 1000 + i as u64))
-            .collect();
-        let pub_id = db
-            .apply(
-                source,
-                &Changes {
-                    directory_entries: entries,
-                    ..Changes::default()
-                },
-            )
-            .unwrap();
-        db.reply_attempted(pub_id).unwrap();
-        if !sealed {
-            let inodes: Vec<_> = (chunk_start..chunk_end)
-                .map(|i| file_inode(1000 + i as u64))
-                .collect();
-            let pub_id = db
-                .apply(
-                    source,
-                    &Changes {
-                        inodes,
-                        ..Changes::default()
-                    },
-                )
-                .unwrap();
-            db.reply_attempted(pub_id).unwrap();
-        }
-    }
-
-    let capture = if sealed {
-        let cap = db.capture().unwrap();
-        for chunk_start in (0..count).step_by(2) {
-            let chunk_end = (chunk_start + 2).min(count);
-            let inodes: Vec<_> = (chunk_start..chunk_end)
-                .map(|i| file_inode(1000 + i as u64))
-                .collect();
-            let pub_id = db
-                .apply(
-                    source,
-                    &Changes {
-                        inodes,
-                        ..Changes::default()
-                    },
-                )
-                .unwrap();
-            db.reply_attempted(pub_id).unwrap();
-        }
-        Some(cap)
-    } else {
-        None
+    let apply = |changes| {
+        let id = db.apply(source, &changes).unwrap();
+        db.reply_attempted(id).unwrap();
     };
-
-    let size_before = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-    let diag_before = db.diagnostics();
-    let t0 = Instant::now();
-
-    // Repeat full scan 50x at every size so measured wall time exceeds the 5 ms floor
-    // with crisp signal while keeping runtime under 1 second.
-    let repeats = 50usize;
-    let mut digest = 0xcbf29ce484222325u64;
-    let mut total_seen = 0usize;
-    for _ in 0..repeats {
-        let mut cursor: Option<(u64, Vec<u8>)> = None;
-        let mut seen = 0usize;
-        loop {
-            let after = cursor.as_ref().map(|(p, n)| (*p, n.as_slice()));
-            let page = db.changed_names(after, CHANGED_ROWS).unwrap();
-            if page.is_empty() {
-                break;
-            }
-            for (entry, kind, _) in &page {
-                seen += 1;
-                fnv1a_update(&mut digest, &entry.parent.to_le_bytes());
-                fnv1a_update(&mut digest, &entry.name);
-                let kbyte = match kind {
-                    Some(InodeKind::File) => 1u8,
-                    Some(InodeKind::Directory) => 2u8,
-                    Some(InodeKind::Symlink) => 3u8,
-                    None => 0u8,
-                };
-                fnv1a_update(&mut digest, &[kbyte]);
-            }
-            let last = &page.last().unwrap().0;
-            cursor = Some((last.parent, last.name.clone()));
+    let mut capture = None;
+    for start in (0..count).step_by(2) {
+        // The active bindings sort first. The lower window repeatedly
+        // reads bindings outside the returned page.
+        if split && start == count / 2 {
+            capture = Some(db.capture().unwrap());
         }
-        assert_eq!(seen, count);
-        total_seen += seen;
+        let prefix = if capture.is_some() { 'a' } else { 'f' };
+        let entries = (start..(start + 2).min(count))
+            .map(|i| {
+                let mut entry = bind(1, format!("{prefix}_{i:06}"), 1000 + i as u64);
+                if case == "mixed" && i % 2 == 1 {
+                    entry.binding = Binding::Removed { inherited: true };
+                }
+                entry
+            })
+            .collect();
+        apply(Changes { directory_entries: entries, ..Changes::default() });
+    }
+    if !split {
+        if case != "opposite" {
+            capture = Some(db.capture().unwrap());
+        }
+        for start in (0..count).step_by(2) {
+            let inodes = (start..(start + 2).min(count))
+                .map(|i| file_inode(1000 + i as u64))
+                .collect();
+            apply(Changes { inodes, ..Changes::default() });
+        }
     }
 
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let work = db.diagnostics().since(&diag_before);
-    let size_after = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    if args.len() == 4 {
+        for _ in 0..50 {
+            assert_eq!(scan(&db, |_| {}), count);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let size = std::fs::metadata(&db_path).unwrap().len();
+        println!(r#"{{"time_ms":{:.3},"disk_kb":{:.3}}}"#, elapsed_ms, size as f64 / 1000.0);
+        return;
+    }
+
+    // A separate process checks all results and counts a single scan.
+    db.measure(true);
+    let before = db.diagnostics();
+    let mut answers = std::io::BufWriter::new(std::fs::File::create(&args[4]).unwrap());
+    assert_eq!(scan(&db, |row| writeln!(answers, "{row:?}").unwrap()), count);
+    answers.flush().unwrap();
+    let work = db.diagnostics().since(&before);
     if let Some(cap) = capture {
-        let _ = db.resolve_failed_capture(cap);
+        db.resolve_failed_capture(cap).unwrap();
     }
-
-    let capture_stmts = work.statements[StatementKind::Capture as usize].attempts / repeats as u64;
-    let inode_stmts = work.statements[StatementKind::Inode as usize].attempts / repeats as u64;
-    let total_stmts: u64 = work.statements.iter().map(|s| s.attempts).sum::<u64>() / repeats as u64;
-    let full_scans = work.statements.iter().map(|s| s.fullscan_steps).sum::<u64>() / repeats as u64;
-
+    let total = work.total();
     println!(
-        "{{\"same\":\"{:016x}:{}\",\"time_ms\":{:.3},\"disk_kb\":{:.3},\"capture_statements\":{},\"inode_statements\":{},\"overlay_sqlite_statements\":{},\"overlay_full_scan_steps\":{}}}",
-        digest,
-        total_seen,
-        elapsed_ms,
-        (size_after as f64 - size_before as f64) / 1000.0,
-        capture_stmts,
-        inode_stmts,
-        total_stmts,
-        full_scans,
+        r#"{{"capture_statements":{},"inode_statements":{},"overlay_sqlite_statements":{},"overlay_full_scan_steps":{},"vm_steps":{}}}"#,
+        work.statements[StatementKind::Capture as usize].attempts,
+        work.statements[StatementKind::Inode as usize].attempts,
+        total.attempts,
+        total.fullscan_steps,
+        total.vm_steps,
     );
 }
 """
@@ -248,12 +202,13 @@ def build_driver(tree_or_bin, label, work_root):
     return target_dir / "release" / "bench_changed_names"
 
 
-def run_driver(bin_path, size, sealed):
+def run_driver(bin_path, size, case):
     base_tmp = "/var/tmp" if Path("/var/tmp").exists() else "/tmp"
     root = Path(tempfile.mkdtemp(prefix="lfs-bench-1959-", dir=base_tmp)).resolve()
     db_path = root / "overlay.sqlite"
     try:
-        cmd = [str(bin_path), str(db_path), str(size), "1" if sealed else "0"]
+        answers = root / "answers"
+        cmd = [str(bin_path), str(db_path), str(size), case]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         out_chunks, err_chunks = [], []
         peak_kib = [0]
@@ -307,20 +262,25 @@ def run_driver(bin_path, size, sealed):
         if code != 0:
             raise RuntimeError(f"driver failed ({code}): {err}\n{out}")
         data = json.loads(out)
+        check = subprocess.run(
+            [str(bin_path), str(root / "check.sqlite"), str(size), case, str(answers)],
+            check=True, capture_output=True, timeout=LIMIT,
+        )
+        counts = json.loads(check.stdout)
         cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
         peak_mb = peak_kib[0] / 1e3 if peak_kib[0] > 0 else rusage.ru_maxrss / 1e3
         return {
-            "same": data["same"],
+            "same": answers.read_bytes(),
             "time_ms": data["time_ms"],
             "cpu_ms": cpu_ms,
             "peak_memory_mb": peak_mb,
-            "idle_memory_mb": 0.0,
             "disk_kb": data["disk_kb"],
             "counts": {
-                "overlay_sqlite_statements": data["overlay_sqlite_statements"],
-                "overlay_capture_statements": data["capture_statements"],
-                "overlay_inode_statements": data["inode_statements"],
-                "overlay_full_scan_steps": data["overlay_full_scan_steps"],
+                "overlay_sqlite_statements": counts["overlay_sqlite_statements"],
+                "overlay_capture_statements": counts["capture_statements"],
+                "overlay_inode_statements": counts["inode_statements"],
+                "overlay_vm_steps": counts["vm_steps"],
+                "overlay_full_scan_steps": counts["overlay_full_scan_steps"],
             },
         }
     finally:
@@ -352,16 +312,19 @@ def main(words):
         builds = [b0, b1]
         result, began = {}, time.monotonic()
         for name, size in SIZES.items():
-            sealed = name != "opposite"
             runs = [[], []]
+            expected = None
             for pair in range(PAIRS):
                 for arm in (0, 1) if pair % 2 == 0 else (1, 0):
                     if time.monotonic() - began > LIMIT:
                         sys.exit(f"stopped: over {LIMIT} seconds")
-                    runs[arm].append(run_driver(builds[arm], size, sealed))
-                    if runs[arm][-1]["same"] != runs[0][0]["same"]:
+                    runs[arm].append(run_driver(builds[arm], size, name))
+                    answers = runs[arm][-1].pop("same")
+                    if expected is None:
+                        expected = answers
+                    if answers != expected:
                         sys.exit(f"stopped: {name} gives different results")
-            numbers = [k for k in runs[0][0] if k not in ("counts", "same")]
+            numbers = [k for k in runs[0][0] if k != "counts"]
             pairs = {k: [[round(a[k], 1) + 0.0, round(b[k], 1) + 0.0] for a, b in zip(*runs)] for k in numbers}
             first = [arm[0]["counts"] for arm in runs]
             result[name] = {
@@ -374,24 +337,21 @@ def main(words):
         shutil.rmtree(work_root, ignore_errors=True)
 
     names = {
-        "time_ms": "Time (50x scan), ms",
+        "time_ms": "Time (create + populate + 50 scans), ms",
         "cpu_ms": "CPU, ms",
         "peak_memory_mb": "Peak memory, MB",
-        "idle_memory_mb": "Idle memory, MB",
         "disk_kb": "Disk added, KB",
     }
-    order = ["large", "small", "opposite"]
+    order = list(SIZES)
     table(
         [CASE] + [names[k] for k in numbers],
         [[f"{name}: {SIZES[name]:,}"] + [cell(k, *result[name][k]) for k in numbers] for name in order],
     )
     kept = [k for k in result["large"]["counts"] if any(any(r["counts"].get(k) or [0]) for r in result.values())]
     table(
-        ["Count (per scan)", "Small", "Large", f"For each {ITEM}"],
+        ["Count (per scan)", *order],
         [
-            [k]
-            + [f"{a:,} → {b:,}" for a, b in (result["small"]["counts"][k], result["large"]["counts"][k])]
-            + [" → ".join(f"{n / SIZES['large']:.4f}" for n in result["large"]["counts"][k])]
+            [k] + [" → ".join(f"{n:,}" for n in result[name]["counts"][k]) for name in order]
             for k in kept
         ],
     )
@@ -411,7 +371,7 @@ def main(words):
             "os": platform.platform(terse=True),
             "cpu": f"{platform.machine()}, {os.cpu_count()} cores",
             "store": "overlay sqlite (MEMORY/OFF/EXCLUSIVE; Store SQLite Normal unused)",
-            "cache_state": "fresh overlay DB per run; 50 full changed_names scans measured per arm",
+            "cache_state": "fresh process and database per arm; time includes creation, population and 50 full scans; counts and verification in another process",
             "warnings": ["the machine was busy"] if busy else [],
         },
         **result,

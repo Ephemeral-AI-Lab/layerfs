@@ -12,15 +12,14 @@ use layerfs_content::merge::{
     merge_roots, stamp_branch_merge, MergeInput, MergeTimeContext, Rules, RulesFrom, WalkSide,
 };
 use layerfs_content::{
-    apply_edits, build_filesystem, construct_bytes, AuthenticatedObjects, ConstructionPolicy,
-    ContentError, ContentResult, DirectoryUpdate, Edit, EditRecordApply, EditRecordChange,
-    EditRecordExpected, EditRecordKey, EditRequest, FilesystemInput, FilesystemObjects,
-    FilesystemResources, FinalizedConsumer, FinalizedObject, IndexedEditBacking, InodeUpdate,
-    ObjectId, PathName,
+    build_filesystem, construct_bytes, AuthenticatedObjects, ConstructionPolicy, ContentError,
+    ContentResult, DirectoryUpdate, Edit, EditRecordApply, EditRecordChange, EditRecordExpected,
+    EditRecordKey, FilesystemInput, FilesystemObjects, FilesystemResources, FinalizedConsumer,
+    FinalizedObject, IndexedEditBacking, InodeUpdate, ObjectId, PathName,
 };
 use layerfs_telemetry::timer::Timing;
 
-use crate::edits::{Edits, Parts};
+use crate::edits::{apply_edits, EditRequest, Edits, Parts};
 
 /// Objects in memory, with the reads of each one counted.
 #[derive(Default)]

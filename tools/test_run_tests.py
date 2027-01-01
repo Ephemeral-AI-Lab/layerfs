@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -12,11 +13,11 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import run_tests  # noqa: E402
+import run_tests
 
 
 def alone(key):
-    return run_tests.ci_tests.among(key, run_tests.ALONE)
+    return run_tests.test_selection.among(key, run_tests.ALONE)
 
 
 # Answers as a Rust test program does: `--exact <name>` runs one test.
@@ -121,9 +122,12 @@ class OneProcessForEachTest(unittest.TestCase):
 
     def test_the_variable_of_one_program_is_refused_not_ignored(self):
         argv = mock.patch.object(sys, "argv", ["run_tests.py", "default"])
-        with argv, mock.patch.dict("os.environ", {run_tests.ci_tests.ALL_STEPS: "1"}):
-            with self.assertRaisesRegex(SystemExit, "here it is `--all-steps`"):
-                run_tests.options()
+        with (
+            argv,
+            mock.patch.dict("os.environ", {run_tests.test_selection.ALL_STEPS: "1"}),
+            self.assertRaisesRegex(SystemExit, "here it is `--all-steps`"),
+        ):
+            run_tests.options()
 
     def test_each_worker_has_its_own_database(self):
         with mock.patch.dict("os.environ", LAYERFS_TEST_POSTGRES_URL="host=x dbname=DBNAME"):
@@ -221,8 +225,8 @@ class WhoRunsAlone(unittest.TestCase):
         helper = run_tests.ROOT / "engine/crates/layerfs-daemon/tests/support/kernel/reclaim.rs"
         drops = re.compile(r"memory\.reclaim|vm/drop_caches|\bReclaim::own\(")
         found, helpers, tests = set(), set(), set()
-        for package, name, root in run_tests.ci_tests.test_targets(run_tests.ci_tests.metadata()):
-            for file, (path, _) in run_tests.ci_tests.sources(root).items():
+        for package, name, root in run_tests.test_selection.test_targets(run_tests.test_selection.metadata()):
+            for file, (path, _) in run_tests.test_selection.sources(root).items():
                 code = re.sub(r"^\s*//.*", "", file.read_text(), flags=re.MULTILINE)
                 tests |= {(package, name, path + test) for test in re.findall(r"\bfn (\w+)\(\)", code)}
                 if drops.search(code) and "#[test]" in code:
@@ -235,7 +239,7 @@ class WhoRunsAlone(unittest.TestCase):
             self.assertTrue(alone((*key, "x")[:3]), f"name {key} in ALONE")
         for key in run_tests.ALONE:
             self.assertTrue(
-                key in tests or any(run_tests.ci_tests.among(test, {key}) for test in tests), f"no test is {key}"
+                key in tests or any(run_tests.test_selection.among(test, {key}) for test in tests), f"no test is {key}"
             )
 
     def test_the_others_run_beside_each_other_and_an_alone_one_after_them(self):
@@ -257,9 +261,11 @@ class WhoRunsAlone(unittest.TestCase):
 class APlace(unittest.TestCase):
     def test_a_test_that_could_not_be_written_down_gives_its_place_back(self):
         runner = run_tests.Runner({("p", "b"): (Path("/"), "/usr/bin/true")}, 2)
-        with mock.patch.object(run_tests.tempfile, "TemporaryFile", side_effect=OSError(28, "no space")):
-            with self.assertRaises(OSError):
-                runner.one(("p", "b", "one"))
+        with (
+            mock.patch.object(run_tests.tempfile, "TemporaryFile", side_effect=OSError(28, "no space")),
+            self.assertRaises(OSError),
+        ):
+            runner.one(("p", "b", "one"))
         self.assertEqual(sorted(runner.free), [0, 1])
 
 
@@ -300,7 +306,7 @@ class WholeRun(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.targets = list(run_tests.ci_tests.test_targets(run_tests.ci_tests.metadata()))
+        cls.targets = list(run_tests.test_selection.test_targets(run_tests.test_selection.metadata()))
 
     def main(self, *words, tools=("OK", 0), changed="", also=(), left=None, tests=("good", "install::good")):
         """`also`: programs that the build leaves out. `left`: what `not_compiled` answers."""
@@ -325,10 +331,12 @@ class WholeRun(unittest.TestCase):
             targets = [target for target in self.targets if target[:2] in {("layerfs-api", "project_init"), *also}]
             patches = [
                 mock.patch.object(run_tests, "build", build),
-                mock.patch.object(run_tests.ci_tests, "test_targets", lambda meta: targets),
-                mock.patch.object(run_tests.ci_tests, "not_compiled", lambda meta, names, fault: dict(left or {})),
+                mock.patch.object(run_tests.test_selection, "test_targets", lambda meta: targets),
+                mock.patch.object(
+                    run_tests.test_selection, "not_compiled", lambda meta, names, fault: dict(left or {})
+                ),
                 mock.patch.object(run_tests, "listed", lambda program, *more: [] if more else list(tests)),
-                mock.patch.object(run_tests.ci_tests, "BASIC", set()),
+                mock.patch.object(run_tests.test_selection, "BASIC", set()),
                 mock.patch.object(run_tests.subprocess, "run", run),
                 mock.patch.object(run_tests.os, "geteuid", lambda: 0),
                 mock.patch.object(
@@ -369,7 +377,7 @@ class WholeRun(unittest.TestCase):
 
     def test_a_mount_test_runs_only_with_mount_and_one_of_both_halves_in_each(self):
         tests = ("good", "install::good", "mounts::bad")
-        with mock.patch.object(run_tests.ci_tests, "ROOT_TARGETS", [("layerfs-api", "project_init", "mounts")]):
+        with mock.patch.object(run_tests.test_selection, "ROOT_TARGETS", [("layerfs-api", "project_init", "mounts")]):
             code, _, said = self.main("default", tests=tests)
             self.assertEqual((code, ": 2 tests of" in said), ("PASS", True))
             self.assertIn("not run: 1 that mount FUSE (--mount)", said)
@@ -401,13 +409,105 @@ class WholeRun(unittest.TestCase):
             )
 
 
+class FaultTier(unittest.TestCase):
+    def test_fault_uses_common_runner_and_counts_partial_sweeps(self):
+        key = ("pkg", "program", "sweeps")
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "program"
+            program.write_text(PROGRAM.replace("0 failed", "0 failed; 0 ignored;"))
+            program.chmod(0o755)
+            with (
+                mock.patch.object(run_tests.test_selection, "fault_plan", return_value=({key}, {})),
+                mock.patch.object(run_tests.test_selection, "FAULT_JS", ()),
+                mock.patch.object(run_tests, "build", return_value={key[:2]: (folder, str(program))}) as build,
+                mock.patch("sys.argv", ["run_tests.py", "fault", "--jobs=1"]) as words,
+                contextlib.redirect_stdout(io.StringIO()) as said,
+            ):
+                words.append("--show")
+                self.assertEqual(run_tests.main(), 0)
+                build.assert_not_called()
+                words.pop()
+                self.assertEqual(run_tests.main(), 2)
+                self.assertIn("40 sweep steps left out", said.getvalue())
+                words.append("--all-steps")
+                self.assertEqual(run_tests.main(), 0)
+                build.side_effect = FileNotFoundError("cargo")
+                self.assertEqual(run_tests.main(), 2)
+                build.side_effect = subprocess.CalledProcessError(1, ["cargo"])
+                self.assertEqual(run_tests.main(), 1)
+
+    def test_noisy_status_and_self_skips(self):
+        runner = run_tests.Runner({}, 1, strict=True)
+        key = ("p", "b", "x")
+        runner.programs[key[:2]] = (Path("/"), "")
+        ok = "test x ... %s\nok\ntest result: ok. 1 passed; 0 failed; 0 ignored;"
+
+        def run(output):
+            with mock.patch.object(runner, "command", return_value=["printf", "%b", output]):
+                runner.one(key)
+
+        for text in ("STEPS x: all 3", "metric=NOT_RUN", "skipped: 0", '{"status":"NOT_RUN"}', "NOT_RUN=1"):
+            run(ok % text)
+        self.assertEqual(runner.passed, 5)
+        for marker in ("NOT_RUN: missing", "SKIPPED no server", "NOT RUN: absent", "skipped: no", "foo: SKIPPED x"):
+            run(ok % marker)
+        self.assertEqual(len(runner.missing), 5)
+        self.assertEqual(run_tests.verdict(runner, 0), 2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for field in ("1 passed", "0 ignored", "test x ..."):
+                run((ok % "").replace(field, "wrong"))
+        self.assertEqual(len(runner.failed), 3)
+        self.assertEqual(run_tests.verdict(runner, 0), 1)
+
+    def test_tap_directives_and_failure_precedence(self):
+        runner = run_tests.Runner({}, 1, strict=True)
+        key = ("node", "example", "suite")
+        runner.tap(
+            key,
+            0,
+            "    ok 1 - nested # skip no\nok 2 - title # hash # SKIP missing\n"
+            "not ok 3 - later # TODO pending\nok 4 - tag # SKIP_FOO\nok 5 - parent\n",
+        )
+        self.assertEqual((runner.passed, len(runner.missing), len(runner.failed)), (2, 3, 0))
+        self.assertEqual(run_tests.verdict(runner, 0), 2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.tap(key, 1, "not ok 1 - failed")
+            runner.tap(key, 0, "")
+            runner.tap(key, 1, "ok 1 - ok")
+        self.assertEqual(len(runner.failed), 3)
+
+    def test_mount_and_missing_node(self):
+        with (
+            mock.patch("sys.argv", ["run_tests.py", "fault", "--mount"]),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(run_tests, "build") as build,
+            contextlib.redirect_stdout(io.StringIO()) as said,
+        ):
+            self.assertEqual(run_tests.main(), 2)
+            self.assertIn("isolated", said.getvalue())
+            build.assert_not_called()
+        with (
+            mock.patch("sys.argv", ["run_tests.py", "fault"]),
+            mock.patch.object(run_tests.test_selection, "fault_plan", return_value=(set(), {})),
+            mock.patch.object(run_tests.shutil, "which", return_value=None),
+            contextlib.redirect_stdout(io.StringIO()) as said,
+        ):
+            self.assertEqual(run_tests.main(), 2)
+            self.assertIn("4 required tests not run", said.getvalue())
+        key = next(iter(run_tests.test_selection.FAULT_HOST_MOUNT))
+        runner = run_tests.Runner({key[:2]: ("/", "/exe")}, 1, mount=True)
+        self.assertIn(run_tests.OWN_MOUNTS, runner.command(key))
+        self.assertNotIn("--test-threads=1", runner.command(key))
+        self.assertIn(run_tests.OWN_MOUNTS, runner.command(("node", run_tests.test_selection.MCP, "suite")))
+
+
 class NamedInTheRunner(unittest.TestCase):
     def test_what_changes_the_firewall_runs_alone_and_one_test_mounts_its_own_control_files(self):
         found = set()
-        for package, name, root in run_tests.ci_tests.test_targets(run_tests.ci_tests.metadata()):
-            for file, (path, _) in run_tests.ci_tests.sources(root).items():
-                text = run_tests.ci_tests.text_of(file)
-                tests = [path + test for _, test in run_tests.ci_tests.tests_of(text)]
+        for package, name, root in run_tests.test_selection.test_targets(run_tests.test_selection.metadata()):
+            for file, (path, _) in run_tests.test_selection.sources(root).items():
+                text = run_tests.test_selection.text_of(file)
+                tests = [path + test for _, test in run_tests.test_selection.tests_of(text)]
                 found |= {
                     (package, name, test)
                     for test in tests
@@ -433,9 +533,11 @@ class WhatCargoBuilt(unittest.TestCase):
 
         built = subprocess.CompletedProcess([], 0, stdout="\n".join([line("a"), line("b"), "not json"]))
         meta = {"packages": [{"name": name, "manifest_path": f"/w/{name}/Cargo.toml"} for name in "ab"]}
-        with mock.patch.object(run_tests.subprocess, "run", return_value=built) as cargo:
-            with mock.patch.object(run_tests.ci_tests, "metadata", return_value=meta):
-                found = run_tests.build([("a", "store")])
+        with (
+            mock.patch.object(run_tests.subprocess, "run", return_value=built) as cargo,
+            mock.patch.object(run_tests.test_selection, "metadata", return_value=meta),
+        ):
+            found = run_tests.build([("a", "store")])
         self.assertEqual(found, {("a", "store"): (Path("/w/a"), "/t/a")})
         self.assertIn("--test=store", cargo.call_args[0][0])
         self.assertIn("--workspace", cargo.call_args[0][0])
@@ -443,10 +545,12 @@ class WhatCargoBuilt(unittest.TestCase):
 
     def test_the_fault_switches_are_built_apart(self):
         built = subprocess.CompletedProcess([], 0, stdout="")
-        with mock.patch.object(run_tests.subprocess, "run", return_value=built) as cargo:
-            with mock.patch.object(run_tests.ci_tests, "metadata", return_value={"packages": []}):
-                with mock.patch.dict("os.environ", CARGO_TARGET_DIR="/t"):
-                    run_tests.build([("a", "store")], {"b/y", "a/x"})
+        with (
+            mock.patch.object(run_tests.subprocess, "run", return_value=built) as cargo,
+            mock.patch.object(run_tests.test_selection, "metadata", return_value={"packages": []}),
+            mock.patch.dict("os.environ", CARGO_TARGET_DIR="/t"),
+        ):
+            run_tests.build([("a", "store")], {"b/y", "a/x"})
         self.assertIn("a/x,b/y", cargo.call_args[0][0])
         self.assertEqual(cargo.call_args[1]["env"]["CARGO_TARGET_DIR"], "/t/fault")
 
