@@ -470,8 +470,8 @@ refuses the other's writes `Unsupported`. The host resolves Store authority from
 records.
 
 `store.postgresql_read` (#819 P-B) carries exactly `method`, `store`,
-`project`, `fields`, `login_revision` and `password`, and serves only its own
-three read methods (`fs.read`, `fs.stat`, `fs.list`). An ordinary thread
+`project`, `fields`, `login_revision` and `password`, and serves the bounded
+`ReadMethod` set (matching SQLite host-worker reads). An ordinary thread
 reads it, checks it (this generation, a valid request ID and the
 arguments `serve` accepts, `host_postgresql::checks`) and hands it to the
 worker's PostgreSQL lane (8 threads, at most 64 handed over and

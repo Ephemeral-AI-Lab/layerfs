@@ -39,6 +39,8 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
 | [`workspace.commit`](#workspacecommit) | `{ commit }` | `work` |
 | [`workspace.unmount`](#workspaceunmount) | `{ ok, outcome, warning, ... }` | `admin` |
 | [`workspace.status`](#workspacestatus) | `{ changes }` | `work` |
+| [`workspace.changes`](#workspacechanges) | paged `{ items }` of local changes | `admin` |
+| [`workspace.doctor`](#workspacedoctor) | the doctor report | `admin` |
 
 A Workspace is named by its handle `<sandbox>:<name>`, the `workspace`
 `mount` answers; every other `workspace` call takes it. The path form of the
@@ -46,8 +48,8 @@ handle (`<sandbox>:/path`) is refused `InvalidInput`
 ([`names.rs`](../../../../control/crates/layerfs-home/src/names.rs)). A
 record with no name is named by its id, 64 lowercase hex digits
 (`<sandbox>:<id>`; no name is that long), which `workspace list` shows and
-`workspace unmount` takes. A
-Sandbox holds at most 16 Workspaces
+`workspace unmount` takes. Each Store daemon in a
+Sandbox holds at most K Workspaces (1 to 256; default 16)
 ([`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs)).
 Under a folder scope, `mount` takes only `main`, mounted as the Branch
 `<namespace>.main`, and no `force` (`out of scope: force`): it would close
@@ -515,7 +517,7 @@ after the Branch moves. No match can also mean the call is still running
 or there was nothing to publish. Never replay the request on that basis.
 
 ```text
-CLI     layerfs workspace commit <workspace> [-m msg] [--expected C] [--attempt <attempt>] [--force]
+CLI     layerfs workspace commit <workspace> [-m msg] [--expected C] [--attempt <attempt>] [--force] [--progress]
 Node    await layerfs.workspace.commit(workspace, { message, expected, attempt, force, on_progress })
 ```
 
@@ -676,8 +678,8 @@ Node    await layerfs.workspace.status(workspace, { path })
 
 | Answer | Keys |
 | --- | --- |
-| short | `changes`; when set: `changes_count`, `partial`, `branch_moved`, `state`, `op`, `reason`, `fix`, `warning` |
-| long | `changes, changes_count, partial, branch_moved, state, op, reason, fix, warning, branch, commit, base_layer, branch_head, activity, overlay, pending_merge, writeback, drain` |
+| short | `changes`; when set: `changes_count`, `partial`, `branch_moved`, `state`, `op`, `reason`, `fix`, `warning`, `published` |
+| long | `changes, changes_count, partial, branch_moved, state, op, reason, fix, warning, published, branch, commit, base_layer, branch_head, activity, overlay, pending_merge, writeback, drain` |
 | `changes[]` short | `path`, `change`; when set: `type` |
 | `changes[]` long | `path, change, type` |
 | `overlay[]` short | `{}` |

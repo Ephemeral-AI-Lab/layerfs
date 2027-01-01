@@ -18,7 +18,7 @@ The `machine` calls: list and read the machines that hold sqlite Stores and run 
  Sandbox images:         load-image (copy from the host's Docker)   prune
 
  built in: macos-host or linux-host, docker ---- update (image, docker,
-                                                  wsl, daemon)
+                                                  wsl, workspaces)
  create <name> <lima | apple-container> -----> ready
                                           |     |      ^
                                           |   stop     |
@@ -44,6 +44,7 @@ The `machine` calls: list and read the machines that hold sqlite Stores and run 
 | [`machine.remove`](#machineremove) | `{ ok }` | `admin` |
 | [`machine.update`](#machineupdate) | `{ ok }` | `admin` |
 | [`machine.doctor`](#machinedoctor) | the doctor report | `admin` |
+| [`machine.tree`](#machinetree) | the machine's worker, Sandboxes and Store reach (`--full` adds Workspaces) | `admin` |
 
 Every call names the machine by the positional `machine`, except `create`,
 which takes `name` and `platform`. A folder scope refuses every machine
@@ -802,8 +803,8 @@ with cooperative stop at `check` (writing `last_op { outcome: "stopped" }`).
 Set a machine's image, or a built-in machine's Docker socket and WSL distribution.
 
 ```text
-CLI     layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D]
-Node    await layerfs.machine.update(machine, { cpus, memory, image, docker, wsl })
+CLI     layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--workspaces K]
+Node    await layerfs.machine.update(machine, { cpus, memory, image, docker, wsl, workspaces })
 ```
 
 | Argument | Kind | Rule |
@@ -814,11 +815,12 @@ Node    await layerfs.machine.update(machine, { cpus, memory, image, docker, wsl
 | `image` option | text | the Sandbox image its Sandboxes run |
 | `docker` option | text | the docker machine's Engine socket; "" chooses it again at the next start |
 | `wsl` option | text | a Windows host's WSL distribution |
+| `workspaces` option | int | the default Workspaces per daemon (K), 1 to 256 |
 
 | Answer | Keys |
 | --- | --- |
 | short | `ok` |
-| long | `ok, outcome, machine, platform, cpus, memory_bytes, disk_bytes, image, docker, wsl` |
+| long | `ok, outcome, machine, platform, cpus, memory_bytes, disk_bytes, image, docker, wsl, workspaces` |
 | call | writes one call-log line; MCP `admin` |
 
 Changes a machine's recorded settings; a new setting takes effect at the

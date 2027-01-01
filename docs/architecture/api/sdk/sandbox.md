@@ -34,6 +34,7 @@ The `sandbox` calls: start, list, read, remove and check a named Sandbox (an env
 | [`sandbox.files`](#sandboxfiles) | `{ items }`, or a file window `{ text }` | `admin` |
 | [`sandbox.log`](#sandboxlog) | `{ items: [{ text }] }` | `admin` |
 | [`sandbox.doctor`](#sandboxdoctor) | the doctor report | `admin` |
+| [`sandbox.tree`](#sandboxtree) | the Sandbox's daemons (`--full` adds Workspaces) | `admin` |
 
 Every call but `create` names the Sandbox by the positional `sandbox`. A
 folder scope refuses every `sandbox` call (`out of scope: sandbox.<call>`).

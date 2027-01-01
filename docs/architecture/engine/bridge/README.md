@@ -88,7 +88,7 @@ before sending the requested operation
 | 10 | Retired `Locate` | Reply tag 11 (`Located`) is retired too. Reject both tags. |
 | 19 | `Drain(token)` | `Drained(token)` |
 | 30 | `RevokeForUnmount(token)` | `Revoked(token, ticket)` |
-| 29 | `DetachRevoked(token, ticket)` | `ForceUnmounted` for a mount, `UnmountPending` for deferred logical cleanup |
+| 29 | `DetachRevoked(token, ticket)` | `ForceUnmounted` for a mount, `UnmountPending` (28) for deferred logical cleanup |
 | 31 | Retired `ReleaseUnattached` (rolled back inside daemon during tag 33 `Mount`) | Rejected as unknown |
 | 32 | `ResumeRelease(token)` | The retained detach receipt for the same generation |
 | 4, 11, 27 | Retired teardown requests | Reject these tags. Reply tag 4 still means `Unmounted`. |

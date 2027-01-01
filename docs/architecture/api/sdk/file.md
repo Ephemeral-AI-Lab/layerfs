@@ -29,7 +29,7 @@ The `file` calls: read a Branch's files at its head or at a Commit without a mou
 | [`file.read`](#fileread) | read, line window | `text` and `size`, or `binary` and `size` | `work` |
 | [`file.stat`](#filestat) | read | `type`, `size`, `mode` | `admin` |
 | [`file.list`](#filelist) | read, paged | `{path, type}` rows | `work` |
-| [`file.glob`](#fileglob) | read, paged | paths | `work` |
+| [`file.glob`](#fileglob) | read, paged | `{path, type}` items | `work` |
 | [`file.grep`](#filegrep) | read, paged | `{path, line, text}` rows | `work` |
 | [`file.history`](#filehistory) | read, paged | `{commit, change}` rows | `admin` |
 | [`file.blame`](#fileblame) | read, line window | `ranges`, `commits` | `admin` |
@@ -147,7 +147,7 @@ long form adds `inode` (the entry's stable serial) and `modified_at`, the
 saved modification time in UTC to the nanosecond, always with nine
 fractional digits (`2026-12-02T00:22:21.136661629Z`), so two times that
 differ below a second read apart (layerfs-project#280). The SDK answer
-carries it as `modifiedNs` beside `modifiedMs`.
+carries it as `modified_at` (ISO-8601 timestamp).
 
 ```console
 $ layerfs file stat shop/api agent /docs/a.txt
@@ -468,8 +468,8 @@ Node    await layerfs.file.edit(project, branch, path, { old_string, new_string,
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit`; when set: `unchanged`, `replaced`, `merged`, `overwritten`, `overwritten_count` |
-| long | `commit, unchanged, replaced, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at` |
+| short | `commit`; when set: `unchanged`, `replaced`, `changed_lines`, `changed_lines_omitted`, `merged`, `overwritten`, `overwritten_count` |
+| long | `commit, unchanged, replaced, changed_lines, changed_lines_omitted, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at` |
 | call | writes one call-log line; MCP `work` |
 
 The scan finds non-overlapping matches from left to right. A plain edit
@@ -710,8 +710,8 @@ Node    await layerfs.file.apply(project, branch, changes, { expected, unchanged
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count` |
-| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at` |
+| short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count`, `changed_lines`, `changed_lines_omitted` |
+| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, changed_lines, changed_lines_omitted` |
 | call | writes one call-log line; MCP `admin` |
 
 A list of changes applied in order as one Commit: each change sees the ones

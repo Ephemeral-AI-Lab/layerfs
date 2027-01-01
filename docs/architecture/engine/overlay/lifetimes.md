@@ -192,7 +192,7 @@ retire(namespace)   Backing.terminal(); checked close_database()
 | --- | --- |
 | Rows are not swept before deletion: the file goes as a whole | [`backing.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/backing.rs) |
 | Unlink needs both marks and an unchanged device, inode and link count 1 | same |
-| A failed close keeps the connection (`CloseFailure`); a failed unlink keeps the file handle (`OwnerError::Deletion`) in the `Retiring` slot | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs), [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
+| A failed close keeps the connection (`CloseFailure`); for an admitted Workspace, a failed close or unlink retains the slot in `Slot::Retiring(Some(cause))` (a failed unlink keeps the file handle in `OwnerError::Deletion { cause, backing }`) | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs), [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
 | Daemon stop closes every connection with `terminal = false`, so files are not deleted | [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) `stop` |
 
 ## Related
