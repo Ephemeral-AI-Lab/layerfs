@@ -62,7 +62,7 @@ The owner approves a PR, at any tier, in the following cases.
 - changes an owner-only path: every `AGENTS.md`, `docs/policy/**` (the
   measurement workflow, benchmark rules, release and documentation policies
   among them), or a guard
-  tool (`tools/{check_product_boundary,production_loc,ci_tests,run_tests}.py`);
+  tool (`tools/{check_product_boundary,production_loc,test_selection,run_tests}.py`);
 - adds a dependency;
 - changes the concurrency model: which threads, readers, writers or locks
   exist, or who waits for whom;

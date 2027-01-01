@@ -213,6 +213,24 @@ with its `target/bundle`; without it, the `layerfs` on `PATH` is tried.
   the next run names what was left and the command that removes it. What a machine loads for every
   home stays, as the image `layerfs-cache/sandbox:<hash>` in Docker.
 
+### Fault tests
+
+Run `python3 tools/run_tests.py fault --show` for the exact selection. Run
+`python3 tools/run_tests.py fault --all-steps --include-wide` for the ordinary
+half. `python3 tools/test_container.py fault --mount` runs privileged Linux tests
+with private mount tables. The stock image lacks Node and a host build, so the
+live named Sandbox and MCP cases report INCOMPLETE. To run both, use an isolated
+privileged Linux container with Node, the MCP dependencies, and `LAYERFS_BUILD`
+pointing to a build with the native daemon. Inside it, run as root with
+`LAYERFS_TEST_NETWORK_ALONE=1 python3 tools/run_tests.py fault --mount`.
+The ordinary half includes the remaining Node and MCP cases.
+With a separate build directory, point `LAYERFS_NATIVE`, `LAYERFS_TEST_ADDON` and
+`LAYERFS_CLI` at the built files. PostgreSQL uses the same URL as the other tiers.
+
+A failed test takes precedence (1). Missing prerequisites, platform exclusions,
+skips and partial sweeps are INCOMPLETE (2). Only a complete half passes (0).
+`default --fault` still selects only tests that require compile-time switches.
+
 ## 2. Select tests from the diff
 
 `run_tests.py quick` does this for the changed parts themselves. By hand, for the
@@ -267,7 +285,7 @@ By change kind:
   slow tests. `cargo test --workspace --tests -- <filter>`
   starts every executable, so prefer the direct run.
 - **Build once per round with `--no-run`** on each platform, then run.
-- **Skip targets that compile to nothing on the platform.** `ci_tests.py`
+- **Skip targets that compile to nothing on the platform.** `test_selection.py`
   detects the Linux-only marker; leave those targets out on macOS instead of
   launching them.
 - **`tools/run_tests.py` needs no other tool.** `--record FILE` writes the seconds of each
@@ -275,7 +293,7 @@ By change kind:
   Every test is its own
   process and tests of different binaries run at once, so a run takes about
   as long as its longest test, not the sum of its binaries: a test is stopped at
-  120 s, and `SLOW_SECONDS` in `ci_tests.py` keeps every test of 0.5 s or more out
+  120 s, and `SLOW_SECONDS` in `test_selection.py` keeps every test of 0.5 s or more out
   of quick, but the few in `BASIC`. Building is the longer part: a change to
   one crate links only its own test binaries, while one in
   `layerfs-store-service` relinks about 200 of them (8 min with GNU ld on a
