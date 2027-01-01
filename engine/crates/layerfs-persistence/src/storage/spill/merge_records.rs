@@ -16,8 +16,9 @@ use std::time::Duration;
 pub const MERGE_LEASE: Duration = Duration::from_secs(600);
 pub(crate) const WINDOW: usize = 64;
 const BATCH_BYTES: usize = 64 * 1024;
-/// Per-operation ceiling on packed vector allocations. No up-front reservation.
-pub const RESIDENT_BYTES: usize = 100 << 20;
+/// Grow the private index on demand up to the addressable allocation size.
+/// Explicit smaller limits still bound individual callers.
+pub const RESIDENT_BYTES: usize = isize::MAX as usize;
 
 /// Work performed by the operation's private records.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -240,10 +241,14 @@ impl IndexedEditBacking for MergeRecords {
                 self.rows = MemoryRows::default();
                 self.left = self.budget;
                 self.failure = Some(PersistenceError::Refused {
-                    status: format!(
-                        "Capacity: private construction records cannot fit within {} bytes",
-                        self.budget
-                    ),
+                    status: if self.budget == RESIDENT_BYTES {
+                        "Capacity: cannot allocate memory for private construction records".into()
+                    } else {
+                        format!(
+                            "Capacity: private construction records cannot fit within {} bytes",
+                            self.budget
+                        )
+                    },
                 });
                 return Err(refused());
             }

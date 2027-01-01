@@ -30,6 +30,14 @@ fn names(directory: &Path) -> Vec<String> {
 }
 
 #[test]
+fn default_index_grows_on_demand_past_the_former_allowance() {
+    let rows = MergeRecords::memory(RESIDENT_BYTES);
+    assert_eq!(rows.work().pending_allocated_bytes, 0);
+    assert!(rows.remaining_bytes() > 100 << 20);
+    assert_eq!(MergeRecords::memory(64).remaining_bytes(), 64);
+}
+
+#[test]
 fn records_are_private_guarded_and_use_no_file() {
     let t = Temp::new("merge-records");
     let scratch = MergeScratch::local(t.path().to_path_buf());

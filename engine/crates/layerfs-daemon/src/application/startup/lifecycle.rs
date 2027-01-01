@@ -53,8 +53,7 @@ pub struct Application {
     pub(crate) changed: Condvar,
     /// What served control outcomes said about the Store session (D11).
     pub(crate) session: super::session::SessionFacts,
-    /// Commits answered and unmounts, after which the daemon process gives
-    /// freed heap memory back once quiet (layerfs-project#352).
+    /// Heap watcher for Commit replies, unmounts and read pauses (layerfs-project#352).
     pub(crate) quiet: Arc<layerfs_os::process::heap::Quiet>,
 }
 

@@ -82,8 +82,7 @@ fn a_postgresql_store_opens_through_the_store_open_path() {
                 "{batches} batches: {work:?}"
             );
             assert!(
-                work.peak_allocated_bytes > 8 << 20
-                    && work.peak_allocated_bytes <= layerfs_persistence::RESIDENT_BYTES as u64,
+                work.peak_allocated_bytes > 8 << 20 && work.peak_allocated_bytes <= 100 << 20,
                 "{work:?}"
             );
         }
