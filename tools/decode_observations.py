@@ -10,17 +10,18 @@ schema lines to its stderr, so to `docker logs`:
 This tool reads such a stream (other lines are skipped), groups the records of
 one call by daemon, scope and call, names every section and value from the
 source order in engine/crates/layerfs-daemon/src/application/observed/
-(diagnostics.rs, schema.rs, kernel.rs, resources.rs), and prints one JSON object
+(records.rs, schema.rs, kernel.rs, resources.rs), and prints one JSON object
 per call. With --trace it adds the SDK trace line id whose `scope` matches, so
 each traced SDK call links to its daemon records.
 
     docker logs CONTAINER 2>&1 | python3 tools/decode_observations.py --trace trace.jsonl
 
-Unavailable sections stay explicit as null; they are never zero. A group with
-no closing section 99, or with a section of a width it has no layout for
-(kept as "unsupported_width" and its raw "values"), is reported with
-"complete": false. Values are the
-daemon's cumulative counters at that call, not per-call deltas.
+Unavailable sections stay explicit as null; they are never zero. A group is
+complete only when a single available section 99 closes it with totals
+matching the preceding rows. An unsupported width also leaves "complete"
+false. Incomplete groups keep their decoded sections, including raw "values"
+and "unsupported_width" for unknown layouts. Counter values are cumulative,
+not per-call deltas.
 """
 
 import argparse
@@ -564,7 +565,7 @@ def named(section, index, available, values):
 
 
 def decode(lines, traces):
-    groups, order = {}, []
+    groups = {}
     for line in lines:
         start = line.find(PREFIX)
         if start < 0:
@@ -575,7 +576,7 @@ def decode(lines, traces):
             continue
         key = (words_hex(row["daemon"]), words_hex(row["scope"]), row["call"])
         if key not in groups:
-            groups[key] = {
+            group = {
                 "daemon": key[0],
                 "scope": key[1],
                 "call": key[2],
@@ -583,18 +584,25 @@ def decode(lines, traces):
                 "complete": False,
                 "sections": {},
             }
-            order.append(key)
-        group = groups[key]
+            groups[key] = (group, [0, 0, 0])
+        group, totals = groups[key]
         name, value = named(row["section"], row["index"], row["available"], row["values"])
+        # Records::finish counts raw rows, numbers and unavailable rows
+        # before writing section 99. Count before collapsing section names.
+        if "footer" in group["sections"]:
+            group["complete"] = False
+        elif row["section"] == 99:
+            group["complete"] = row["available"] and row["values"] == totals
+        else:
+            totals[0] += 1
+            totals[1] += len(row["values"])
+            totals[2] += not row["available"]
         group["sections"][name] = value
         if value and "unsupported_width" in value:
             group["unsupported"] = True
         if row["section"] == 0 and value:
             group["operation"] = value["operation"]
-        if row["section"] == 99:
-            group["complete"] = True
-    for key in order:
-        group = groups[key]
+    for group, _ in groups.values():
         if group.pop("unsupported", False):
             group["complete"] = False
         if group["scope"] in traces:
