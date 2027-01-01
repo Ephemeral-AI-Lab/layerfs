@@ -417,7 +417,7 @@ itself changed when derived output comes in from the head.
 ## Conflict markers
 
 `merge3` is a three-way line merge ([`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs)). Base lines
-matched on both sides, by the mapping `match_lines` gives at 4 bytes an
+matched on both sides, by the mapping `match_lines_compact` gives at 4 bytes an
 entry, split the texts into chunks.
 Marker labels are copied verbatim. Each LF in either label counts toward
 the opening line of every subsequent hunk.

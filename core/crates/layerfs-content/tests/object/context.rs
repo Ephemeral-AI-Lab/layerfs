@@ -555,9 +555,7 @@ fn point_and_grouped_reads_refuse_the_same_malformed_reply_once() {
         assert_eq!(store.read_canonical(id).unwrap_err(), error);
         assert_eq!(store.read_canonical_shared(id).unwrap_err(), error);
         Timing::disabled("point", |scope| {
-            let owned = store.read_canonical_scoped(id, scope.child("owned"));
             let shared = store.read_canonical_shared_scoped(id, scope.child("shared"));
-            assert_eq!(owned.unwrap_err(), error);
             assert_eq!(shared.unwrap_err(), error);
             Ok::<_, ContentError>(())
         })
@@ -568,8 +566,8 @@ fn point_and_grouped_reads_refuse_the_same_malformed_reply_once() {
         let grouped = lookup_many(&store, DirectoryRoot(id), names, &mut work);
         assert_eq!(grouped.unwrap_err(), error);
         assert_eq!(work, DirectoryReadWork::default());
-        assert_eq!(store.scoped.get(), 2);
-        assert_eq!(*store.demands.borrow(), vec![vec![id]; 5]);
+        assert_eq!(store.scoped.get(), 1);
+        assert_eq!(*store.demands.borrow(), vec![vec![id]; 4]);
     }
 }
 

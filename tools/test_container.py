@@ -59,7 +59,10 @@ def said(*words, **more):
 def tree(root):
     """The files of the tree: as git knows them, or without git all but build output."""
     done = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z", "-co", "--exclude-standard"], capture_output=True, text=True
+        ["git", "-C", str(root), "ls-files", "-z", "-co", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if done.returncode == 0 and done.stdout:
         found = {root / name for name in done.stdout.split("\0") if name}
@@ -118,7 +121,7 @@ def take(source, root):
 def image():
     """The image of tools/test_container/Dockerfile, built when that file changed."""
     name = "layerfs-test:" + hashlib.sha256((IMAGE / "Dockerfile").read_bytes()).hexdigest()[:12]
-    if subprocess.run(["docker", "image", "inspect", name], capture_output=True).returncode:
+    if subprocess.run(["docker", "image", "inspect", name], capture_output=True, check=False).returncode:
         docker("build", "-t", name, str(IMAGE))
     return name
 
@@ -134,7 +137,7 @@ def remove(name):
 def volume(name):
     """The volume of the builds. `take` empties folders in it, so another's is refused."""
     work = f"{name}-work"
-    if subprocess.run(["docker", "volume", "inspect", work], capture_output=True).returncode:
+    if subprocess.run(["docker", "volume", "inspect", work], capture_output=True, check=False).returncode:
         docker("volume", "create", "--label", f"{LABEL}={name}", work, stdout=subprocess.DEVNULL)
     elif said("volume", "inspect", work, "--format", f'{{{{index .Labels "{LABEL}"}}}}') != name:
         raise SystemExit(f"the volume {work} is not one that this command made: remove it, or use another `--name`")
@@ -156,7 +159,9 @@ def database(name):
     )
     until = time.monotonic() + 60
     # over TCP: the image first serves its own set-up, on the socket alone
-    while subprocess.run(["docker", "exec", pg, "pg_isready", "-q", "-h", "127.0.0.1"], capture_output=True).returncode:
+    while subprocess.run(
+        ["docker", "exec", pg, "pg_isready", "-q", "-h", "127.0.0.1"], capture_output=True, check=False
+    ).returncode:
         if time.monotonic() > until:
             raise SystemExit(f"PostgreSQL did not start: docker logs {pg}")
         time.sleep(0.2)
@@ -231,7 +236,7 @@ def part(name, url, tier, switches, changed):
     words += [word for one in env for word in ("-e", one)]
     words += [name, "python3", "-B", "tools/run_tests.py", tier, *switches]
     words += [] if changed is None else ["--changed", "-"]
-    return subprocess.run(["docker", *words], input=changed or "", text=True).returncode
+    return subprocess.run(["docker", *words], input=changed or "", text=True, check=False).returncode
 
 
 def locked(name):
@@ -256,7 +261,8 @@ def worst(codes):
 
 def main(given=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("tier", choices=["quick", "default", "load"])
+    parser.add_argument("tier", choices=["quick", "default", "load", "fault"])
+    parser.add_argument("--include-wide", action="store_true", help="fault: include wide PostgreSQL sweeps")
     parser.add_argument("--name", default="")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--mount", action="store_true", help="only the tests that mount FUSE")
@@ -274,7 +280,7 @@ def main(given=None):
 
     changed = None
     try:  # git is here, not in the container
-        if args.tier != "load":
+        if args.tier in ("quick", "default"):
             changed = "\n".join(run_tests.changed_files(args.changed, committed=args.tier == "default")[0])
     except SystemExit:
         if args.tier == "quick":
@@ -289,6 +295,8 @@ def main(given=None):
     for stop in stops:
         signal.signal(stop, lambda number, _: sys.exit(128 + number))
     given = [f"--jobs={args.jobs}"] * bool(args.jobs) + ["--all-steps"] * args.all_steps
+    if args.include_wide:
+        given.append("--include-wide")
     codes = {}
     try:
         url = start(name)

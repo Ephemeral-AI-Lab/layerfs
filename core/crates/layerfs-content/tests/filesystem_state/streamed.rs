@@ -12,7 +12,7 @@ use layerfs_content::filesystem::{
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{ContentError, ContentResult};
 use std::cell::Cell;
-use support::filesystem::{name_of, synthetic, value, Session, TreeStore};
+use support::filesystem::{name_of, synthetic, value, Session, TreeReader, TreeStore};
 
 const NAMES: usize = 1_031;
 fn generated_name(index: usize) -> PathName {
@@ -303,8 +303,7 @@ fn generated_wide_stream_matches_the_existing_resident_canonical_root() {
         rows.changes_opened.get() > 1,
         "stable input is replayed, never replaced"
     );
-    let mut read =
-        layerfs_content::filesystem::FilesystemRead::new(&streamed, result.root).unwrap();
+    let read = TreeReader::new(&streamed, result.root).unwrap();
     assert_eq!(
         read.resolve_child(1, &generated_name(NAMES - 1))
             .unwrap()

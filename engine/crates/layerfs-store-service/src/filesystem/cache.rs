@@ -122,18 +122,28 @@ impl<'a> Cached<'a> {
         Ok(())
     }
 
+    /// Consecutive runs of `ids`, each what one [`Self::hold_each`] reads
+    /// and holds: as [`wide_batches`] bounds them, by the lengths one lookup
+    /// answers. None where a demand takes no round trip ([`Self::wide`]), for
+    /// a lone object, and when one of them has no length, a missing object:
+    /// each is then read where it is needed.
+    pub fn runs(&self, ids: &[ObjectId]) -> ContentResult<Vec<std::ops::Range<usize>>> {
+        if ids.len() < 2 || !self.wide() {
+            return Ok(Vec::new());
+        }
+        let sizes = self.canonical_lengths(ids)?.unwrap_or_default();
+        Ok(runs(sizes.into_iter(), over_wide))
+    }
+
     /// Releases the held roots, then reads the `ids` not held, not failed,
     /// in one per-object demand and holds each one read while the held bytes
     /// stay within [`ROOT_BYTES`]; an object's own failure is recorded as
     /// every per-object read records it.
     pub fn hold_each(&self, ids: &[ObjectId]) -> ContentResult<()> {
         *self.held.borrow_mut() = (HashMap::new(), 0);
-        let mut wanted: Vec<ObjectId> = Vec::new();
-        for id in ids {
-            if !wanted.contains(id) {
-                wanted.push(*id);
-            }
-        }
+        let mut seen = std::collections::HashSet::new();
+        let mut wanted = ids.to_vec();
+        wanted.retain(|id| seen.insert(*id));
         // Nothing is read ahead once the failure record could fill.
         if wanted.is_empty() || !self.room(wanted.len()) {
             return Ok(());
@@ -328,33 +338,40 @@ pub fn root_bound(length: u64) -> usize {
 /// most [`ROOTS`] files and [`ROOT_BYTES`] of bounded root bytes, except a
 /// single file over that bound, which goes alone.
 pub fn batches(lengths: &[u64]) -> Vec<std::ops::Range<usize>> {
-    runs(lengths, |files, bytes| files > ROOTS || bytes > ROOT_BYTES)
+    let sizes = lengths.iter().map(|length| root_bound(*length));
+    runs(sizes, |files, bytes| files > ROOTS || bytes > ROOT_BYTES)
 }
 
 /// [`batches`] for a Store that is a round trip away: of any number of files,
 /// at most [`ROOT_BYTES`] for the first [`WIDE_ROOTS`] of a run and
 /// [`WIDE_BYTES`] with more.
 pub fn wide_batches(lengths: &[u64]) -> Vec<std::ops::Range<usize>> {
-    runs(lengths, |files, bytes| match files > WIDE_ROOTS {
-        true => bytes > WIDE_BYTES,
-        false => bytes > ROOT_BYTES,
-    })
+    runs(lengths.iter().map(|length| root_bound(*length)), over_wide)
 }
 
-/// Consecutive runs of files, by their lengths, each ending before the file
-/// with which its count and its root bytes would be `over`.
-fn runs(lengths: &[u64], over: impl Fn(usize, usize) -> bool) -> Vec<std::ops::Range<usize>> {
-    let (mut runs, mut from, mut bytes) = (Vec::new(), 0, 0usize);
-    for (at, &length) in lengths.iter().enumerate() {
-        let size = root_bound(length);
+fn over_wide(files: usize, bytes: usize) -> bool {
+    match files > WIDE_ROOTS {
+        true => bytes > WIDE_BYTES,
+        false => bytes > ROOT_BYTES,
+    }
+}
+
+/// Consecutive runs of roots, by their bytes, each ending before the root
+/// with which its count and its bytes would be `over`.
+fn runs(
+    sizes: impl ExactSizeIterator<Item = usize>,
+    over: fn(usize, usize) -> bool,
+) -> Vec<std::ops::Range<usize>> {
+    let (mut runs, mut from, mut bytes, count) = (Vec::new(), 0, 0usize, sizes.len());
+    for (at, size) in sizes.enumerate() {
         if at > from && over(at - from + 1, bytes.saturating_add(size)) {
             runs.push(from..at);
             (from, bytes) = (at, 0);
         }
         bytes = bytes.saturating_add(size);
     }
-    if from < lengths.len() {
-        runs.push(from..lengths.len());
+    if from < count {
+        runs.push(from..count);
     }
     runs
 }

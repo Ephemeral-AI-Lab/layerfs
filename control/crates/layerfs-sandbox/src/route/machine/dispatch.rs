@@ -347,10 +347,9 @@ fn daemon_backend(host: &Host, store: &str, call: &Call) -> Outcome {
     }
     let op = call.op().name();
     // the daemon's own request (its protocol, `Request::Sdk`) is the host
-    // request's one args map. `history: false` asks for its Workspaces
-    // alone (layerfs-project#181): `listed` keeps nothing else, so the
-    // daemon reads no Branch page, Layer or Commit for it. A daemon from
-    // before the option ignores it and answers the whole model.
+    // request's one args map. A daemon answers its Workspaces alone; one
+    // from an older build does so only when asked with `history: false`
+    // (layerfs-project#181), and `listed` keeps nothing else.
     let args = match host.to_args(call) {
         SdkValue::Map(fields) => SdkValue::Map(
             fields

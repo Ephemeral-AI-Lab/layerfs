@@ -6,10 +6,9 @@
 
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::inode_leaf::{
-    decode_inode_value, decode_pooled_body, decode_pooled_value, encode_inode_value,
-    encode_pooled_value, pooled_body, pooled_physical_length, InodeKind, InodeLeaf, InodeLeafRow,
-    InodeMetadata, InodeValue, LEAF_ROW_BYTES, MAXIMUM_LEAF_ROWS, POOLED_PREFIX_BYTES,
-    POOLED_ROW_BYTES,
+    decode_inode_value, decode_pooled_body, encode_inode_value, pooled_body,
+    pooled_physical_length, InodeKind, InodeLeaf, InodeLeafRow, InodeMetadata, InodeValue,
+    LEAF_ROW_BYTES, MAXIMUM_LEAF_ROWS, POOLED_PREFIX_BYTES, POOLED_ROW_BYTES,
 };
 use layerfs_content::{ContentError, ObjectId};
 
@@ -116,27 +115,6 @@ fn an_inode_value_round_trips_and_rejects_a_foreign_kind() {
         Err(ContentError::InvalidRecord(_))
     ));
     assert!(decode_inode_value(&bad[..72]).is_err());
-}
-
-#[test]
-fn a_pooled_value_object_is_exactly_ninety_four_canonical_bytes() {
-    let raw = encode_inode_value(value(InodeKind::Directory, 0, 4));
-    let canonical = encode_pooled_value(&raw).expect("canonical value");
-    assert_eq!(canonical.len(), 94);
-    assert_eq!(decode_pooled_value(&canonical).expect("decodes"), raw);
-    // A damaged magic is a grammar failure. A flipped payload byte is *not*:
-    // every 32-byte root is a structurally valid identity, so the object identity
-    // - not the grammar - is what rejects it, exactly as it does for every other
-    // canonical object.
-    let mut damaged = canonical.clone();
-    damaged[13] ^= 0xff;
-    assert!(matches!(
-        decode_pooled_value(&damaged),
-        Err(ContentError::InvalidRecord("pooled value framing"))
-    ));
-    let mut payload = canonical;
-    *payload.last_mut().expect("byte") ^= 0xff;
-    assert!(decode_pooled_value(&payload).is_ok());
 }
 
 /// Canonical bytes of the envelope a value is carried in.
@@ -378,12 +356,4 @@ fn the_inline_form_rejects_bad_padding_bad_kind_and_bad_values() {
         1
     )))
     .is_err());
-}
-
-#[test]
-fn a_pooled_value_wraps_the_inline_form() {
-    let raw = encode_inode_value(inline(InodeKind::Directory, 0o1777, 42, 7, 3));
-    let canonical = encode_pooled_value(&raw).expect("canonical value");
-    assert_eq!(canonical.len(), 94);
-    assert_eq!(decode_pooled_value(&canonical).expect("decodes"), raw);
 }
