@@ -27,6 +27,19 @@ fn the_first_fault_met_is_the_refusal() {
     });
     fixture.fork("feat");
 
+    // Explicit op fields precede the single method's implicit kind.
+    for (first, expected) in [
+        (t("bad"), "unknown change op bad"),
+        (SdkValue::Null, "missing text argument `op`"),
+    ] {
+        let refusal = refused(
+            &fixture,
+            "file.write",
+            vec![("branch", t("feat")), ("op", first), ("op", t("write"))],
+        );
+        assert_eq!(refusal.message, expected);
+    }
+
     // The directory is looked up before the page arguments are used.
     let r = refused(
         &fixture,

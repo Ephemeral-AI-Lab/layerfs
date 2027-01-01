@@ -13,10 +13,11 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::markers::Scan;
 use crate::compare::memo::Memo;
-use crate::compare::tree::{inode_changes, locate, RootChanges, TreeTable};
+use crate::compare::tree::{inode_changes, RootChanges};
 use crate::compare::DifferenceWork;
 use crate::error::ContentResult;
 use crate::filesystem::name::path::PathName;
+use crate::filesystem::tree::entries::{locate, TreeTable};
 use crate::filesystem::FilesystemRootId;
 use crate::merge::outcome::Conflict;
 use crate::object::inode_leaf::{InodeKind, InodeValue};

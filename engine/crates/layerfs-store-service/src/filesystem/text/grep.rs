@@ -1,8 +1,10 @@
 //! Match complete logical lines and emit each context line at most once.
 use super::window::{self, Line};
 use crate::families::args::{flag, invalid};
-use crate::filesystem::change::run::path;
-use layerfs_content::{compare::EntryFacts, file::FileView, AuthenticatedObjects};
+use crate::filesystem::path::path;
+use layerfs_content::{
+    file::FileView, filesystem::tree::entries::EntryFacts, AuthenticatedObjects,
+};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use regex::{Regex, RegexBuilder};
 use std::collections::VecDeque;

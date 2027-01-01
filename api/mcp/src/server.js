@@ -47,6 +47,9 @@ const USAGE = `usage: layerfs-mcp [--profile work|admin] [--root DIR]
                    empty folder and never to the directory itself; repeat for
                    more. With none, project_export is refused.
 
+LAYERFS_CALLER, required in the environment, names who makes every call; no
+tool takes a caller, so without it every call is refused InvalidInput.
+
 while serving, stdout carries the MCP protocol only; logs go to stderr.
 `;
 

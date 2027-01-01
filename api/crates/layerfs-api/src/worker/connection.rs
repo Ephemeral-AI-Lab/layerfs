@@ -11,7 +11,7 @@
 //! reports `Unknown`; a read-only operation that wrote nothing yet answers
 //! `Failed`.
 use super::{ops, serve::Server};
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{failed, refused, unavailable};
 use layerfs_machine::route::{read_frame, read_frame_within, write_frame, MAX_HELLO};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::Read;
@@ -55,7 +55,7 @@ impl Wire {
 
     fn event(&mut self, event: SdkValue) -> Result<(), SdkRefusal> {
         self.send(&SdkValue::map([("event", event)]))
-            .map_err(|e| refused("Failed", format!("worker event stream closed: {e}")))
+            .map_err(|e| failed(format_args!("worker event stream closed: {e}")))
     }
 
     /// Writes the answer `frame`, then waits for the caller to close first.
@@ -115,13 +115,10 @@ pub(super) fn serve(server: &Server, stream: TcpStream) {
     let (op, message) = (one_line(op), one_line(message));
     server.log(&format!("{op} panicked: {message}"));
     if ops::read_only(&op) && !wire.wrote {
-        let failed = refused(
-            "Failed",
-            format!(
-                "{op} panicked in the worker and changed nothing; worker.log holds its message"
-            ),
-        );
-        wire.answer(&refusal_frame(failed), server.waits.close);
+        let refusal = failed(format_args!(
+            "{op} panicked in the worker and changed nothing; worker.log holds its message"
+        ));
+        wire.answer(&refusal_frame(refusal), server.waits.close);
     }
 }
 
@@ -193,8 +190,7 @@ fn exchange(server: &Server, wire: &mut Wire, served: &mut Option<String>) {
             Ok(socket) => verify_until_cancelled(socket, |cancelled| {
                 ops::run_cancellable(op, args, server, cancelled, &mut |event| wire.event(event))
             }),
-            Err(_) => Err(refused(
-                "Unavailable",
+            Err(_) => Err(unavailable(
                 "could not observe cancellation on the verify connection",
             )),
         }
@@ -233,7 +229,7 @@ fn verify_until_cancelled(
     let finished = AtomicBool::new(false);
     socket
         .set_read_timeout(Some(Duration::from_millis(20)))
-        .map_err(|_| refused("Unavailable", "could not set verify cancellation wait"))?;
+        .map_err(|_| unavailable("could not set verify cancellation wait"))?;
     std::thread::scope(|scope| {
         struct Finish<'a>(&'a AtomicBool);
         impl Drop for Finish<'_> {
@@ -265,10 +261,9 @@ fn verify_until_cancelled(
                 }
             })
         {
-            return Err(refused(
-                "Unavailable",
-                format!("could not start the verify cancellation watcher ({error})"),
-            ));
+            return Err(unavailable(format!(
+                "could not start the verify cancellation watcher ({error})"
+            )));
         }
         let _finished = Finish(&finished);
         run(&cancelled)

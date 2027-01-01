@@ -99,7 +99,7 @@ fn environment(home: &Path, name: &str, machine: &str, route: &str) -> PathBuf {
         &record,
         &SdkValue::map([
             ("v", SdkValue::Int(1)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t(name)),
             ("machine", t(machine)),
             ("id", t(name)),

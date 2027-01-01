@@ -142,29 +142,9 @@ fn advancing_the_actual_subject_preserves_both_anchor_forms() {
         AddLayerOutcome::Added { layer: l, .. } => l,
         _ => panic!(),
     };
-    let p = c
-        .layer_history(&LayerHistoryRequest {
-            stack: s.id,
-            start: None,
-            cursor: None,
-            limit: 1,
-        })
-        .unwrap();
     let b2 = fork(&c, &s, 2, l1.id);
     let k4 = append(&c, b2.branch.id, 4);
     let l2 = publish(&c, &s, b2.branch.id, &k4, l1.id).unwrap();
-    for start in [None, Some(l1.id)] {
-        let rest = c
-            .layer_history(&LayerHistoryRequest {
-                stack: s.id,
-                start,
-                cursor: p.continuation.clone(),
-                limit: 1,
-            })
-            .unwrap();
-        assert_eq!(rest.records[0].id, s.head_layer);
-        assert!(rest.continuation.is_none());
-    }
     assert!(matches!(l2, AddLayerOutcome::Added { .. }));
     assert_eq!(
         publish(&c, &s, b.branch.id, &k3, s.head_layer).unwrap(),

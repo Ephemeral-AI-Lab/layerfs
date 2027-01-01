@@ -3,8 +3,8 @@
 use crate::support;
 use layerfs_content::filesystem::{
     build_filesystem, scope_for_seed, update_filesystem, update_filesystem_streamed_backed,
-    DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources,
-    FilesystemResult, InodeUpdate,
+    DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemResources, FilesystemResult,
+    InodeUpdate,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
@@ -15,7 +15,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
-use support::filesystem::{name_of, synthetic, value, TreeStore};
+use support::filesystem::{name_of, synthetic, value, TreeReader, TreeStore};
 use support::reference_records::{key, Records, FRAME, NODE, PARENT, ROOT, ROW, WORK};
 use support::reference_rows::{prepared, Rows};
 
@@ -194,9 +194,15 @@ fn folded(store: &TreeStore, emitted: &TreeStore) -> TreeStore {
 /// The bindings the row of `serial` says it gained and lost.
 fn tally(records: &Records, serial: u64) -> (u64, u64) {
     let row = &records.values[&key(ROW, serial)];
-    assert_eq!((row.len(), row[0]), (17, 1), "a version and two sums");
+    match row.as_slice() {
+        [2] => return (1, 0),
+        [3] => return (0, 1),
+        _ => assert_eq!((row.len(), row[0]), (17, 1), "a version and two sums"),
+    }
     let sum = |at: usize| u64::from_be_bytes(row[at..at + 8].try_into().unwrap());
-    (sum(1), sum(9))
+    let sums = (sum(1), sum(9));
+    assert!(!matches!(sums, (1, 0) | (0, 1)));
+    sums
 }
 
 #[test]
@@ -256,7 +262,7 @@ fn wide_multiwindow_direct_rows_remove_the_reducer_quota_and_match_canonical_roo
         .keys()
         .any(|key| key.kind == WORK || key.kind == FRAME));
     let all = folded(&store, &emitted);
-    let mut read = FilesystemRead::new(&all, actual.root).unwrap();
+    let read = TreeReader::new(&all, actual.root).unwrap();
     assert_eq!(read.resolve_inode(2), Err(ContentError::PathNotFound));
     assert_eq!(
         read.resolve_inode(count + 1),
@@ -435,7 +441,7 @@ fn nothing_is_searched_for_release_when_no_binding_was_removed() {
         let (result, emitted, _) = backed(&store, &input, &mut records, false, None);
         let result = result.unwrap();
         let all = folded(&store, &emitted);
-        let mut read = FilesystemRead::new(&all, result.root).unwrap();
+        let read = TreeReader::new(&all, result.root).unwrap();
         assert_eq!(
             read.resolve_inode(2).unwrap().value.namespace_ref_count,
             links
@@ -661,7 +667,7 @@ fn release_creates_lower_serial_rows_repeated_counts_and_surviving_aliases_witho
     let (result, emitted, _) = backed(&store, &input, &mut records, false, None);
     let result = result.unwrap();
     let all = folded(&store, &emitted);
-    let mut read = FilesystemRead::new(&all, result.root).unwrap();
+    let read = TreeReader::new(&all, result.root).unwrap();
     for serial in [2, 4, 100, 101] {
         assert_eq!(read.resolve_inode(serial), Err(ContentError::PathNotFound));
     }
@@ -712,7 +718,7 @@ fn deep_release_persists_namespace_frames_and_finishes_all_fifo_windows() {
         .keys()
         .any(|key| key.kind == WORK || key.kind == FRAME));
     let all = folded(&store, &emitted);
-    let mut read = FilesystemRead::new(&all, result.root).unwrap();
+    let read = TreeReader::new(&all, result.root).unwrap();
     for serial in [depth + 1, depth + 2] {
         assert_eq!(read.resolve_inode(serial), Err(ContentError::PathNotFound));
     }
@@ -1000,7 +1006,7 @@ fn rebuilt_released_directory_requires_same_save_capability_and_keeps_original_a
     let result = result.unwrap();
     assert!(reads > 0);
     let all = folded(&store, &emitted);
-    let mut read = FilesystemRead::new(&all, result.root).unwrap();
+    let read = TreeReader::new(&all, result.root).unwrap();
     for serial in [2, 3, 10] {
         assert_eq!(read.resolve_inode(serial), Err(ContentError::PathNotFound));
     }
@@ -1060,7 +1066,7 @@ fn paged_release_keeps_actual_utf8_name_boundaries_and_all_repeated_parent_pages
         assert_eq!(tally(&records, serial), (0, 1));
     }
     let all = folded(&store, &emitted);
-    let mut read = FilesystemRead::new(&all, result.root).unwrap();
+    let read = TreeReader::new(&all, result.root).unwrap();
     assert_eq!(read.resolve_inode(258), Err(ContentError::PathNotFound));
     assert_eq!(records.after_failure, 0);
 }
@@ -1264,7 +1270,7 @@ fn authenticated_max_count_plus_one_is_length_overflow_before_release_or_final_r
     let (result, emitted, _) = backed(&store, &control, &mut records, false, None);
     let result = result.unwrap();
     let all = folded(&store, &emitted);
-    let mut read = FilesystemRead::new(&all, result.root).unwrap();
+    let read = TreeReader::new(&all, result.root).unwrap();
     assert_eq!(
         read.resolve_inode(2).unwrap().value.namespace_ref_count,
         u64::MAX
@@ -1462,7 +1468,7 @@ fn a_released_inode_is_left_by_its_supplied_value_as_on_the_resident_route() {
         .changes
         .insert(0, (name_of("empty"), Some(20)));
     let (store, original) = base(&directories, &kinds);
-    let empty = FilesystemRead::new(&store, original.root)
+    let empty = TreeReader::new(&store, original.root)
         .unwrap()
         .resolve_inode(20)
         .unwrap()

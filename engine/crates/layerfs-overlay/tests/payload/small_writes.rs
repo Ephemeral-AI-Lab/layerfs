@@ -124,7 +124,7 @@ fn small_writes_of_every_kind_match_a_reference_model() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([21; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let mut source = db.acquire_base_source(1).unwrap();
     let mut random = Random(5);
     let mut inherited = File::new(&db, source, 2, noise(9_001, 1));
@@ -181,7 +181,7 @@ fn a_small_write_reads_no_row_its_layer_cannot_hold() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([22; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let before = db.payload_work();
     // The first write of a file, of any alignment, is its row alone.
@@ -218,7 +218,7 @@ fn a_page_changed_inside_a_file_is_one_read_of_one_row() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([23; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let mut file = File::new(&db, source, 3, Vec::new());
     referenced(&file, mount);
@@ -254,7 +254,7 @@ fn bytes_appended_inside_the_last_cell_are_one_statement() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([24; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let mut file = File::new(&db, source, 3, Vec::new());
     referenced(&file, mount);
@@ -297,7 +297,7 @@ fn a_small_file_cut_to_nothing_keeps_the_row_its_next_bytes_replace() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([25; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let stored = || {
         let counts = db.resources().unwrap().counts;
@@ -318,7 +318,7 @@ fn a_small_file_cut_to_nothing_keeps_the_row_its_next_bytes_replace() {
         assert_eq!(ran, cuts, "{size} bytes are cut to nothing");
         file.check();
         assert_eq!(stored(), (1, 1), "{size} bytes");
-        assert!(db.maintenance_idle().unwrap());
+        assert!(db.resources().unwrap().counts.maintenance_targets == 0);
         // The file grows without a write: every byte is a hole's zero.
         cut(&mut file, Some(mount), 3 * CELL + 9);
         file.check();
@@ -353,7 +353,7 @@ fn bytes_beside_a_gap_join_the_mask_of_their_row() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([26; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let mut edited = File::new(&db, source, 2, noise(3 * CELL_BYTES + 77, 1));
     referenced(&edited, mount);
@@ -398,7 +398,7 @@ fn a_long_window_goes_straight_into_the_pages_of_its_rows() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([27; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let mut file = File::new(&db, source, 3, Vec::new());
     referenced(&file, mount);
@@ -455,7 +455,7 @@ fn a_file_written_again_takes_over_the_rows_it_lost() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([28; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let mut file = File::new(&db, source, 3, Vec::new());
     referenced(&file, mount);
@@ -518,7 +518,7 @@ fn a_file_written_again_meets_the_cleanup_once() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([29; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let mut file = File::new(&db, source, 3, Vec::new());
     referenced(&file, mount);

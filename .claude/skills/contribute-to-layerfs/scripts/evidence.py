@@ -2,8 +2,8 @@
 """Write and check the LayerFS evidence block of an issue or pull request.
 
 The evidence comes from the home's call log, read with `layerfs home log
---tag <tag>`: every call made for one GitHub issue carries the log tag
-`gh:<repo>:<number>` (LAYERFS_LOGS_TAG). Nothing in it is typed by hand.
+--tag <tag>`. Set LAYERFS_LOGS_TAG to `gh:<repo>:<number>` for the issue.
+Append `:check` only for `workspace exec` calls to report as final checks.
 
     evidence.py make --tag gh:layerfs:1234 --kind issue --out <dir>
     evidence.py make --tag gh:layerfs:1234 --project lab/layerfs \
@@ -15,10 +15,12 @@ The evidence comes from the home's call log, read with `layerfs home log
 `make` writes evidence.json, evidence.md (the block to paste into the body)
 and trailers.txt (the lines that end the git commit message). `check`
 confirms that the block is unedited, that the commit trailers name it, that
-the changed files are the ones the evidence hashed, and that the body's
-`## Agent review report` names the head commit and its findings. A pull
+the changed files are the ones the evidence hashed, that the body's
+`## Agent review report` names the head commit and its findings, and that the
+body explains the change: `## What goes wrong`, and `## Before and after` with
+a diagram and a table (pull requests opened from EXPLAINED_FROM on). A pull
 request that changes only documentation (Markdown and pictures) passes
-without a block and without a report. An
+without a block, a report or an explanation. An
 issue passes on one of three routes: an issue block tagged with its own
 number, a `Cannot run LayerFS` report, or a feature or change request (which
 waits for an Implementation approval). An issue and a pull request that is not
@@ -38,7 +40,7 @@ import platform
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 FORMAT = 1
@@ -54,17 +56,17 @@ DOC_SUFFIXES = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 # The label rules of docs/policy/code-review.md#labels.
 PRIORITIES = ("P0", "P1", "P2", "P3")
-TYPES = ("correctness", "feat", "change", "perf", "docs", "refactor", "setting")
+TYPES = ("fix", "feat", "change", "perf", "docs", "refactor", "setting")
 # Nothing is built for these before an approval, so their issues need no evidence.
 APPROVED_FIRST = ("feat", "change")
 # The type names used before; a body that proposes one is read as its new name.
-OLD_TYPES = {"bug": "correctness", "new feature": "feat", "optimization": "perf"}
+OLD_TYPES = {"correctness": "fix", "bug": "fix", "new feature": "feat", "optimization": "perf"}
 RETIRED = ("enhancement", "document", "documentation")
 # Set only by the triage workflow, never proposed.
 TRIAGE = ("needs-evidence", "cannot-run", "awaiting-approval")
 PROPOSED = re.compile(r"^\s*(?:#+\s*)?\**proposed labels\**:?\**\s*(.*)$", re.IGNORECASE)
 CANNOT_RUN = "cannot run layerfs"
-# The Agent review report of a pull request (the review-layerfs skill):
+# The Agent review report of a pull request (the maintain-layerfs skill):
 # its section runs from its `##` (or `###`) heading to the next heading of
 # level 1 or 2, headings inside fenced code blocks left out. Its `Head` line
 # names the head it reviewed (without one, its first full commit does); a
@@ -78,6 +80,19 @@ FULL_SHA = re.compile(r"\b[0-9a-f]{40}\b")
 MAINTAINER_FIX = re.compile(r"^[ \t]*(?:[-*][ \t]*)?\**maintainer fix\b", re.IGNORECASE)
 FINDINGS = re.compile(r"^[ \t]*(?:[-*]|#{3,6})?[ \t]*\**(?:no[ \t]+)?findings\b", re.IGNORECASE | re.MULTILINE)
 CODE_SPAN = re.compile(r"`[^`\n]*`")
+# What render and check read from evidence.json, by kind.
+FIELDS = {
+    "issue": {"tag": str, "environment": dict, "summary": dict, "failures": list},
+    "pr": {
+        "tag": str,
+        "environment": dict,
+        "summary": dict,
+        "work": dict,
+        "last_change_at": str,
+        "final_checks": list,
+        "files": dict,
+    },
+}
 # The report placeholders of templates/pr-body.md, by their opening words, in
 # lower case: the report is lowered before it is searched.
 PLACEHOLDERS = (
@@ -93,6 +108,29 @@ PLACEHOLDERS = (
     "<finding>",
     "<fixed in",
     "<what it could not check",
+)
+# The two sections that open a pull request (templates/pr-body.md). An older one
+# is not held: triage checks every open pull request again when it is edited.
+EXPLAINED_FROM = "2027-01-01T00:00:00Z"
+WRONG = "What goes wrong"
+SHOWN = "Before and after"
+HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t#]*$")
+# As FENCE, at any depth: a diagram may sit in a list item.
+INNER_FENCE = re.compile(r"^([ \t]*)(`{3,}(?=[^`]*$)|~{3,})")
+PICTURE = re.compile(r"!\[[^\]]*\]\([^)\s]|<img\s", re.IGNORECASE)
+# What a drawing has and plain output rarely does: a line, an arrow, a box or a mark.
+DRAWN = re.compile(r"-{3,}(?!\w)|={3,}(?!\w)|->|<-|=>|\||\^|\[[^\]\n]+\]|[\u2190-\u21ff\u2500-\u257f\u25a0-\u25ff]")
+# A block with a shell prompt is a terminal session, not a drawing.
+PROMPT = re.compile(r"^[ \t]*\$ ")
+DRAWING_FENCES = ("", "text", "txt", "ascii")
+DRAW = "guides/diagrams.md"
+SIDES = tuple(re.compile(rf"\b{side}\b", re.IGNORECASE) for side in ("before", "after"))
+EXPLANATION_PLACEHOLDERS = (
+    "<one to three sentences",
+    "<one diagram, at most",
+    "<command, call or case>",
+    "<what it did, with",
+    "<what it does now>",
 )
 # The template quotes this one in a code span itself.
 QUOTED_PLACEHOLDER = "<the full 40-character head commit>"
@@ -127,7 +165,7 @@ def layerfs(caller, *words):
     return answer
 
 
-def pages(caller, *words):
+def pages(caller, *words, keep=None):
     """Every item of a paged `layerfs` answer, in the order answered."""
     items, cursor, skipped = [], None, 0
     while True:
@@ -135,18 +173,37 @@ def pages(caller, *words):
         answer = layerfs(caller, *words, "--limit", "1000", *extra)
         if "error" in answer:
             raise Refused(f"layerfs {' '.join(words)}: {answer['error']}")
-        items.extend(answer.get("items", []))
+        items.extend(item for item in answer.get("items", []) if keep is None or keep(item))
         skipped += answer.get("skipped") or 0
         cursor = answer.get("next_cursor")
         if not cursor:
             return items, skipped
 
 
-def call_log(caller, tag):
-    """The tagged calls, oldest first."""
-    items, skipped = pages(caller, "home", "log", "--tag", tag, "--detail")
-    items.reverse()
-    return items, skipped
+def call_log(caller, tag, pr=False):
+    """Keep log order even when a change, remount and check share a second."""
+    check_tag = tag + ":check"
+
+    def tagged(line):
+        return line.get("tag") == tag or (line.get("tag") == check_tag and line.get("call") == "workspace.exec")
+
+    if pr:
+        # Docker can omit workspace IDs. A handle may be unmounted or reused
+        # under any tag. Bound the scan to this issue's lifetime.
+        base, _ = pages(caller, "home", "log", "--tag", tag)
+        if not base:
+            return [], [], 0
+        since = int(datetime.strptime(base[-1]["logged_at"], STAMP).replace(tzinfo=timezone.utc).timestamp()) * 1000
+        scope = ["--since", str(since)]
+    else:
+        scope = ["--tag", tag.rsplit(":", 1)[0] + ":"]
+
+    def keep(line):
+        return tagged(line) or pr and line.get("call") in ("workspace.mount", "workspace.unmount")
+
+    history, skipped = pages(caller, "home", "log", *scope, "--detail", keep=keep)
+    history.reverse()
+    return [line for line in history if tagged(line)], history, skipped
 
 
 def refused(line):
@@ -197,19 +254,7 @@ def spread(values):
     }
 
 
-def mounts_of(lines):
-    """Each line's index mapped to what its Workspace handle was mounted from."""
-    mounted, at = {}, {}
-    for index, line in enumerate(lines):
-        argv = line.get("argv") or []
-        if line.get("call") == "workspace.mount" and not refused(line) and len(argv) > 3:
-            mounted[line.get("workspace")] = (argv[2], argv[3])
-        if line.get("workspace"):
-            at[index] = mounted.get(line["workspace"])
-    return at
-
-
-def changes_branch(line, project, branch, mount):
+def changes_branch(line, project, branch, on_branch):
     """Whether a line saved a change onto project/branch. A write that
     answered `unchanged` (a merge that found nothing to bring in) left the
     head where it was: the checks before it ran on the same tree."""
@@ -222,9 +267,7 @@ def changes_branch(line, project, branch, mount):
     if call == "branch.merge" and len(argv) > 4:
         target = argv[argv.index("--into") + 1] if "--into" in argv else argv[3]
         return argv[2] == project and target == branch
-    if call == "workspace.commit":
-        return mount == (project, branch)
-    return False
+    return call == "workspace.commit" and on_branch
 
 
 def summarize(lines):
@@ -262,27 +305,65 @@ def summarize(lines):
     }
 
 
-def final_checks(lines, project, branch):
-    """The `workspace exec` calls on the Branch after its last change."""
-    mounts = mounts_of(lines)
-    last = max(
-        (i for i, line in enumerate(lines) if changes_branch(line, project, branch, mounts.get(i))),
-        default=None,
-    )
-    if last is None:
-        return None, []
-    runs = [
-        {
-            "workspace": line.get("workspace"),
-            "exit_code": line.get("exit_code"),
-            "outcome": line.get("error") or line.get("outcome"),
-            "duration_ms": line.get("duration_ms"),
-            "at": line.get("logged_at"),
-        }
-        for i, line in enumerate(lines)
-        if i > last and line.get("call") == "workspace.exec" and mounts.get(i) == (project, branch)
-    ]
-    return lines[last].get("logged_at"), runs
+def final_checks(lines, project, branch, check_tag):
+    """The last change and the designated checks on its Branch since then."""
+    mounted, last, runs = {}, None, []
+    for line in lines:
+        call, ws = line.get("call"), line.get("workspace")
+        if ws and call in ("workspace.mount", "workspace.unmount") and not refused(line):
+            mounted.pop(ws, None)
+            if (
+                call == "workspace.mount"
+                and line.get("tag") == check_tag.removesuffix(":check")
+                and (line.get("argv") or [])[2:4] == [project, branch]
+            ):
+                mounted[ws] = (line.get("workspace_id"), last and last["commit"], "")
+        # A handle can be reused by another issue outside this log selection.
+        uid = line.get("workspace_id")
+        mount_id, synced, after = mounted.get(ws, (None, None, ""))
+        on_branch = ws in mounted and (not uid or not mount_id or uid == mount_id)
+        if changes_branch(line, project, branch, on_branch):
+            last = line
+            runs.clear()
+        if not on_branch or not last:
+            continue
+        # A file edit or merge leaves an existing mount behind until its next commit.
+        if call == "workspace.commit" and not refused(line) and line.get("commit") == last["commit"]:
+            # The log is appended on completion but timestamps mark the start,
+            # rounded down to seconds. An overlapping exec may have seen the old tree.
+            if not line.get("logged_at") or line.get("duration_ms") is None:
+                mounted.pop(ws)
+                continue
+            start = datetime.strptime(line["logged_at"], STAMP)
+            # Both the start second and elapsed milliseconds are truncated.
+            end = start + timedelta(seconds=1, milliseconds=line["duration_ms"])
+            mounted[ws] = (mount_id, last["commit"], end.strftime(STAMP))
+        elif (
+            synced == last["commit"]
+            and call == "workspace.exec"
+            and line.get("tag") == check_tag
+            and (line.get("logged_at") or "") > after
+        ):
+            runs.append(
+                {
+                    "workspace": ws,
+                    "exit_code": None if refused(line) else line.get("exit_code"),
+                    "outcome": line.get("error")
+                    or ("unknown" if line.get("exit_code") is None and not refused(line) else line.get("outcome")),
+                    "duration_ms": line.get("duration_ms"),
+                    "at": line.get("logged_at"),
+                }
+            )
+    return last, runs
+
+
+def exited(run):
+    return type(run.get("exit_code")) is int and run.get("outcome") in (None, "ok")
+
+
+def ran(runs):
+    """The final checks that ran to an exit code: a refused `workspace exec` ran nothing."""
+    return [run for run in runs if exited(run)]
 
 
 def failures(lines):
@@ -309,20 +390,30 @@ def git_blob(path):
 
 
 def changed_files(caller, project, branch, base, tree):
-    rows, _ = pages(caller, "commit", "diff", project, branch, "--from", base)
+    rows, _ = pages(caller, "commit", "diff", project, branch, "--from", base, "--detail")
     files = {}
     for row in rows:
         rel = row["path"].lstrip("/")
         # the same bytes: a new time (`mtime`) or a new inode (`identity`, #1233)
         if row.get("change") in ("mtime", "identity") or rel == ".git" or rel.startswith(".git/"):
             continue
-        local = tree / rel
-        if local.is_dir() and not local.is_symlink():
+        if "type" not in row:
+            raise Refused(f"commit diff --detail answered no type for {rel}: update layerfs")
+        # Git lists no folders: an added or removed one is no changed file. A
+        # folder's own content is never compared, so a folder row with changed
+        # content was a file or symlink before: git sees that one removed (#1639).
+        if row["type"] == "dir":
+            if row.get("change") == "modified" and row.get("content"):
+                files[rel] = None
             continue
+        # A removed path is never looked up in the tree: a folder above it may
+        # now be a symlink, and the name would resolve through it.
+        if row.get("change") in ("removed", "deleted"):
+            files[rel] = None
+            continue
+        local = tree / rel
         if local.exists() or local.is_symlink():
             files[rel] = git_blob(local)
-        elif row.get("change") in ("removed", "deleted"):
-            files[rel] = None
         else:
             raise Refused(f"{rel} is in the diff but not under {tree}: mount the Branch there")
     return dict(sorted(files.items()))
@@ -486,12 +577,13 @@ def trailers(evidence):
 
 
 def make(args):
-    if not TAG.match(args.tag) or len(args.tag.encode()) > 128:
-        raise Refused(f"the tag must look like gh:<repo>:<number> (at most 128 bytes), not {args.tag!r}")
+    if not TAG.fullmatch(args.tag) or len(args.tag.encode()) > 122:
+        raise Refused(f"the tag must look like gh:<repo>:<number> (at most 122 bytes before :check), not {args.tag!r}")
     caller = args.caller or os.environ.get("LAYERFS_CALLER")
     if not caller:
         raise Refused("pass --caller or set LAYERFS_CALLER")
-    lines, skipped = call_log(caller, args.tag)
+    check_tag = args.tag + ":check"
+    lines, history, skipped = call_log(caller, args.tag, args.kind == "pr")
     if not lines:
         raise Refused(f"no call carries the tag {args.tag}: set LAYERFS_LOGS_TAG before working")
     if skipped:
@@ -514,13 +606,17 @@ def make(args):
         head = layerfs(caller, "branch", "get", args.project, args.branch)
         if "error" in head:
             raise Refused(f"branch get {args.project} {args.branch}: {head['error']}")
-        last_change, runs = final_checks(lines, args.project, args.branch)
-        if last_change is None:
+        last_change, runs = final_checks(history, args.project, args.branch, check_tag)
+        if not last_change or not last_change.get("logged_at"):
             raise Refused(f"no tagged call changed {args.project} {args.branch}")
-        if not runs:
-            raise Refused("no `workspace exec` ran on the Branch after its last change: run the final checks")
+        if last_change["commit"] != head["commit"]:
+            raise Refused(f"last tagged change {last_change['commit']} differs from Branch head {head['commit']}")
+        if not ran(runs):
+            raise Refused(
+                f"no `workspace exec` ran to an exit code after the last change with LAYERFS_LOGS_TAG={check_tag}"
+            )
         evidence["work"] = {"project": args.project, "branch": args.branch, "head": head["commit"]}
-        evidence["last_change_at"] = last_change
+        evidence["last_change_at"] = last_change["logged_at"]
         evidence["final_checks"] = runs
         evidence["files"] = changed_files(caller, args.project, args.branch, args.base, tree)
         if not evidence["files"]:
@@ -540,6 +636,34 @@ def make(args):
 # ---------------------------------------------------------------- checking
 
 
+def shape_problems(evidence):
+    """What keeps render and check from reading evidence.json; empty when they can (#1639, #1654)."""
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("kind"), str) or evidence["kind"] not in FIELDS:
+        return ["evidence.json is not the evidence of an issue or a pull request"]
+    wrong = [name for name, kind in FIELDS[evidence["kind"]].items() if not isinstance(evidence.get(name), kind)]
+    if evidence["kind"] == "pr" and isinstance(evidence.get("work"), dict):
+        work = evidence["work"]
+        wrong += [f"work.{name}" for name in ("project", "branch", "head") if not isinstance(work.get(name), str)]
+    if not wrong and not TAG.match(evidence["tag"]):
+        wrong.append("tag")
+    if wrong:
+        return [f"evidence.json lacks, or holds the wrong kind of value in: {', '.join(wrong)}"]
+    try:
+        render(evidence).encode()
+    except (
+        AttributeError,
+        IndexError,
+        KeyError,
+        OverflowError,
+        RecursionError,
+        TypeError,
+        UnicodeEncodeError,
+        ValueError,
+    ) as error:
+        return [f"evidence.json cannot be rendered: {type(error).__name__} {error}"]
+    return []
+
+
 def read_block(body):
     """The evidence in a body and what is wrong with the block itself."""
     body = body.replace("\r\n", "\n")
@@ -555,13 +679,26 @@ def read_block(body):
         return None, ["the block holds no evidence.json"]
     try:
         evidence = json.loads(fence.group(1))
-    except json.JSONDecodeError as error:
+    except (ValueError, RecursionError) as error:
         return None, [f"evidence.json does not parse: {error}"]
     problems = []
-    if int(found.group(1)) != FORMAT or evidence.get("format") != FORMAT:
-        problems.append(f"format {found.group(1)} is not {FORMAT}")
-    if digest(evidence) != found.group(2):
+    if not isinstance(evidence, dict):
+        return None, ["evidence.json is not the evidence of an issue or a pull request"]
+    version = found.group(1)
+    if version != str(FORMAT):
+        shown_version = version if len(version) <= 20 else f"{version[:16]}... ({len(version)} digits)"
+        problems.append(f"format {shown_version} is not {FORMAT}")
+    elif type(evidence.get("format")) is not int or evidence.get("format") != FORMAT:
+        problems.append(f"evidence.json format is not {FORMAT}")
+    try:
+        actual = digest(evidence)
+    except (UnicodeEncodeError, RecursionError) as error:
+        return None, problems + [f"evidence.json cannot be hashed: {type(error).__name__} {error}"]
+    if actual != found.group(2):
         problems.append("evidence.json was edited: its sha256 is not the one in the marker")
+    shape = shape_problems(evidence)
+    if shape:
+        return None, problems + shape
     shown = " ".join(inside[: inside.find("<details>")].split())
     if " ".join(render(evidence).split()) != shown:
         problems.append("the readable part was edited: it is not what evidence.json renders")
@@ -604,8 +741,7 @@ def check_evidence(body, message, changed):
             problems.append(f"{path} is changed by the pull request but not in the evidence")
         elif files[path] != changed[path]:
             problems.append(f"{path} differs from the content the evidence hashed")
-    runs = evidence.get("final_checks") or []
-    if not runs:
+    if not ran(evidence["final_checks"]):
         problems.append("no final checks ran after the last change")
     return problems
 
@@ -655,7 +791,7 @@ def review_problems(body, head):
     if report is None:
         missing = (
             "no `## Agent review report` section: a fresh agent session reviews the head commit "
-            "before maintainer review (the review-layerfs skill, agent-review.md)"
+            "before maintainer review (the maintain-layerfs skill, agent-review.md)"
         )
         return [missing]
     problems = []
@@ -683,12 +819,168 @@ def review_problems(body, head):
     return problems
 
 
+def without_comments(line, hidden):
+    """A line outside a fence without its HTML comments, and whether one stays open.
+
+    A `<!--` in a code span opens none, nor does one after other text that the
+    line does not close: GitHub shows that one.
+    """
+    kept, at = [], 0
+    spans = CODE_SPAN.sub(lambda span: " " * len(span.group()), line)
+    while True:
+        if hidden:
+            end = line.find("-->", at)
+            if end < 0:
+                return "".join(kept), True
+            at, hidden = end + 3, False
+        start = spans.find("<!--", at)
+        opens = line.find("-->", start + 4) >= 0 or (start <= 3 and not line[:start].strip())
+        if start < 0 or not opens:
+            return "".join([*kept, line[at:]]), False
+        kept.append(line[at:start])
+        at, hidden = start + 4, True
+
+
+def fence_after(line, fence):
+    """The open fence after this line, as (indent, mark), or None outside one.
+
+    A fence closes with its own mark, bare and no deeper than 3 spaces more.
+    """
+    mark = INNER_FENCE.match(line)
+    if not mark:
+        return fence
+    indent, ticks = len(mark.group(1).expandtabs(4)), mark.group(2)
+    if fence is None:
+        return indent, ticks
+    bare = line.strip().strip(ticks[0]) == ""
+    closes = bare and ticks[0] == fence[1][0] and len(ticks) >= len(fence[1]) and indent <= fence[0] + 3
+    return None if closes else fence
+
+
+def body_section(body, title):
+    """The lines under the body's `title` heading (level 2 or 3), or None.
+
+    It ends at the next heading of its level or a higher one; a heading inside
+    a fenced code block neither starts nor ends it. HTML comments are left out.
+    """
+    lines, level, fence, hidden = None, 0, None, False
+    for line in body.replace("\r\n", "\n").split("\n"):
+        if fence is None:
+            line, hidden = without_comments(line, hidden)
+        was, fence = fence, fence_after(line, fence)
+        if was is None and fence is None:
+            heading = HEADING.match(line)
+            if heading and lines is not None and len(heading.group(1)) <= level:
+                break
+            if heading and lines is None:
+                if len(heading.group(1)) in (2, 3) and heading.group(2).strip("*: ").lower() == title.lower():
+                    lines, level = [], len(heading.group(1))
+                continue
+        if lines is not None:
+            lines.append(line)
+    return lines
+
+
+def fenced(lines):
+    """The section's fenced blocks as (language, lines), and its lines outside them."""
+    blocks, outside, fence = [], [], None
+    for line in lines:
+        was, fence = fence, fence_after(line, fence)
+        if was is None and fence is None:
+            outside.append(line)
+        elif was is None:
+            blocks.append((line.strip().lstrip("`~").strip().lower(), []))
+        elif fence is not None:
+            blocks[-1][1].append(line)
+    return blocks, outside
+
+
+def is_drawn(language, lines):
+    filled = [line for line in lines if line.strip()]
+    if language.split(" ")[0] in ("mermaid", "diff"):
+        return bool(filled)
+    if language not in DRAWING_FENCES or any(PROMPT.match(line) for line in filled):
+        return False
+    return any(DRAWN.search(line) for line in filled)
+
+
+def drawings(blocks):
+    """The blocks that hold the diagram, or none when they have one line in all."""
+    drawn = [block for block in blocks if is_drawn(*block)]
+    return drawn if sum(1 for _, lines in drawn for line in lines if line.strip()) >= 2 else []
+
+
+def draws_both(drawn):
+    """Whether the drawings show the change from before to after.
+
+    Two drawings are taken as the two sides, and a `diff` block has both. A
+    single drawing names both inside. The text around them is not read: people
+    label a drawing in too many ways to tell a label from a sentence.
+    """
+    if len(drawn) > 1 or any(language.split(" ")[0] == "diff" for language, _ in drawn):
+        return True
+    named = "\n".join(line for _, lines in drawn for line in lines)
+    return all(side.search(named) for side in SIDES)
+
+
+def before_after_rows(lines):
+    """How many filled rows the section's Before | After tables have."""
+    rows, at = 0, None
+    for line in lines:
+        if "|" not in line:
+            at = None
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if at is None:
+            words = [re.split(r"\W", cell.strip("*_` ").lower())[0] for cell in cells]
+            if "before" in words and "after" in words:
+                at = (words.index("before"), words.index("after"))
+        elif max(at) < len(cells) and all(cells[column].strip("-: ") for column in at):
+            rows += 1
+    return rows
+
+
+def explanation_problems(body):
+    """What keeps a pull request's body from explaining its change.
+
+    It finds a missing part, never a wrong one: whether the diagram is true is
+    the reviewer's to say.
+    """
+    problems = []
+    wrong, shown = body_section(body, WRONG), body_section(body, SHOWN)
+    if wrong is None:
+        problems.append(f"no `## {WRONG}` section: say who does what, and what they get")
+    elif not any(line.strip() for line in wrong):
+        problems.append(f"the `## {WRONG}` section is empty")
+    if shown is None:
+        problems.append(f"no `## {SHOWN}` section: one diagram and a Before | After table (templates/pr-body.md)")
+    else:
+        blocks, outside = fenced(shown)
+        if not PICTURE.search(CODE_SPAN.sub("", "\n".join(outside))):
+            drawn = drawings(blocks)
+            if not drawn:
+                problems.append(f"no diagram under `## {SHOWN}`: two lines are enough for a small change ({DRAW})")
+            elif not draws_both(drawn):
+                problems.append(
+                    f"the diagram under `## {SHOWN}` does not show both BEFORE and AFTER: name them in it, or draw one for each ({DRAW})"
+                )
+        if not before_after_rows(outside):
+            problems.append(f"no Before | After table with a filled row under `## {SHOWN}`")
+    text = CODE_SPAN.sub("", "\n".join((wrong or []) + (shown or [])).lower())
+    left = [placeholder for placeholder in EXPLANATION_PLACEHOLDERS if placeholder in text]
+    if left:
+        problems.append(f"the explanation still holds the template's placeholders: {', '.join(left)}")
+    return problems
+
+
 def notes_on(evidence):
     """What a reviewer should look at even when the checks pass."""
     notes = []
-    for number, run in enumerate(evidence.get("final_checks") or [], 1):
-        if run.get("exit_code") != 0:
-            notes.append(f"final check {number} on {run['workspace']} ended {run.get('exit_code', run['outcome'])}")
+    runs = evidence.get("final_checks") if evidence.get("kind") == "pr" else []
+    for number, run in enumerate(runs, 1):
+        if not exited(run) or run["exit_code"] != 0:
+            ended = run.get("outcome") if run.get("exit_code") is None else run["exit_code"]
+            notes.append(f"final check {number} on {run['workspace']} ended {ended}")
     return notes
 
 
@@ -814,7 +1106,7 @@ def judge_issue(body, repo, number, existing):
     else:
         problems = [
             (
-                "no layerfs-evidence block: every issue but a {feat} or a {change} carries one, made under the tag "
+                "no layerfs-evidence block: every issue but a `feat` or a `change` carries one, made under the tag "
                 f"gh:{repo.rsplit('/', 1)[-1]}:{number}; if LayerFS will not install or start, "
                 "the first line is `Cannot run LayerFS`; a feature request proposes the type `feat`, a change request `change`"
             )
@@ -824,11 +1116,13 @@ def judge_issue(body, repo, number, existing):
 
 def judge(args):
     """The route, evidence and problems of the issue or pull request args name."""
+    opened = None
     if args.issue:
         body = json.loads(gh("api", f"repos/{args.repo}/issues/{args.issue}"))["body"] or ""
         return judge_issue(body, args.repo, args.issue, repo_labels(args.repo))
     if args.pr:
-        body = json.loads(gh("api", f"repos/{args.repo}/pulls/{args.pr}"))["body"] or ""
+        pull = json.loads(gh("api", f"repos/{args.repo}/pulls/{args.pr}"))
+        body, opened = pull["body"] or "", pull.get("created_at")
         head, message, changed = pr_changes(args.repo, args.pr)
     else:
         if not (args.body_file and args.git_dir and args.base and args.head):
@@ -841,6 +1135,8 @@ def judge(args):
     problems = check_evidence(body, message, changed)
     if not docs_only(changed):
         problems += review_problems(body, head)
+        if opened is None or opened >= EXPLAINED_FROM:
+            problems += explanation_problems(body)
     if args.pr:
         problems += label_problems(proposed_labels(body), repo_labels(args.repo))
     return "evidence", evidence, problems

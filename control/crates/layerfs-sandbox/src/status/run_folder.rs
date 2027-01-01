@@ -1,8 +1,6 @@
 //! What `sandbox.get` reads of a Sandbox's run folder (layerfs-project#178),
 //! on the side that has the folder: the home on `native`, a machine's worker
-//! root otherwise (also for a Sandbox whose daemon the home reaches
-//! directly, #535 G4, whose records are in the home but whose run folder is
-//! in its machine).
+//! root otherwise.
 //!
 //! One read per Sandbox ([`read`]) answers one map,
 //! `{ overlay_sizes: [{ namespace, bytes }], daemon, usage, usage_reason?,
@@ -47,8 +45,7 @@ pub fn sized(listed: &SdkValue) -> Vec<(String, i64)> {
 /// the Workspace's `path` as well as its `namespace` (two Stores' daemons
 /// number their namespaces apart). The process fields are the
 /// environment's. `None` when this side has no run folder for it: its
-/// record names none (the home's record of a Sandbox it reaches directly)
-/// or is not read.
+/// record names none or is not read.
 pub fn read(directory: &Path, listed: &SdkValue) -> Option<SdkValue> {
     let environment = crate::record::discovery::started(directory).ok()??;
     let records = crate::record::discovery::workspaces(directory).ok()?;

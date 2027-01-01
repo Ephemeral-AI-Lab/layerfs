@@ -23,7 +23,7 @@ const packageRoot = path.dirname(path.dirname(cli));
 const repoSkills = path.resolve(packageRoot, "../../skills");
 const repoSkill = path.join(repoSkills, "develop-in-layerfs");
 const MANIFEST = ".layerfs-skills.json";
-const SKILLS = ["develop-in-layerfs", "contribute-to-layerfs", "review-layerfs"];
+const SKILLS = ["develop-in-layerfs", "contribute-to-layerfs", "maintain-layerfs"];
 const FORMATS = [".claude/skills", ".agents/skills"];
 const CLAUDE = ".claude/skills/develop-in-layerfs";
 const AGENTS = ".agents/skills/develop-in-layerfs";
@@ -88,10 +88,10 @@ test("contribute-to-layerfs finds develop-in-layerfs beside it once installed", 
   for (const [, link] of links) assert.ok(existsSync(path.join(contribute, link)), link);
 });
 
-test("review-layerfs finds contribute-to-layerfs beside it once installed", (t) => {
+test("maintain-layerfs finds contribute-to-layerfs beside it once installed", (t) => {
   const project = temporaryProject(t);
   assert.equal(run(["install", "--project", project, "--agent", "claude"]).status, 0);
-  const review = path.join(project, ".claude/skills/review-layerfs");
+  const review = path.join(project, ".claude/skills/maintain-layerfs");
   const links = [...readFileSync(path.join(review, "SKILL.md"), "utf8").matchAll(/\]\((\.\.\/contribute-to-layerfs\/[^)#]+)/g)];
   assert.ok(links.length > 0, "SKILL.md links to contribute-to-layerfs");
   for (const [, link] of links) assert.ok(existsSync(path.join(review, link)), link);

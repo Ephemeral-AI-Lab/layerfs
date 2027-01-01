@@ -70,7 +70,7 @@ pub enum Rule {
     /// Sandbox (records layout 4: a Sandbox is bound to no project), never
     /// with `force`, which closes Workspaces of others.
     WorkspaceMount,
-    /// A command, started in the scope's folder of its Workspace.
+    /// A command, started in the scope's folder of its Workspace or a `cwd` inside it.
     WorkspaceExec,
     /// Any other call on a Workspace of the project and, with a namespace,
     /// on a Branch of it.
@@ -283,15 +283,26 @@ impl Scope {
                             layerfs_store_service::filesystem::change::patch::changes(patch)?;
                         args = with_field(args, "changes", changes);
                     }
-                    let Some(SdkValue::List(changes)) = args.get("changes") else {
+                    let changes = match &mut args {
+                        SdkValue::Map(fields) => fields.iter_mut().find(|(n, _)| n == "changes"),
+                        _ => None,
+                    };
+                    let Some((_, SdkValue::List(changes))) = changes else {
                         return Err(out("path"));
                     };
                     for change in changes {
+                        // a `cp` change's `from` is the Branch or Commit it
+                        // copies from, as `file.cp`'s is; a `mv`'s is a path
+                        let copy = change.get_text("op") == Some("cp");
                         for field in ["path", "from", "to"] {
-                            if let Some(path) = change.get_text(field) {
-                                if !self.inside(path) {
-                                    return Err(out("path"));
-                                }
+                            let Some(given) = change.get_text(field) else {
+                                continue;
+                            };
+                            if copy && field == "from" {
+                                let composed = self.reference(given)?;
+                                set(change, field, composed);
+                            } else if !self.inside(given) {
+                                return Err(out("path"));
                             }
                         }
                     }
@@ -299,9 +310,18 @@ impl Scope {
                 if self.folder != "/" {
                     set(&mut args, FILE_PARENT_FLOOR, self.folder.clone());
                 }
-                // `at` and `expected` name Commits and are never composed
-                if let Some(given) = args.get_text("branch").map(str::to_owned) {
-                    set(&mut args, "branch", self.reference(&given)?);
+                // `at` and `expected` name Commits and are never composed;
+                // `file.cp`'s `from` names a Branch or Commit, `file.mv`'s a path
+                for field in ["branch", "from"] {
+                    let reference =
+                        field == "branch" || call.arg(field).is_some_and(|arg| arg.commit_id);
+                    if let Some(given) = args
+                        .get_text(field)
+                        .filter(|_| reference)
+                        .map(str::to_owned)
+                    {
+                        set(&mut args, field, self.reference(&given)?);
+                    }
                 }
             }
             Rule::BranchList => {
@@ -350,10 +370,13 @@ impl Scope {
                 set(&mut args, "branch", self.compose("main")?);
             }
             Rule::WorkspaceExec => {
-                // the command starts in the scope's folder of the Workspace
-                let command = args.get_text("command").unwrap_or("").to_owned();
-                let folder = format!(".{}", self.folder).replace('\'', "'\\''");
-                set(&mut args, "command", format!("cd '{folder}' && {command}"));
+                // the command starts in the scope's folder, or a `cwd` inside it
+                if args.get("cwd").is_none_or(|value| *value == SdkValue::Null) {
+                    set(&mut args, "cwd", self.folder.clone());
+                }
+                if !self.inside(args.get_text("cwd").unwrap_or("")) {
+                    return Err(out("path"));
+                }
                 args = self.bind(args);
             }
             Rule::Workspace => args = self.bind(args),
@@ -410,7 +433,12 @@ impl Scope {
             return Err(out("sandbox"));
         };
         let folder = record.dir(home);
-        match layerfs_sandbox::record::discovery::workspace_at(&folder, workspace)? {
+        let subject = if call.family == "workspace" && call.call == "unmount" {
+            layerfs_sandbox::record::unmount_guard::subject(&folder, workspace)?
+        } else {
+            layerfs_sandbox::record::discovery::workspace_at(&folder, workspace)?
+        };
+        match subject {
             Some(found) if self.workspaces().holds(&found) => Ok(()),
             Some(_) => Err(out("workspace")),
             // the host machine's Workspace records are this home's

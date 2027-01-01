@@ -48,7 +48,8 @@ node src/server.js --help
       "command": "node",
       "args": ["/opt/layerfs/api/mcp/src/server.js",
                "--root", "/data/layerfs", "--profile", "work"],
-      "env": { "LAYERFS_CLI": "/opt/layerfs/target/debug/layerfs" }
+      "env": { "LAYERFS_CALLER": "<agent name>",
+               "LAYERFS_CLI": "/opt/layerfs/target/debug/layerfs" }
     }
   }
 }
@@ -64,6 +65,7 @@ node src/server.js --help
 | `--scope-branch <name>` | the scope's Branch namespace; needs both scope flags |
 | `--export-root <dir>` | a directory `project_export` may write beneath, never the destination itself; repeatable. An absolute path to an existing directory, not `/`; anything else is a usage error (exit 2) |
 | `--help`, `--version` | the usage line, or the package version, on stdout, then exit 0 |
+| `LAYERFS_CALLER` (environment) | required: who makes every call, recorded with its Commits. No tool takes a caller, so without it every call is refused `InvalidInput` |
 
 The scope flags are the command's [`--scope-project` and `--scope`](README.md#the-layerfs-command)
 under this server's names. The scope is fixed for the process; a scoped call
@@ -110,7 +112,7 @@ Each call belongs to exactly one bucket: `work` (listed by both profiles) or
 table entry (`form.profile`: `agent` is `work`, `full` is `admin`), and
 [`profiles.js`](../../../../api/mcp/src/profiles.js) reads only that; it names
 calls only to give some a longer line in the table below. 17 calls are in
-`work` and 66 in `admin` only.
+`work` and 75 in `admin` only.
 
 | Bucket | Calls |
 | --- | --- |
@@ -247,8 +249,8 @@ and, when it lists sections, `with` (an array of their names).
 | `Size` | integer, or string | `512M`, `8G` |
 | `Bool` | boolean | |
 | `Image` | string | a sha256: image digest, a Docker image id, or a Docker reference such as `postgres:17-bookworm`; text consisting only of Unicode whitespace is refused using the [same rule as the Rust API](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
-| `Content` | string, or `{ "base64": "..." }` | bytes on the wire |
-| `Json` | any JSON value | nested `{ "base64": … }` content is read as bytes by the library |
+| `Content` | string, or `{ "base64": "..." }` | bytes on the wire. A short final group needs padding (`Zg==` or `Zm8=`). |
+| `Json` | any JSON value | the library reads nested `{ "base64": … }` content as bytes with or without padding. A lone final character leaves the map intact |
 
 Results are the answer as one JSON text block: `Buffer`s become
 `{ "base64": "..." }`, and a whole number outside ±(2^53−1) becomes

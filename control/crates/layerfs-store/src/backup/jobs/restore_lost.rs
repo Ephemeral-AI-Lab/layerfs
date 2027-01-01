@@ -2,13 +2,12 @@
 //! holds. An older file, a bucket's file rolled back to an earlier version,
 //! and one that went another way do not: restoring them in place would drop
 //! work the bucket may hold nowhere else.
-use crate::admin::status::state::outdated_fix;
 use crate::words;
 use layerfs_history::HistoryError;
 use layerfs_home::disk::paths;
 use layerfs_home::names::StoreName;
 use layerfs_home::reply::outcome::{failed, refused, with_fix};
-use layerfs_persistence::{lost, outdated_store, upgradable_store, Losses, Lost};
+use layerfs_persistence::{lost, Losses, Lost};
 use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 
@@ -39,14 +38,6 @@ pub(super) fn covered(
         }
         Err(error) => {
             let why = words::history(&error);
-            // the download is in this build's format already: an older one
-            // is the Store's, and once it is upgraded the two compare
-            if let Some(version) = outdated_store(&why).filter(|found| upgradable_store(found)) {
-                let refusal = failed(format!(
-                    "Store {store} is of an older format than this build's, so the bucket's {file} cannot be compared with it; nothing was replaced; upgrade the Store, then restore again"
-                ));
-                return Err(with_fix(refusal, outdated_fix(store, false, version)));
-            }
             failed(format!(
                 "Store {store} and the bucket's {file} could not be compared, so nothing was replaced: {why}"
             ))

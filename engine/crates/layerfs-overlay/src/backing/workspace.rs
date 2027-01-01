@@ -18,6 +18,8 @@ impl Overlay {
                 base_root,
                 dirty_inodes: 0,
                 dirty_directory_entries: 0,
+                sealed_inodes: 0,
+                sealed_directory_entries: 0,
                 closed: false,
                 base_readers: 0,
                 consolidating: None,
@@ -56,6 +58,16 @@ impl Overlay {
         self.change_state(|state| {
             state.dirty_inodes = changed_count(state.dirty_inodes, inodes)?;
             state.dirty_directory_entries = changed_count(state.dirty_directory_entries, names)?;
+            Ok(())
+        })
+    }
+    /// Takes rows a refused Commit gave back out of the sealed counts, in the
+    /// step that counts them as active. The counts only inform: a drift must
+    /// not stop the fold, whose end clears them.
+    pub(crate) fn unsealed(&self, inodes: u64, names: u64) -> OverlayResult<()> {
+        self.change_state(|state| {
+            state.sealed_inodes = state.sealed_inodes.saturating_sub(inodes);
+            state.sealed_directory_entries = state.sealed_directory_entries.saturating_sub(names);
             Ok(())
         })
     }

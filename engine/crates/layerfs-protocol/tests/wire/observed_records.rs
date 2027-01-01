@@ -1,8 +1,7 @@
 //! Additive controls preserve old bytes and reject recursive observation input.
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    Answer, Call, CleanupObservation, CommitControl, HelloRequest, Reply, Request, UnmountControl,
-    WorkspaceToken,
+    Answer, Call, CommitControl, HelloRequest, Reply, Request, WorkspaceToken,
 };
 
 fn token() -> WorkspaceToken {
@@ -45,21 +44,19 @@ fn actual_inline_initial_record_layout_has_no_large_variant_gap() {
 fn one_checked_scoped_layer_preserves_point_request_capacity() {
     let token = token();
     for request in [
-        Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }),
+        Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ),
         Request::Status(token),
-        Request::Unmount(UnmountControl {
-            token,
-            discard: false,
-        }),
-        Request::Attach(token),
-        Request::Locate(token.workspace),
-        Request::Cleanup(token),
+        Request::RevokeForUnmount(token),
+        Request::Drain(token),
     ] {
         let ordinary = Call {
             id: 1,
@@ -81,23 +78,18 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
         expected.splice(14..14, [7; 32]);
         assert_eq!(bytes, expected);
         assert_eq!(bytes.len(), ordinary.len() + 33);
-        if !matches!(
-            observed.request.without_observation().unwrap(),
-            Request::Locate(_)
-        ) {
-            assert_eq!(
-                bytes.capacity(),
-                ordinary.capacity(),
-                "point control encoding allocation grew"
-            );
-        }
+        assert_eq!(
+            bytes.capacity(),
+            ordinary.capacity(),
+            "point control encoding allocation grew"
+        );
         assert_eq!(Call::decode(&bytes).unwrap(), observed);
         for end in 0..bytes.len() {
             assert!(Call::decode(&bytes[..end]).is_err());
         }
     }
     // This expected legacy Status vector is literal field order, not an encoder.
-    let mut old = prefix(b"LFSC\x01", 3);
+    let mut old = prefix(b"LFSC\x04", 3);
     old.extend_from_slice(&[3; 32]);
     old.extend_from_slice(&7i64.to_be_bytes());
     assert_eq!(
@@ -109,6 +101,9 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
         .unwrap(),
         old
     );
+    let mut retired = prefix(b"LFSC\x04", 10);
+    retired.extend_from_slice(&token.workspace.to_bytes());
+    assert_eq!(Call::decode(&retired).unwrap_err().0, "control operation");
 }
 #[test]
 fn observed_lifecycle_and_nesting_are_rejected_before_inner_decode() {
@@ -135,7 +130,7 @@ fn observed_lifecycle_and_nesting_are_rejected_before_inner_decode() {
     }
     for inner in [7, 8, 12] {
         for unrelated_bytes in [1, 4096] {
-            let mut bytes = prefix(b"LFSC\x01", 12);
+            let mut bytes = prefix(b"LFSC\x04", 12);
             bytes.extend_from_slice(&[7; 32]);
             bytes.push(inner);
             bytes.extend(std::iter::repeat_n(12, unrelated_bytes));
@@ -158,7 +153,7 @@ fn zero_scope_is_rejected_before_inner_body_decode() {
         "zero observation scope"
     );
     assert!(Call { id: 1, request }.encode().is_err());
-    let mut bytes = prefix(b"LFSC\x01", 12);
+    let mut bytes = prefix(b"LFSC\x04", 12);
     bytes.extend_from_slice(&[0; 32]);
     bytes.extend(std::iter::repeat_n(12, 4096));
     assert_eq!(
@@ -167,35 +162,22 @@ fn zero_scope_is_rejected_before_inner_body_decode() {
     );
 }
 #[test]
-fn cleanup_has_exact_additive_tags_and_checked_state() {
-    let token = token();
-    let mut expected = prefix(b"LFSC\x01", 13);
-    expected.extend_from_slice(&[3; 32]);
-    expected.extend_from_slice(&7i64.to_be_bytes());
-    let call = Call {
-        id: 1,
-        request: Request::Cleanup(token),
-    };
-    assert_eq!(call.encode().unwrap(), expected);
-    assert_eq!(Call::decode(&expected).unwrap(), call);
-    for (tag, state) in [
-        (1, CleanupObservation::Live),
-        (2, CleanupObservation::Held),
-        (3, CleanupObservation::Queued),
-        (4, CleanupObservation::Gone),
-    ] {
-        let answer = Answer {
-            id: 1,
-            reply: Reply::Cleanup { token, state },
-        };
-        let mut expected = prefix(b"LFSA\x02", 16);
-        expected.extend_from_slice(&[3; 32]);
-        expected.extend_from_slice(&7i64.to_be_bytes());
-        expected.push(tag);
-        assert_eq!(answer.encode().unwrap(), expected);
-        assert_eq!(Answer::decode(&expected).unwrap(), answer);
-        *expected.last_mut().unwrap() = 0;
-        assert!(Answer::decode(&expected).is_err());
+fn the_tags_of_status_and_unmounted_stay() {
+    let request = Request::Status(token());
+    let reply = Reply::Unmounted(token(), layerfs_protocol::daemon::CommitKnowledge::Absent);
+    assert_eq!(Call { id: 1, request }.encode().unwrap()[13], 3);
+    assert_eq!(Answer { id: 1, reply }.encode().unwrap()[13], 4);
+}
+#[test]
+fn the_removed_cleanup_tags_are_refused() {
+    // Removed operations and replies stay unknown, including Unmount and Dirty.
+    for tag in [4, 5, 6, 11, 14, 27] {
+        let error = Call::decode(&prefix(b"LFSC\x04", tag)).unwrap_err();
+        assert_eq!(error.0, "control operation", "request tag {tag}");
+    }
+    for tag in [5, 6, 17, 22] {
+        let error = Answer::decode(&prefix(b"LFSA\x05", tag)).unwrap_err();
+        assert_eq!(error.0, "control reply", "reply tag {tag}");
     }
 }
 #[test]
@@ -222,7 +204,7 @@ fn traced_observation_differs_only_in_its_prefix_tag() {
     assert_eq!(traced_bytes[13], 21);
     assert_eq!(plain_bytes[14..], traced_bytes[14..]);
     assert_eq!(Call::decode(&traced_bytes).unwrap(), traced);
-    let mut nested = prefix(b"LFSC\x01", 21);
+    let mut nested = prefix(b"LFSC\x04", 21);
     nested.extend_from_slice(&[7; 32]);
     nested.push(21);
     assert!(Call::decode(&nested).is_err());
@@ -230,10 +212,7 @@ fn traced_observation_differs_only_in_its_prefix_tag() {
 #[test]
 fn observed_reply_carries_telemetry_beside_the_unchanged_reply() {
     use layerfs_protocol::sdk::SdkValue;
-    let inner = Reply::Cleanup {
-        token: token(),
-        state: CleanupObservation::Gone,
-    };
+    let inner = Reply::Unmounted(token(), layerfs_protocol::daemon::CommitKnowledge::Absent);
     let plain = Answer {
         id: 1,
         reply: inner.clone(),

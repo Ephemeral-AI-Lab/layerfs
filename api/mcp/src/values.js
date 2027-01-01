@@ -124,7 +124,9 @@ export function readArguments(spec, given) {
   }
   for (const option of visibleOptions(spec)) {
     const value = given[option.name];
-    if (value !== undefined && value !== null) {
+    if (value === undefined || value === null) {
+      if (option.required) throw new InvalidArguments(`${where}: required option "${option.name}" is missing`);
+    } else {
       options[option.name] = convert(spec, option, `${where}: option "${option.name}"`, value);
     }
   }

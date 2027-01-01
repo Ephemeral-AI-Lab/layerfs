@@ -1,27 +1,20 @@
 //! The `project.hide_path` marker: one `path_removed` row per project and
 //! path key, advanced in one write transaction with the project's epoch.
 
-use super::super::counters::position;
-use super::super::statement::rows::{cell, many, one, unsigned};
+use super::super::params;
+use super::super::statement::rows::{cell, many, unsigned};
 use super::super::statement::transaction::Transaction;
-use super::super::{graph::layerstack, params};
 use crate::backend::seam::{Record as Row, Value};
 use layerfs_history::catalog::path::trace_key;
-use layerfs_history::error::{HistoryError, HistoryResult, Missing};
+use layerfs_history::error::{HistoryError, HistoryResult};
 use layerfs_history::identity::{LayerStackId, NodeId};
-use layerfs_history::records::{
-    PathRemovalKind, PathRemovalOutcome, PathRemovalRecord, PathRemovalRequest,
-};
-
-const MARKER: &str = "paths_marker";
+use layerfs_history::records::PathRemovalRecord;
 
 const MARKERS: &str = "paths_markers";
 
 const NODE_MARKERS: &str = "paths_node_markers";
 
 const UPSERT: &str = "paths_upsert";
-
-const ADVANCE_EPOCH: &str = "paths_advance_epoch";
 
 /// One marker row decoded from the Store.
 fn marker(row: &Row) -> HistoryResult<PathRemovalRecord> {
@@ -54,65 +47,6 @@ pub(crate) fn mark(
         params![stack.as_slice(), key.as_slice(), path, frontier, removed_ms],
     )?;
     Ok(())
-}
-
-/// Applies one `project.hide_path` marker, or reports it current.
-pub(crate) fn remove_path(
-    tx: &Transaction<'_>,
-    request: &PathRemovalRequest,
-    trace_salt: &[u8; 32],
-) -> HistoryResult<PathRemovalOutcome> {
-    if layerstack::layer_stack(tx, request.stack)?.is_none() {
-        return Err(HistoryError::Missing(Missing::LayerStack));
-    }
-    let key = trace_key(trace_salt, request.stack, &request.path);
-    let stored = one(
-        tx,
-        MARKER,
-        [request.stack.as_slice(), key.as_slice()],
-        marker,
-    )?;
-    let stack_high = position::stack_high_water(tx, request.stack)?;
-    if let Some(stored) = &stored {
-        if stored.path != request.path {
-            return Err(HistoryError::Integrity("path marker key"));
-        }
-        if stack_high <= stored.frontier_serial {
-            return Ok(PathRemovalOutcome {
-                kind: PathRemovalKind::UpToDate,
-                stack: request.stack,
-                path: stored.path.clone(),
-                frontier_serial: stored.frontier_serial,
-                removed_ms: stored.removed_ms,
-            });
-        }
-    }
-    // The new frontier is the Store high-water, read in this transaction.
-    // Ordering audit (spec 5): SQLite's `BEGIN IMMEDIATE` already excludes
-    // every other writer from the whole marker transaction, so reading the
-    // frontier before the epoch bump cannot miss a Commit or Layer that
-    // commits in between; PostgreSQL uses `history::admission::remove_path`,
-    // which bumps the epoch before this read.
-    let frontier = position::high_water(tx)?;
-    mark(
-        tx,
-        request.stack,
-        &request.path,
-        trace_salt,
-        frontier,
-        request.removed_ms,
-    )?;
-    let advanced = tx.execute(ADVANCE_EPOCH, [request.stack.as_slice()])?;
-    if advanced != 1 {
-        return Err(HistoryError::Conflict("project epoch"));
-    }
-    Ok(PathRemovalOutcome {
-        kind: PathRemovalKind::Removed,
-        stack: request.stack,
-        path: request.path.clone(),
-        frontier_serial: frontier,
-        removed_ms: request.removed_ms,
-    })
 }
 
 /// Every marker of one Stack.

@@ -699,7 +699,7 @@ holds the LayerFS data, and manage logins. Spec `tmp/pg-store-v23/SPEC.md` (owne
     accepts and the target it writes; anything else is refused `Unsupported`, unchanged;
   - **no conversion at open**: open still refuses an older Store by name (`OldStore`, folded into
     `Unsupported`); its fix is `layerfs store upgrade <store>` when a step exists, else `store
-    remove` (sqlite) or `store disconnect` (PostgreSQL);
+    remove` (sqlite; no longer, SU-4) or `store disconnect` (PostgreSQL);
   - **one attempt**: one transaction, never retried; a failure rolls back, an uncertain end is
     `Unknown` and the next `store upgrade` reads the version and continues.
   V20-5 stands for every other record and older state.
@@ -714,6 +714,14 @@ holds the LayerFS data, and manage logins. Spec `tmp/pg-store-v23/SPEC.md` (owne
   Store, so it answers on a Store this build refuses to open. `layerfs --version --json` adds
   `formats: {"sqlite": 3, "postgresql": 4}`. The rows now number 82 (store 12; the totals above
   are the freeze's).
+- **SU-4** (owner, 2026-12-28, #1706; replaces the `store remove` of SU-1) A sqlite Store of a
+  format with no step gets no fix: `store remove` would delete a file that the LayerFS version which
+  wrote it can still read. The refused upgrade says to keep the file. A PostgreSQL Store keeps its
+  fix, `store disconnect`, which leaves the data where it is.
+- **SU-5** (owner, 2026-12-28, #1704; narrows SU-1) The steps from formats that only builds before
+  LayerFS 2.0.0 wrote are gone: SQLite 2 to 4 and PostgreSQL 3 to 5. Such a Store is refused
+  `Unsupported` and unchanged; a backup of one is not restored (`Failed`). The message says to keep
+  it and names an earlier release that upgrades it. It gets no fix, `store disconnect` included.
 
 ## Store repair of mount holders on the 2.0 surface (owner, 2026-11-28)
 

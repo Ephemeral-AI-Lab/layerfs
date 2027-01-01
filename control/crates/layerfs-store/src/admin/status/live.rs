@@ -89,7 +89,12 @@ fn sqlite(home: &Path, record: &StoreRecord, store_ref: &StoreRef) -> Found {
         };
     }
     let compaction = step_on(home, &mut on, name, StoreStep::CompactOp).unwrap_or_default();
-    let heads = step_on(home, &mut on, name, StoreStep::Heads).ok();
+    // No backup comparison needs a probe until there is a link.
+    let heads = if record.has_links() {
+        step_on(home, &mut on, name, StoreStep::Heads).ok()
+    } else {
+        None
+    };
     let heads = heads.and_then(|value| value.get_text("heads").map(str::to_owned));
     Found {
         compaction,
@@ -236,6 +241,9 @@ pub fn read(home: &Path, record: StoreRecord, machines: state::Machines) -> Resu
         (None, _) => state::recorded(home, &record, machines)?,
     };
     let behind = match (&record.store_ref(), &found.heads) {
+        (Ok(StoreRef::Sqlite { .. }), None) if found.wrong.is_none() && !record.has_links() => {
+            SdkValue::List(Vec::new())
+        }
         (Ok(StoreRef::Postgres { .. }), _) | (_, None) => SdkValue::Null,
         (_, Some(heads)) => {
             let links = record.links();

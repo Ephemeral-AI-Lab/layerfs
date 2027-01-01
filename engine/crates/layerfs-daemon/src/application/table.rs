@@ -1,14 +1,9 @@
 //! The lock of a table every holder leaves whole (layerfs-project#211).
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// One table of the daemon's application state: its slots, retained failures
-/// and startup phase, or its socket fences. Every holder leaves its table
-/// whole wherever it can panic: a slot is taken or freed in one step, a
-/// record is pushed whole, a value is replaced before the old one is dropped.
-/// A panic in one holder therefore costs that holder alone: the next one
-/// takes the table as it is, and neither the accept loop nor a control call
-/// is refused. State a panic could leave half-changed takes its own lock,
-/// not this one.
+/// State table holding admission slots and startup phase. Every holder leaves
+/// it whole on panic, so a panic costs that holder alone. State a panic could
+/// leave in a partial form takes its own lock.
 pub struct Table<T>(Mutex<T>);
 
 impl<T> Table<T> {

@@ -15,7 +15,7 @@ fn mode(path: &Path, mode: u32) {
 #[test]
 fn an_entry_the_caller_may_not_read_is_named_alike_on_both_routes_and_leaves_nothing() {
     if nix::unistd::geteuid().is_root() {
-        eprintln!("skipped: root reads every file");
+        eprintln!("NOT_RUN: root reads every file");
         return;
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

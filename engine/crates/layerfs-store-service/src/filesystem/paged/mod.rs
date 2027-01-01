@@ -5,4 +5,3 @@ pub mod query;
 pub(crate) mod reply;
 pub mod results;
 pub mod revision;
-pub(crate) mod revision_boundaries;

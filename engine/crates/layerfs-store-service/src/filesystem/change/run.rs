@@ -1,7 +1,7 @@
 //! Atomic filesystem calls over a private, indexed Workspace. One capture and
 //! canonical construction publishes the whole change list; validation failures
-//! close only that private overlay. An uncertain Commit keeps its Workspace in
-//! the StoreService with its failure.
+//! close only that private overlay. An uncertain Commit is answered `Unknown`
+//! and leaves its Workspace to `StoreService::retain`.
 use super::copy_at::Sources;
 use super::mutation::{unpublished, Mutation};
 use super::preview::Preview;
@@ -10,28 +10,11 @@ use crate::lookup::{self as args, Answer, Arg};
 use crate::service::NamedBindFailure;
 use crate::store::{BindError, BindPhase};
 use crate::StoreService;
-use layerfs_content::compare::TreeTable;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_history::{BranchRecord, CommitOutcome, CommitVia, LayerStackRecord, WorkspaceId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
-
-pub fn path(value: &str) -> Result<String, SdkRefusal> {
-    if value.len() > 4096
-        || value.as_bytes().contains(&0)
-        || !(value == "/"
-            || (value.starts_with('/')
-                && !value.ends_with('/')
-                && value[1..]
-                    .split('/')
-                    .all(|s| !s.is_empty() && s != "." && s != "..")))
-    {
-        return Err(args::invalid(
-            "expected an absolute path without empty, dot or parent components",
-        ));
-    }
-    Ok(value.to_owned())
-}
 
 /// The changes of one call, pulled while they are applied, and the content
 /// of each streamed write among them. Only one change and one piece are held
@@ -112,6 +95,7 @@ pub enum Change<'a> {
 }
 
 pub struct WriteOptions<'a> {
+    pub attempt: Option<layerfs_history::CommitAttempt>,
     pub message: Option<&'a str>,
     pub caller: Option<&'a str>,
     pub expected: Option<&'a str>,
@@ -166,7 +150,7 @@ pub fn commit(
             return Err(unpublished(error));
         }
     };
-    let outcome = workspace.commit_captured_via(
+    let outcome = workspace.commit_captured_identified(
         &crate::store::CommitOptions {
             force: false,
             message: Some(
@@ -180,17 +164,14 @@ pub fn commit(
             writeback: false,
         },
         CommitVia::Files,
+        options.attempt,
     );
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(failure) => {
-            if failure.locally_settled
-                && failure.local_error.is_none()
-                && failure
-                    .namespace
-                    .as_ref()
-                    .is_none_or(|held| !held.retained())
-            {
+            // Nothing was published, so no outcome depends on the Workspace,
+            // even when its overlay broke and still holds the capture.
+            if failure.unpublished() {
                 let code = match &failure.error {
                     crate::store::CommitError::History(
                         layerfs_history::HistoryError::HeadMoved(_),
@@ -213,11 +194,20 @@ pub fn commit(
                     }
                     _ => "Failed",
                 };
-                let refusal = match &failure.error {
+                let mut refusal = match &failure.error {
                     crate::store::CommitError::Storage(error) => args::spill_refusal(error),
                     _ => None,
                 }
                 .unwrap_or_else(|| args::refuse(code, failure.to_string(), SdkValue::Null));
+                let settled = failure.locally_settled
+                    && failure.local_error.is_none()
+                    && (failure.namespace.as_ref()).is_none_or(|held| !held.retained());
+                if !settled {
+                    refusal.message = format!(
+                        "the call failed in its Commit. Nothing was committed; retrying the call is safe ({})",
+                        refusal.message
+                    );
+                }
                 close(service, &workspace);
                 return Err(refusal);
             }
@@ -256,6 +246,18 @@ pub fn commit(
         ));
     };
     let committed = matches!(&history, CommitOutcome::Committed { .. });
+    // the Layer the Branch stands on, read only when an unchanged Branch has
+    // no head Commit: then it is the head `branch get` names (#1628)
+    let base = match &history {
+        CommitOutcome::UpToDate { head: None, .. } => Some(
+            workspace
+                .snapshot()
+                .map_err(crate::filesystem::change::mutation::read_failure)?
+                .branch
+                .base_layer,
+        ),
+        _ => None,
+    };
     let mut answer = match history {
         CommitOutcome::Committed { record, .. } => SdkValue::map([
             ("kind", SdkValue::text("Committed")),
@@ -270,6 +272,10 @@ pub fn commit(
             (
                 "head",
                 SdkValue::opt_text(head.map(|id| args::hex(id.as_slice()))),
+            ),
+            (
+                "baseLayer",
+                SdkValue::opt_text(base.map(|id| args::hex(id.as_slice()))),
             ),
             ("root", SdkValue::text(args::hex(root.as_bytes()))),
             ("replaced", SdkValue::Int(replaced as i64)),
@@ -363,10 +369,10 @@ fn workspace_id() -> Result<WorkspaceId, SdkRefusal> {
 /// The private Workspace on Branch `branch` of `project`, bound by name
 /// (#818 W2) with the refusals [`resolve`] gives, in its order: a refusal
 /// the call meets before the bind reads the project and Branch (no
-/// Workspace key, SQLite's deferred writer refused, overlay maintenance
-/// stopped or its start failed, call capacity full, a reader that did not
-/// open) comes after the lookups, as before, and is `Failed` (the writer's
-/// own refusal for the writer) when they pass.
+/// Workspace key, SQLite's deferred writer refused, the overlay owner's
+/// start failed, call capacity full, a reader that did not open) comes after
+/// the lookups, as before, and is `Failed` (the writer's own refusal for the
+/// writer) when they pass.
 fn bind_named(
     service: &StoreService,
     project: &str,
@@ -494,7 +500,9 @@ fn change(
     let (mut result, mut replaced) = (Ok(()), 0u64);
     let mut preview = options.show_changes.then(Preview::default);
     let mut sources = Sources::default();
-    // the paths the call changed, for `unchanged_since`
+    // Listed changes own their paths until the end of the call. Only
+    // streamed records expire before the guard compares the snapshots.
+    let guarded = since.is_some_and(|since| since.root != base.effective_root);
     let mut changed = Vec::new();
     for index in 0.. {
         // #818 W6: the next window of changes is planned before its first
@@ -539,8 +547,10 @@ fn change(
         result = planned
             .and(change)
             .and_then(|change| {
-                if since.is_some() {
-                    super::guard::changed(change, &mut changed);
+                if guarded && source.is_some() {
+                    super::guard::changed(change, |path, deep| {
+                        changed.push((std::borrow::Cow::Owned(path.to_owned()), deep));
+                    });
                 }
                 match change {
                     Change::Write { path, .. } | Change::Streamed { path, .. }
@@ -625,10 +635,19 @@ fn change(
             visibility: &visibility,
             head_root: base.effective_root,
         };
+        if let Changes::Listed(listed) = changes {
+            if guarded {
+                for change in listed.iter().flatten() {
+                    super::guard::changed(change, |path, deep| changed.push((path.into(), deep)));
+                }
+            }
+        }
         result = super::guard::unchanged(&workspace.store, &sides, since, branch, node, changed);
     }
-    mutation.finish()?;
-    result.map(|()| (replaced, preview))
+    // Finish even on a definite refusal. A later release failure must
+    // not replace the first error and its change index, operation and path.
+    result.and(mutation.finish())?;
+    Ok((replaced, preview))
 }
 
 /// A refused change's refusal with the change named in its detail: its

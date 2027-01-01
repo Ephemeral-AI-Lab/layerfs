@@ -149,13 +149,7 @@ impl<'a> FilesystemObjects<'a> {
                 actual: ids.len(),
             });
         }
-        let values = reader.read_canonical_shared_batch(ids)?;
-        if values.len() != ids.len() {
-            return Err(crate::error::ContentError::BatchCardinality {
-                requested: ids.len(),
-                returned: values.len(),
-            });
-        }
+        let values = crate::object::checked_shared_batch(reader, ids)?;
         self.note_read(
             ids.len() as u64,
             values.iter().map(|value| value.len() as u64).sum(),
@@ -226,15 +220,9 @@ impl<'a> BasePageReader<'a> {
         let mut fetched = if missing.is_empty() {
             Vec::new()
         } else {
-            self.provider.read_canonical_shared_batch(&missing)?
+            crate::object::checked_shared_batch(self.provider, &missing)?
         }
         .into_iter();
-        if fetched.len() != missing.len() {
-            return Err(crate::ContentError::BatchCardinality {
-                requested: missing.len(),
-                returned: fetched.len(),
-            });
-        }
         let mut result = Vec::with_capacity(values.len());
         for value in values {
             result.push(

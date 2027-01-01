@@ -44,15 +44,14 @@ use crate::{
     save::OwnPacksProfile,
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::Arc,
 };
 
 /// Upper ends of the age buckets, in packs the Save published since.
 const AGES: [u64; 5] = [64, 256, 1_024, 4_096, 16_384];
-/// Own packs whose lane and order are noted for the counters, and Store
-/// reads remembered to count repeats: two tables of at most 131,072
-/// buckets, about 4 MiB together.
+/// Own packs whose lane and order are noted: a table of at most 131,072
+/// buckets.
 const NOTED: usize = 65_536;
 
 #[derive(Default)]
@@ -67,7 +66,6 @@ pub(crate) struct OwnPacks {
     /// Each pack the Save published: its order and lane.
     published: HashMap<i64, (u64, u8)>,
     count: u64,
-    read: HashSet<i64>,
     /// Whether the Save has decided to spill or not (at its first drop).
     spill_decided: bool,
     /// The Save's spill, when it decided to spill.
@@ -135,8 +133,6 @@ impl OwnPacks {
         self.bodies.insert(info.pack_id, (0, info, body.clone()));
         self.touch(info.pack_id);
         self.bytes += body.len();
-        self.profile.kept += 1;
-        self.profile.kept_bytes += body.len() as u64;
         self.profile.peak_bytes = self.profile.peak_bytes.max(self.bytes as u64);
         Ok(())
     }
@@ -176,7 +172,6 @@ impl OwnPacks {
         self.spilled.insert(info.pack_id, info);
         self.spill_bytes += body.len();
         self.profile.spilled += 1;
-        self.profile.spilled_bytes += body.len() as u64;
         self.profile.spill_peak_bytes = self.profile.spill_peak_bytes.max(self.spill_bytes as u64);
         Ok(())
     }
@@ -234,9 +229,6 @@ impl Fetch {
         if let Some((_, info, body)) = own.bodies.get(&id).cloned() {
             own.touch(id);
             own.profile.hits += 1;
-            if let Some((age, _)) = own.age(id) {
-                own.profile.hit_ages[age] += 1;
-            }
             return Ok(Some((info, body)));
         }
         let Some(info) = own.spilled.get(&id).copied() else {
@@ -255,7 +247,6 @@ impl Fetch {
             .map_err(|_| StorageError::Integrity("spilled pack"))?
             .into_parts();
         own.profile.spill_hits += 1;
-        own.profile.spill_read_bytes += body.len() as u64;
         let body = Arc::new(body);
         own.keep(info, &body, self.spills.as_deref())?;
         Ok(Some((info, body)))
@@ -271,7 +262,6 @@ impl Fetch {
                 .is_some_and(|(_, lane)| *lane == 0 || *lane == 2)
         {
             own.keep(info, &Arc::new(body.to_vec()), self.spills.as_deref())?;
-            own.profile.kept_again += 1;
         }
         Ok(())
     }
@@ -295,20 +285,10 @@ impl Fetch {
         if !own.open {
             return;
         }
-        let site = self.site.get();
-        own.profile.sites.note(site, ids.len());
         for id in ids {
-            if own.read.contains(id) {
-                own.profile.repeats += 1;
-            } else if own.read.len() < NOTED {
-                own.read.insert(*id);
-            }
-            match own.age(*id) {
-                Some((age, lane)) => {
-                    own.profile.own_reads[lane as usize] += 1;
-                    own.profile.read_ages[age] += 1;
-                }
-                None => own.profile.other_reads += 1,
+            if let Some((age, lane)) = own.age(*id) {
+                own.profile.own_reads[lane as usize] += 1;
+                own.profile.read_ages[age] += 1;
             }
         }
     }

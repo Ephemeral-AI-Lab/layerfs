@@ -1,6 +1,6 @@
 //! Raw single-cell access: namespace-qualified rows of an exact generation.
 use crate::{
-    db::integer, layers::Layer, payload::cells::runs::WHOLE, Capture, Cell, Generation, Overlay,
+    db::integer, layers::Layer, payload::cells::runs::WHOLE, Cell, Generation, Overlay,
     OverlayError, OverlayResult, CELL_BYTES,
 };
 
@@ -64,18 +64,6 @@ impl Overlay {
             return Err(OverlayError::Stale);
         }
         self.cell_at(serial, generation, offset)
-    }
-    /// The raw stored cell of a retained capture, including while terminal
-    /// close awaits fenced construction/history disposition. Install/release
-    /// invalidates the capability; observing bytes never changes its ownership.
-    pub fn captured_cell(
-        &self,
-        capture: Capture,
-        serial: u64,
-        offset: u64,
-    ) -> OverlayResult<Option<Cell>> {
-        self.checked_capture(capture)?;
-        self.cell_at(serial, capture.generation, offset)
     }
     /// One cell written at an exact live generation of an owned source, such as
     /// the creation generation of a local symlink target.

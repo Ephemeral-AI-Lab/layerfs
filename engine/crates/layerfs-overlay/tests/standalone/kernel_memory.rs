@@ -34,7 +34,7 @@ fn remembered_regular_file_allocation_is_measured_without_a_population_cap() {
     std::fs::create_dir(&path).unwrap();
     let db = Overlay::create(&path.join("overlay.sqlite"), ProfileConfig::default()).unwrap();
     db.open_workspace([2; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let lookup = |serial| {
         let outcome = db.observe_kernel_visit(mount, 1, None, Some(b"file"), |_, _| {
             Ok(KernelDecision::Finished {
@@ -49,18 +49,17 @@ fn remembered_regular_file_allocation_is_measured_without_a_population_cap() {
                     inherited_cutoff: 0,
                     born: 0,
                     entries: 0,
-                    subdirs: 0,
                 }),
                 value: serial,
             })
         });
-        assert_eq!(outcome.result.unwrap(), None);
+        outcome.result.unwrap();
         assert_eq!(outcome.decision, Some(serial));
     };
     // Warm only fixed statement/journal setup for this allocation diagnostic.
     // This is not a cold phase or a timing/performance qualification.
     lookup(2);
-    db.kernel_forget(mount, 2, 1).unwrap();
+    db.kernel_forget_owner(mount, 2, 1, None).unwrap();
     let initial = db.resources().unwrap();
     let bytes_before = LIVE.load(Ordering::Relaxed);
     for serial in 3..5003 {
@@ -82,7 +81,7 @@ fn remembered_regular_file_allocation_is_measured_without_a_population_cap() {
     );
     // A real FORGET ends exactly one of those references. No total-cap admission
     // substitutes for serving the last entry.
-    db.kernel_forget(mount, 5002, 1).unwrap();
+    db.kernel_forget_owner(mount, 5002, 1, None).unwrap();
     db.revoke_kernel_mount(mount).unwrap();
     db.close().unwrap();
     db.close_database().unwrap();

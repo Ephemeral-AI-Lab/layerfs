@@ -1,6 +1,6 @@
 ## Public change
 
-Class: <breaks, adds or differs>. Approved: <link to the owner's Implementation approval; or: not needed, differs and not a {change}>
+Class: <breaks, adds or differs>. Approved: <link to the owner's Implementation approval; or: not needed, differs and not a `change`>
 
 | Name | Before | After | Default |
 | --- | --- | --- | --- |

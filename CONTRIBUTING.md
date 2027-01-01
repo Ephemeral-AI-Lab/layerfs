@@ -2,8 +2,14 @@
 
 Every LayerFS issue and pull request comes from work done inside LayerFS,
 and carries evidence of it that LayerFS wrote from its own call log. This
-page is the route; the rules it points to are the authority
-([layerfs-project#382](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/382)).
+page explains how to follow the [review and triage policy](docs/policy/code-review.md).
+
+## Features planned for removal
+
+We no longer accept requests or pull requests to extend features
+[scheduled for removal](README.md#planned-removals).
+We welcome work on migration, replacements and the removal itself.
+Tell us about migration blockers in [LayerFS Discussions](https://github.com/Ephemeral-AI-Lab/layerfs/discussions).
 
 ## Where to start
 
@@ -31,29 +37,36 @@ node api/skills/bin/layerfs-skills install
 - [contribute-to-layerfs](skills/contribute-to-layerfs/SKILL.md): the issue,
   the log tag `gh:<repo>:<number>` on every call, the evidence block, the
   commit trailers and the pull request.
-- [review-layerfs](skills/review-layerfs/SKILL.md): the agent review every
+- [maintain-layerfs](skills/maintain-layerfs/SKILL.md): the agent review every
   change gets before its pull request opens, and the maintainer's review.
 
-A person follows the same pages an agent does.
+People and agents follow the same rules, including for documentation.
+Fork a LayerFS Branch for each task and run checks in a Sandbox Workspace.
+Never create or use Git worktrees, separate development clones or editable
+source copies. Their edits bypass the Branch history used for review.
+Use Git only for upstream synchronization and delivery.
 
 ## Issues
 
 - Search open and closed issues first.
 - A bug is reproduced inside LayerFS under the issue's tag; its evidence
   block lists the environment and every refused or failed call.
-- A feature (a new capability, public call, CLI option, backend, platform
-  or dependency) waits for a maintainer's `Implementation approval` on the
-  issue before any code.
-- A change to something that works as intended waits for the owner's. So does
-  anything that adds or breaks a command, option, call, answer field, error
-  code or setting ([public changes](skills/contribute-to-layerfs/guides/public-changes.md)).
+- A feature (a new capability, backend or platform) waits for a maintainer's
+  `Implementation approval` on the issue before any code.
+- These wait for the owner's, whatever the issue's type:
+  - a change to something that works as intended;
+  - anything that adds or breaks a command, option, call, answer field, error
+    code or setting ([public changes](skills/contribute-to-layerfs/guides/public-changes.md));
+  - a new dependency;
+  - a change to a stored format or to the concurrency model.
 - Any other confirmed bug needs no approval.
 - Every issue ends with `Proposed labels: <priority>, <type>, <topics>`
   (one priority, one type); the triage workflow applies them.
 - A triage workflow checks every issue and pull request with
   `evidence.py check` and labels what fails `needs-evidence`, with a
   comment saying why. An issue still failing after 7 days is closed as not
-  planned; a pull request that fails is not reviewed. `P0` on an issue is
+  planned; a pull request that fails is not reviewed, unless it was opened on
+  2026-12-27 or earlier. `P0` on an issue is
   set by the owner only.
 - LayerFS will not install or start: say `Cannot run LayerFS` and give the
   version, install output and system instead of evidence.
@@ -82,8 +95,8 @@ A person follows the same pages an agent does.
 
 A pull request that changes only documentation (Markdown files, such as
 `AGENTS.md` and skill pages, and the pictures they show) bypasses the
-rules above: no issue, no work inside LayerFS, no tag, no evidence and no
-trailers. Open it from a git checkout with the `Tier:` line first and
+issue, tag, evidence and trailer requirements. Edit on a LayerFS Branch
+and open the pull request with the `Tier:` line first and
 `Docs only` on the line after it; `evidence.py check` passes it.
 It is also exempt from code review, the agent review report and the review
 record. Changes to owner-only documents (every `AGENTS.md`, `docs/policy/`)

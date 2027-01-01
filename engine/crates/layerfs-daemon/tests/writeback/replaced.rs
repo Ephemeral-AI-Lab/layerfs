@@ -4,7 +4,6 @@
 use crate::rig::{root, Rig};
 use crate::{file, published, published_any, revision, PAGE};
 use layerfs_daemon::workspace::Failure;
-use layerfs_protocol::daemon::{Reply, Request};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -44,7 +43,7 @@ fn a_file_renamed_over_another_during_the_drain_is_not_published_partial() {
     let new_bytes = new.clone();
     let mut finished = false;
     std::thread::scope(|scope| {
-        let (service, mount) = (rig.harness.service.clone(), &mount);
+        let (mount, harness) = (&mount, &rig.harness);
         scope.spawn(move || {
             if waited.recv_timeout(Duration::from_secs(10)).is_err() {
                 return;
@@ -52,11 +51,7 @@ fn a_file_renamed_over_another_during_the_drain_is_not_published_partial() {
             // The revision moves once the drain writes a listed file out:
             // the listing is over.
             let until = Instant::now() + Duration::from_secs(20);
-            let moved = || {
-                let done = service.execute_control(&Request::Status(token));
-                matches!(done.map(|done| done.reply), Ok(Reply::Status(status))
-                    if status.local.as_ref().is_some_and(|local| local.revision != before))
-            };
+            let moved = || (harness.try_local(token)).is_some_and(|local| local.revision != before);
             while !moved() {
                 if Instant::now() >= until {
                     return;

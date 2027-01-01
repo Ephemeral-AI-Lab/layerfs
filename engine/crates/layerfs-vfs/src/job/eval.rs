@@ -157,32 +157,23 @@ impl Eval<'_> {
     }
 }
 /// The parent's final value after one entry change at `now`. `added` and
-/// `removed` are the kinds of the binding the directory gains and loses, so
-/// its entry count and its child-directory count move in the same row, in
-/// the transaction that changes the binding. A count that would leave its
-/// range is a definite error, never a clamped value.
+/// `removed` update `entries` in the same row; an out-of-range count is a
+/// definite error, never clamped.
 pub(crate) fn touched(
     parent: &Inode,
     now: Time,
-    added: Option<InodeKind>,
-    removed: Option<InodeKind>,
+    added: bool,
+    removed: bool,
 ) -> WorkspaceResult<Inode> {
-    let moved = |count: u64, added: bool, removed: bool| {
-        count
-            .checked_add(u64::from(added))
-            .and_then(|count| count.checked_sub(u64::from(removed)))
-    };
-    let directory = |kind: Option<InodeKind>| kind == Some(InodeKind::Directory);
-    let entries = moved(parent.entries, added.is_some(), removed.is_some())
+    let entries = parent
+        .entries
+        .checked_add(u64::from(added))
+        .and_then(|count| count.checked_sub(u64::from(removed)))
         .ok_or(ContentError::InvalidRecord("directory entry count"))?;
-    let subdirs = moved(parent.subdirs, directory(added), directory(removed))
-        .filter(|subdirs| *subdirs <= entries)
-        .ok_or(ContentError::InvalidRecord("directory child count"))?;
     Ok(Inode {
         mtime_seconds: now.seconds,
         mtime_nanoseconds: now.nanoseconds,
         entries,
-        subdirs,
         ..parent.clone()
     })
 }

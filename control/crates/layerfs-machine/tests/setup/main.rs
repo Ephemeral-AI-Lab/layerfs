@@ -1,4 +1,3 @@
-mod forward;
 mod guest_artifacts;
 mod probe;
 #[path = "../support/standin.rs"]

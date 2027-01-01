@@ -7,11 +7,15 @@ agents-convention runner finds them:
   a project inside LayerFS;
 - [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md):
   issues and pull requests with evidence from the call log;
-- [`review-layerfs`](../../skills/review-layerfs/SKILL.md): reviewing and
+- [`maintain-layerfs`](../../skills/maintain-layerfs/SKILL.md): reviewing and
   landing a pull request.
 
 They link to each other as sibling folders, so the three are always
 installed, updated and removed together.
+
+`maintain-layerfs` was called `review-layerfs` until 2026-12-27. If a project has the
+old one, run `install`, then delete its `review-layerfs` folders yourself: the
+installer no longer knows them.
 
 Node 22 or newer, the standard library only, no network at run time.
 
@@ -24,8 +28,8 @@ Two project-level formats, and no other. Each skill gets its own folder:
 
 | `--agent` | Folders |
 | --- | --- |
-| `claude` | `.claude/skills/develop-in-layerfs/`, `.claude/skills/contribute-to-layerfs/`, `.claude/skills/review-layerfs/` |
-| `agents` | `.agents/skills/develop-in-layerfs/`, `.agents/skills/contribute-to-layerfs/`, `.agents/skills/review-layerfs/` |
+| `claude` | `.claude/skills/develop-in-layerfs/`, `.claude/skills/contribute-to-layerfs/`, `.claude/skills/maintain-layerfs/` |
+| `agents` | `.agents/skills/develop-in-layerfs/`, `.agents/skills/contribute-to-layerfs/`, `.agents/skills/maintain-layerfs/` |
 
 Both are below the project root. There is no user-home install and no Codex,
 Pi or Cursor target. `--agent` may be repeated; the default is both.
@@ -79,7 +83,7 @@ a user's change is told apart from an older copy of the skill.
 
 `npm pack` runs `scripts/build-skill.mjs`, which copies
 `skills/develop-in-layerfs`, `skills/contribute-to-layerfs` and
-`skills/review-layerfs` from the repository into `skill/<name>` before the tarball is written. `skill/` is
+`skills/maintain-layerfs` from the repository into `skill/<name>` before the tarball is written. `skill/` is
 git-ignored, so the repository keeps three copies of each skill, not four.
 `npm run build:skill` performs the copy for a local checkout; `--to` names
 another folder called `skill`. The installer looks for the packaged copies
@@ -99,7 +103,7 @@ node --test api/skills/test/installer.test.mjs
 ```
 
 They cover `install`, `list`, `update`, `uninstall` of the skills, that
-`contribute-to-layerfs` and `review-layerfs` find the skills they link to
+`contribute-to-layerfs` and `maintain-layerfs` find the skills they link to
 beside them once installed,
 the changed-folder refusal for all three write commands, `--force`,
 one-format installs, the current-repository default, and bad command lines.

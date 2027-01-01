@@ -46,8 +46,13 @@ concurrency:
 
 jobs:
   triage:
-    # A comment matters only when it answers a feature request.
-    if: github.event_name != 'issue_comment' || startsWith(github.event.comment.body, 'Implementation approval')
+    # A comment matters only when it answers a feature request, or when a
+    # maintainer claims or unclaims a pull request for review (#1648).
+    if: >-
+      github.event_name != 'issue_comment' ||
+      startsWith(github.event.comment.body, 'Implementation approval') ||
+      (github.event.action == 'created' && github.event.issue.pull_request != null &&
+      (startsWith(github.event.comment.body, '/claim') || startsWith(github.event.comment.body, '/unclaim')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -66,11 +71,22 @@ jobs:
           NUMBER: ${{ github.event.issue.number || inputs.number }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          # The comment id only: the comment body never reaches the shell.
+          CLAIM_COMMENT: >-
+            ${{ github.event_name == 'issue_comment' && github.event.action == 'created' &&
+            github.event.issue.pull_request != null &&
+            (startsWith(github.event.comment.body, '/claim') || startsWith(github.event.comment.body, '/unclaim')) &&
+            github.event.comment.id || '' }}
           # P0 on an issue is the owner's alone (docs/policy/code-review.md#labels).
           LAYERFS_P0_OWNERS: yifanxuaaa
         run: |
           if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-            python3 tools/triage.py --repo "$REPO" --pulls-updated-within 60
+            status=0
+            python3 tools/triage.py --repo "$REPO" --pulls-updated-within 60 || status=$?
+            python3 tools/triage.py --repo "$REPO" --release-stale-claims 2880 || status=$?
+            exit "$status"
+          elif [ -n "$CLAIM_COMMENT" ]; then
+            python3 tools/triage.py --repo "$REPO" --claim-comment "$CLAIM_COMMENT"
           elif [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
             python3 tools/triage.py --repo "$REPO" --pull-head "$HEAD_SHA"
           elif [ "$DRY_RUN" = "true" ]; then

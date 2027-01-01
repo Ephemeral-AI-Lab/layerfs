@@ -31,7 +31,7 @@ pub use run::call::{
 pub(crate) use run::call::{
     call_cli, call_cli_with_stop, cli_defers, is_cancellable, is_stoppable,
 };
-pub use run::call_json::{call_json, call_json_with_stop, not_run};
+pub use run::call_json::{call_json, call_json_with_stop, not_run, unknown_panic_json};
 pub use table::{
     find, phase, table_json, Arg, Call, CallRef, Calls, Families, Family, Kind, Phase, Redact, Run,
 };

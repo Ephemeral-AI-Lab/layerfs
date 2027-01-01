@@ -1,5 +1,5 @@
 // `layerfs-skills`: install, list, update and uninstall the LayerFS skills
-// (develop-in-layerfs, contribute-to-layerfs and review-layerfs) in a project,
+// (develop-in-layerfs, contribute-to-layerfs and maintain-layerfs) in a project,
 // for Claude Code and the agents convention.
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -13,7 +13,7 @@ const USAGE = `Usage: layerfs-skills <command> [options]
 
 Install the LayerFS skills into a project, for Claude Code and for the agents
 convention, at project level only: develop-in-layerfs, contribute-to-layerfs
-and review-layerfs. They link to each other and are always installed together.
+and maintain-layerfs. They link to each other and are always installed together.
 
 Commands
   install     write the skills for the selected agents

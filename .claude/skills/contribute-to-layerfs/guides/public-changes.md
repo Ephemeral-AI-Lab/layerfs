@@ -22,11 +22,11 @@ Take the first line that fits:
 | --- | --- | --- |
 | **breaks** | something released is removed or renamed; its default or its meaning changes; input that worked as the docs say is refused | the owner, before code |
 | **adds** | a new command, call, MCP tool, option, answer field, error code or setting | the owner, before code |
-| **differs** | the same names, but another output, exit code or moment of refusal | whoever approves its tier, in the review; for a `{change}`, the owner, before code |
-| **wording** | only the text of a help line or a message; its type is `{correctness}`, as the text is in the code | the normal review; not `risk:public` |
+| **differs** | the same names, but another output, exit code or moment of refusal | whoever approves its tier, in the review; for a `change`, the owner, before code |
+| **wording** | only the text of a help line or a message; its type is `fix`, as the text is in the code | the normal review; not `risk:public` |
 
 - **The owner says yes on the issue,** with an `Implementation approval`.
-  A `{correctness}` fix that needs a new field or error code asks there too.
+  A `fix` that needs a new field or error code asks there too.
 - **A fix that stops harm does not break.** Input that lost data or gave a
   wrong answer did not work. Refusing it now is **differs**, and does not
   wait for the owner.

@@ -11,8 +11,8 @@
 //! folder the worker's Sandbox folder holds (`daemon/<store>/`); one the
 //! worker has no folder of is `daemon.ended` (`daemon.rs`), never lost.
 //!
-//! - A Sandbox whose calls run here (`host`/`native`, or behind its saved
-//!   forward) is not asked of a worker: [`remote`] is None.
+//! - A Sandbox whose calls run here (`host`/`native`) is not asked of a
+//!   worker: [`remote`] is None.
 //! - A daemon or Workspace probed on its own (a doctor's root, or a
 //!   dependency the walk probes alone) is asked of the worker by one request
 //!   scoped to it (`node: <id>`), within its own budget ([`node`]); the
@@ -56,8 +56,8 @@ pub const MOST: usize = 1 + 64 * 257;
 
 /// For a Sandbox node whose calls run in a worker: its own verdict and
 /// those of its daemons and Workspaces, each with its node, in tree order.
-/// None when the Sandbox's calls run in this process (`host`, `native`, a
-/// forwarded one) or its record cannot be read (its probe says so).
+/// None when the Sandbox's calls run in this process (`host`, `native`) or
+/// its record cannot be read (its probe says so).
 pub fn remote(probe: &Probe<'_>) -> Option<Result<Vec<(Node, Verdict)>, Reason>> {
     if probe.node.id.kind != Kind::Sandbox {
         return None;
@@ -116,13 +116,10 @@ pub fn node(probe: &Probe<'_>) -> Option<Verdict> {
 }
 
 /// The machine whose worker runs Sandbox `sandbox`'s calls; None when they
-/// run here (`host`, `native`, behind its saved forward) or its record
-/// cannot be read; `lost` when its machine's placement cannot be told.
+/// run here (`host`, `native`) or its record cannot be read; `lost` when its
+/// machine's placement cannot be told.
 fn placed(home: &Path, sandbox: &str) -> Option<Result<String, Reason>> {
     let record = SandboxRecord::read(home, sandbox).ok()??;
-    if record.daemon().and_then(|d| d.forward()).is_some() {
-        return None;
-    }
     let machine = record.machine();
     match layerfs_machine::runs_here(home, machine) {
         Ok(true) => None,

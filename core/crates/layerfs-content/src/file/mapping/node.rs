@@ -179,6 +179,42 @@ impl ExtentNode {
         }
     }
 
+    /// Children of a decoded branch ending past the page-relative offset,
+    /// with their own starts and totals. Decoding checked the positive
+    /// level and strictly increasing cumulative totals before any use.
+    pub(crate) fn children_from(
+        &self,
+        offset: u64,
+    ) -> impl DoubleEndedIterator<Item = (u64, NodeSummary)> + ExactSizeIterator + '_ {
+        let (children, level) = match self {
+            Self::Leaf { .. } => (&[][..], 0),
+            Self::Branch {
+                level, children, ..
+            } => (children.as_slice(), level - 1),
+        };
+        let first = if offset == 0 {
+            0
+        } else {
+            children.partition_point(|child| child.cumulative_logical_end <= offset)
+        };
+        (first..children.len()).map(move |index| {
+            let (bytes, extents) = if index == 0 {
+                (0, 0)
+            } else {
+                let prior = &children[index - 1];
+                (prior.cumulative_logical_end, prior.cumulative_extent_end)
+            };
+            let child = &children[index];
+            let summary = NodeSummary {
+                id: child.child_object_id,
+                bytes: child.cumulative_logical_end - bytes,
+                extents: child.cumulative_extent_end - extents,
+                level,
+            };
+            (bytes, summary)
+        })
+    }
+
     /// Checks the page's entry count where it stands: a `root` page may be
     /// short, any other holds at least [`MIN_ENTRIES`] entries, so the
     /// canonical partition is unique. It is the only check of

@@ -4,8 +4,6 @@
 //! paths that stopped the runtime and goes once the name is recreated with a
 //! newer generation. Missing evidence is never death.
 use layerfs_home::json::parse;
-use layerfs_home::record::intent::Op;
-use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::discovery::write_started;
 use layerfs_sandbox::record::{mount_place, retire, DaemonRecord, SandboxRecord, SandboxTombstone};
 use std::path::PathBuf;
@@ -65,7 +63,7 @@ fn a_leftover_worker_record_never_keeps_its_older_generation() {
         SandboxRecord::from_record(
             "t1",
             parse(&format!(
-                r#"{{"layout":4,"name":"t1","machine":"box","generation":"{old}"}}"#
+                r#"{{"layout":5,"name":"t1","machine":"box","generation":"{old}"}}"#
             ))
             .unwrap(),
         )
@@ -141,8 +139,7 @@ fn a_recreated_name_drops_its_older_tombstone() {
     }
     .write(&home)
     .unwrap();
-    let op = Op::begin("sandbox.create", "claim", SdkValue::Null).unwrap();
-    let record = SandboxRecord::creating(&home, "t1", "box", None, &op).unwrap();
+    let record = SandboxRecord::creating(&home, "t1", "box", None).unwrap();
     // a tombstone newer than the record (a restore) is kept
     let newer = format!("p1:{id}.sandbox:{:016}:bb", u64::MAX / 4);
     SandboxTombstone {
@@ -176,7 +173,7 @@ fn a_recreated_name_drops_its_older_tombstone() {
 // Linux only: it deploys the `namespaces` runtime, which macOS refuses.
 #[cfg(target_os = "linux")]
 #[test]
-fn serve_create_takes_over_matching_place_and_rejects_other_generation() {
+fn serve_create_rejects_a_started_record_for_every_generation() {
     use layerfs_sandbox::lifecycle::serve::create;
     use layerfs_sandbox::route::machine::{Deploy, Host, Message};
     use std::os::unix::fs::PermissionsExt;
@@ -206,22 +203,15 @@ fn serve_create_takes_over_matching_place_and_rejects_other_generation() {
         }),
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     };
 
-    // Matching `(machine, generation)` returns `existing: true` without starting a new runtime.
-    let reused = create(&host, None, Some(&place)).unwrap();
-    assert_eq!(
-        reused.get("existing"),
-        Some(&SdkValue::Bool(true)),
-        "{reused:?}"
-    );
-    assert_eq!(reused.get_text("sandbox"), Some("t1"), "{reused:?}");
-    assert_eq!(reused.get_text("runtime"), Some("namespaces"), "{reused:?}");
+    // Place is mount evidence, not permission to replay a create.
+    let refusal = create(&host, None, Some(&place)).unwrap_err();
+    assert_eq!(refusal.code, "Exists", "{refusal:?}");
 
-    // Differing generation is refused `Exists` instead of overwriting or starting over.
+    // A differing generation is refused the same way.
     let other_place = (
         "box".to_owned(),
         "p1:aa11.sandbox:0000000000000020:bb".to_owned(),

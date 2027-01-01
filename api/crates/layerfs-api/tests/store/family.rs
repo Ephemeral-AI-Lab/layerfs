@@ -289,12 +289,7 @@ fn a_store_is_pushed_to_a_worker_machine_and_pulled_back_with_equal_heads() {
         .unwrap();
     assert_eq!(record.get_text("machine"), Some("box"));
     assert_eq!(record.get("op"), None, "a finished push drops `op`");
-    assert_eq!(
-        record
-            .get("last_transfer")
-            .and_then(|last| last.get("retired")),
-        Some(&SdkValue::Bool(true))
-    );
+    assert!(crate::invariants::transfer_retired(&record));
     // the list finds it ready there, and records the move
     let listed = detail(&home, "store.list", &[]).unwrap();
     let Some(SdkValue::List(items)) = listed.get("items") else {
@@ -306,6 +301,7 @@ fn a_store_is_pushed_to_a_worker_machine_and_pulled_back_with_equal_heads() {
     assert_eq!(last.get_text("call"), Some("move"));
     assert_eq!(last.get_text("to"), Some("box"));
     assert_eq!(last.get("heads_sha256"), Some(&heads));
+    assert_eq!(last.get("retired"), Some(&SdkValue::Bool(true)));
 
     // a second move there answers unchanged with no bytes sent or records written
     let same = call(
@@ -516,6 +512,20 @@ fn kill_an_opener(home: &Path, file: &Path) {
 
 fn wal_bytes(file: &Path) -> u64 {
     std::fs::metadata(file.with_file_name("store.sqlite-wal")).map_or(0, |meta| meta.len())
+}
+
+#[test]
+fn remove_checks_the_binding_and_keeps_its_proof_across_a_wal_checkpoint() {
+    let (home, root) = home_with_box();
+    call(&home, "store.create", &[("name", t("shop"))]).unwrap();
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    let file = paths::store_file(&home, "shop");
+    kill_an_opener(&home, &file);
+    assert!(wal_bytes(&file) > 0);
+    call(&home, "store.remove", &[("store", t("shop"))]).unwrap();
+    assert!(!paths::store_dir(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

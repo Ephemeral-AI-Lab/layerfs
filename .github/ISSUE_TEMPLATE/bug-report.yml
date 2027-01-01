@@ -1,8 +1,8 @@
 name: Bug report
 description: Report something LayerFS does wrong, with evidence made inside LayerFS.
-title: "{correctness} "
+title: "fix(area): "
 labels:
-  - correctness
+  - fix
 body:
   - type: markdown
     attributes:
@@ -22,8 +22,8 @@ body:
   - type: textarea
     id: summary
     attributes:
-      label: Summary
-      description: What goes wrong, in one or two sentences.
+      label: What goes wrong
+      description: "One or two sentences for someone who never saw this code: who does what, and what they get."
     validations:
       required: true
   - type: textarea
@@ -47,6 +47,11 @@ body:
     validations:
       required: true
   - type: textarea
+    id: proposal
+    attributes:
+      label: "Proposal: before and after"
+      description: Only when you know the cause. A BEFORE and AFTER diagram, from guides/diagrams.md of the skill; the pull request uses it again.
+  - type: textarea
     id: ai
     attributes:
       label: AI use
@@ -57,7 +62,7 @@ body:
     id: labels
     attributes:
       label: Proposed labels
-      description: One priority (P0–P3), the type `correctness`, then topics, from the label table in docs/policy/code-review.md. A triager sets the real labels.
-      placeholder: P2, correctness, engine/workspace
+      description: One priority (P0–P3), the type `fix`, then topics, from the label table in docs/policy/code-review.md. A triager sets the real labels.
+      placeholder: P2, fix, engine/workspace
     validations:
       required: true

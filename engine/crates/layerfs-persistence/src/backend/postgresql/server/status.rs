@@ -322,14 +322,7 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
+use layerfs_content::object::hex::hex;
 
 fn unhex(text: &str) -> Option<[u8; 16]> {
     if text.len() != 32 {

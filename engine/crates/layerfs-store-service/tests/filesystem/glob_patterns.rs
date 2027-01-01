@@ -156,3 +156,54 @@ fn patterns_must_be_globs_and_do_not_combine_with_a_numbered_page() {
     assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
     fixture.cleanup();
 }
+
+#[test]
+fn anchored_glob_resumes_inside_a_nested_folder_before_its_sibling() {
+    let fixture = Fixture::new("anchored-glob-resume", |source| {
+        for dir in ["a/b/c", "a/b/copy", "a/bb"] {
+            std::fs::create_dir_all(source.join(dir)).unwrap();
+            for name in ["one.md", "two.md"] {
+                std::fs::write(source.join(dir).join(name), b"text").unwrap();
+            }
+        }
+        11
+    });
+    fixture.fork("work");
+    let page = glob(
+        &fixture,
+        vec![
+            ("pattern", t("a/b/**/*.md")),
+            ("afterPath", t("/a/b/c/one.md")),
+        ],
+    );
+    assert_eq!(
+        paths(&page),
+        ["/a/b/c/two.md", "/a/b/copy/one.md", "/a/b/copy/two.md"]
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn resume_crosses_a_full_directory_window_and_returns_to_the_parent() {
+    let fixture = Fixture::new("glob-window-resume", |source| {
+        std::fs::create_dir(source.join("a")).unwrap();
+        for i in 0..=256 {
+            std::fs::write(source.join(format!("a/{i:03}.md")), b"x").unwrap();
+        }
+        std::fs::write(source.join("b.md"), b"x").unwrap();
+        259
+    });
+    fixture.fork("work");
+    let page = glob(
+        &fixture,
+        vec![
+            ("pattern", t("*.md")),
+            ("afterPath", t("/a/191.md")),
+            ("pageSize", SdkValue::Int(100)),
+        ],
+    );
+    let mut expected: Vec<_> = (192..=256).map(|i| format!("/a/{i:03}.md")).collect();
+    expected.push("/b.md".to_owned());
+    assert_eq!(paths(&page), expected);
+    fixture.cleanup();
+}

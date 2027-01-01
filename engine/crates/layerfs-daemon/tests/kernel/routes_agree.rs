@@ -101,7 +101,6 @@ fn a_file_shows_the_same_index_stat_data_through_both_routes() {
         },
         namespace_refs: 1,
         logical_len: 4_096,
-        subdirs: 0,
     };
     for root in [1, 71] {
         let fuse = Fuse {

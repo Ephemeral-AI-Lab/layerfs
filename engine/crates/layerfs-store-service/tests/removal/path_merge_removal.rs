@@ -301,11 +301,12 @@ fn a_merge_that_cannot_materialize_a_whiteout_is_refused_removed() {
     // the sides cannot whiteout it, so the merge refuses `Removed` with the
     // full element instead of building a tree that leaves it visible.
     let stack = lookup::project(&fixture.service.store, "installed").expect("installed project");
-    fixture
-        .service
-        .store
-        .history()
-        .mark_path_removed(stack.id, b"../bad", 1_000_000, 7)
+    rusqlite::Connection::open(&fixture.host.config.path)
+        .expect("the Store file")
+        .execute(
+            "INSERT INTO path_removed VALUES (?1, zeroblob(32), CAST('../bad' AS BLOB), 1000000, 7)",
+            [stack.id.as_slice()],
+        )
         .expect("write the malformed marker");
     let refusal = merge(&fixture, "left", "right", "merged")
         .expect_err("the merge cannot materialize the whiteout");

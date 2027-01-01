@@ -1,4 +1,4 @@
-//! `sandbox.create`: start a named Sandbox on a machine (records layout 4:
+//! `sandbox.create`: start a named Sandbox on a machine (records layout 5:
 //! an environment bound to no project; each mount starts its Store's daemon
 //! there).
 use super::get::facts;
@@ -79,14 +79,9 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let created = create(home, events, &request).map_err(|refusal| {
         layerfs_inspect::home::get::native_start(crate::families::home::build(), refusal)
     })?;
-    let outcome = if created.unchanged {
-        "unchanged"
-    } else {
-        "created"
-    };
     let mut fields = vec![
-        ("unchanged", SdkValue::Bool(created.unchanged)),
-        ("outcome", SdkValue::text(outcome)),
+        ("unchanged", SdkValue::Bool(false)),
+        ("outcome", SdkValue::text("created")),
         ("state", SdkValue::text("ready")),
         (
             "workspaces",

@@ -1,7 +1,6 @@
 //! Undo only touched open-state entries; never copy the resident map.
 use crate::{OverlayError, OverlayResult};
 use std::collections::{btree_map::Entry, BTreeMap};
-use std::ops::RangeBounds;
 
 pub(crate) struct JournalMap<K, V> {
     pub rows: BTreeMap<K, V>,
@@ -110,9 +109,6 @@ impl<R: Ord + Copy, V: Copy> OwnerTable<R, V> {
     pub fn retained(&self, request: R) -> Option<V> {
         let owner = self.requests.rows.get(&request)?;
         self.owners.rows.get(owner).map(|(value, _)| *value)
-    }
-    pub fn any_request(&self, range: impl RangeBounds<R>) -> bool {
-        self.requests.rows.range(range).next().is_some()
     }
     pub fn update(&mut self, owner: u64, value: V) -> OverlayResult<()> {
         let (_, request) = self.get(owner).ok_or(OverlayError::Stale)?;

@@ -23,22 +23,20 @@ fn length(value: u64) -> HistoryResult<i64> {
 /// recorded content takes the newer root, so a row whose root the Store lost
 /// is replaced. A smaller content is not recorded.
 /// A repeated content keeps only its last root, as it would one row at a
-/// time; an engine with an array form then takes one statement per window,
-/// any other one statement per distinct content (a window of 1,000 empty
-/// files is one row, not 1,000).
+/// time. The whole batch is ordered by `(digest, length)` before it is cut:
+/// writers of these rows take no lane, so all of them lock the rows in one
+/// order and two cannot deadlock. An engine with an array form then takes
+/// one statement per window, any other one statement per distinct content
+/// (a window of 1,000 empty files is one row, not 1,000).
 pub(crate) fn record(tx: &Transaction<'_>, rows: &[FileDigest], floor: u64) -> HistoryResult<()> {
-    let rows: Vec<FileDigest> = rows
-        .iter()
-        .filter(|row| row.length >= floor)
-        .copied()
-        .collect();
-    for part in rows.chunks(super::hints::ARRAY_ROWS) {
-        let mut last = BTreeMap::new();
-        for row in part {
-            last.insert((row.digest, row.length), row.root);
-        }
+    let mut last = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.length >= floor) {
+        last.insert((row.digest, row.length), row.root);
+    }
+    let sorted: Vec<_> = last.iter().collect();
+    for part in sorted.chunks(super::hints::ARRAY_ROWS) {
         let mut columns = (Vec::new(), Vec::new(), Vec::new());
-        for ((digest, bytes), root) in &last {
+        for ((digest, bytes), root) in part {
             columns.0.push(digest.to_vec());
             columns.1.push(length(*bytes)?);
             columns.2.push(root.to_vec());
@@ -53,10 +51,10 @@ pub(crate) fn record(tx: &Transaction<'_>, rows: &[FileDigest], floor: u64) -> H
                 done?;
             }
             None => {
-                for ((digest, bytes), root) in last {
+                for ((digest, bytes), root) in part {
                     tx.execute(
                         INSERT,
-                        params![digest.to_vec(), length(bytes)?, root.to_vec()],
+                        params![digest.to_vec(), length(*bytes)?, root.to_vec()],
                     )
                     .map_err(sql)?;
                 }

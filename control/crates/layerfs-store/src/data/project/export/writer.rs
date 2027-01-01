@@ -1,21 +1,20 @@
 //! The one local writer: applies streamed records strictly into staging,
 //! counts them and emits `prepare`, `export` and `finalize` progress, each
 //! `{ phase, done, total }`: `done` the bytes written so far, `total` the
-//! pinned node's recorded logical bytes, raised to `done` when the export
-//! writes more (a hard link's bytes once per path), and the bytes written at
+//! pinned node's recorded logical bytes (once per path for hard links),
+//! raised to `done` when the export writes more, and the bytes written at
 //! `finalize` (below the estimate when hidden paths were skipped).
 use crate::data::project::init::staged;
 use crate::data::project::init::tree::{Reader, Record};
+use crate::Result;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, stopped};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_home::reply::outcome::{failed, stopped};
+use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::destination::{check_entry_destination, StagingGuard, StagingOwner};
 use super::walk::Counts;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The least time between two `export` progress events: at most five a
 /// second however fast entries are written, so the event count follows
@@ -26,6 +25,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 /// `finalize`.
 pub(super) struct LocalWriter {
     guard: StagingGuard,
+    staged: staged::Writer,
     files: u64,
     directories: u64,
     symlinks: u64,
@@ -54,6 +54,7 @@ impl LocalWriter {
         }
         let guard = StagingGuard::create(owner, dest)?;
         let mut writer = Self {
+            staged: staged::Writer::open(guard.path(), true)?,
             guard,
             files: 0,
             directories: 0,
@@ -103,7 +104,7 @@ impl LocalWriter {
     pub(super) fn write_part(&mut self, context: &mut Events<'_>, part: &[u8]) -> Result<()> {
         let mut reader = Reader::new(part);
         while let Some(record) = reader.next_record()? {
-            staged::write_exported(self.guard.path(), record)?;
+            self.staged.write(record)?;
             match record {
                 Record::Directory { .. } => {
                     self.directories += 1;
@@ -137,9 +138,7 @@ impl LocalWriter {
             || self.symlinks != expected.symlinks
             || self.bytes != expected.bytes
         {
-            return Err(refused(
-                "Failed",
-                format!(
+            return Err(failed(format_args!(
                     "exported counts ({} files, {} directories, {} symlinks, {} bytes) do not match snapshot ({} files, {} directories, {} symlinks, {} bytes)",
                     self.files,
                     self.directories,

@@ -514,7 +514,7 @@ fn successful_calls_clear_only_same_call_last_op() {
                     ("file", SdkValue::text("localshop")),
                 ]),
             ),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
             ("started", SdkValue::Int(1)),
             ("updated", SdkValue::Int(1)),
             ("uncertain", SdkValue::Bool(false)),
@@ -866,7 +866,7 @@ impl Drop for MemS3 {
 fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
     use layerfs_home::disk::{paths, read_record, write_record};
     use layerfs_home::names::HOST_MACHINE;
-    use std::sync::{mpsc, Arc};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     let scratch = worker_store::scratch("restore-install-stop");
@@ -1023,9 +1023,11 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
                     held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 } else if phase == Some("install") {
                     op_phase_at_install = read_record(&rec_path).unwrap().and_then(|r| {
-                        r.get("op")
-                            .and_then(|o| o.get_text("phase"))
-                            .map(str::to_owned)
+                        let op = r.get("op")?;
+                        let args = op.get("args").expect("install recovery evidence");
+                        assert!(args.get("staged").is_some());
+                        assert!(args.get("sha256").is_some());
+                        op.get_text("phase").map(str::to_owned)
                     });
                     stop_ov.request();
                 }
@@ -1063,9 +1065,11 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
             Some("stopped")
         );
 
-        // 3. Post-install Store lock wait on a new Store wakes with committed: true.
+        // 3. A new Store's record carries its backup link from its first write
+        //    (#1781): nothing after the install waits for the Store's lock, which
+        //    another holds here from the download on.
         let (store_lock_tx, store_lock_rx) = mpsc::channel();
-        let (store_rel_tx, store_rel_rx) = mpsc::channel();
+        let (store_rel_tx, store_rel_rx) = mpsc::channel::<()>();
         let (store_held_tx, store_held_rx) = mpsc::channel();
         let home_for_store = home.clone();
         layerfs_home::disk::private_dir(&paths::store_dir(&home, "freshcopy")).unwrap();
@@ -1074,19 +1078,10 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
             let _guard =
                 layerfs_store::admin::record::store::lock(&home_for_store, "freshcopy").unwrap();
             store_held_tx.send(()).unwrap();
-            let _ = store_rel_rx.recv_timeout(Duration::from_secs(10));
+            store_rel_rx.recv_timeout(Duration::from_secs(60))
         });
-        let stop_new = Stop::new();
-        let stop_trigger = stop_new.share();
         let mut took_store = false;
-        let install_tid = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let install_tid_ref = std::sync::Arc::clone(&install_tid);
-        let freshcopy_file = paths::store_file(&home, "freshcopy");
-        let freshcopy_rec = paths::store_record(&home, "freshcopy");
-        let mut install_stopper: Option<std::thread::JoinHandle<()>> = None;
-        let started_new = Instant::now();
-        install_tid.store(thread_os_tid(), std::sync::atomic::Ordering::Release);
-        let refused_new = layerfs_api::call_with_stop(
+        let restored = layerfs_api::call_with_stop(
             Some(root_path),
             "backup.restore",
             SdkValue::map([
@@ -1100,48 +1095,24 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
                     took_store = true;
                     store_lock_tx.send(()).unwrap();
                     store_held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                } else if phase == Some("install") && install_stopper.is_none() {
-                    let flag = Arc::clone(&stop_trigger);
-                    let tid = std::sync::Arc::clone(&install_tid_ref);
-                    let store_file = freshcopy_file.clone();
-                    let store_rec = freshcopy_rec.clone();
-                    let release = store_rel_tx.clone();
-                    install_stopper = Some(std::thread::spawn(move || {
-                        wait_until_blocked(
-                            &tid,
-                            || store_file.is_file() && store_rec.is_file(),
-                            &["nanosleep", "nsleep", "hrtimeout"],
-                        );
-                        flag.store(true, std::sync::atomic::Ordering::Release);
-                        // a stopped call's end writes `last_op` under the Store
-                        // lock with the lock's ordinary bounded wait, never
-                        // stopped (#373 B6); let the lock go once the stop this
-                        // wait meets is raised
-                        let _ = release.send(());
-                    }));
                 }
             },
-            &stop_new,
+            &Stop::new(),
         )
-        .expect_err("expected Stopped on post-install store lock wait");
+        .unwrap();
         assert!(
-            started_new.elapsed() < Duration::from_secs(5),
-            "elapsed={:?}",
-            started_new.elapsed()
+            took_store && restored.get("projects").is_some(),
+            "{restored:?}"
         );
-        install_stopper
-            .expect("install phase must start")
-            .join()
-            .unwrap();
-        lock_holder.join().unwrap();
-        assert_eq!(refused_new.code, "Stopped", "{refused_new:?}");
-        assert_eq!(refused_new.detail.get_text("phase"), Some("install"));
-        assert_eq!(
-            refused_new.detail.get("committed"),
-            Some(&SdkValue::Bool(true))
-        );
-        assert_eq!(refused_new.detail.get_text("where"), Some(HOST_MACHINE));
+        let made =
+            layerfs_store::admin::record::store::StoreRecord::of(&home, "freshcopy").unwrap();
+        assert!(made.link("b1").is_some(), "{:?}", made.to_record());
         assert!(paths::store_file(&home, "freshcopy").is_file());
+        store_rel_tx.send(()).unwrap();
+        lock_holder
+            .join()
+            .unwrap()
+            .expect("the lock was held until the restore had ended");
     }
 
     // 4. Pre-stopped new-Store backup.restore reports `where: HOST_MACHINE`.

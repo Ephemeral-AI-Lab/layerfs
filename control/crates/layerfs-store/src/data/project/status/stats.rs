@@ -21,8 +21,9 @@ pub struct ProjectStats {
 }
 
 /// Counts one immutable saved tree, the root directory left out:
-/// `file_count`, `dir_count`, `symlink_count`, `size` (the length the
-/// counted node records), `partial` when the count stopped at its work
+/// `file_count`, `dir_count`, `symlink_count`, `size` (the recorded total less
+/// hidden paths reached, or visible bytes counted below a folder),
+/// `partial` when the count stopped at its work
 /// bound, and the counted `commit` and its `root`. A prefix that matches
 /// more than one Commit is refused `InvalidInput` with `matches`.
 pub fn stats(home: &Path, events: &mut Events<'_>, request: &ProjectStats) -> Outcome {

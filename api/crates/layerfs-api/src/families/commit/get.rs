@@ -1,9 +1,9 @@
-//! `commit.get`: one Commit, by its id or a prefix of 8 or more characters.
+//! `commit.get`: one Commit by id, prefix or attempt.
 use crate::dispatch::guard::scope::Rule;
 use crate::dispatch::table::Kind::{Name, Project};
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form};
-use layerfs_home::reply::outcome::Outcome;
+use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::data::commit::{get, CommitGet};
 
@@ -42,9 +42,9 @@ const FORM: Form = Form::of(
 pub(crate) const CALL: Call = call(
     "commit",
     "get",
-    &[a("project", Project), a("commit", Name).commit_id()],
-    &[opt("branch", Name)],
-    "one Commit, by its id or a prefix of 8 or more characters",
+    &[a("project", Project), opt("commit", Name).commit_id()],
+    &[opt("branch", Name), opt("attempt", Name)],
+    "one Commit, by id, prefix of 8 or more characters, or attempt",
     run,
 )
 .reads()
@@ -56,9 +56,20 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let text = |name: &str| args.get_text(name).map(str::to_owned);
     let request = CommitGet {
         project: text("project").unwrap_or_default(),
-        commit: text("commit").unwrap_or_default(),
+        commit: text("commit"),
+        attempt: text("attempt"),
         branch: text("branch"),
     };
+    match (&request.commit, &request.attempt) {
+        (Some(_), None) => {}
+        (None, Some(key)) if layerfs_protocol::sdk::commit_attempt(key).is_some() => {}
+        _ => {
+            return Err(refused(
+                "InvalidInput",
+                "give a Commit id or prefix, or --attempt with 32 hex characters",
+            ))
+        }
+    }
     let (home, events) = context.parts();
     get(home, events, &request)
 }

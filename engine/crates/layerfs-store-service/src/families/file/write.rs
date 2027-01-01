@@ -1,5 +1,5 @@
 //! `file.write`.
-use crate::families::args::{commit, single, Answer};
+use crate::families::args::{commit_single, Answer};
 use crate::StoreService;
 use layerfs_protocol::sdk::SdkValue;
 
@@ -7,5 +7,5 @@ use layerfs_protocol::sdk::SdkValue;
 /// sets its permission bits, else a new file is 0o644 and an existing one keeps
 /// its mode.
 pub fn write(service: &StoreService, args: &SdkValue) -> Answer {
-    commit(service, args, &[single(args, "write")])
+    commit_single(service, args, "write")
 }

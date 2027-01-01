@@ -14,10 +14,16 @@ import { LayerFSError } from "./errors.js";
 const isPlain = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value) && !ArrayBuffer.isView(value);
 
-// The library reads a one-key map { "base64": text } as bytes when the text
-// is base64 (base64 letters, then any `=`); `decode` reads it the same way.
 const BASE64 = /^[A-Za-z0-9+/]*=*$/;
 const WHOLE = /^-?\d+$/;
+
+// Match the library: ignore trailing padding, but never let Buffer.from
+// silently discard a final group of just one character.
+function isBase64(text) {
+  const padding = text.indexOf("=");
+  const length = padding === -1 ? text.length : padding;
+  return length % 4 !== 1 && BASE64.test(text);
+}
 
 function refuse(message) {
   return new LayerFSError("InvalidInput", message, null);
@@ -60,7 +66,7 @@ export function decode(text) {
     if (typeof item === "number" && !Number.isSafeInteger(item) && WHOLE.test(context.source)) {
       return BigInt(context.source);
     }
-    if (isPlain(item) && Object.keys(item).length === 1 && typeof item.base64 === "string" && BASE64.test(item.base64)) {
+    if (isPlain(item) && Object.keys(item).length === 1 && typeof item.base64 === "string" && isBase64(item.base64)) {
       return Buffer.from(item.base64, "base64");
     }
     return item;

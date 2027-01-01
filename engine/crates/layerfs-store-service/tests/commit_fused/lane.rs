@@ -87,6 +87,7 @@ impl Blocker {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     KillWriter,
+    Revoke,
     KillBlocker,
     BumpEpoch,
     RemoveBranch,
@@ -197,6 +198,13 @@ fn case(store: &TestStore, remover: &Service, blocker: Blocker, action: Action) 
                 terminate(&mut observer, writer);
                 holder.batch_execute("ROLLBACK").unwrap();
             }
+            Action::Revoke => {
+                // The Store already accepted this dispatch. Revocation must
+                // return while it is paused, and cannot undo its publication.
+                workspace.revoke_publication();
+                assert!(matches!(answer.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                holder.batch_execute("ROLLBACK").unwrap();
+            }
             Action::KillBlocker => terminate(&mut observer, holder_pid),
             Action::BumpEpoch if blocker == Blocker::Epoch => holder
                 .batch_execute("UPDATE project_epoch SET epoch = epoch + 1; COMMIT")
@@ -239,6 +247,13 @@ fn case(store: &TestStore, remover: &Service, blocker: Blocker, action: Action) 
             );
             assert_eq!(counts, (0, 0), "{label}");
             nothing_written();
+        }
+        (Action::Revoke, _) => {
+            assert!(
+                matches!(first, Verdict::PublishedThenFailed(Some(_))),
+                "{label}"
+            );
+            assert_eq!(counts, (1, 0), "{label}: fused");
         }
         (Action::KillBlocker, _) | (Action::RemoveBranch, Some("Busy")) => {
             assert!(matches!(first, Verdict::Committed(_)), "{label}");
@@ -303,7 +318,8 @@ fn blocker_cases(tag: &str, blocker: Blocker, actions: &[Action]) {
     assert!(failures.is_empty(), "audit: {failures:#?}");
 }
 
-const AFTER_HEAD_READ: [Action; 4] = [
+const AFTER_HEAD_READ: [Action; 5] = [
+    Action::Revoke,
     Action::KillWriter,
     Action::KillBlocker,
     Action::BumpEpoch,
@@ -316,6 +332,7 @@ fn the_fused_message_waiting_for_the_lane_row() {
         "fused_lane_row",
         Blocker::Lane,
         &[
+            Action::Revoke,
             Action::KillWriter,
             Action::KillBlocker,
             Action::RemoveBranch,
@@ -332,6 +349,7 @@ fn the_fused_message_stopped_at_its_publication_rows() {
         "fused_totals",
         Blocker::Totals,
         &[
+            Action::Revoke,
             Action::KillWriter,
             Action::KillBlocker,
             Action::RemoveBranch,

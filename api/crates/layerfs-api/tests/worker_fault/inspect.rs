@@ -179,8 +179,10 @@ fn two_stuck_reads() {
     until(Duration::from_secs(2), "the descriptors' close", || {
         faults.serving_now() == 0 && descriptors() == open
     });
-    if let (Some(now), Some(then)) = (threads(), running) {
-        assert!(now <= then, "{then} threads before, {now} now");
+    if let Some(then) = running {
+        until(Duration::from_secs(1), "the last threads' end", || {
+            threads().is_none_or(|now| now <= then)
+        });
     }
     placed.remove();
 }

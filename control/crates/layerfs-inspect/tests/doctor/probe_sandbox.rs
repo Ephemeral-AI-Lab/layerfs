@@ -1,6 +1,6 @@
 //! The Sandbox probe (`sandbox.runtime`, `sandbox.network`; the cases of
-//! today's `live_runtime.rs` on fixtures: a gone runtime, a reused forward
-//! pid, a missing worker record, a worker that refuses), and
+//! today's `live_runtime.rs` on fixtures: a gone runtime, a missing worker
+//! record, a worker that refuses), and
 //! `doctor.sandbox` (`remote.rs`): which Sandboxes are asked of a worker,
 //! the worker's side over a fixture root, the answer's wire form both ways,
 //! and an answer that is lost, unreadable or from a worker of another
@@ -40,27 +40,6 @@ fn vm1(home: &Path) {
         ]),
     )
     .unwrap();
-}
-
-/// A forward on `vm1` to `address`, carried by this process with start
-/// time `start`.
-fn forwarded(home: &Path, address: &str, start: &str) {
-    vm1(home);
-    let (_, boot) = process::me().unwrap();
-    fake::sandbox(
-        home,
-        "vm1",
-        SdkValue::map([(
-            "forward",
-            SdkValue::map([
-                ("address", t(address)),
-                ("machine", t("vm1")),
-                ("pid", SdkValue::Int(std::process::id().into())),
-                ("pid_start", t(start)),
-                ("pid_boot", t(&format!("{boot:032x}"))),
-            ]),
-        )]),
-    );
 }
 
 #[test]
@@ -161,46 +140,6 @@ fn a_sandbox_whose_machine_has_no_record_is_blocked_by_it() {
     );
 }
 
-#[test]
-fn a_forward_is_checked_by_its_process_identity() {
-    // its process runs: ok, and no worker is asked
-    let home = home();
-    let (start, _) = process::me().unwrap();
-    forwarded(&home, "127.0.0.1:4001", &start.to_string());
-    write_record(
-        &paths::worker_record(&home, "vm1"),
-        &SdkValue::map([("address", t("127.0.0.1:1")), ("secret", t("never-reveal"))]),
-    )
-    .unwrap();
-    assert_eq!(probe(&home), Verdict::ok());
-    // a reused pid: another start time
-    forwarded(&home, "127.0.0.1:4001", "0");
-    let verdict = probe(&home);
-    runtime(&verdict);
-    assert_eq!(verdict.evidence.get_text("cause"), Some("forward_process"));
-    // a forward that names another machine
-    let (_, boot) = process::me().unwrap();
-    fake::sandbox(
-        &home,
-        "vm1",
-        SdkValue::map([(
-            "forward",
-            SdkValue::map([
-                ("address", t("127.0.0.1:4001")),
-                ("machine", t("vm2")),
-                ("pid_boot", t(&format!("{boot:032x}"))),
-            ]),
-        )]),
-    );
-    let verdict = probe(&home);
-    runtime(&verdict);
-    assert_eq!(
-        verdict.evidence.get_text("cause"),
-        Some("forward_incomplete")
-    );
-    assert!(!format!("{verdict:?}").contains("never-reveal"));
-}
-
 // ---------------------------------------------------------------- remote
 
 /// [`remote::remote`] of Sandbox `sb` in `home`.
@@ -262,8 +201,6 @@ fn on_vm1(home: &Path) {
 #[test]
 fn sandboxes_whose_calls_run_here_are_not_asked_of_a_worker() {
     let home = home();
-    assert!(ask(&home).is_none());
-    forwarded(&home, "127.0.0.1:4001", "0");
     assert!(ask(&home).is_none());
 }
 
@@ -481,7 +418,7 @@ fn a_worker_probes_the_daemons_its_folders_and_the_caller_record() {
     write_entity(
         &paths::sandbox_record(&root, "sb"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("environment", local_record()),
             ("id", t("sb")),

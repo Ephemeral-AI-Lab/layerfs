@@ -85,7 +85,7 @@ fn page_after(
     }
     let asked = keys
         .iter()
-        .map(|key| crate::ConstructionRecordKey { kind, key: *key })
+        .map(|key| crate::EditRecordKey { kind, key: *key })
         .collect::<Vec<_>>();
     let page = keys
         .into_iter()

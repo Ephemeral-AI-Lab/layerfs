@@ -42,23 +42,23 @@ impl KernelFilesystem {
     pub(super) fn forget_unit(&self, request: u64, inode: INodeNo, count: u64) {
         let (last, batched) = FRAME.get();
         if request == 0 || request != last {
-            self.accounting.opcode(Opcode::Forget);
+            self.shared.accounting.opcode(Opcode::Forget);
             FRAME.set((request, false));
         } else if !batched {
-            self.accounting.opcode(Opcode::BatchForget);
+            self.shared.accounting.opcode(Opcode::BatchForget);
             FRAME.set((request, true));
         }
-        self.accounting.forget_unit();
+        self.shared.accounting.forget_unit();
         let permit = match self.queue.receive().map(|received| received.request(0)) {
             Ok(Ok(permit)) => permit,
             // Terminal admission: the kernel reference stays in indexed custody
             // until drain-qualified revocation. No decrement is guessed.
             Ok(Err(_)) | Err(_) => {
-                self.accounting.disposed(Disposal::Terminal);
+                self.shared.accounting.disposed(Disposal::Terminal);
                 return self.log_stopped();
             }
         };
-        let serial = self.identity.serial(inode);
+        let serial = self.shared.identity.serial(inode);
         let shared = self.shared.clone();
         self.serve(
             permit,

@@ -54,7 +54,7 @@ fn settle_dead_compaction(tag: &str, login: &server::Login) -> (PathBuf, SdkRefu
         ("name", SdkValue::text("store.compact")),
         ("phase", SdkValue::text("build")),
         ("args", SdkValue::Null),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(true)),

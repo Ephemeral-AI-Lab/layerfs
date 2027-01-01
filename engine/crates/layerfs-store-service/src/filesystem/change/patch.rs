@@ -1,7 +1,7 @@
 //! Unified diffs over UTF-8 regular files in the private change Workspace.
 use super::mutation::{Mutation, Result};
 use super::preview::Preview;
-use super::run::path;
+use crate::filesystem::path::path;
 use crate::lookup::{invalid, refuse};
 use layerfs_content::compare::{as_text, MAXIMUM_TEXT_BYTES};
 use layerfs_content::object::inode_leaf::InodeKind;

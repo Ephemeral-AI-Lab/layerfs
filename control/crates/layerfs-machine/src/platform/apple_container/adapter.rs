@@ -1,19 +1,13 @@
 //! `apple-container`'s adapter.
 use super::{create, guest, remove, start, status, stop};
 use crate::platform::adapter::Adapter;
-use crate::platform::error::{Code, MachineError};
-use crate::setup::forward::refuse;
+use crate::platform::error::MachineError;
 use crate::setup::guest::Guest;
 use crate::setup::probe::{macos_missing, tool_version};
-use crate::setup::spec::{Bundle, Forward, NameLimit, Running, Spec, Tools};
+use crate::setup::spec::{Bundle, NameLimit, Running, Spec, Tools};
 use crate::setup::Status;
 use crate::table::profile::HostOs;
 use crate::table::reach::Loopback;
-
-/// Why a Sandbox daemon's port is not forwarded: `container run --publish`
-/// (`create.rs`) is the only way the CLI publishes a port, so the worker's
-/// is the only one, and a later port needs a mechanism LayerFS does not have.
-const FORWARD: &str = "the container CLI publishes a port only when the machine's container is created, so a Sandbox daemon's port cannot be published later; its Workspace calls go through the worker";
 
 pub(crate) struct AppleContainer;
 pub(crate) static ADAPTER: AppleContainer = AppleContainer;
@@ -66,8 +60,5 @@ impl Adapter for AppleContainer {
         Loopback::Apart(format!(
             "{gateway}, on which the server must listen, not on 127.0.0.1 alone; the machine has no name for this host"
         ))
-    }
-    fn forward(&self, spec: &Spec, _guest_port: u16) -> Result<Forward, MachineError> {
-        Err(refuse(spec, Code::Unsupported, FORWARD))
     }
 }

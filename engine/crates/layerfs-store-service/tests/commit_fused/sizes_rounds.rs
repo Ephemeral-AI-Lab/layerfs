@@ -30,7 +30,7 @@ use crate::adversary;
 use crate::verify_sizes as sizes;
 
 use adversary::{text_bytes, Kind, Op};
-use sizes::{noise, one_file_seed, run, tiny, Cell, Stores};
+use sizes::{noise, one_file_seed, run, tiny, Cell, Stores, Take};
 
 /// Text bytes for file `n` of `cell` in `round`.
 fn text(cell: usize, n: usize, round: usize, length: usize) -> Vec<u8> {
@@ -160,6 +160,7 @@ fn rounds_sqlite() {
         &one_file_seed(),
         &cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -171,5 +172,6 @@ fn rounds_postgresql() {
         &one_file_seed(),
         &cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }

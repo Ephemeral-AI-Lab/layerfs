@@ -9,18 +9,17 @@ use layerfs_content::filesystem::{
     build_filesystem, build_filesystem_streamed_backed, scope_for_seed, update_filesystem,
     update_filesystem_streamed_backed, DirectoryChangeLookup, DirectoryChangeSource,
     DirectoryHeader, DirectoryHeaderSource, DirectoryUpdate, FilesystemInput, FilesystemObjects,
-    FilesystemRead, FilesystemResources, FilesystemResult, FilesystemRootId, InodeRowSource,
-    InodeUpdate, PathName, SerialRowSource, StreamedFilesystemInput, StreamedRowSource,
+    FilesystemResources, FilesystemResult, FilesystemRootId, InodeRowSource, InodeUpdate, PathName,
+    SerialRowSource, StreamedFilesystemInput, StreamedRowSource,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
-    ConstructionRecordApply, ConstructionRecordChange, ConstructionRecordExpected,
-    ConstructionRecordKey, ContentError, ContentResult, IndexedConstructionBacking, ObjectId,
-    ObjectRole,
+    ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
+    EditRecordKey, IndexedEditBacking, ObjectId, ObjectRole,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use support::filesystem::{name_of, synthetic, value, Session, TreeStore};
+use support::filesystem::{name_of, synthetic, value, Session, TreeReader, TreeStore};
 
 const CONTEXT: u32 = 0x4653_0000;
 const PARENT: u32 = CONTEXT + 1;
@@ -32,7 +31,8 @@ const PROVISIONAL: u32 = CONTEXT + 0x31;
 const CERTIFIED: u32 = CONTEXT + 0x32;
 #[derive(Default)]
 struct Records {
-    values: BTreeMap<ConstructionRecordKey, Vec<u8>>,
+    values: BTreeMap<EditRecordKey, Vec<u8>>,
+    retire: bool,
     calls: usize,
     after_failure: usize,
     terminal: bool,
@@ -52,7 +52,7 @@ struct Records {
     binding_pages: [usize; 2],
     binding_writes: [usize; 2],
     spare_binding_capacity: bool,
-    original: Option<Vec<ConstructionRecordChange>>,
+    original: Option<Vec<EditRecordChange>>,
 }
 impl Records {
     fn enter(&mut self) -> ContentResult<()> {
@@ -72,12 +72,16 @@ impl Records {
         }
     }
 }
-impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        self.enter()?;
-        Ok(self.values.contains_key(&key))
+impl IndexedEditBacking for Records {
+    fn release_kinds(&mut self, first: u32, last: u32) -> ContentResult<()> {
+        if self.retire {
+            self.enter()?;
+            self.values
+                .retain(|key, _| !(first..=last).contains(&key.kind));
+        }
+        Ok(())
     }
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.enter()?;
         if self.fail_get == Some(key.kind) {
             return Err(self.fail());
@@ -145,10 +149,7 @@ impl IndexedConstructionBacking for Records {
         Ok(Some((page, ended)))
     }
 
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.enter()?;
         assert!(changes.windows(2).all(|p| p[0].key < p[1].key));
         // Serial state and reference rows, plus the validation's topology
@@ -158,13 +159,13 @@ impl IndexedConstructionBacking for Records {
             .all(|c| (CONTEXT..=CONTEXT + 9).contains(&c.key.kind)
                 || (CONTEXT + 0x20..=LENGTHS).contains(&c.key.kind)
                 || matches!(c.key.kind, PROVISIONAL | CERTIFIED)));
-        let bytes = changes.capacity() * std::mem::size_of::<ConstructionRecordChange>()
+        let bytes = changes.capacity() * std::mem::size_of::<EditRecordChange>()
             + changes
                 .iter()
                 .map(|change| {
                     let old = match &change.expected {
-                        ConstructionRecordExpected::Missing => 0,
-                        ConstructionRecordExpected::ExactBytes(bytes) => bytes.capacity(),
+                        EditRecordExpected::Missing => 0,
+                        EditRecordExpected::ExactBytes(bytes) => bytes.capacity(),
                     };
                     old + change.value.as_ref().map_or(0, Vec::capacity)
                 })
@@ -185,14 +186,12 @@ impl IndexedConstructionBacking for Records {
         for (index, change) in changes.iter().enumerate() {
             let actual = self.values.get(&change.key);
             let valid = match (&change.expected, actual) {
-                (ConstructionRecordExpected::Missing, None) => true,
-                (ConstructionRecordExpected::ExactBytes(expected), Some(actual)) => {
-                    expected == actual
-                }
+                (EditRecordExpected::Missing, None) => true,
+                (EditRecordExpected::ExactBytes(expected), Some(actual)) => expected == actual,
                 _ => false,
             };
             if !valid || self.refuse_apply == Some(change.key.kind) {
-                let result = ConstructionRecordApply::NotApplied {
+                let result = EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -209,34 +208,15 @@ impl IndexedConstructionBacking for Records {
                 self.values.remove(&change.key);
             }
         }
-        Ok(ConstructionRecordApply::Applied)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.enter()?;
-        assert_eq!(
-            kind,
-            CONTEXT + 7,
-            "only the destructive release FIFO uses first_keys"
-        );
-        Ok(self
-            .values
-            .keys()
-            .filter(|key| key.kind == kind && excluded != Some(key.key))
-            .take(64)
-            .map(|key| key.key)
-            .collect())
+        Ok(EditRecordApply::Applied)
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.enter()?;
-        // The rooted proof enumerates the placements classification sealed.
-        assert_eq!(
-            kind,
-            CONTEXT + 0x20,
-            "only sealed placements use this cursor: rows and roots are paged"
+        // The rooted proof enumerates the placements classification sealed; the
+        // destructive release FIFO always asks from the start.
+        assert!(
+            kind == CONTEXT + 0x20 || (kind == CONTEXT + 7 && after.is_none()),
+            "rows and roots are paged"
         );
         Ok(self
             .values
@@ -441,7 +421,7 @@ fn backed_new_parent_membership_exceeds_only_the_old_map_allowance_and_drops_emp
     let result = build(&fixture, resources, &mut records, &mut sink).unwrap();
     assert!(records.maximum_job <= 65_536);
     assert_eq!(result.counters.references.final_values, 34);
-    let mut read = FilesystemRead::new(&sink, result.root).unwrap();
+    let read = TreeReader::new(&sink, result.root).unwrap();
     assert_eq!(
         read.resolve_child(1, &name_of("d00032")).unwrap().serial,
         34
@@ -482,7 +462,7 @@ fn backed_initial_counts_and_streamed_final_rows_preserve_real_alias_counts() {
         &mut sink,
     )
     .unwrap();
-    let mut read = FilesystemRead::new(&sink, result.root).unwrap();
+    let read = TreeReader::new(&sink, result.root).unwrap();
     assert_eq!(
         read.resolve_child(1, &name_of("zz-alias")).unwrap().serial,
         2
@@ -688,7 +668,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
     let mut records = Records::default();
     records
         .values
-        .insert(ConstructionRecordKey { kind: 1, key }, vec![7]);
+        .insert(EditRecordKey { kind: 1, key }, vec![7]);
     let mut sink = TreeStore::new();
     build(
         &fixture,
@@ -698,7 +678,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
     )
     .unwrap();
     assert_eq!(
-        records.values.get(&ConstructionRecordKey { kind: 1, key }),
+        records.values.get(&EditRecordKey { kind: 1, key }),
         Some(&vec![7])
     );
     let mut stale = Records::default();
@@ -706,7 +686,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
     value.extend_from_slice(&999u64.to_be_bytes());
     stale
         .values
-        .insert(ConstructionRecordKey { kind: COUNT, key }, value.clone());
+        .insert(EditRecordKey { kind: COUNT, key }, value.clone());
     let mut sink = TreeStore::new();
     assert_eq!(
         build(
@@ -720,9 +700,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
         })
     );
     assert_eq!(
-        stale
-            .values
-            .get(&ConstructionRecordKey { kind: COUNT, key }),
+        stale.values.get(&EditRecordKey { kind: COUNT, key }),
         Some(&value)
     );
     assert!(sink.is_empty());
@@ -819,7 +797,10 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
         new_inodes: &[],
     };
     let rows = Rows::of(&input);
-    let mut records = Records::default();
+    let mut records = Records {
+        retire: true,
+        ..Default::default()
+    };
     let mut emitted = TreeStore::new();
     let actual = update_filesystem_streamed_backed(
         &mut FilesystemObjects::new(&session.store, &mut emitted),
@@ -837,7 +818,7 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
     .unwrap();
     assert_eq!((actual.root, actual.value), (expected.root, expected.value));
     session.store.absorb(&emitted);
-    let mut read = FilesystemRead::new(&session.store, actual.root).unwrap();
+    let read = TreeReader::new(&session.store, actual.root).unwrap();
     assert_eq!(
         read.resolve_child(1, &name_of("moved")).unwrap().serial,
         dir
@@ -850,6 +831,7 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
         read.resolve_inode(file).unwrap().value.namespace_ref_count,
         2
     );
+    assert!(records.values.keys().all(|key| key.kind == CONTEXT));
     let marker = records
         .values
         .iter()
@@ -955,7 +937,7 @@ fn a_lost_rebuilt_root_cannot_be_replaced_by_a_supplied_directory_value() {
             &[file],
         )
         .unwrap();
-    let original = FilesystemRead::new(&session.store, FilesystemRootId(session.root))
+    let original = TreeReader::new(&session.store, FilesystemRootId(session.root))
         .unwrap()
         .resolve_inode(1)
         .unwrap()
@@ -1240,7 +1222,8 @@ fn canonical_logical_transitions_count_dropped_descendants_and_skip_unchanged_va
 
 #[test]
 fn certified_bindings_match_canonical_order_inside_a_large_directory() {
-    use layerfs_content::compare::{new_bindings, TreeTable};
+    use layerfs_content::compare::new_bindings;
+    use layerfs_content::filesystem::tree::entries::TreeTable;
     let mut session = Session::new(1).unwrap();
     let child = session.allocate();
     session
@@ -1306,14 +1289,15 @@ fn certified_bindings_match_canonical_order_inside_a_large_directory() {
     .unwrap();
     assert_eq!(certified, canonical);
     assert_eq!(certified[4095].0, certified[4096].0);
-    assert_eq!(records.binding_writes, [22, 22]);
-    assert_eq!(records.binding_pages, [2, 2]);
+    assert_eq!(records.binding_writes, [22, 0]);
+    assert_eq!(records.binding_pages, [4, 0]);
 }
 
 #[test]
 fn supplied_directory_root_without_a_merge_uses_authoritative_bindings() {
-    use layerfs_content::compare::{new_bindings, TreeTable};
+    use layerfs_content::compare::new_bindings;
     use layerfs_content::filesystem::tree::directory::update::build_directory;
+    use layerfs_content::filesystem::tree::entries::TreeTable;
     let mut session = Session::new(1).unwrap();
     let child = session.allocate();
     session
@@ -1379,4 +1363,100 @@ fn supplied_directory_root_without_a_merge_uses_authoritative_bindings() {
     )
     .unwrap();
     assert_eq!(canonical, [(1, name_of("renamed"), child)]);
+}
+
+#[test]
+fn repeated_new_roots_share_one_length_demand_including_aliases() {
+    let count = LENGTH_WINDOW + 1;
+    let mut store = TreeStore::new();
+    let base = build(
+        &file_fixture(0, false),
+        FilesystemResources::default(),
+        &mut Records::default(),
+        &mut store,
+    )
+    .unwrap()
+    .root;
+    let fixture = file_fixture(count, true);
+    let input = FilesystemInput {
+        base: Some(base),
+        inodes: &fixture.inodes[1..],
+        new_inodes: &fixture.new[1..],
+        ..fixture.input(FilesystemResources::default())
+    };
+    let mut records = Records::default();
+    let (_, changes) = update_filesystem_streamed_backed_counted(
+        &mut FilesystemObjects::new(&store, &mut TreeStore::new()),
+        &prepared(&Rows::of(&input)),
+        &mut records,
+    )
+    .unwrap();
+    assert!(!records.values.keys().any(|key| key.kind == LENGTHS));
+    let mut demands = 0;
+    let (size, _) = changes
+        .count(&mut records, 0, &mut |ids| {
+            demands += ids.len();
+            Ok(vec![7; ids.len()])
+        })
+        .unwrap();
+    assert_eq!(demands, 1);
+    assert_eq!(size, (count as u64 + 1) * 7);
+}
+
+#[test]
+fn distinct_new_roots_keep_one_digest_each_and_check_the_window_tag() {
+    let mut store = TreeStore::new();
+    let base = build(
+        &file_fixture(0, false),
+        FilesystemResources::default(),
+        &mut Records::default(),
+        &mut store,
+    )
+    .unwrap()
+    .root;
+    let mut fixture = file_fixture(LENGTH_WINDOW, false);
+    for inode in &mut fixture.inodes[1..] {
+        inode.value.content_root = synthetic(&format!("file-{}", inode.serial));
+    }
+    let input = FilesystemInput {
+        base: Some(base),
+        inodes: &fixture.inodes[1..],
+        new_inodes: &fixture.new[1..],
+        ..fixture.input(FilesystemResources::default())
+    };
+    for damaged in [false, true] {
+        let mut records = Records::default();
+        let (_, changes) = update_filesystem_streamed_backed_counted(
+            &mut FilesystemObjects::new(&store, &mut TreeStore::new()),
+            &prepared(&Rows::of(&input)),
+            &mut records,
+        )
+        .unwrap();
+        let (_, bytes) = records
+            .values
+            .iter_mut()
+            .find(|(k, _)| k.kind == LENGTHS)
+            .unwrap();
+        assert_eq!((bytes[0], bytes.len()), (1, 1 + LENGTH_WINDOW * 32));
+        if damaged {
+            bytes[0] = 0;
+            assert_eq!(
+                changes.count(&mut records, 0, &mut |_| panic!(
+                    "invalid window reached reader"
+                )),
+                Err(ContentError::InvalidRecord("logical length window size"))
+            );
+        } else {
+            let (total, _) = changes
+                .count(&mut records, 0, &mut |roots| {
+                    assert!(roots
+                        .iter()
+                        .copied()
+                        .eq(input.inodes.iter().map(|i| i.value.content_root)));
+                    Ok(vec![7; roots.len()])
+                })
+                .unwrap();
+            assert_eq!(total, 7 * LENGTH_WINDOW as u64);
+        }
+    }
 }

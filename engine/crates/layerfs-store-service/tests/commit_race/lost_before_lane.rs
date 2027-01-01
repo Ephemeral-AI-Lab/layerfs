@@ -1,18 +1,6 @@
-//! #803 review: a fused Workspace Commit whose reply is lost while the
-//! server is still on the message's second step, the pack insert, which
-//! comes before the lane row. The test holds `pack` in `SHARE` mode, so the
-//! insert waits; then the writer's connection is cut at the proxy (the
-//! client sees no reply: an unknown outcome, the Commit retained), the
-//! retained Commit is resolved while the insert still waits, and only then
-//! is the hold released.
-//!
-//! Resolution must answer exactly: either committed (installed, and the
-//! Branch holds that Commit) or not committed (folded back, and nothing
-//! lands afterwards). A lane pass alone answered "not committed" here and
-//! the server then committed: the lane row was not yet taken. The writer's
-//! backend is now ended first (`pg_terminate_backend`, waited for), so the
-//! insert is aborted and nothing lands.
-//!
+//! A fused Commit whose reply is lost while the backend still waits at
+//! its pack insert. Refusing another Commit must not touch that backend.
+//! Terminal close must end it before dropping protection.
 //! PostgreSQL only: a SQLite publication runs in this process, so once its
 //! call has answered nothing of it applies later and there is no such
 //! window. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
@@ -21,7 +9,7 @@ use crate::fault_proxy;
 
 use adversary::{commit, verdict, wait_until, write, Service, TestStore, Verdict};
 use fault_proxy::FaultProxy;
-use layerfs_history::CommitOutcome;
+use layerfs_store_service::store::CommitError;
 use std::time::Duration;
 
 const SEED: &[(&str, &[u8])] = &[("/seed", b"seed\n")];
@@ -85,37 +73,37 @@ fn a_reply_lost_before_the_lane_resolves_exactly() {
         matches!(first, Verdict::Unknown(_)),
         "a lost reply: {first:?}"
     );
-    assert!(workspace.has_retained(), "the unknown Commit is retained");
-
-    // Resolved while the insert still waits for the hold.
-    let resolution = workspace.resolve_retained();
-    holder.batch_execute("ROLLBACK").unwrap();
+    assert!(workspace.broken().is_some());
+    assert!(matches!(
+        commit(&workspace).unwrap_err().error,
+        CommitError::InFlight
+    ));
+    assert!(observer
+        .query_opt("SELECT 1 FROM pg_stat_activity WHERE pid = $1", &[&writer])
+        .unwrap()
+        .is_some());
+    // Commit has returned and the local connection is idle. The lost
+    // backend alone still requires cleanup off the recovery connection.
+    assert!(workspace.cleanup_may_block());
+    // Close itself must fence the backend, without test-side settlement or
+    // releasing the blocked insert and letting it publish first.
+    let closed = service.try_unmount(workspace);
     let gone = wait_until(Duration::from_secs(20), || {
         observer
             .query_opt("SELECT 1 FROM pg_stat_activity WHERE pid = $1", &[&writer])
             .unwrap()
             .is_none()
     });
-    assert!(gone, "the writer's backend ended");
+    holder.batch_execute("ROLLBACK").unwrap();
+    assert!(
+        gone,
+        "the writer's backend ended before release: {closed:?}"
+    );
+    closed.unwrap();
     let after: Vec<_> = store.chain(branch).iter().map(|c| c.id).collect();
-    let resolution = resolution.unwrap_or_else(|unresolved| panic!("{unresolved:?}"));
-    let resolution = resolution.expect("a retained Commit was resolved");
-    match &resolution.outcome {
-        None => assert_eq!(
-            after, before,
-            "resolved not committed: nothing may land afterwards"
-        ),
-        Some(CommitOutcome::Committed { record, .. }) => {
-            assert_eq!(after.first(), Some(&record.id), "resolved committed");
-            assert_eq!(after.len(), before.len() + 1);
-        }
-        Some(other) => panic!("resolved {other:?}"),
-    }
-    // The quarantined writer session serves nothing more; the Branch's tree
-    // read by a fresh service agrees with the resolution.
-    let _ = service.try_unmount(workspace);
+    assert_eq!(after, before, "the blocked insert must have aborted");
     service.abandon();
     let landed = store.tree(branch).contains_key("/fault");
-    assert_eq!(landed, resolution.outcome.is_some(), "the Branch's tree");
+    assert!(!landed);
     assert!(store.no_open_transaction());
 }

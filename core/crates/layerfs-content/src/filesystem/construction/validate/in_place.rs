@@ -35,7 +35,7 @@ use crate::object::{AuthenticatedObjects, ObjectId};
 /// Marks every stored directory placed back under its own base parent.
 pub(super) fn mark_in_place(
     reader: &dyn AuthenticatedObjects,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     table: InodeTable,
     records: &mut TopologyRecords<'_, '_>,
     work: &mut ValidationWork,
@@ -76,7 +76,7 @@ struct Scan<'a, 'r, 's, 'b> {
 }
 
 impl Scan<'_, '_, '_, '_> {
-    fn run(mut self, input: &dyn OperationInput) -> ContentResult<()> {
+    fn run(mut self, input: &OperationInput<'_>) -> ContentResult<()> {
         self.work.in_place_scans = self.work.in_place_scans.saturating_add(1);
         // A placement is stated in its parent's own header.
         let row = input

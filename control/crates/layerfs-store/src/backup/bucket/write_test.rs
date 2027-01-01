@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 /// The longest one create may take.
 pub const PUT_WINDOW: Duration = Duration::from_secs(30);
-/// The longest any other step may take.
+/// The longest any other step may take. `LAYERFS_TEST_BUCKET_STEP_MS`
+/// (hidden, for tests only) shortens it.
 pub const STEP_WINDOW: Duration = Duration::from_secs(10);
 
 /// One step: `versioning`, `put`, `reconcile`, `get` or `delete`.
@@ -149,6 +150,7 @@ fn run_cancellable(
     let key = client
         .diagnostic_key(&token)
         .map_err(|error| refused("Failed", error.to_string()))?;
+    let step = layerfs_machine::test_wait("LAYERFS_TEST_BUCKET_STEP_MS", STEP_WINDOW);
     let mut steps = Vec::new();
     let mut record = |step, outcome: &Result<(), RemoteError>| {
         steps.push(Step {
@@ -159,7 +161,7 @@ fn run_cancellable(
     let versioning = if cancelled() {
         Err(RemoteError::Cancelled)
     } else {
-        client.diagnostic_versioning(window(until, STEP_WINDOW))
+        client.diagnostic_versioning(window(until, step))
     };
     record("versioning", &versioning);
     if versioning.is_err() {
@@ -180,7 +182,7 @@ fn run_cancellable(
         }
         Err(error @ RemoteError::Uncertain(_)) => {
             record("put", &Err(error));
-            match client.diagnostic_reconcile(&token, window(until, STEP_WINDOW)) {
+            match client.diagnostic_reconcile(&token, window(until, step)) {
                 Ok(object) => {
                     record("reconcile", &Ok(()));
                     object
@@ -203,10 +205,10 @@ fn run_cancellable(
     let read = if cancelled() {
         Err(RemoteError::Cancelled)
     } else {
-        client.diagnostic_read(&object, window(until, STEP_WINDOW))
+        client.diagnostic_read(&object, window(until, step))
     };
     record("get", &read);
-    let delete = client.diagnostic_delete(&object, window(until, STEP_WINDOW));
+    let delete = client.diagnostic_delete(&object, window(until, step));
     record("delete", &delete);
     let retained = delete.is_err().then(|| Retained {
         key,

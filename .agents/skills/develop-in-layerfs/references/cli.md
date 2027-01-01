@@ -117,7 +117,7 @@ numbers: there is no fuzz, so a hunk whose lines moved is refused
 | `workspace commit <ws> -m M` | saves the mount's changes; takes in Commits its Branch gained, and gives each file whose content that changed the time of the merge. With no edits of your own it still makes one Commit of those times; `unchanged: true` when the mount already shows the head's content |
 | `workspace status <ws> [--path P]` | uncommitted changes (first 20), and `branch_moved` when the mount is behind |
 | `workspace changes <ws>` | every uncommitted path, paged |
-| `workspace unmount <ws> [--discard]` | `--discard` drops uncommitted changes |
+| `workspace unmount <ws>` | stops commands and permanently drops uncommitted changes, even during Commit |
 | `workspace list [--sandbox S] [--project P] [--by <caller>]` | mounted Workspaces |
 
 ## Set up and look after
@@ -152,7 +152,7 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | `file grep` takes a regular expression and has no `-r` | `--fixed` for literal text, `-i` (`--ignore-case`), `-A`/`-B`/`-C N` for context; line numbers always print (`-n` is accepted and changes nothing), folders are searched whole; `layerfs help file grep` |
 | `workspace exec` answers its output at the end, up to 1 MiB (past that, its last 1 MiB and the file that holds all of it) | write a log to `$HOME` and read it with another `exec`, or read the named file with `sandbox files` |
 | `workspace exec` exits with the command's code, which may itself be 2 or 125 | add `--json` when a script must tell a refusal from the command's code |
-| A command detached inside `exec` (`nohup … &`) escapes `workspace cancel`; one left running keeps `workspace unmount` `Busy` | run long commands in the foreground of an `exec` started in the background; stop a background server in the same command (`kill`, `wait`) |
+| Unmount stops commands and discards all uncommitted changes | finish any Commit you need before unmounting your Workspace |
 | A mount's path follows the Workspace's name | read it from the mount's answer; keep the name fixed |
 | `--force` discards work: publish over `main`, commit over a moved head, mount ends the Sandbox's daemon, `sandbox remove` drops uncommitted changes | never pass it |
 | `--writeback` on a macOS host mount | refused; use it in a Sandbox |

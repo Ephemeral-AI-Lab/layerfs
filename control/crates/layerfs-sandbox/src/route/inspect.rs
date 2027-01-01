@@ -164,8 +164,8 @@ impl Budget {
 }
 
 /// Where machine `machine`'s inspect requests run: this process
-/// (`Executor::Local`: `native`) or its worker (docker, Lima whether its
-/// Sandboxes' daemons are forwarded or not, Apple Container). No lease, no
+/// (`Executor::Local`: `native`) or its worker (docker, Lima, Apple
+/// Container). No lease, no
 /// Store, no write, and no refusal while a machine operation holds the
 /// machine (`place::on_machine_read`).
 pub fn on_owner(home: &Path, machine: &str) -> Result<Executor, SdkRefusal> {

@@ -1,7 +1,7 @@
 //! Key-ordered windows of keys and values: pages by rows and by bytes, never refuses.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{explain_indexed_operation_record, Temp};
 
 fn key(kind: u32, number: u64) -> IndexedOperationRecordKey {
     let mut key = [0; 32];
@@ -78,9 +78,7 @@ fn windows_page_by_rows_in_key_order_within_one_scope_and_kind() {
     let (none, sizes) = walk(&db, scope, 11);
     assert!(none.is_empty());
     assert_eq!(sizes, vec![0]);
-    let plans = db
-        .explain_indexed_operation_record(scope, key(9, 63), key(9, 63).key)
-        .unwrap();
+    let plans = explain_indexed_operation_record(scope, key(9, 63), key(9, 63).key);
     assert!(plans.iter().any(|p| p.starts_with("entries-after:")
         && p.contains("SEARCH commit_record USING PRIMARY KEY")
         && p.contains("key>?")));

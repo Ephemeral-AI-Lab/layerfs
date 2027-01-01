@@ -6,8 +6,9 @@ use crate::support::{
 };
 use layerfs_content::compare::{
     binding_changes, inode_differences, listing_changes, ChangedDirectory, DifferenceWork,
-    TreeTable, DIRECTORY_WINDOW,
+    DIRECTORY_WINDOW,
 };
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::{FilesystemResources, FilesystemRootId};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::ContentError;

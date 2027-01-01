@@ -2,8 +2,8 @@
 //! `--expected`) and a forced Commit. The expected head is checked when the
 //! head is read and again inside the publication's own transaction, so a
 //! head that moves after the check, even inside the lane, is refused
-//! `HeadMoved` with nothing published. A forced Commit is decided by the
-//! head its publication reads in the lane, not by a read before it.
+//! `HeadMoved` with nothing published. A forced Commit without an explicit expectation
+//! may displace only the head it read before entering the lane.
 use crate::live;
 use crate::support;
 
@@ -61,6 +61,7 @@ fn commit_racing_lane(
     workspace: &BoundWorkspace,
     options: &CommitOptions,
     lander: u8,
+    phase: &'static str,
 ) -> (
     Result<
         layerfs_store_service::store::CommitSuccess,
@@ -76,7 +77,7 @@ fn commit_racing_lane(
     mark_phases(Some(Box::new(move |name, end| {
         // Once, at the first lane of this Commit; the landing Commit's own
         // phases pass through here too and are ignored.
-        if name == "lane" && !end && set.get().is_none() && !busy.get() {
+        if name == phase && !end && set.get().is_none() && !busy.get() {
             // SAFETY: the fixture outlives this Commit, which runs on this
             // thread; the hook is removed before the fixture is used again.
             let fixture = unsafe { &*(host as *const support::Fixture) };
@@ -94,6 +95,35 @@ fn commit_racing_lane(
         result,
         landed.get().expect("a Commit landed before the lane"),
     )
+}
+
+#[test]
+fn the_callers_attempt_identifies_the_publication_after_the_head_moves() {
+    tmp();
+    let fixture = support::Fixture::new("caller-attempt", base);
+    fixture.fork("lane");
+    let workspace = live::bind(&fixture, 61, "lane");
+    live::change(&workspace, &[Change::Write("/a.txt", b"ours!\n")]);
+    let attempt = layerfs_history::CommitAttempt::from_bytes([0xab; 16]);
+    workspace
+        .commit_captured_attempt(&options(false, None), Some(attempt))
+        .unwrap();
+    let ours = head(&fixture).unwrap();
+    assert_ne!(land(&fixture, 62, b"later\n"), ours);
+    let history = fixture.service.store.history();
+    assert_eq!(
+        history.commit_by_attempt(attempt).unwrap().unwrap().id,
+        ours
+    );
+    let record = history.commit_by_attempt(attempt).unwrap().unwrap();
+    let bound = workspace.snapshot().unwrap();
+    assert_eq!(record.meta.branch, Some(bound.branch.id));
+    assert_ne!(record.meta.branch, Some(live::branch("sibling")));
+    assert_eq!(record.meta.attempt, Some(attempt));
+    let unused = layerfs_history::CommitAttempt::from_bytes([0xcd; 16]);
+    assert!(history.commit_by_attempt(unused).unwrap().is_none());
+    workspace.close().unwrap();
+    fixture.cleanup();
 }
 
 #[test]
@@ -165,6 +195,7 @@ fn an_expected_head_that_moves_in_the_lane_is_refused() {
             &workspace,
             &options(force, expected),
             70 + u8::from(force),
+            "lane",
         );
         let refused = result.expect_err("head moved in the lane");
         assert!(
@@ -183,21 +214,101 @@ fn an_expected_head_that_moves_in_the_lane_is_refused() {
     fixture.cleanup();
 }
 
-/// A forced Commit over a head that was unmoved before the lane and moved
-/// inside it publishes over the head the publication reads, displacing it.
 #[test]
-fn force_publishes_over_the_head_read_in_the_lane() {
+fn revocation_prevents_a_new_dispatch_only_on_the_old_mount() {
+    tmp();
+    for (force, phase) in [(false, "publish.fused"), (true, "publish")] {
+        let fixture = support::Fixture::new("revoke", base);
+        fixture.fork("lane");
+        let old = std::sync::Arc::new(live::bind(&fixture, 81, "lane"));
+        live::change(&old, &[Change::Write("/a.txt", b"old\n")]);
+        let revoke = old.clone();
+        let recording = Recording::start();
+        mark_phases(Some(Box::new(move |name, end| {
+            if name == phase && !end {
+                revoke.revoke_publication();
+                // The finalizer cannot steal custody before this Commit exits.
+                assert!(matches!(
+                    revoke.close(),
+                    Err(layerfs_store_service::store::CloseError::Owner(
+                        layerfs_store_service::OwnerError::InvalidAdmission
+                    ))
+                ));
+            }
+        })));
+        let result = old.commit_captured(&options(force, None));
+        mark_phases(None);
+        drop(recording);
+        let refused = result.expect_err(phase);
+        assert!(matches!(
+            refused.error,
+            CommitError::Context("mount revoked")
+        ));
+        assert!(!refused.locally_settled, "no fold on terminal revocation");
+        assert!(old.broken().is_some());
+        assert_eq!(head(&fixture), None);
+        let landed = land(&fixture, 82, b"new\n");
+        assert!(old.commit_captured(&options(force, None)).is_err());
+        assert_eq!(head(&fixture), Some(landed));
+        old.close().unwrap();
+        fixture.cleanup();
+    }
+}
+
+#[test]
+fn clean_force_pins_the_head_before_capture() {
+    tmp();
+    let fixture = support::Fixture::new("force-first-head", base);
+    fixture.fork("lane");
+    let workspace = live::bind(&fixture, 85, "lane");
+    let observed = land(&fixture, 86, b"first\n");
+    let (result, landed) =
+        commit_racing_lane(&fixture, &workspace, &options(true, None), 87, "capture");
+    let failure = result.expect_err("another Commit landed after the clean head check");
+    assert!(matches!(
+        &failure.error,
+        CommitError::History(HistoryError::HeadMoved(state))
+            if state.expected_head == Some(observed) && state.actual_head == Some(landed)
+    ));
+    assert_eq!(head(&fixture), Some(landed));
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// Without --expected, force still guards the observed head. Race both a
+/// base Layer and a Commit newer than the Workspace's captured parent.
+#[test]
+fn force_refuses_a_head_that_moves_after_its_read() {
     tmp();
     let fixture = support::Fixture::new("force-lane", base);
     fixture.fork("lane");
     let workspace = live::bind(&fixture, 65, "lane");
     live::change(&workspace, &[Change::Write("/a.txt", b"forced\n")]);
-    let (result, landed) = commit_racing_lane(&fixture, &workspace, &options(true, None), 72);
-    let committed = result.unwrap_or_else(|failure| panic!("{failure:?}"));
+    for lander in [72, 76] {
+        let observed = head(&fixture);
+        let (result, landed) =
+            commit_racing_lane(&fixture, &workspace, &options(true, None), lander, "lane");
+        let refused = result.expect_err("force must not displace an unseen head");
+        assert!(
+            matches!(&refused.error, CommitError::History(HistoryError::HeadMoved(state))
+                if state.expected_head == observed && state.actual_head == Some(landed)),
+            "{refused:?}"
+        );
+        assert_eq!(refused.phase, CommitPhase::Publish);
+        assert!(refused.locally_settled);
+        assert_eq!(head(&fixture), Some(landed));
+        assert_eq!(live::live(&workspace, "/a.txt").unwrap(), b"forced\n");
+    }
+    // A new call reads the new head and can displace exactly that Commit.
+    let landed = head(&fixture).unwrap();
+    let committed = workspace
+        .commit_captured(&options(true, None))
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
     let Some(CommitOutcome::Committed { displaced, record }) = committed.history else {
         panic!("{:?}", committed.history);
     };
     assert_eq!(displaced, Some(landed));
+    assert_eq!(record.parent, None);
     assert_eq!(head(&fixture), Some(record.id));
     assert_eq!(
         live::committed(&fixture, "lane", "/a.txt").as_deref(),
@@ -375,4 +486,35 @@ fn a_clean_workspace_refuses_another_expected_head() {
     );
     workspace.close().unwrap();
     fixture.cleanup();
+}
+
+#[test]
+fn revocation_after_publication_fences_even_an_immediately_ready_install() {
+    tmp();
+    for force in [false, true] {
+        let fixture = support::Fixture::new("revoke-install", base);
+        fixture.fork("lane");
+        let old = std::sync::Arc::new(live::bind(&fixture, 83, "lane"));
+        live::change(&old, &[Change::Write("/a.txt", b"published\n")]);
+        let before = old.snapshot().unwrap().branch.head_commit;
+        let revoke = old.clone();
+        let recording = Recording::start();
+        mark_phases(Some(Box::new(move |name, end| {
+            if name == "install" && !end {
+                revoke.revoke_publication();
+            }
+        })));
+        let result = old.commit_captured(&options(force, None));
+        mark_phases(None);
+        drop(recording);
+        let failure = result.expect_err("revoked before the install job");
+        let Some(CommitOutcome::Committed { record, .. }) = &failure.published else {
+            panic!("publication must survive revocation: {failure:?}");
+        };
+        assert_eq!(head(&fixture), Some(record.id));
+        assert_eq!(old.snapshot().unwrap().branch.head_commit, before);
+        assert!(!failure.locally_settled);
+        old.close().unwrap();
+        fixture.cleanup();
+    }
 }

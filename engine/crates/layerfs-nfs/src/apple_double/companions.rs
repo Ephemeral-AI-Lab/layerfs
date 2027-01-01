@@ -856,7 +856,8 @@ impl Kernel {
             drop(fs::remove_dir_all(dir));
         }
         if holding.held > 0 {
-            eprintln!(
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(),
                 "layerfs-nfs: AppleDouble companions released: export={:?} held={} slotted={} decoded={} resident_bytes={} unreachable={}",
                 self.mount(),
                 holding.held,

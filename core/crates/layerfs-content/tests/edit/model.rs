@@ -9,9 +9,8 @@
 
 use crate::support;
 
-use layerfs_content::{
-    apply_edits, construct_bytes, ConstructionPolicy, Edit, EditRequest, EditSource, ObjectId,
-};
+use layerfs_content::{construct_bytes, ConstructionPolicy, Edit, ObjectId};
+use support::edits::{apply_edits, EditRequest};
 use support::{
     disabled_scope, edits::Edits, edits::Parts, noise, patterned, read_back, MemoryStore,
 };

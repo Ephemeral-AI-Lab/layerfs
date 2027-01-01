@@ -241,8 +241,8 @@ fn workspace_exec_answers_on_root_exit_reports_output_held_and_cancel_ends_desce
     );
 
     // 3. >64 KiB stdin while a descendant explicitly holds fd 3 with stdout/stderr redirected:
-    // answers immediately with output_held omitted (false), unforced unmount refuses Busy,
-    // and forced unmount ends the lingering descendant.
+    // answers immediately with output_held omitted (false), removed flags are rejected,
+    // and bare unmount ends the lingering descendant.
     let stdin_cmd = format!(
         "exec 3<&0; (sleep {sleep_secs}; cat <&3 >/dev/null) </dev/null >/dev/null 2>&1 & echo $! > stdin.pid && echo hi"
     );
@@ -284,23 +284,17 @@ fn workspace_exec_answers_on_root_exit_reports_output_held_and_cancel_ends_desce
         "stdin background child must stay running until unmount"
     );
 
-    let (busy_code, _) = call(
-        &home,
-        "workspace.unmount",
-        &[("workspace", t(&ws)), ("discard", SdkValue::Bool(true))],
-    )
-    .unwrap_err();
-    assert_eq!(busy_code, "Busy", "unforced unmount must refuse Busy");
-
-    ok(
-        &home,
-        "workspace.unmount",
-        &[
-            ("workspace", t(&ws)),
-            ("discard", SdkValue::Bool(true)),
-            ("force", SdkValue::Bool(true)),
-        ],
-    );
+    for removed in ["discard", "force"] {
+        let (code, _) = call(
+            &home,
+            "workspace.unmount",
+            &[("workspace", t(&ws)), (removed, SdkValue::Bool(true))],
+        )
+        .unwrap_err();
+        assert_eq!(code, "InvalidInput");
+        assert!(stdin_proc.alive());
+    }
+    ok(&home, "workspace.unmount", &[("workspace", t(&ws))]);
     assert!(
         !stdin_proc.alive(),
         "forced unmount must end lingering background descendant"

@@ -100,15 +100,8 @@ pub fn not_folder(at: &str) -> SdkRefusal {
 /// A refusal met before the call's Commit. Nothing is published there, so a
 /// failure whose own outcome is `Unknown` is a known `Failed` to the caller:
 /// `Unknown` is only for a Commit that may exist.
-pub fn unpublished(mut refusal: SdkRefusal) -> SdkRefusal {
-    if refusal.code == "Unknown" {
-        refusal.code = "Failed".to_owned();
-        refusal.message = format!(
-            "the call failed before its Commit. Nothing was changed; retrying the call is safe ({})",
-            refusal.message
-        );
-    }
-    refusal
+pub fn unpublished(refusal: SdkRefusal) -> SdkRefusal {
+    args::before("Commit", refusal)
 }
 /// A refused view read. A read changes nothing in the overlay, so an engine
 /// error is a known `Failed`, never the uncertain `Unknown`.
@@ -305,13 +298,25 @@ impl<'a> Mutation<'a> {
             .map_err(read_failure)?;
         Ok(bytes)
     }
-    pub fn write_at(&mut self, serial: u64, offset: u64, bytes: &[u8]) -> Result<()> {
-        self.apply(Operation::Write {
-            serial,
-            position: layerfs_vfs::Position::At(offset),
-            data: bytes.into(),
-        })?;
-        Ok(())
+    /// Writes `bytes` at `offset` one write window at a time, as one write
+    /// takes no more; an empty write still checks the file.
+    pub fn write_at(&mut self, serial: u64, mut offset: u64, bytes: &[u8]) -> Result<()> {
+        let mut rest = bytes;
+        loop {
+            let (piece, tail) = rest.split_at(rest.len().min(layerfs_overlay::WRITE_WINDOW));
+            self.apply(Operation::Write {
+                serial,
+                position: layerfs_vfs::Position::At(offset),
+                data: piece.into(),
+            })?;
+            if tail.is_empty() {
+                return Ok(());
+            }
+            offset = offset
+                .checked_add(piece.len() as u64)
+                .ok_or_else(|| args::invalid("the write ends past the largest offset"))?;
+            rest = tail;
+        }
     }
     pub fn write(&mut self, path: &str, bytes: &[u8], mode: Option<u32>) -> Result<()> {
         let (serial, existing) = self.target(path, mode)?;
@@ -360,17 +365,18 @@ impl<'a> Mutation<'a> {
     /// `read` answers from an offset, a window at a time, and gives it
     /// `mode`. Like [`Self::write_stream`], a piece is compared while every
     /// byte before it was the same and only what differs is written.
-    pub(super) fn refill(
+    pub(super) fn refill<B: AsRef<[u8]>>(
         &mut self,
         target: &ViewStat,
         mode: u32,
         length: u64,
-        mut read: impl FnMut(&Self, u64) -> Result<Vec<u8>>,
+        mut read: impl FnMut(&Self, u64) -> Result<B>,
     ) -> Result<()> {
         let existing = target.logical_len;
         let (mut changed, mut offset) = (false, 0u64);
         while offset < length {
             let piece = read(self, offset)?;
+            let piece = piece.as_ref();
             if piece.is_empty() {
                 return Err(args::failed("copy shortened"));
             }

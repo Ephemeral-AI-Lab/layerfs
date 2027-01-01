@@ -15,11 +15,12 @@ use crate::lookup::{self as args, invalid, Arg};
 use crate::store::{CatalogHints, Store, StorePorts};
 use layerfs_content::compare::tree::{same_inode, same_metadata};
 use layerfs_content::compare::{
-    below, line_diff, same_file_bytes, ChangeKind, ChangeWalk, DiffLine, EntryFacts, LineOp, Memo,
-    Pair, PathChange, Plan,
+    below, line_diff, same_file_bytes, ChangeKind, ChangeWalk, DiffLine, LineOp, Memo, Pair,
+    PathChange, Plan,
 };
 use layerfs_content::filesystem::name::path::PathName;
 use layerfs_content::filesystem::tree::attribute::{read_portable, AttributeReadWork};
+use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError, ObjectId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};

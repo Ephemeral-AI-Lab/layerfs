@@ -48,6 +48,22 @@ fn put(handles: &SqliteHandles) {
     save.finish().unwrap();
 }
 
+#[path = "../support/digests.rs"]
+mod digests;
+
+#[test]
+fn digest_failures_follow_hint_order_and_stop_at_cancellation() {
+    let f = support::doctor::Fixture::new();
+    let file = digests::file();
+    f.put(file.role(), file.canonical().to_vec());
+    let raw = f.raw();
+    raw.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;")
+        .unwrap();
+    let rows = digests::rows(|n| format!("X'{}'", format!("{n:02x}").repeat(32)));
+    raw.execute_batch(&rows).unwrap();
+    digests::check(|options, emit| f.handles.diagnose(options, emit));
+}
+
 #[test]
 fn all_supported_layouts_include_live_wal_without_source_writes() {
     for layout in [

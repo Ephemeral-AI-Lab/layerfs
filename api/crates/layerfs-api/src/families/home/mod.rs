@@ -12,17 +12,13 @@ mod init;
 mod log;
 mod r#move;
 
-use crate::dispatch::Calls;
 pub(crate) use get::build;
 
-/// Its calls, in the order help lists them.
-pub(crate) fn calls() -> Calls {
-    &[
-        init::CALL,
-        get::CALL,
-        log::CALL,
-        clear_log::CALL,
-        doctor::CALL,
-        r#move::CALL,
-    ]
+calls! {
+    init::CALL => Direct, Immediate;
+    get::CALL => Direct, Immediate;
+    log::CALL => Direct, Immediate;
+    clear_log::CALL => Direct, Immediate;
+    doctor::CALL => Direct, Cancellable;
+    r#move::CALL => Direct, Immediate;
 }

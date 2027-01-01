@@ -302,29 +302,10 @@ fn spawn_move_parked_at_record_write(
     let (mut child, rx, mut seen) = spawn_move_until_phase(home, target, "send");
     let mut held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
 
-    // the `send` event comes before its record write: the move may still
-    // wait here for the Store lock to write `send`. The target's step lock
-    // stops the first piece's write once it has.
-    if read_record_op_phase(home, "s").as_deref() == Some("snapshot") {
-        let held_dst_step =
-            layerfs_home::lock::entity::take(&target_step_lock, WAIT, "park send write").unwrap();
-        drop(held_store);
-        wait_record_op_phase(home, "s", "send", &mut child);
-        held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
-        drop(held_dst_step);
-    }
-
+    // The send event follows the ownership check. Installation is the
+    // next boundary that must replace the send record.
     if read_record_op_phase(home, "s").as_deref() == Some("send") {
         wait_rx_phase(&rx, "verify", &mut seen, &mut child);
-        let held_dst_step =
-            layerfs_home::lock::entity::take(&target_step_lock, WAIT, "park verify").unwrap();
-        drop(held_store);
-        wait_record_op_phase(home, "s", "verify", &mut child);
-        held_store = layerfs_home::lock::entity::take(&store_lock, WAIT, label).unwrap();
-        drop(held_dst_step);
-    }
-
-    if read_record_op_phase(home, "s").as_deref() == Some("verify") {
         wait_rx_phase(&rx, "install", &mut seen, &mut child);
         let held_dst_step =
             layerfs_home::lock::entity::take(&target_step_lock, WAIT, "park install").unwrap();
@@ -383,6 +364,7 @@ fn spawn_move_parked_at_retire(
     home: &Path,
     target: &str,
     source_root: &Path,
+    target_root: &Path,
 ) -> (
     Reaped,
     mpsc::Receiver<String>,
@@ -390,10 +372,12 @@ fn spawn_move_parked_at_retire(
     layerfs_home::lock::entity::EntityLock,
 ) {
     let source_step_lock = paths::store_steps_lock(source_root, "s");
-    // the snapshot, the only earlier source step that takes this lock, has
-    // ended once `send` is shown
-    let (mut child, rx, mut seen) = spawn_move_until_phase(home, target, "send");
+    // Unstaged reads also take the source lock. Wait for the final one
+    // before taking it, with publication still gated by the record lock.
+    let (mut child, rx, mut seen, record) =
+        spawn_move_parked_at_record_write(home, target, target_root, "park before retire");
     let held = layerfs_home::lock::entity::take(&source_step_lock, WAIT, "park retire").unwrap();
+    drop(record);
     wait_rx_phase(&rx, "retire", &mut seen, &mut child);
     let lock = std::fs::canonicalize(&source_step_lock).unwrap();
     let deadline = Instant::now() + WAIT;
@@ -607,7 +591,8 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
 
     // 5. Push after commit (`retire`, parked before the source's delete):
     // SIGKILL -> the copy stays, unchanged rerun + compact cleans the leftover
-    let (mut child, _rx, _seen, held) = spawn_move_parked_at_retire(&home, "docker", &home);
+    let (mut child, _rx, _seen, held) =
+        spawn_move_parked_at_retire(&home, "docker", &home, &worker.root);
     child.0.kill().unwrap();
     assert_eq!(common::ended(&mut child.0).signal(), Some(9));
     drop(held);
@@ -667,7 +652,7 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
     // goes, but the killed move never recorded it, so the record keeps the
     // copy unretired; unchanged rerun + compact clean the leftover entry
     let (mut child, _rx, _seen, held) =
-        spawn_move_parked_at_retire(&home, HOST_MACHINE, &worker.root);
+        spawn_move_parked_at_retire(&home, HOST_MACHINE, &worker.root, &home);
     child.0.kill().unwrap();
     assert_eq!(common::ended(&mut child.0).signal(), Some(9));
     drop(held);
@@ -845,7 +830,8 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
     // the delete and the bookkeeping that records it run to their end and
     // the move answers it moved (B4, S2). A stop before the delete is sent
     // is stage_stop's `AfterRecord` case.
-    let (mut child, _rx, _seen, held) = spawn_move_parked_at_retire(&home, "docker", &home);
+    let (mut child, _rx, _seen, held) =
+        spawn_move_parked_at_retire(&home, "docker", &home, &worker.root);
     kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM).unwrap();
     drop(held);
     let st = common::ended(&mut child.0);

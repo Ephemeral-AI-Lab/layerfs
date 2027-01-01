@@ -1,5 +1,5 @@
 //! Engine-minted, independently releasable filesystem processing custody.
-use crate::{BaseSource, Capture};
+use crate::Capture;
 
 /// One actual open descriptor. Cloning a token does not acquire another owner;
 /// use and release validate its exact nonrecycled SQL owner identity.
@@ -24,21 +24,6 @@ impl OpenFile {
     }
     pub const fn writable(self) -> bool {
         self.writable
-    }
-}
-/// One read-processing window, independent of descriptor and Exec lifetimes.
-/// It owns its own exact base source and file reader reference.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FileRead {
-    pub(crate) source: BaseSource,
-    pub(crate) serial: u64,
-}
-impl FileRead {
-    pub const fn source(self) -> BaseSource {
-        self.source
-    }
-    pub const fn serial(self) -> u64 {
-        self.serial
     }
 }
 /// Fixed captured input retained independently of install/failure/descriptor
@@ -83,21 +68,5 @@ pub struct OperationOwner {
 impl OperationOwner {
     pub const fn engine(self) -> u64 {
         self.engine
-    }
-}
-
-/// One actual lookup reference, independently retained until exact FORGET/release.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LookupOwner {
-    pub(crate) engine: u64,
-    pub(crate) owner: u64,
-    pub(crate) serial: u64,
-}
-impl LookupOwner {
-    pub const fn engine(self) -> u64 {
-        self.engine
-    }
-    pub const fn serial(self) -> u64 {
-        self.serial
     }
 }

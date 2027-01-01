@@ -1,8 +1,7 @@
 //! External raw backing fixture; bounded jobs and original refused vector custody.
 use layerfs_content::{
-    ConstructionRecordApply, ConstructionRecordChange, ConstructionRecordExpected,
-    ConstructionRecordKey, ContentError, ContentResult, IndexedConstructionBacking,
-    IndexedRecordPage,
+    ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
+    EditRecordKey, IndexedEditBacking, IndexedRecordPage,
 };
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 pub const CONTEXT: u32 = 0x4653_0000;
@@ -21,14 +20,14 @@ pub const SCANNED: u32 = CONTEXT + 0x24;
 pub fn topology(kind: u32) -> bool {
     (PLACED..=CONTEXT + 0x2F).contains(&kind)
 }
-pub fn key(kind: u32, serial: u64) -> ConstructionRecordKey {
+pub fn key(kind: u32, serial: u64) -> EditRecordKey {
     let mut key = [0; 32];
     key[24..].copy_from_slice(&serial.to_be_bytes());
-    ConstructionRecordKey { kind, key }
+    EditRecordKey { kind, key }
 }
 #[derive(Default)]
 pub struct Records {
-    pub values: BTreeMap<ConstructionRecordKey, Vec<u8>>,
+    pub values: BTreeMap<EditRecordKey, Vec<u8>>,
     pub calls: usize,
     /// Read jobs of a list of keys, and the most keys one of them asked.
     pub wide_reads: usize,
@@ -39,19 +38,19 @@ pub struct Records {
     pub root_jobs: usize,
     pub after_failure: usize,
     pub terminal: bool,
-    pub original: Option<Vec<ConstructionRecordChange>>,
+    pub original: Option<Vec<EditRecordChange>>,
     pub fail_kind: Option<u32>,
     pub fail_final_row_at: Option<u64>,
     pub scan_starts: usize,
     pub fault: Rc<Cell<bool>>,
     pub refuse_child_progress: bool,
     pub refuse_kind: Option<u32>,
-    pub refuse_key: Option<ConstructionRecordKey>,
+    pub refuse_key: Option<EditRecordKey>,
     pub corrupt_kind: Option<u32>,
     pub missing_kind: Option<u32>,
     pub missing_queued: bool,
     /// Answers given in place of the stored ones once release work is queued.
-    pub queued_answers: BTreeMap<ConstructionRecordKey, Option<Vec<u8>>>,
+    pub queued_answers: BTreeMap<EditRecordKey, Option<Vec<u8>>>,
     pub malformed_key: bool,
     pub duplicate_key: bool,
     /// Answer no pages: a pass reads the keys, then their values.
@@ -87,7 +86,7 @@ impl Records {
         }
     }
     /// The answer one key gets inside a job that has already been entered.
-    fn value(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+    fn value(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         if topology(key.kind) {
             self.topology_reads += 1;
         }
@@ -124,6 +123,7 @@ impl Records {
                 self.enumerations += 1;
             }
             PLACED => self.topology_enumerations += 1,
+            WORK => {}
             _ => assert_eq!(kind, ROOT, "rows, rebuilt roots and placements only"),
         }
         let keys = self
@@ -137,37 +137,30 @@ impl Records {
         keys
     }
 }
-impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        self.enter()?;
-        Ok(self.values.contains_key(&key))
-    }
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.enter()?;
         self.value(key)
     }
     /// One call: every key is answered by the same job, in the order asked.
-    fn get_many(&mut self, keys: &[ConstructionRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
+    fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
         self.enter()?;
         assert!(keys.len() <= 64, "one read job asks at most 64 keys");
         self.wide_reads += 1;
         self.maximum_read_keys = self.maximum_read_keys.max(keys.len());
         keys.iter().map(|key| self.value(*key)).collect()
     }
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.enter()?;
         assert!(changes.windows(2).all(|pair| pair[0].key < pair[1].key));
-        let bytes = changes.capacity() * std::mem::size_of::<ConstructionRecordChange>()
+        let bytes = changes.capacity() * std::mem::size_of::<EditRecordChange>()
             + changes
                 .iter()
                 .map(|change| {
                     change.value.as_ref().map_or(0, Vec::capacity)
                         + match &change.expected {
-                            ConstructionRecordExpected::Missing => 0,
-                            ConstructionRecordExpected::ExactBytes(value) => value.capacity(),
+                            EditRecordExpected::Missing => 0,
+                            EditRecordExpected::ExactBytes(value) => value.capacity(),
                         }
                 })
                 .sum::<usize>();
@@ -192,24 +185,21 @@ impl IndexedConstructionBacking for Records {
         for (index, change) in changes.iter().enumerate() {
             let actual = self.values.get(&change.key);
             let valid = match (&change.expected, actual) {
-                (ConstructionRecordExpected::Missing, None) => true,
-                (ConstructionRecordExpected::ExactBytes(expected), Some(actual)) => {
-                    expected == actual
-                }
+                (EditRecordExpected::Missing, None) => true,
+                (EditRecordExpected::ExactBytes(expected), Some(actual)) => expected == actual,
                 _ => false,
             };
             let child_progress = self.refuse_child_progress
                 && changes.iter().any(|c| c.key.kind == ROW)
                 && changes.iter().any(|c| {
-                    c.key.kind == FRAME
-                        && matches!(&c.expected, ConstructionRecordExpected::ExactBytes(_))
+                    c.key.kind == FRAME && matches!(&c.expected, EditRecordExpected::ExactBytes(_))
                 });
             if !valid
                 || self.refuse_kind == Some(change.key.kind)
                 || self.refuse_key == Some(change.key)
                 || child_progress
             {
-                let result = ConstructionRecordApply::NotApplied {
+                let result = EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -233,28 +223,7 @@ impl IndexedConstructionBacking for Records {
                 self.values.remove(&change.key);
             }
         }
-        Ok(ConstructionRecordApply::Applied)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.enter()?;
-        assert_eq!(kind, WORK);
-        if self.missing_queued && self.values.keys().any(|key| key.kind == WORK) {
-            self.terminal = true;
-            return Ok(Vec::new());
-        }
-        let keys = self
-            .values
-            .keys()
-            .filter(|key| key.kind == kind && excluded != Some(key.key))
-            .take(64)
-            .map(|key| key.key)
-            .collect::<Vec<_>>();
-        self.maximum_keys = self.maximum_keys.max(keys.len());
-        Ok(keys)
+        Ok(EditRecordApply::Applied)
     }
     /// One page of reference rows, rebuilt roots or placements with their
     /// values, as the records of a Workspace answer; a lost one is absent.
@@ -272,7 +241,7 @@ impl IndexedConstructionBacking for Records {
         let last = keys.len() < 64;
         let mut page = Vec::with_capacity(keys.len() + 1);
         for key in keys {
-            if let Some(value) = self.value(ConstructionRecordKey { kind, key })? {
+            if let Some(value) = self.value(EditRecordKey { kind, key })? {
                 page.push((key, value));
             }
         }
@@ -290,6 +259,13 @@ impl IndexedConstructionBacking for Records {
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.enter()?;
+        if kind == WORK {
+            assert!(after.is_none(), "the release FIFO asks from the start");
+            if self.missing_queued && self.values.keys().any(|key| key.kind == WORK) {
+                self.terminal = true;
+                return Ok(Vec::new());
+            }
+        }
         let mut keys = self.page_keys(kind, after);
         if kind == ROW && !keys.is_empty() && self.malformed_key {
             keys.last_mut().unwrap()[0] = 1;

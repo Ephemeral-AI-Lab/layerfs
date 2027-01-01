@@ -21,7 +21,6 @@ fn row(serial: u64) -> Inode {
         inherited_cutoff: 0,
         born: 1,
         entries: 0,
-        subdirs: 0,
     }
 }
 /// The child of [`a_write_past_the_file_size_limit_closes_the_engine`]: it
@@ -54,7 +53,7 @@ fn size_limit_child() {
         matches!(refused, OverlayError::Uncertain { .. }) && !refused.is_no_space(),
         "{refused:?}"
     );
-    assert!(db.quarantined());
+    assert!(db.broken());
     println!("REFUSED at row {next}");
 }
 #[test]

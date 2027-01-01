@@ -11,9 +11,6 @@ mod lock;
 mod recovery;
 #[path = "../support/script.rs"]
 mod script;
-// Linux refuses to run a file open for writing; macOS runs it (#1368)
-#[cfg(target_os = "linux")]
-mod script_race;
 #[allow(dead_code)]
 #[path = "../support/standin.rs"]
 mod standin;

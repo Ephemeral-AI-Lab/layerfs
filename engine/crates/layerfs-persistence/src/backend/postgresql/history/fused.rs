@@ -43,6 +43,7 @@
 //! | --- | --- | --- |
 //! | 1 | `22012` (generation moved) | `StaleStore` |
 //! | 4, 6 | `55P03`, `40P01` (lock wait) | `Busy` |
+//! | 5 | `22P02` (the Workspace's own label `$7` is not live) | `Conflict("holder label is gone")` |
 //! | 5 | `22012` (Branch moved, absent or retired; root differs) | race |
 //! | 5 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
 //! | 6 | `22012` (an object already stored: a lost identity) | race |
@@ -158,6 +159,7 @@ pub(crate) fn commit(
     request: &CommitRequest,
     record: CommitRecord,
     blocks: &[Block],
+    holder: Option<[u8; 16]>,
 ) -> Result<CommitOutcome, Fused> {
     let generation = session.incarnation.load(Ordering::SeqCst);
     if generation == 0 {
@@ -250,8 +252,9 @@ pub(crate) fn commit(
             optional(head.as_deref()),
             bytes(request.expected_root.as_bytes()),
             Box::new(nonce.clone()),
+            optional(holder.as_ref().map(<[u8; 16]>::as_slice)),
         ],
-        17 + 17 + 33 + 33 + 32 + 32,
+        17 + 17 + 33 + 33 + 32 + 32 + 16,
     );
     if let Some(batch) = tail {
         let (values, bound) = row_values(batch)?;
@@ -330,7 +333,7 @@ pub(crate) fn commit(
     let release = barrier_leftover(schema);
     let outcome = if parallel_branch_commit {
         session
-            .pipeline_on_upload(&requests, &release, |replies, trusted| {
+            .pipeline_on_upload(true, &requests, &release, |replies, trusted| {
                 let outcome = decided(decide(steps, &replies, trusted), trusted);
                 let unknown = matches!(outcome, Err(Decision::Unknown));
                 (outcome, unknown)
@@ -338,11 +341,17 @@ pub(crate) fn commit(
             .map_err(|error| Fused::History(error.into()))?
     } else {
         session
-            .pipeline_judged(&requests, &release, |replies, trusted| {
-                let outcome = decided(decide(steps, &replies, trusted), trusted);
-                let unknown = matches!(outcome, Err(Decision::Unknown));
-                (outcome, unknown)
-            })
+            .pipeline_turn(
+                &requests,
+                false,
+                true,
+                Some(&release),
+                |replies, trusted| {
+                    let outcome = decided(decide(steps, &replies, trusted), trusted);
+                    let unknown = matches!(outcome, Err(Decision::Unknown));
+                    (outcome, unknown)
+                },
+            )
             .map_err(|error| Fused::History(error.into()))?
     };
     session.count_fused(matches!(outcome, Ok(())));
@@ -433,6 +442,9 @@ fn decide(
         return Err(match step {
             Step::Begin if division => Decision::Refused(HistoryError::StaleStore),
             Step::Head if division => Decision::Race,
+            Step::Head if *code == SqlState::INVALID_TEXT_REPRESENTATION => {
+                Decision::Refused(crate::gc::fence::HOLDER_GONE)
+            }
             Step::Head if range => Decision::Refused(HistoryError::Conflict("project epoch")),
             Step::Rows if division => Decision::Race,
             Step::Rows if range => Decision::Refused(HistoryError::Integrity("persistence")),

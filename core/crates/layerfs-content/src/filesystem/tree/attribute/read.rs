@@ -61,13 +61,7 @@ pub fn lookup_many(
             return Err(ContentError::MappingDepthExceeded);
         }
         let ids = level.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
-        let pages = reader.read_canonical_shared_batch(&ids)?;
-        if pages.len() != ids.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: ids.len(),
-                returned: pages.len(),
-            });
-        }
+        let pages = crate::object::checked_shared_batch(reader, &ids)?;
         work.read_waves = work.read_waves.saturating_add(1);
         let mut next = Vec::new();
         for ((_, expected, indices), canonical) in level.into_iter().zip(pages) {

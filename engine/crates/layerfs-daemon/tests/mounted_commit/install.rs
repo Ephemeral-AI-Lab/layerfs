@@ -384,13 +384,16 @@ impl Kept {
 /// Any stored root, the Branch's current one or not, walked completely
 /// through the client of a short bind that is closed again.
 fn stored(rig: &Rig, tag: u8, root: ObjectId) -> Flat {
-    let token = rig.harness.bind(tag);
+    let token = rig.harness.mount(tag).token;
     let operation = rig.harness.service.operation(token).unwrap();
     let flat = model::canonical(operation.client(), root);
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
-    let closed = rig.harness.try_unmount(token).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    let closed = rig.harness.release(token).unwrap();
+    assert!(matches!(
+        closed.reply,
+        Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     flat
 }
 
@@ -806,7 +809,7 @@ fn wait_logged(mount: &Path, least: usize) -> io::Result<usize> {
     }
 }
 /// The live mount stopped answering. Prints what the daemon reports about
-/// it, reaps the writer, makes the one normal unmount attempt for its
+/// it, reaps the writer, makes the one unmount attempt for its
 /// receipt, and fails the test. Nothing here is retried or settled.
 fn stopped(
     rig: &Rig,
@@ -815,11 +818,7 @@ fn stopped(
     when: &str,
     error: &dyn std::fmt::Display,
 ) -> ! {
-    let work = rig
-        .harness
-        .status(ready.token)
-        .kernel
-        .and_then(|kernel| kernel.work);
+    let work = crate::mounted::mount_work(&rig.harness.service, ready.token);
     println!("MOUNT STOPPED {when}: {error}");
     println!("MOUNT STOPPED work={work:?}");
     if let Some(mut writer) = writer {
@@ -832,10 +831,6 @@ fn stopped(
             done.reply, done.kernel
         ),
         Err(failure) => println!("MOUNT STOPPED unmount refused: {failure:?}"),
-    }
-    match rig.harness.service.retained_kernel(ready.token) {
-        Ok(kept) => println!("MOUNT STOPPED retained owner: {kept:?}"),
-        Err(failure) => println!("MOUNT STOPPED retained owner unavailable: {failure:?}"),
     }
     panic!("{when}: the live mount stopped serving: {error}");
 }
@@ -1359,7 +1354,14 @@ fn an_open_append_descriptor_writes_at_the_merged_end() {
     rig.committed(b.token, "B publishes L2");
     let done = rig.commit(a.token).expect("A commits");
     assert!(
-        matches!(done.reply, Reply::MergeCommitted(_)),
+        matches!(
+            done.reply,
+            Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            }
+        ),
         "A's Commit merges: {:?}",
         done.reply
     );

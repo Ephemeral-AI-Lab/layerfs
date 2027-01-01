@@ -1,19 +1,17 @@
 //! A project's state (call surface 2.0): `ready`, `busy` (an Init or a
 //! delete runs: `op`), `blocked` (its Store, or that Store's machine, is
-//! not ready: `blocked_by`) or `broken` `unresolved` (a delete, or an Init,
-//! that stopped part-way, fixed by `layerfs project delete <project>`). A
-//! project is never `stopped` or `unknown`.
+//! not ready: `blocked_by`) or `broken` (an interrupted operation or an
+//! unusable record). A project is never `stopped` or `unknown`.
 //!
 //! In order: the operation the project's record holds ([`held`]); the
 //! Store's records-only state, which blocks the project when it is not
-//! ready; the Store's own list, which hides a project it does not list and
+//! ready; then the Store's list and the record's completeness.
 use crate::admin::record::store::StoreRecord;
 use crate::admin::status::state::Machines;
 use crate::data::project::delete::run::Intent;
 use crate::data::project::frame::ListedProject;
 use crate::data::project::record::intent::{DELETE, INIT};
 use crate::data::project::record::project::ProjectRecord;
-use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::outcome::refused;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::FIX;
@@ -23,7 +21,7 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// `broken` `unresolved` for project `store`/`name`, with its fix.
+/// Resume an explicit delete of project `store`/`name`.
 pub fn unresolved(store: &str, name: &str) -> State {
     let fix = format!(
         "layerfs project delete {store}/{name}",
@@ -41,14 +39,15 @@ pub fn unresolved(store: &str, name: &str) -> State {
 /// gone owner's certain delete holds nothing.
 pub fn held(store: &str, name: &str, record: &ProjectRecord) -> Option<State> {
     let op = record.op()?;
-    match (op.standing(), op.name()) {
-        (Standing::Running, INIT | DELETE) => Some(State::Busy {
+    match op.name() {
+        INIT | DELETE if op.owner_alive() => Some(State::Busy {
             name: op.word().to_owned(),
             phase: op.phase().to_owned(),
             started_ms: op.started_ms(),
         }),
-        (Standing::Running, _) | (Standing::Stale, DELETE) => None,
-        (_, INIT) | (Standing::Unresolved, DELETE) => Some(unresolved(store, name)),
+        // An abandoned Init may already have published a live project.
+        INIT => Some(State::broken(Reason::Unresolved, None)),
+        DELETE if op.uncertain() => Some(unresolved(store, name)),
         _ => None,
     }
 }
@@ -94,9 +93,6 @@ pub fn derive(
         Listing::Unread(reason) => Some(State::blocked_by("store", store_name, reason)),
         Listing::Hidden => None,
         Listing::Skipped | Listing::Listed(_) => {
-            // a record this build cannot use is `broken` `failed` (c7),
-            // after the Store's block and before the delete intent: the
-            // record exists, so its entry (not a bare folder) is the fix
             if let Err(refusal) = record.ready(home, store) {
                 let fix = refusal.detail.get_text(FIX);
                 return Some(State::broken(Reason::Failed, fix));

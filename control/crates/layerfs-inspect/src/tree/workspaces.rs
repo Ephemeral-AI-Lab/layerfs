@@ -4,9 +4,8 @@
 //! admission, with no lock, no Store and no daemon call.
 //!
 //! The Workspace records of a Sandbox on a worker machine (docker, Lima,
-//! Apple Container, forwarded) live under that worker's root; the home
-//! holds them only for `native` and a Sandbox it reaches directly, where
-//! [`read`] runs on the home itself. A record that cannot be read is left
+//! Apple Container) live under that worker's root; the home holds them only
+//! for `native`, where [`read`] runs on the home itself. A record that cannot be read is left
 //! out, as `home get --with tree` left it out (its Store, and so its
 //! daemon, is not known). A worker that answers `Busy` or `Unavailable`
 //! leaves the daemons' Workspaces not listed, never an error.

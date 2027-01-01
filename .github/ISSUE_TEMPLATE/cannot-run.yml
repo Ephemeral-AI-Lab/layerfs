@@ -1,8 +1,8 @@
 name: LayerFS cannot run
 description: LayerFS will not install, start or reach a machine, so there is no call log to make evidence from.
-title: "{correctness} "
+title: "fix(area): "
 labels:
-  - correctness
+  - fix
 body:
   - type: textarea
     id: cannot_run
@@ -39,7 +39,7 @@ body:
     id: labels
     attributes:
       label: Proposed labels
-      description: One priority (P0–P3), the type `correctness`, then topics, from the label table in docs/policy/code-review.md.
-      placeholder: P1, correctness, api/sdk
+      description: One priority (P0–P3), the type `fix`, then topics, from the label table in docs/policy/code-review.md.
+      placeholder: P1, fix, api/sdk
     validations:
       required: true

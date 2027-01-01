@@ -76,6 +76,9 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+/** Kept for callers that import the type. Unmount takes only common options. */
+export type WorkspaceUnmountOptions = CallOptions;
+
 export interface ClientOptions {
   /** The LayerFS root: default `LAYERFS_ROOT`, else `~/.layerfs`. Its home is `<root>/home`, or the root itself while it holds `layerfs.json`. */
   root?: string;
@@ -238,6 +241,7 @@ export interface CommitListOptions extends CallOptions {
 /** Options of `commit.get`; an unknown option is refused. */
 export interface CommitGetOptions extends CallOptions {
   branch?: string;
+  attempt?: string;
 }
 
 /** Options of `commit.diff`; an unknown option is refused. */
@@ -459,13 +463,9 @@ export interface WorkspaceCancelOptions extends CallOptions {
 export interface WorkspaceCommitOptions extends CallOptions {
   message?: string;
   expected?: string;
+  attempt?: string;
   force?: boolean;
-}
-
-/** Options of `workspace.unmount`; an unknown option is refused. */
-export interface WorkspaceUnmountOptions extends CallOptions {
-  discard?: boolean;
-  force?: boolean;
+  on_progress?: ProgressHandler;
 }
 
 /** Options of `workspace.status`; an unknown option is refused. */
@@ -732,8 +732,9 @@ export interface BranchFamily {
 export interface CommitFamily {
   /** a Branch's Commits, newest first */
   list(project: string, branch: string, options?: CommitListOptions): Promise<Result>;
-  /** one Commit, by its id or a prefix of 8 or more characters */
-  get(project: string, commit: string, options?: CommitGetOptions): Promise<Result>;
+  /** one Commit, by id, prefix of 8 or more characters, or attempt */
+  get(project: string, options: CommitGetOptions): Promise<Result>;
+  get(project: string, commit?: string | null, options?: CommitGetOptions): Promise<Result>;
   /** the paths that differ between two Commits or Branches */
   diff(project: string, ref: string, options?: CommitDiffOptions): Promise<Result>;
 }
@@ -802,8 +803,8 @@ export interface WorkspaceFamily {
   cancel(workspace: string, options?: WorkspaceCancelOptions): Promise<Result>;
   /** commit a Workspace's changes to its Branch */
   commit(workspace: string, options?: WorkspaceCommitOptions): Promise<Result>;
-  /** end a Workspace */
-  unmount(workspace: string, options?: WorkspaceUnmountOptions): Promise<Result>;
+  /** stop commands and permanently destroy the Workspace and its uncommitted changes */
+  unmount(workspace: string, options?: CallOptions): Promise<Result>;
   /** a Workspace's uncommitted changes, and whether its Branch moved */
   status(workspace: string, options?: WorkspaceStatusOptions): Promise<Result>;
   /** every uncommitted change of a Workspace, one page at a time */

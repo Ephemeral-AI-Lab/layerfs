@@ -3,19 +3,13 @@
 use super::{guest, start, status, stop};
 use crate::platform::adapter::{refused, Adapter};
 use crate::platform::docker::socket::{socket_state, SocketState, SOCKET_ANSWER};
-use crate::platform::error::{Code, MachineError};
-use crate::setup::forward::refuse;
+use crate::platform::error::MachineError;
 use crate::setup::guest::Guest;
 use crate::setup::probe::first_line;
-use crate::setup::spec::{Bundle, Forward, NameLimit, Running, Spec, Tools};
+use crate::setup::spec::{Bundle, NameLimit, Running, Spec, Tools};
 use crate::setup::{tool, Status};
 use crate::table::profile::{ExecutorKind, HostOs, Platform};
 use crate::table::reach::Loopback;
-
-/// Why a Sandbox daemon's port is not forwarded: the worker container's
-/// port is published when it starts (`docker run -p`), which is the only
-/// way Docker publishes one, so a later daemon's port cannot be (D-8).
-const FORWARD: &str = "Docker publishes a container's ports only when it starts, so a Sandbox daemon's port in the worker container cannot be published later; its Workspace calls go through the worker";
 
 /// The name Docker Desktop's DNS gives this host in its containers.
 const DESKTOP_HOST: &str = "host.docker.internal";
@@ -94,8 +88,5 @@ impl Adapter for Docker {
             return Loopback::Shared;
         }
         Loopback::Apart(format!("{DESKTOP_HOST} names this host there"))
-    }
-    fn forward(&self, spec: &Spec, _guest_port: u16) -> Result<Forward, MachineError> {
-        Err(refuse(spec, Code::Unsupported, FORWARD))
     }
 }

@@ -215,8 +215,8 @@ impl Drop for State {
 #[derive(Clone)]
 pub(crate) struct Connector {
     pub(super) config: Config,
-    /// The selection's `closes_after`.
-    pub(super) closes_after: Option<Duration>,
+    /// The selection's `closes_at`.
+    pub(super) closes_at: Option<Instant>,
     /// Ends every connection of this connector's session, for good.
     pub(crate) stop: super::driver::Stop,
 }
@@ -249,7 +249,7 @@ impl Connector {
         }
         Ok(Self {
             config,
-            closes_after: selection.closes_after,
+            closes_at: selection.closes_at,
             stop: Default::default(),
         })
     }
@@ -288,15 +288,27 @@ impl Connector {
     pub(crate) fn cancel(&self, token: &postgres::CancelToken) -> Result<(), postgres::Error> {
         token.cancel_query(Tls)
     }
-    /// One new client that runs `sql` and answers its one row, all of it
-    /// (dial, login and statement) within [`Self::limit`]: a proxy that
-    /// accepts the login and then queues the statement (a paused PgBouncer,
-    /// or a session pool with no free server) is `Closed` at the limit
-    /// instead of holding the call. It runs on its own thread as
+    /// One new client that runs `sql` and answers its one row ([`Self::ask`]).
+    fn one_row(&self, sql: &'static str, work: &LaneWork) -> Result<postgres::Row, BackendError> {
+        self.ask(work, move |client| {
+            client
+                .query_one(sql, &[])
+                .map_err(|error| rows::error(&error))
+        })
+    }
+    /// What `question` reads on one new client, all of it (dial, login and
+    /// statement) within [`Self::limit`]: a proxy that accepts the login and
+    /// then queues the statement (a paused PgBouncer, or a session pool with
+    /// no free server), or a server that falls silent, is `Closed` at the
+    /// limit instead of holding the call. It runs on its own thread as
     /// [`Self::connect_raw`] does, and the client closes before it answers.
     /// Records a successful dial before waiting for the query's reply.
     /// One attempt, no retry.
-    fn one_row(&self, sql: &'static str, work: &LaneWork) -> Result<postgres::Row, BackendError> {
+    pub(super) fn ask<T: Send + 'static>(
+        &self,
+        work: &LaneWork,
+        question: impl FnOnce(&mut Client) -> Result<T, BackendError> + Send + 'static,
+    ) -> Result<T, BackendError> {
         let limit = self.limit();
         let config = postgres::Config::from(self.config.clone());
         let (answer, answered) = std::sync::mpsc::sync_channel(1);
@@ -307,14 +319,10 @@ impl Connector {
             if dialled.is_ok() {
                 let _ = connected.send(started.elapsed().as_nanos() as u64);
             }
-            let row = dialled
+            let read = dialled
                 .map_err(|error| Dial::Driver(error).refused())
-                .and_then(|mut client| {
-                    client
-                        .query_one(sql, &[])
-                        .map_err(|error| rows::error(&error))
-                });
-            let _ = answer.send(row);
+                .and_then(|mut client| question(&mut client));
+            let _ = answer.send(read);
         };
         let thread = std::thread::Builder::new().name("layerfs-pg-probe".to_owned());
         thread.spawn(run).map_err(|_| BackendError::Closed)?;
@@ -794,6 +802,12 @@ impl Session {
             .lock()
             .ok()
             .is_some_and(|ops| ops.contains_key(op))
+    }
+
+    /// Every op this session holds advisory keys for.
+    pub(crate) fn held_op_ids(&self) -> Result<Vec<Vec<u8>>, BackendError> {
+        let held = self.held_ops.lock().map_err(|_| BackendError::Unknown)?;
+        Ok(held.keys().map(|op| op.to_vec()).collect())
     }
 
     /// Closes this session's admission queue and any lazy mount admission peer.

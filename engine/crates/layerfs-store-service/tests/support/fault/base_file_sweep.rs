@@ -32,7 +32,7 @@ use super::adversary::{
     self, commit, random_bytes, seed_tree, verdict, wait_until, write, Node, Service, TestStore,
     Tree, Verdict,
 };
-use super::fault_proxy::{steps, this_turn, Fault, FaultProxy, Window};
+use super::fault_proxy::{steps, Fault, FaultProxy, Take, Window};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::{
@@ -234,8 +234,8 @@ fn run(
     }
 }
 
-/// The sweep at the steps (`fault_proxy::steps`) that are due in this run.
-pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
+/// The sweep at the steps (`fault_proxy::steps`) that `take` takes.
+pub fn sweep(tag: &str, fault: Fault, lengths: Lengths, take: Take) {
     let seed = seed();
     let pairs: Vec<(&str, &[u8])> = seed
         .iter()
@@ -316,7 +316,7 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut unfired = Vec::new();
     let mut names = vec!["prime".to_owned(), "clean".to_owned(), "again".to_owned()];
-    for n in this_turn(tag, steps(&clean.window.log, fault)) {
+    for n in take.of(tag, steps(&clean.window.log, fault)) {
         let name = format!("n{n}");
         names.push(name.clone());
         let outcome = run(&store, &proxy, &name, lengths, Some((n, fault)));

@@ -100,8 +100,9 @@ pub(super) fn merges(name: &str, [base, ours, theirs]: [&Model; 3]) -> (Pool, [M
     };
     let both = &folders(ours) & &folders(theirs);
     let holds_both = |outcome: &MergeOutcome, how: &str| {
-        let mut read = FilesystemRead::new(&pool, outcome.root).expect("reader");
-        let held = entries(&mut read).into_iter().map(|(_, serial)| serial);
+        let held = entries(&pool, outcome.root)
+            .into_iter()
+            .map(|(_, serial)| serial);
         let gone = &both - &held.collect();
         assert!(
             gone.is_empty(),

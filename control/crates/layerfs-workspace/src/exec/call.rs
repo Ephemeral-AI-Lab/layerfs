@@ -4,10 +4,7 @@
 //! (`exec-` and 16 hex digits) and sends it as the call's progress event,
 //! `{ phase: "start", done: 0, total: 1, exec }`, before the command
 //! starts. The side that keeps the Workspace's record keeps the command's
-//! (`crate::exec::record`): that side, here or in a worker, for every
-//! Sandbox but one this host reaches directly (#535 G4), whose Workspace
-//! records, and so its commands' records (route `machine:<name>`), are in
-//! this home. A cancel goes where the records are; on a machine it rides
+//! (`crate::exec::record`), here or in a worker. A cancel rides
 //! `sandbox.host` (D-11), and a worker that does not answer gives
 //! `unknown`, nothing changed. Nothing here times a command: there is no
 //! implicit timeout, Commit or unmount.
@@ -20,14 +17,10 @@ use layerfs_machine::route::Unreached;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::exec::id::ExecId;
 use layerfs_sandbox::exec::settle::Outcome;
-use layerfs_sandbox::record::exec::{self as record, ExecRecord, Route, Running};
 use layerfs_sandbox::record::WorkspaceScope;
 use layerfs_sandbox::route::machine::send::{on_machine, reach, Asked};
 use layerfs_sandbox::route::machine::{Call, Message};
-use layerfs_sandbox::Stop;
-use std::io::ErrorKind;
 use std::path::Path;
-use std::time::Duration;
 
 /// `workspace.exec(workspace, command, { cwd, env, stdin })`.
 #[derive(Clone, Debug, Default)]
@@ -72,7 +65,7 @@ pub struct CancelRequest {
 /// A lost reply is the refusal `Unknown` with `exec` and a `fix` naming
 /// `workspace cancel --exec`; nothing is run again.
 pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answer {
-    let at = at(home, &request.ws, (false, true), request.scope.as_ref())?;
+    let at = at(home, &request.ws, false, request.scope.as_ref())?;
     crate::exec::run::checked_env(&request.env)?;
     // the folder it starts in is checked before anything is sent
     crate::exec::run::start_folder("/", request.cwd.as_deref())?;
@@ -83,35 +76,13 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         Some(1),
         vec![("exec", SdkValue::text(id.as_str()))],
     );
-    // a Sandbox this host reaches directly: its worker keeps no record
-    let running = match &at.workspace {
-        Some(workspace) => {
-            let wsid = workspace.id().unwrap_or_default();
-            let command = request.command.as_deref().unwrap_or("");
-            let mut kept = ExecRecord::new(&id, wsid, (&at.path, workspace.name())).started_by(
-                request.tag.as_deref(),
-                request.caller.as_deref(),
-                command,
-            );
-            kept.route = Route::Machine(at.record.machine().to_owned());
-            let mut remote = |found: &ExecRecord, grace| {
-                layerfs_sandbox::exec::remote::remote(events, (&at.home, &at.record), found, grace)
-            };
-            let dir = at.record.dir(&at.home);
-            let running = Running::start(&dir, at.record.name(), &kept, &mut remote)?;
-            Some((running, kept))
-        }
-        None => None,
-    };
     let call = Call::Exec {
         path: Some(at.path.clone()),
-        directory: at.directory.clone(),
         command: request.command.clone(),
         cwd: request.cwd.clone(),
         env: request.env.clone(),
         stdin: request.stdin.clone(),
         exec_id: Some(id.to_string()),
-        workspace: (at.workspace.as_ref()).and_then(|w| w.id().map(str::to_owned)),
         tag: request.tag.clone(),
         caller: request.caller.clone(),
     };
@@ -123,43 +94,10 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         project: None,
         scope: at.scope.clone(),
     };
-    let out = match &running {
-        // the worker tells when the command started: its stop handle is
-        // recorded then, and a cancel that came first ends it there
-        Some((running, kept)) => {
-            let mut passed = |event: SdkValue| match started(&event) {
-                Some(stop) => {
-                    let refused = running.spawned(&stop).err();
-                    if refused.is_some_and(|error| error.kind() == ErrorKind::Interrupted) {
-                        let mut none = |_| {};
-                        let mut quiet = Events::new(&mut none);
-                        let place = (at.home.as_path(), &at.record);
-                        layerfs_sandbox::exec::remote::remote(
-                            &mut quiet,
-                            place,
-                            kept,
-                            Duration::ZERO,
-                        );
-                    }
-                }
-                None => events.event(event),
-            };
-            let mut relayed = Events::new(&mut passed);
-            on_machine(&at.home, &mut relayed, &at.record, asked, dispatch)
-        }
-        None => on_machine(&at.home, events, &at.record, asked, dispatch),
-    };
-    let keep = match &out {
-        Ok(value) => value.get_bool("output_held") || value.get_bool("detached"),
-        Err(refusal) => refusal.code == "Unknown",
-    };
-    let cancelled = match running {
-        Some((running, _)) => running.finish(keep)?,
-        None => false,
-    };
+    let out = on_machine(&at.home, events, &at.record, asked, dispatch);
     // the output is in the answer only: no output events (#1274)
     let out = out.map_err(|refusal| lost(refusal, &request.ws, &id))?;
-    Ok(answer(&out, cancelled))
+    Ok(answer(&out))
 }
 
 /// A refusal of the exec: a lost reply (`Unknown`) carries the exec id and
@@ -180,7 +118,7 @@ fn lost(refusal: SdkRefusal, ws: &str, id: &ExecId) -> SdkRefusal {
 }
 
 /// The call's answer from the side's result `out` (`exec::run::exec`'s).
-fn answer(out: &SdkValue, cancelled: bool) -> SdkValue {
+fn answer(out: &SdkValue) -> SdkValue {
     let take = |name: &str| out.get(name).cloned().unwrap_or_default();
     let stream = |name: &str, tail: &str| {
         [name, tail]
@@ -191,8 +129,7 @@ fn answer(out: &SdkValue, cancelled: bool) -> SdkValue {
             })
             .unwrap_or_else(|| SdkValue::text(""))
     };
-    let exit = out.get_int("exit_code");
-    let cancelled = out.get_bool("cancelled") || (cancelled && exit.is_some_and(|code| code > 128));
+    let cancelled = out.get_bool("cancelled");
     SdkValue::map([
         ("exit_code", take("exit_code")),
         ("stdout", stream("stdout", "stdoutTail")),
@@ -209,11 +146,6 @@ fn answer(out: &SdkValue, cancelled: bool) -> SdkValue {
     ])
 }
 
-/// The stop handle a worker's `{ exec_started: { stop } }` event names.
-fn started(event: &SdkValue) -> Option<Stop> {
-    record::stop_of(event.get("exec_started")?.get("stop")?)
-}
-
 /// `workspace.cancel`: `{ signal, already_ended, unknown, outcome,
 /// commands }`. Each command gets SIGTERM, then SIGKILL after 5 s.
 /// `outcome` is the worst of `commands[].outcome` (unknown, then cancelled,
@@ -222,22 +154,11 @@ fn started(event: &SdkValue) -> Option<Stop> {
 /// changed.
 pub fn cancel_call(home: &Path, events: &mut Events<'_>, request: &CancelRequest) -> Answer {
     let id = request.exec.as_deref().map(ExecId::parse).transpose()?;
-    let at = at(home, &request.ws, (false, true), request.scope.as_ref())?;
-    if let Some(workspace) = &at.workspace {
-        let dir = at.record.dir(&at.home);
-        let wsid = workspace.id().unwrap_or_default();
-        let mut remote = |found: &ExecRecord, grace| {
-            layerfs_sandbox::exec::remote::remote(events, (&at.home, &at.record), found, grace)
-        };
-        let commands =
-            super::cancel::every(&dir, at.record.name(), wsid, id.as_ref(), &mut remote)?;
-        return Ok(cancelled(&commands, false));
-    }
+    let at = at(home, &request.ws, false, request.scope.as_ref())?;
     let call = Call::ExecCancel {
         path: Some(at.path.clone()),
         exec_id: id.as_ref().map(ExecId::to_string),
         grace_ms: None,
-        workspace: None,
     };
     let named = |outcome| -> Vec<(String, Outcome)> {
         id.iter().map(|id| (id.to_string(), outcome)).collect()

@@ -19,6 +19,51 @@ fn create(path: &std::path::Path) -> SqliteHandles {
     )
     .unwrap()
 }
+
+#[test]
+fn copy_identity_requires_one_real_row_and_both_identity_fields() {
+    use layerfs_persistence::diagnostic::sqlite_copy_identity;
+    let temp = support::Temp::new("copy-identity");
+    let path = temp.join("store.sqlite");
+    drop(create(&path));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA user_version=36;
+         ALTER TABLE history_meta RENAME TO saved;
+         CREATE TABLE history_meta AS SELECT id,catalog_id,binding_key FROM saved;",
+    )
+    .unwrap();
+    let matches = || sqlite_copy_identity(&path, b"doctor-schema");
+    assert!(matches().unwrap());
+    db.execute_batch("UPDATE history_meta SET catalog_id=zeroblob(32)")
+        .unwrap();
+    assert!(!matches().unwrap());
+    db.execute_batch(
+        "UPDATE history_meta SET catalog_id=(SELECT catalog_id FROM saved),binding_key=X'00'",
+    )
+    .unwrap();
+    assert!(!matches().unwrap());
+    db.execute_batch("UPDATE history_meta SET binding_key=zeroblob(129)")
+        .unwrap();
+    assert!(matches().is_err());
+    db.execute_batch("DELETE FROM history_meta").unwrap();
+    assert!(matches().is_err());
+    db.execute_batch(
+        "INSERT INTO history_meta SELECT id,catalog_id,binding_key FROM saved;
+         INSERT INTO history_meta SELECT * FROM history_meta;",
+    )
+    .unwrap();
+    assert!(matches().is_err());
+    db.execute_batch("DROP TABLE history_meta; CREATE VIEW history_meta AS SELECT * FROM saved")
+        .unwrap();
+    assert!(matches().is_err());
+    db.execute_batch(
+        "DROP VIEW history_meta; ALTER TABLE saved RENAME TO history_meta; PRAGMA application_id=0",
+    )
+    .unwrap();
+    assert!(matches().is_err());
+}
+
 fn definition(db: &rusqlite::Connection) -> String {
     let mut statement = db.prepare("SELECT type,name,sql FROM sqlite_schema WHERE substr(name,1,7)!='sqlite_' ORDER BY type,name").unwrap();
     let rows = statement

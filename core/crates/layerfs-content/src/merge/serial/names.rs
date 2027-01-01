@@ -17,11 +17,12 @@ use std::collections::HashMap;
 
 use super::settle::Place;
 use super::walk::{is_directory, listing, same, Ctx};
-use crate::compare::tree::{binding_changes, join, list_directory, EntryFacts};
+use crate::compare::tree::binding_changes;
 use crate::compare::DifferenceWork;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::directory::read::lookup;
+use crate::filesystem::tree::entries::{join, list_directory, EntryFacts};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::merge::decide::entries::BASE;
 use crate::merge::plan::rows::ChangeWriter;
@@ -435,7 +436,7 @@ impl Ctx<'_, '_> {
 
     /// The binding decided at one name.
     pub(super) fn named(&self, target: u64, name: &PathName) -> ContentResult<Option<Option<u64>>> {
-        let bytes = self.spill.get(NAMED, placed(target, name))?;
+        let bytes = self.spill.named(target, name)?;
         bytes.map(|bytes| Ok(read_binding(&bytes)?.0)).transpose()
     }
 

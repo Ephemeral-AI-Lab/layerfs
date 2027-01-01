@@ -36,6 +36,11 @@ pub fn list(home: &Path, events: &mut Events<'_>, request: &FileList) -> Outcome
         _ => positional(&page, &mut args),
     }
     let value = run(home, events, &request.project, "file.list", args)?;
+    entries(&page, value, "nextAfterName")
+}
+
+/// List and glob return the same page with different continuation keys.
+pub(super) fn entries(page: &Page, value: SdkValue, after: &str) -> Outcome {
     let row = |row: &SdkValue| {
         SdkValue::map([
             ("path", take(row, "path")),
@@ -43,7 +48,7 @@ pub fn list(home: &Path, events: &mut Events<'_>, request: &FileList) -> Outcome
             ("inode", take(row, "inode")),
         ])
     };
-    let next_place = match take(&value, "nextAfterName") {
+    let next_place = match take(&value, after) {
         SdkValue::Null => take(&value, "nextPagePos"),
         after => after,
     };

@@ -2,16 +2,16 @@
 //! answered as [`super::get`] answers one, Store by Store in name order.
 use crate::admin::record::store::StoreRecord;
 use crate::admin::status::state::Machines;
-use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::status::state::{self, Listing};
 use layerfs_home::disk::paths;
-use layerfs_home::names::StoreName;
+use layerfs_home::names::{ProjectName, StoreName};
 use layerfs_home::reply::cursor;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::get::{listing, row, says};
+use super::get::{answer, listing};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -84,29 +84,30 @@ pub fn list(home: &Path, request: &ProjectList, machines: Machines) -> Outcome {
     let (mut spent, mut next) = (0usize, None);
     'stores: for (store, record) in stores(home, named.as_deref(), &after_store)? {
         let dir = paths::store_dir(home, &store).join("project");
-        let mut names = paths::names(&dir).map_err(failed)?;
-        if let (true, Some(after)) = (store == after_store, &after_name) {
-            names.retain(|name| name > after);
-        }
-        if names.is_empty() {
-            continue;
-        }
+        let names = paths::names(&dir).map_err(failed)?;
         let block = state::store_block(home, &record, machines)?;
         let live = listing(home, &store, &record, block.as_ref(), request.stats);
-        for name in names {
-            let Some(entry) = ProjectRecord::read(home, &store, &name)? else {
+        let default = match &live {
+            None => Listing::Skipped,
+            Some(Err(reason)) => Listing::Unread(reason),
+            Some(Ok(_)) => Listing::Hidden,
+        };
+        let mut rows: BTreeMap<_, _> = names.iter().map(|name| (name.as_str(), default)).collect();
+        if let Some(Ok(items)) = &live {
+            for item in items {
+                // Worker replies must be safe to use as home path components.
+                ProjectName::parse(&item.name)?;
+                rows.insert(&item.name, Listing::Listed(item));
+            }
+        }
+        for (name, said) in rows {
+            if store == after_store && after_name.as_deref().is_some_and(|after| name <= after) {
                 continue;
-            };
-            let said = says(&live, &entry, &name);
-            let Some(state) = state::derive(home, &record, &name, &entry, block.as_ref(), said)
+            }
+            let Some(item) = answer(home, &record, name, block.as_ref(), said, request.stats)?
             else {
                 continue;
             };
-            let listed = match said {
-                Listing::Listed(listed) => Some(listed),
-                _ => None,
-            };
-            let item = row(&entry, &record, &state, listed, request.stats);
             let cost = layerfs_home::json::print(&item).len();
             if items.len() == limit || (!items.is_empty() && spent + cost > PAGE_BYTES) {
                 next = items

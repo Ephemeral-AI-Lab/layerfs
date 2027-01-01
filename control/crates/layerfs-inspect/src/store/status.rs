@@ -5,7 +5,7 @@
 //! whose calls run here, else its machine's worker (`store.diagnose`, its
 //! shallow cut `schema`, which carries the page).
 use layerfs_home::disk::paths;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{refused, unavailable, unsupported};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::record::identity::{self, Identity};
 use layerfs_store::admin::record::store::{StoreRecord, StoreRef};
@@ -31,10 +31,7 @@ pub fn gc_audit(home: &Path, name: &str) -> SdkValue {
 fn read(home: &Path, name: &str) -> Result<SdkValue, SdkRefusal> {
     let record = StoreRecord::of(home, name)?;
     let StoreRef::Sqlite { machine, .. } = record.store_ref()? else {
-        return Err(refused(
-            "Unsupported",
-            "a PostgreSQL Store keeps no done audit",
-        ));
+        return Err(unsupported("a PostgreSQL Store keeps no done audit"));
     };
     let identity = identity::identity_in(&record)?;
     match executor::on_machine_read(home, machine)? {
@@ -63,7 +60,7 @@ fn remote(
 ) -> Result<SdkValue, SdkRefusal> {
     use layerfs_machine::route::{diagnostic_connect, Endpoint};
     let saved = layerfs_home::secret::keys::worker_secret(home, machine)?
-        .ok_or_else(|| refused("Unavailable", "it records no worker endpoint"))?;
+        .ok_or_else(|| unavailable("it records no worker endpoint"))?;
     let endpoint = Endpoint {
         address: saved.address,
         secret: saved.secret,

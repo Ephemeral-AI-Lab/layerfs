@@ -11,7 +11,8 @@ use harness::Bench;
 use layerfs_overlay::Inode;
 use oracle::absent;
 use producer::{
-    build_taken, drain, evidence, hold, look, record, take, Built, Drive, Recording, HEADER, VALUE,
+    build_taken, drain, evidence, hold, look, record, take, unhold, unlook, Built, Drive,
+    Recording, HEADER, VALUE,
 };
 
 /// One capture and attempt over a recording provider.
@@ -121,7 +122,7 @@ fn a_file_created_held_written_unlinked_and_written_again_is_never_constructed()
     assert_eq!(again.root, b.workspace.base().unwrap().identity());
     drop(recording);
     again.release(&b);
-    b.overlay.close_file(file).unwrap();
+    unhold(&b, file);
 }
 
 #[test]
@@ -157,7 +158,7 @@ fn a_base_file_held_written_unlinked_and_written_again_is_never_constructed() {
     never_constructed(&b, &again, &recording, 2, "next capture");
     drop(recording);
     again.release(&b);
-    b.overlay.close_file(file).unwrap();
+    unhold(&b, file);
 }
 
 // R3 row 1: held only by a kernel lookup.
@@ -203,7 +204,7 @@ fn files_and_a_symlink_held_only_by_a_lookup_are_absent_after_their_unlink() {
     drop(recording);
     again.release(&b);
     for hold in holds {
-        b.overlay.release_lookup(hold).unwrap();
+        unlook(&b, hold);
     }
 }
 
@@ -245,7 +246,7 @@ fn a_base_directory_removed_while_held_is_absent_and_keeps_its_whiteout() {
     }
     drop(recording);
     next.release(&b);
-    b.overlay.release_lookup(held).unwrap();
+    unlook(&b, held);
 }
 
 #[test]
@@ -297,7 +298,7 @@ fn a_directory_created_filled_emptied_and_removed_while_held_is_dropped() {
     assert_eq!(next.work.headers_dropped, 0);
     drop(recording);
     next.release(&b);
-    b.overlay.release_lookup(held).unwrap();
+    unlook(&b, held);
 }
 
 // R3 row 2: a name replaced by rename while the old inode is still held.
@@ -347,7 +348,7 @@ fn a_stored_file_replaced_by_rename_while_open_leaves_only_the_new_inode() {
     never_constructed(&b, &next, &recording, victim, "next capture");
     drop(recording);
     next.release(&b);
-    b.overlay.close_file(file).unwrap();
+    unhold(&b, file);
 }
 
 #[test]
@@ -386,6 +387,6 @@ fn fresh_and_looked_up_inodes_replaced_by_rename_leave_only_the_new_inodes() {
     }
     drop(recording);
     built.release(&b);
-    b.overlay.close_file(file).unwrap();
-    b.overlay.release_lookup(looked).unwrap();
+    unhold(&b, file);
+    unlook(&b, looked);
 }

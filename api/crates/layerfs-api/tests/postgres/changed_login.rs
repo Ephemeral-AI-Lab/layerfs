@@ -16,6 +16,7 @@ use layerfs_api::Client;
 use layerfs_home::names::HOST_MACHINE;
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_sandbox::record::reopen::recorded_process;
 use layerfs_sandbox::record::{discovery, WorkspaceRecord};
 use layerfs_sandbox::route::machine::{send, Deploy, Host, Message};
 use layerfs_sandbox::route::place;
@@ -67,8 +68,17 @@ pub(crate) struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // the daemon of a call (`callable`) runs from the build's folder, which this
+        // host does not name: its reclaim leaves that process, so it is ended here
+        let record = discovery::daemon_record(&self.folder, "shop");
+        let record = record.ok().flatten();
+        let daemon = record.and_then(|record| recorded_process(&record).ok());
         let host = self.host();
         let _ = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "shop");
+        if let Some(daemon) = daemon.filter(|daemon| daemon.alive()) {
+            let pid = nix::unistd::Pid::from_raw(daemon.pid as i32);
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+        }
         let _ = std::fs::remove_dir_all(&self.scratch);
         layerfs_api::close();
     }
@@ -250,7 +260,6 @@ fn host(home: &Path, deploy: &Deploy) -> Host {
         deploy: Some(deploy.clone()),
         postgresql: Some(postgresql),
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     }
@@ -363,6 +372,11 @@ fn a_daemon_another_process_started_is_used_and_not_ended() {
             let pid = i32::try_from(first.pid).unwrap();
             let signal = nix::sys::signal::Signal::SIGKILL;
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).unwrap();
+            // it dies after the signal: until then a mount finds it alive
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let pause = Duration::from_millis(1);
+            layerfs_os::process::wait_while(deadline, pause, || !first.gone());
+            assert!(first.gone(), "{case}");
         }
         fixture.elsewhere(connects, true);
         let theirs = fixture.daemon();
@@ -377,9 +391,15 @@ fn a_daemon_another_process_started_is_used_and_not_ended() {
 
 /// The mount holds the Sandbox folder's guard while it checks the server, so
 /// one that takes the login and then says nothing is given up on: after the
-/// URL's `connect_timeout` and 5 s more.
+/// URL's `connect_timeout` and 5 s more, 1 s in this test.
 #[test]
 fn a_server_silent_after_the_login_holds_the_mount_for_a_bounded_time() {
+    let shipped = layerfs_persistence::READER_CHECK_TIMEOUT;
+    assert_eq!(shipped, Duration::from_secs(5));
+    let name = "changed_login::a_server_silent_after_the_login_holds_the_mount_for_a_bounded_time";
+    if !crate::shortened::shortened(name, &[("LAYERFS_TEST_LOGIN_CHECK_MS", 1_000)]) {
+        return;
+    }
     let Some(fixture) = Fixture::new("silent1277") else {
         return;
     };
@@ -398,10 +418,10 @@ fn a_server_silent_after_the_login_holds_the_mount_for_a_bounded_time() {
         let refusal = fixture.place(&through, false).map(drop).unwrap_err();
         let took = asked.elapsed();
         assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
-        let said = "did not answer the check within 6 s";
+        let said = "did not answer the check within 2 s";
         assert!(refusal.message.contains(said), "{refusal:?}");
         assert!(refusal.message.contains("nothing was ended"), "{refusal:?}");
-        let (least, most) = (Duration::from_secs(6), Duration::from_secs(12));
+        let (least, most) = (Duration::from_secs(2), Duration::from_secs(8));
         assert!(took >= least && took < most, "{took:?}");
         assert!(running.alive() && fixture.daemon() == *running);
     };

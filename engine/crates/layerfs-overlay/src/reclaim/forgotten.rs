@@ -1,7 +1,7 @@
 //! Releases of forgotten files, collected into one job.
 use crate::{
     custody::orphan::Left,
-    reclaim::{orphan::file_cells, CELLS, PAGE},
+    reclaim::{sweep::file_cells, CELLS, PAGE},
     Overlay, OverlayResult,
 };
 

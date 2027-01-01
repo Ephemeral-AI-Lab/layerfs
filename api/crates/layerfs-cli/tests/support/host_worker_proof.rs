@@ -64,12 +64,13 @@ impl Cli {
     pub fn refused(&mut self, code: &str) -> SdkValue {
         let output = self.output();
         assert!(!output.status.success(), "{output:?}");
-        let bytes = if output.stdout.is_empty() {
-            &output.stderr
+        // on stderr the last line: a call planned for removal says so before it
+        let refusal = if output.stdout.is_empty() {
+            let lines = output.stderr.trim_ascii_end().split(|byte| *byte == b'\n');
+            decode(lines.last().unwrap())
         } else {
-            &output.stdout
+            decode(&output.stdout)
         };
-        let refusal = decode(bytes);
         assert_eq!(refusal.get_text("error"), Some(code), "{refusal:?}");
         refusal
     }

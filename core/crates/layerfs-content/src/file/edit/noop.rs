@@ -12,9 +12,9 @@ use layerfs_telemetry::timer::TimingScope;
 
 use layerfs_telemetry::timer::Active;
 
-use super::{runs::ReplacementRuns, source::Source, zero::ZeroEvidence};
+use super::{runs::ReplacementRuns, zero::ZeroEvidence};
 use crate::error::{ContentError, ContentResult};
-use crate::file::edit::input::{EditSequence, Plan, Segment};
+use crate::file::edit::input::{check_length, EditSequence, IndexedEditSource, Plan, Segment};
 use crate::file::mapping::{NodeSummary, PageCache, RangeCursor};
 use crate::file::view::FileView;
 use crate::file::{FileRun, FileRuns};
@@ -36,7 +36,7 @@ pub(super) fn compare_source(
     view: &FileView,
     reader: &dyn AuthenticatedObjects,
     stream: &dyn EditSequence,
-    source: Source<'_>,
+    source: &dyn IndexedEditSource,
     pages: &mut PageCache,
     scope: TimingScope<'_>,
 ) -> ContentResult<NoOpVerdict> {
@@ -64,7 +64,7 @@ fn compare_windows(
     mut cursor: Option<&mut RangeCursor<'_, '_, '_>>,
     pages: &mut PageCache,
     stream: &dyn EditSequence,
-    source: Source<'_>,
+    source: &dyn IndexedEditSource,
     compare: &TimingScope<'_, Active>,
 ) -> ContentResult<NoOpVerdict> {
     let mut plan = Plan::new(stream);
@@ -76,11 +76,11 @@ fn compare_windows(
             continue;
         };
         if len != base.1 - base.0 {
-            source.check_indexed_length(index, len)?;
+            check_length(source, index, len)?;
             return Ok(NoOpVerdict::Differs);
         }
         if len == 0 {
-            source.check_indexed_length(index, len)?;
+            check_length(source, index, len)?;
             continue;
         }
         let mut replacement = ReplacementRuns::for_comparison(source, index, len)?;

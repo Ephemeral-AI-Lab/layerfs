@@ -1,6 +1,6 @@
 //! One command line, start to exit code.
 use crate::parse::{is_doctor, parse_cli, Usage};
-use crate::{help, output, view, worker};
+use crate::{help, output, planned_removals, view, worker};
 use layerfs_api::Scope;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{IsTerminal, Write};
@@ -168,6 +168,11 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         return output::print(&help::call_help(call));
     }
     let mut args = parsed.args;
+    // plain text in every form, before the call and so before its progress
+    // and its refusal: a client reads the refusal as the last line
+    if let Some(removal) = planned_removals::used(call, &args) {
+        output::diagnostic(&removal.line());
+    }
     let text = !switches.json;
     // a doctor's readable form is made from its long form (layerfs-project#227
     // §3.2): one line per node that is not `ok`, then the counts
@@ -182,10 +187,9 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     };
     // Install the mask before the call starts any thread.
     let doctor = is_doctor(call);
-    let write_test = call.name() == "backup.test_write";
     let verify = matches!(call.name().as_str(), "store.verify" | "project.verify");
     let stop = layerfs_api::Stop::new();
-    if layerfs_api::is_stoppable(&call.name()) || doctor || verify || write_test {
+    if call.handles_stop() {
         if let Err(error) = crate::signals::stop_on_signal(&stop) {
             let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
                 code: "Failed".to_owned(),

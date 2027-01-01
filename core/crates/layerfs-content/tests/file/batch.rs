@@ -353,6 +353,20 @@ fn a_read_of_at_most_one_wave_asks_no_lengths() {
     assert_eq!(counters.max_payload_batch, 32);
 }
 
+#[test]
+fn a_second_full_wave_can_reverse_the_same_slots() {
+    let mut extents: Vec<_> = (0..4)
+        .flat_map(|slice| (0..32).map(move |index| (index, slice)))
+        .collect();
+    extents.extend((0..32).rev().map(|index| (index, 0)));
+    let (store, root, bytes, _) = build(&extents);
+    let (out, counters) = read(&store, root, bytes.len()).unwrap();
+    assert_eq!(out, bytes);
+    assert_eq!(counters.payload_batches_read, 2);
+    assert_eq!(counters.payload_ids_read, 64);
+    assert_eq!(counters.length_lookups, 0);
+}
+
 /// Fails its call number `at`, of any kind, and counts every call.
 struct Faulty<'a> {
     inner: Sized<'a>,

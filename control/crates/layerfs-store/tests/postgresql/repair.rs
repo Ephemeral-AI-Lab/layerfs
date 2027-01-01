@@ -342,3 +342,47 @@ fn an_orphaned_operation_row_is_repaired_on_postgresql() {
     .unwrap();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// What a closed daemon left is ended on the caller's one bounded session:
+/// each named row and no other, and a Branch that is gone stops nothing.
+#[test]
+fn handed_mounts_end_in_time_on_postgresql() {
+    use layerfs_history::{BranchId, ForkRequest, ForkSource, HistoryName};
+    use layerfs_store::admin::route::mount_intents::discard_in_time;
+    let Some(source) = url() else {
+        return;
+    };
+    let (_database, home, open, _, stack) = initialized(&source);
+    let branch = BranchId::from_authority([3; 16]);
+    with_service(&open, |service| {
+        let history = service.store.history();
+        let head = layerfs_store_service::lookup::project(&service.store, "app")?.head_layer;
+        let fork = ForkRequest {
+            stack,
+            branch,
+            name: HistoryName::new("b1").unwrap(),
+            source: ForkSource::Layer(head),
+        };
+        history.fork(&fork).unwrap();
+        for op in [0x41, 0x42, 0x43] {
+            let held = mount(branch.as_slice(), stack.as_slice(), op);
+            let held = held.placed(Some([op; 32]), Some("sandbox"), Some("box"));
+            history.gc_register(&held).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let handed = [(0x41, "b1"), (0x42, "gone"), (0x43, "b1")];
+    let handed = handed.map(|(id, branch)| ([id; 32], "app", branch));
+    discard_in_time(&open, handed.into_iter()).unwrap();
+    let left = with_service(&open, |service| {
+        let history = service.store.history();
+        Ok(history
+            .gc_intents(GcScopeKind::Branch, branch.as_slice())
+            .unwrap())
+    })
+    .unwrap();
+    let left: Vec<_> = left.iter().map(|intent| intent.workspace).collect();
+    assert_eq!(left, [Some([0x42; 32])]);
+    std::fs::remove_dir_all(home).unwrap();
+}

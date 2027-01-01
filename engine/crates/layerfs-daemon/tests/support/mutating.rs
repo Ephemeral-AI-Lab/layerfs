@@ -68,7 +68,7 @@ pub fn shell(identity: u32, script: &str) -> Output {
 /// Bounded wait for asynchronous RELEASE and post-reply releases to finish.
 pub fn quiet(h: &Harness, token: WorkspaceToken) {
     until("connection quiescent", || {
-        let work = h.status(token).kernel.unwrap().work.unwrap();
+        let work = h.mount_work(token);
         work.active == 0
     });
 }
@@ -253,7 +253,7 @@ pub fn bytes_of(length: usize, seed: u8) -> Vec<u8> {
 /// Requests the daemon has received on this mount so far, of every kind.
 pub fn frames(h: &Harness, token: WorkspaceToken) -> u64 {
     quiet(h, token);
-    let work = h.status(token).kernel.unwrap().work.unwrap();
+    let work = h.mount_work(token);
     work.served + work.inline + work.refused
 }
 /// Per-opcode frame counts out of a Debug-rendered drain receipt.

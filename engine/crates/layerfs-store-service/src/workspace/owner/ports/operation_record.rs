@@ -31,17 +31,6 @@ impl OwnerClient {
     }
 }
 impl OverlayOperationRecords for OwnerClient {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<bool>> {
-        self.record((scope, key), |db, (scope, key)| {
-            db.indexed_operation_record_contains(scope, key)
-                .map_err(Into::into)
-        })
-        .map(OperationRecordReply::owned)
-    }
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -74,25 +63,6 @@ impl OverlayOperationRecords for OwnerClient {
         self.record((scope, changes), |db, (scope, changes)| {
             OverlayOperationRecords::operation_record_apply(db, scope, changes)
         })
-    }
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.record(
-            (scope, kind, excluded),
-            |db, (scope, kind, excluded)| match excluded {
-                Some(root) => db
-                    .indexed_operation_record_first_keys(scope, kind, root)
-                    .map_err(Into::into),
-                None => db
-                    .indexed_operation_record_keys(scope, kind, None)
-                    .map_err(Into::into),
-            },
-        )
-        .map(OperationRecordReply::owned)
     }
     fn operation_record_keys_after(
         &self,
