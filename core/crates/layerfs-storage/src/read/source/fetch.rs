@@ -7,7 +7,7 @@ use crate::{
     location::{LocatedObject, ObjectLocation, PackDomain, PackInfo, SignatureRow, Source},
     pack::layout,
     policy::{DEPENDENCY_PACK_CACHE_BYTES, READ_OBJECT_LIMIT, SINGLETON_PACK_LIMIT},
-    port::PackPersistence,
+    port::{PackPersistence, PersistenceError},
 };
 use layerfs_content::{inode_leaf::INODE_VALUE_BYTES, ObjectId, ObjectRole};
 use std::{
@@ -413,24 +413,26 @@ impl Fetch {
             super::joined::locate_again(chunks, packs, &mut missing);
         }
         let missing: Vec<_> = missing.into_iter().collect();
-        // The whole demand is protected from eviction, searched sorted.
-        let mut protected = Vec::new();
-        if !missing.is_empty() || !held.is_empty() {
-            protected = ids.to_vec();
-            protected.sort_unstable();
-        }
-        for page in held.chunks(READ_OBJECT_LIMIT) {
-            {
-                let mut cache = self.locators.borrow_mut();
-                if cache.len().saturating_add(page.len()) > READ_OBJECT_LIMIT {
-                    let work = cache.make_room(page.len(), &protected);
-                    self.note(|c| {
-                        c.locator_evictions += work.removed;
-                        c.locator_eviction_probes += work.probes;
-                        c.locator_second_chances += work.second_chances;
-                    });
-                }
+        // Protect the entire demand, sorting it only if eviction is necessary.
+        let mut protected = None;
+        let mut make_room = |count| {
+            let mut cache = self.locators.borrow_mut();
+            if cache.len().saturating_add(count) > READ_OBJECT_LIMIT {
+                let keep = protected.get_or_insert_with(|| {
+                    let mut keep = ids.to_vec();
+                    keep.sort_unstable();
+                    keep
+                });
+                let work = cache.make_room(count, keep);
+                self.note(|c| {
+                    c.locator_evictions += work.removed;
+                    c.locator_eviction_probes += work.probes;
+                    c.locator_second_chances += work.second_chances;
+                });
             }
+        };
+        for page in held.chunks(READ_OBJECT_LIMIT) {
+            make_room(page.len());
             for row in page {
                 self.remember_pack(row.pack)?;
                 let mut cache = self.locators.borrow_mut();
@@ -466,17 +468,7 @@ impl Fetch {
                 self.admit_joined_packs(packs, &rows, bodies, all_domains)?;
             }
             self.tell_places(&rows, &chains);
-            {
-                let mut cache = self.locators.borrow_mut();
-                if cache.len().saturating_add(rows.len()) > READ_OBJECT_LIMIT {
-                    let work = cache.make_room(rows.len(), &protected);
-                    self.note(|c| {
-                        c.locator_evictions += work.removed;
-                        c.locator_eviction_probes += work.probes;
-                        c.locator_second_chances += work.second_chances;
-                    });
-                }
-            }
+            make_room(rows.len());
             self.install_chains(&rows, chains);
             for row in rows {
                 self.remember_pack(row.pack)?;
@@ -505,27 +497,61 @@ impl Fetch {
         }
         Ok(())
     }
-    /// How many of `packs` (pack ids in physical order, repeated per object)
-    /// form the next cohort: at least one, and while their distinct located
-    /// lengths fit [`DEPENDENCY_PACK_CACHE_BYTES`] together. A pack whose
-    /// length is not located counts as the whole bound.
-    pub(crate) fn cohort(&self, packs: impl Iterator<Item = i64>) -> usize {
-        let descriptors = self.descriptors.borrow();
-        let (mut count, mut bytes, mut last) = (0, 0_usize, None);
-        for id in packs {
-            if last != Some(id) {
-                let length = descriptors
-                    .get(&id)
-                    .map_or(DEPENDENCY_PACK_CACHE_BYTES, |info| info.length);
-                if count > 0 && bytes.saturating_add(length) > DEPENDENCY_PACK_CACHE_BYTES {
-                    break;
-                }
-                bytes = bytes.saturating_add(length);
-                last = Some(id);
-            }
-            count += 1;
+    /// The next page in physical order. Without a group page, charge each
+    /// distinct pack once, including hits. Only one oversized pack can lead.
+    pub(crate) fn cohort(
+        &self,
+        rows: &[ObjectLocation],
+        packs: &mut crate::encoding::PackCache,
+        onward: bool,
+    ) -> StorageResult<usize> {
+        let covered = self.page(rows.chunks(1), packs, onward)?;
+        if covered != 0 {
+            return Ok(covered);
         }
-        count
+        let limit = self
+            .metadata
+            .whole_pack_bytes()
+            .min(crate::policy::PACK_LIMIT);
+        let each = self.refused.borrow().is_some();
+        let (mut count, mut bytes) = (0, 0usize);
+        let mut keep = Vec::new();
+        let mut ids = Vec::new();
+        let mut classified = Vec::new();
+        let descriptors = self.descriptors.borrow();
+        for run in rows.chunk_by(|a, b| a.pack_id == b.pack_id) {
+            let id = run[0].pack_id;
+            let info = descriptors.get(&id);
+            let length = info.map_or(DEPENDENCY_PACK_CACHE_BYTES, |info| info.length);
+            if count > 0 && bytes.saturating_add(length) > DEPENDENCY_PACK_CACHE_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(length);
+            count += run.len();
+            if limit <= crate::port::PACK_READ_PREFIX_BYTES || length > limit {
+                continue;
+            }
+            if let Some(info) = info {
+                keep.push((id, length));
+                if !packs.contains_key(&id) {
+                    if each {
+                        classified.push(*info);
+                    } else {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        drop(descriptors);
+        if ids.len() + classified.len() >= 2 {
+            packs.reserve(&keep)?;
+            if each {
+                self.whole_packs_each(classified, packs)?;
+            } else {
+                self.metadata_packs(&ids, packs)?;
+            }
+        }
+        Ok(count)
     }
     /// Keeps a descriptor a source gave, and confirms one only a chain member
     /// named (#758, `remember_member_pack`). Every caller confirms: locate
@@ -595,7 +621,7 @@ impl Fetch {
         let mut seen = BTreeSet::new();
         for row in rows {
             let (info, body) = row.into_parts();
-            if !ids.contains(&info.pack_id) || !seen.insert(info.pack_id) {
+            if ids.binary_search(&info.pack_id).is_err() || !seen.insert(info.pack_id) {
                 return Err(StorageError::Integrity("metadata pack descriptor"));
             }
             validate_frame(info, &body)?;
@@ -605,51 +631,6 @@ impl Fetch {
             packs.insert(info.pack_id, body)?;
         }
         Ok(())
-    }
-    /// Takes the uncached packs of one demand in one `read_packs` call when
-    /// the provider takes packs whole ([`PackPersistence::whole_pack_bytes`]
-    /// above the control prefix) and there are at least two of them; one
-    /// pack goes through its own acquisition at the same cost. Only packs
-    /// whose descriptors the demand located and that the provider would take
-    /// whole are read, within the pack cache's byte bound, so the cache keeps
-    /// every one; the others are acquired as before.
-    pub(crate) fn whole_packs(
-        &self,
-        ids: &[i64],
-        packs: &mut crate::encoding::PackCache,
-    ) -> StorageResult<()> {
-        let limit = self.metadata.whole_pack_bytes();
-        if limit <= crate::port::PACK_READ_PREFIX_BYTES {
-            return Ok(());
-        }
-        // The demand's whole packs, kept or wanted, within the cache bound;
-        // reserving them first keeps a kept one from being evicted by the read.
-        let mut cohort = Vec::new();
-        let mut wanted = Vec::new();
-        let mut bytes = 0usize;
-        {
-            let descriptors = self.descriptors.borrow();
-            for id in ids.iter().copied().collect::<BTreeSet<_>>() {
-                let Some(info) = descriptors.get(&id) else {
-                    continue;
-                };
-                if info.length > limit.min(crate::policy::PACK_LIMIT)
-                    || bytes + info.length > DEPENDENCY_PACK_CACHE_BYTES
-                {
-                    continue;
-                }
-                bytes += info.length;
-                cohort.push((id, info.length));
-                if !packs.contains_key(&id) {
-                    wanted.push(id);
-                }
-            }
-        }
-        if wanted.len() < 2 {
-            return Ok(());
-        }
-        packs.reserve(&cohort)?;
-        self.metadata_packs(&wanted, packs)
     }
     fn payload(&self, info: PackInfo) -> StorageResult<Arc<Vec<u8>>> {
         if let Some((held, body)) = self.held_body(info.pack_id) {
@@ -704,6 +685,10 @@ impl Source for Fetch {
         false
     }
     fn location(&self, id: ObjectId, _ceiling: i64) -> StorageResult<Option<ObjectLocation>> {
+        if let Some(row) = self.locators.borrow().get(&id) {
+            self.note(|c| c.locator_hits += 1);
+            return Ok(Some(row.location));
+        }
         self.locate(&[id])?;
         Ok(self.locators.borrow().get(&id).map(|row| row.location))
     }
@@ -782,10 +767,11 @@ impl Source for Fetch {
         let reply = self.waited(PortWait::Pack, || {
             self.metadata.read_scoped_pack(id, &mut plan)
         });
-        if let Some(error) = plan.error {
-            return Err(error);
-        }
-        let reply = reply?;
+        // A planner rejection explains Malformed. A session failure still ends the call.
+        let reply = match (reply, plan.error) {
+            (Err(PersistenceError::Malformed) | Ok(_), Some(error)) => return Err(error),
+            (reply, _) => reply?,
+        };
         let info = match &reply {
             crate::port::AcquiredPackRead::Whole(row) => row.info(),
             crate::port::AcquiredPackRead::Units(row) => row.info(),
@@ -900,6 +886,10 @@ impl Source for Fetch {
         location: &ObjectLocation,
         packs: &mut crate::encoding::PackCache,
     ) -> StorageResult<()> {
+        // Only skip speculative planning. The stored record still decides its base.
+        if location.base.is_none() && self.hints.borrow().is_empty() {
+            return Ok(());
+        }
         self.prefetch_groups(std::slice::from_ref(location), packs)
     }
     fn locate_ahead(

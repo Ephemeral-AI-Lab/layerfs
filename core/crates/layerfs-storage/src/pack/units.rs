@@ -40,17 +40,14 @@ impl PackUnit {
         if PackDomain::for_lane(header.lane) != info.domain {
             return Err(StorageError::Integrity("sealed pack length/domain"));
         }
-        let views: Vec<_> = layout::directory_group_views(prefix, header)?
-            .into_iter()
-            .enumerate()
-            .collect();
+        let views = layout::directory_group_views(prefix, header)?;
         if header.lane == layout::PackLane::Singleton {
             return Err(StorageError::Integrity(
                 "singleton requires whole pack acquisition",
             ));
         }
         let mut units = Vec::new();
-        let mut prior = None;
+        let mut prior_end = 0;
         for (range, body) in pieces {
             if body.len() != range.length {
                 return Err(StorageError::Integrity("selected group length"));
@@ -59,22 +56,23 @@ impl PackUnit {
                 .offset
                 .checked_add(range.length)
                 .ok_or(StorageError::Integrity("selected group end"))?;
-            let chosen: Vec<_> = views
-                .iter()
-                .filter(|(_, view)| view.start >= range.offset && view.end <= end)
-                .copied()
-                .collect();
-            if chosen.first().map(|(_, view)| view.start) != Some(range.offset)
-                || chosen.last().map(|(_, view)| view.end) != Some(end)
+            // The validated directory is contiguous. A piece must start and
+            // end on group boundaries and follow every earlier piece.
+            let number = views.partition_point(|view| view.start < range.offset);
+            let stop = views.partition_point(|view| view.end <= end);
+            let chosen = views
+                .get(number..stop)
+                .ok_or(StorageError::Integrity("selected complete group extent"))?;
+            if chosen.first().map(|view| view.start) != Some(range.offset)
+                || chosen.last().map(|view| view.end) != Some(end)
             {
                 return Err(StorageError::Integrity("selected complete group extent"));
             }
-            if chosen.len() == 1 {
-                let (number, view) = chosen[0];
-                if prior.is_some_and(|old| old >= number) {
-                    return Err(StorageError::Integrity("selected group order"));
-                }
-                prior = Some(number);
+            if number < prior_end {
+                return Err(StorageError::Integrity("selected group order"));
+            }
+            prior_end = stop;
+            if let &[view] = chosen {
                 units.push(Self {
                     info,
                     number,
@@ -83,18 +81,14 @@ impl PackUnit {
                     body,
                 });
             } else {
-                for (number, view) in chosen {
-                    if prior.is_some_and(|old| old >= number) {
-                        return Err(StorageError::Integrity("selected group order"));
-                    }
-                    prior = Some(number);
+                for (offset, &view) in chosen.iter().enumerate() {
                     let selected = body
                         .get(view.start - range.offset..view.end - range.offset)
                         .ok_or(StorageError::Integrity("coalesced group extent"))?
                         .to_vec();
                     units.push(Self {
                         info,
-                        number,
+                        number: number + offset,
                         header,
                         view,
                         body: selected,
