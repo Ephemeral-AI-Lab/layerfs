@@ -50,18 +50,37 @@ impl<R> RegionPool<R> {
         regions.idle.pop()
     }
 
+    /// Temporarily excludes a sleeping encode-ahead worker's retained region
+    /// from active concurrency so concurrent finishing Saves do not retain
+    /// extra idle regions. Every call must be paired with [`Self::resume_borrow`]
+    /// before returning or dropping the region.
+    pub(crate) fn suspend_borrow(&self) {
+        let mut regions = self.regions();
+        regions.lent = regions.lent.saturating_sub(1);
+    }
+
+    /// Restores a sleeping encode-ahead worker's borrow count before it resumes
+    /// or returns its region.
+    pub(crate) fn resume_borrow(&self) {
+        let mut regions = self.regions();
+        regions.lent += 1;
+    }
+
     /// Ends one use. `region` is the user's region, `None` when it never held
-    /// one. Regions past the bound are freed, outside the lock.
+    /// one. Keeps the most recently returned regions up to the bound (LIFO),
+    /// so a Save-thread region returned after woken workers replaces an older
+    /// dirtied worker region; surplus regions are freed outside the lock.
     pub fn give_back(&self, region: Option<R>) {
         let processors =
             *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
-        let surplus = {
+        let surplus: Vec<R> = {
             let mut regions = self.regions();
             regions.lent = regions.lent.saturating_sub(1);
             regions.idle.extend(region);
             let bound = regions.lent.clamp(1, processors);
             let keep = bound.min(regions.idle.len());
-            regions.idle.split_off(keep)
+            let drop_count = regions.idle.len().saturating_sub(keep);
+            regions.idle.drain(..drop_count).collect()
         };
         drop(surplus);
     }
