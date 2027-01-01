@@ -262,7 +262,7 @@ impl ReadMethod {
                         matches!(value, SdkValue::Text(_))
                     }
                     "ignoreCase" => matches!(value, SdkValue::Bool(_)),
-                    "pageSize" | "pagePos" | "page" => matches!(value, SdkValue::Int(_)),
+                    "pageSize" | "pagePos" => matches!(value, SdkValue::Int(_)),
                     "afterPath" => matches!(value, SdkValue::Text(_)),
                     "patterns" if !grep => text_list(value),
                     _ if !grep => false,

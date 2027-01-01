@@ -202,12 +202,12 @@ fn grep_omits_hidden_hits_and_refuses_a_hidden_target() {
             ("branch", text("work")),
             ("pattern", text("needle")),
             ("path", text("/")),
-            ("page", SdkValue::Int(1)),
             ("pageSize", SdkValue::Int(1)),
         ],
     );
     assert_eq!(items(&paged).len(), 1, "{paged:?}");
     assert_eq!(items(&paged)[0].get_text("path"), Some("/b"));
+    assert!(!paged.get_bool("hasMore"), "{paged:?}");
 
     // A post-frontier re-creation is searched again.
     fixture.call(
@@ -385,23 +385,24 @@ fn paged_list_and_glob_skip_hidden_entries_before_paging() {
         vec![
             ("branch", text("work")),
             ("path", text("/")),
-            ("page", SdkValue::Int(1)),
             ("pageSize", SdkValue::Int(1)),
         ],
     );
     assert_eq!(paths(&first), vec!["/b"], "{first:?}");
     assert_eq!(first.get_int("removed_count"), Some(2));
+    assert_eq!(first.get_text("nextAfterName"), Some("b"), "{first:?}");
     let second = fixture.call(
         "file.list",
         vec![
             ("branch", text("work")),
             ("path", text("/")),
-            ("page", SdkValue::Int(2)),
+            ("afterName", text("b")),
             ("pageSize", SdkValue::Int(1)),
         ],
     );
     assert_eq!(paths(&second), vec!["/c"], "{second:?}");
     assert_eq!(second.get_int("removed_count"), Some(2));
+    assert!(!second.get_bool("hasMore"), "{second:?}");
 
     // A legacy numeric page also counts only visible matches.
     let legacy = fixture.call(
@@ -440,24 +441,29 @@ fn paged_list_and_glob_skip_hidden_entries_before_paging() {
             ("branch", text("work")),
             ("pattern", text("/*")),
             ("path", text("/")),
-            ("page", SdkValue::Int(1)),
             ("pageSize", SdkValue::Int(1)),
         ],
     );
-    assert_eq!(items(&glob_first).len(), 1, "{glob_first:?}");
+    assert_eq!(paths(&glob_first), vec!["/b"], "{glob_first:?}");
     assert_eq!(glob_first.get_int("removed_count"), Some(2));
+    assert_eq!(
+        glob_first.get_text("nextAfterPath"),
+        Some("/b"),
+        "{glob_first:?}"
+    );
     let glob_second = fixture.call(
         "file.glob",
         vec![
             ("branch", text("work")),
             ("pattern", text("/*")),
             ("path", text("/")),
-            ("page", SdkValue::Int(2)),
+            ("afterPath", text("/b")),
             ("pageSize", SdkValue::Int(1)),
         ],
     );
-    assert_eq!(items(&glob_second).len(), 1, "{glob_second:?}");
+    assert_eq!(paths(&glob_second), vec!["/c"], "{glob_second:?}");
     assert_eq!(glob_second.get_int("removed_count"), Some(2));
+    assert!(!glob_second.get_bool("hasMore"), "{glob_second:?}");
     fixture.cleanup();
 }
 
@@ -490,21 +496,21 @@ fn list_counts_existing_direct_hidden_children_across_windows() {
         remove(&fixture, path);
     }
 
-    let list = |pagination| {
-        fixture.call(
-            "file.list",
-            vec![
-                ("branch", text("work")),
-                ("path", text("/listed")),
-                ("pageSize", SdkValue::Int(1)),
-                pagination,
-            ],
-        )
+    let list = |pagination: Option<(&str, SdkValue)>| {
+        let mut fields = vec![
+            ("branch", text("work")),
+            ("path", text("/listed")),
+            ("pageSize", SdkValue::Int(1)),
+        ];
+        if let Some(extra) = pagination {
+            fields.push(extra);
+        }
+        fixture.call("file.list", fields)
     };
     for (answer, expected) in [
-        (list(("page", SdkValue::Int(1))), "/listed/nested"),
-        (list(("pagePos", SdkValue::Int(1))), "/listed/visible"),
-        (list(("afterName", text("nested"))), "/listed/visible"),
+        (list(None), "/listed/nested"),
+        (list(Some(("pagePos", SdkValue::Int(1)))), "/listed/visible"),
+        (list(Some(("afterName", text("nested")))), "/listed/visible"),
     ] {
         assert_eq!(paths(&answer), vec![expected], "{answer:?}");
         assert_eq!(answer.get_int("removed_count"), Some(65));
@@ -518,7 +524,7 @@ fn list_counts_existing_direct_hidden_children_across_windows() {
         ],
     );
     remove(&fixture, &format!("/listed/{}", hidden_name(64)));
-    let later = list(("page", SdkValue::Int(1)));
+    let later = list(None);
     assert_eq!(
         paths(&later),
         vec![format!("/listed/{}", hidden_name(0))],

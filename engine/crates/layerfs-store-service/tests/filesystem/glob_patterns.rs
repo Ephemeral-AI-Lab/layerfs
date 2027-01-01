@@ -122,7 +122,7 @@ fn several_globs_answer_each_matching_path_once_as_an_entry() {
 }
 
 #[test]
-fn patterns_must_be_globs_and_do_not_combine_with_a_numbered_page() {
+fn patterns_must_be_globs_and_list_glob_grep_reject_numbered_page() {
     let fixture = seeded("glob-patterns-refused");
     for patterns in [
         t("*.md"),
@@ -141,19 +141,37 @@ fn patterns_must_be_globs_and_do_not_combine_with_a_numbered_page() {
             .expect_err("not a list of globs");
         assert_eq!(refusal.code, "InvalidInput", "{patterns:?}: {refusal:?}");
     }
-    let refusal = fixture
-        .try_call(
-            "file.glob",
-            vec![
-                ("branch", t("work")),
-                ("pattern", t("*.txt")),
-                ("patterns", SdkValue::List(vec![t("*.md")])),
-                ("page", SdkValue::Int(1)),
-                ("pageSize", SdkValue::Int(10)),
-            ],
-        )
-        .expect_err("a numbered page");
-    assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
+    for page_val in [SdkValue::Int(1), SdkValue::Int(2), SdkValue::Null] {
+        for (method, mut fields) in [
+            ("file.list", vec![("branch", t("work")), ("path", t("/"))]),
+            (
+                "file.glob",
+                vec![("branch", t("work")), ("pattern", t("*.txt"))],
+            ),
+            (
+                "file.glob",
+                vec![
+                    ("branch", t("work")),
+                    ("pattern", t("*.txt")),
+                    ("patterns", SdkValue::List(vec![t("*.md")])),
+                ],
+            ),
+            (
+                "file.grep",
+                vec![("branch", t("work")), ("pattern", t("x"))],
+            ),
+        ] {
+            fields.push(("page", page_val.clone()));
+            fields.push(("pageSize", SdkValue::Int(10)));
+            let refusal = fixture
+                .try_call(method, fields)
+                .expect_err("numbered page must be refused");
+            assert_eq!(
+                refusal.code, "InvalidInput",
+                "{method} page={page_val:?}: {refusal:?}"
+            );
+        }
+    }
     fixture.cleanup();
 }
 

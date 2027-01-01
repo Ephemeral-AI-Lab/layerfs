@@ -1,7 +1,6 @@
 //! `file.list` of a directory none of whose direct children is hidden while
 //! the project holds active markers elsewhere: its `pagePos` and `afterName`
-//! pages answer exactly what they answer with no marker at all, and exactly
-//! its numbered pages. The zero hidden count is what lets such a page skip its
+//! pages answer exactly what they answer with no marker at all. The zero hidden count is what lets such a page skip its
 //! per-entry filter, so each boundary of that count is pinned: a direct
 //! child's marker at, above and below the snapshot, a hidden child recreated
 //! and then deleted above the frontier, a marker below a listed child, a name
@@ -70,21 +69,19 @@ fn list(fixture: &Fixture, fields: Vec<(&str, SdkValue)>) -> Result<SdkValue, Sd
     fixture.try_call("file.list", fields)
 }
 
-/// The three ways a listing is paged.
+/// The two ways a listing is paged.
 #[derive(Clone, Copy, Debug)]
 enum Paging {
     /// `pagePos`, a number of entries skipped.
     Position,
     /// `afterName`, the last name of the page before.
     AfterName,
-    /// The numbered `page` arm.
-    Numbered,
 }
 
 /// Every page of the listing of `path` on `branch`, `size` entries a page,
 /// each answer whole and in order.
 fn walk(fixture: &Fixture, branch: &str, path: &str, size: i64, paging: Paging) -> Vec<SdkValue> {
-    let (mut position, mut number) = (0, 1);
+    let mut position = 0;
     let mut after: Option<String> = None;
     let mut pages = Vec::new();
     loop {
@@ -101,7 +98,6 @@ fn walk(fixture: &Fixture, branch: &str, path: &str, size: i64, paging: Paging) 
                     fields.push(("afterName", text(after)));
                 }
             }
-            Paging::Numbered => fields.push(("page", SdkValue::Int(number))),
             Paging::Position => {}
         }
         let keyed = after.is_some();
@@ -120,7 +116,6 @@ fn walk(fixture: &Fixture, branch: &str, path: &str, size: i64, paging: Paging) 
                 }
                 after = Some(page.get_text("nextAfterName").unwrap().to_owned());
             }
-            Paging::Numbered => number += 1,
         }
     }
 }
@@ -161,7 +156,7 @@ fn planted(source: &Path) -> usize {
 fn unrelated_markers_leave_every_page_as_it_was_without_them() {
     let fixture = Fixture::new("list-zero-hidden", planted);
     fixture.fork("work");
-    let arms = [Paging::Position, Paging::AfterName, Paging::Numbered];
+    let arms = [Paging::Position, Paging::AfterName];
     let plain: Vec<_> = arms
         .iter()
         .map(|paging| walk(&fixture, "work", "/target", 7, *paging))
@@ -199,9 +194,8 @@ fn unrelated_markers_leave_every_page_as_it_was_without_them() {
         );
         assert_eq!(removed(&marked), vec![0; 15]);
     }
-    // Both positional kinds and the numbered arm list the same entries.
-    assert_eq!(listed(&plain[0]), listed(&plain[2]));
-    assert_eq!(listed(&plain[1]), listed(&plain[2]));
+    // Both positional and cursor paging list the same entries.
+    assert_eq!(listed(&plain[0]), listed(&plain[1]));
     fixture.cleanup();
 }
 
@@ -526,11 +520,11 @@ fn a_hidden_directory_refuses_removed_and_a_bad_cursor_refuses_invalid_input() {
     for (extra, expected) in [
         (
             vec![("afterName", text("a")), ("pagePos", SdkValue::Int(0))],
-            "afterName cannot be combined with page or pagePos",
+            "afterName cannot be combined with pagePos",
         ),
         (
             vec![("afterName", text("a")), ("page", SdkValue::Int(1))],
-            "afterName cannot be combined with page or pagePos",
+            "page is not supported; use cursor pagination or pagePos",
         ),
         (vec![("afterName", text(""))], "invalid afterName"),
         (vec![("afterName", text("a/b"))], "invalid afterName"),
@@ -552,7 +546,7 @@ fn a_hidden_directory_refuses_removed_and_a_bad_cursor_refuses_invalid_input() {
 /// A marker on the listed folder itself, stale once the folder is made again
 /// above its frontier, hides nothing in it or below it: the count is zero, so
 /// the `pagePos` and `afterName` pages skip their filter, and they list
-/// exactly the new entries, as the numbered arm does. `main`, older than the
+/// exactly the new entries. `main`, older than the
 /// frontier, still holds the folder hidden.
 #[test]
 fn a_stale_marker_on_the_listed_folder_itself_hides_nothing_in_it() {
@@ -576,7 +570,7 @@ fn a_stale_marker_on_the_listed_folder_itself_hides_nothing_in_it() {
         .map(|index| format!("/target/n{index}"))
         .chain(["/target/sub".to_owned()])
         .collect();
-    for paging in [Paging::Position, Paging::AfterName, Paging::Numbered] {
+    for paging in [Paging::Position, Paging::AfterName] {
         let pages = walk(&fixture, "work", "/target", 2, paging);
         assert_eq!(listed(&pages), expected, "{paging:?}: {pages:?}");
         assert_eq!(removed(&pages), vec![0; 4], "{paging:?}");
@@ -600,8 +594,8 @@ fn a_stale_marker_on_the_listed_folder_itself_hides_nothing_in_it() {
 /// A marker in a sibling folder whose name the listed folder's name
 /// prefixes, `/target2/f001` or `/target-x/f001` beside `/target/f001`, is no
 /// direct child of `/target`: it counts zero there, so the `pagePos` and
-/// `afterName` pages skip their filter and list every entry, as the numbered
-/// arm does; in its own folder it hides and counts.
+/// `afterName` pages skip their filter and list every entry; in its own folder
+/// it hides and counts.
 #[test]
 fn a_marker_in_a_folder_the_listed_name_prefixes_counts_zero() {
     let fixture = Fixture::new("list-prefix-folder", |source| {
@@ -620,7 +614,7 @@ fn a_marker_in_a_folder_the_listed_name_prefixes_counts_zero() {
     }
 
     let expected = ["/target/f000", "/target/f001", "/target/f002"];
-    for paging in [Paging::Position, Paging::AfterName, Paging::Numbered] {
+    for paging in [Paging::Position, Paging::AfterName] {
         let pages = walk(&fixture, "work", "/target", 2, paging);
         assert_eq!(listed(&pages), expected, "{paging:?}: {pages:?}");
         assert_eq!(removed(&pages), [0, 0], "{paging:?}");

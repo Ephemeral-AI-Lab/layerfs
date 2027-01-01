@@ -50,17 +50,17 @@ fn glob(fixture: &Fixture, pattern: &str, path: &str) -> SdkValue {
     )
 }
 
-fn paged_glob(fixture: &Fixture, pattern: &str, page: i64, page_size: i64) -> SdkValue {
-    fixture.call(
-        "file.glob",
-        vec![
-            ("branch", text("work")),
-            ("pattern", text(pattern)),
-            ("path", text("/")),
-            ("page", SdkValue::Int(page)),
-            ("pageSize", SdkValue::Int(page_size)),
-        ],
-    )
+fn paged_glob(fixture: &Fixture, pattern: &str, after: Option<&str>, page_size: i64) -> SdkValue {
+    let mut fields = vec![
+        ("branch", text("work")),
+        ("pattern", text(pattern)),
+        ("path", text("/")),
+        ("pageSize", SdkValue::Int(page_size)),
+    ];
+    if let Some(after) = after {
+        fields.push(("afterPath", text(after)));
+    }
+    fixture.call("file.glob", fields)
 }
 
 fn matched(value: &SdkValue) -> Vec<&str> {
@@ -275,12 +275,14 @@ fn glob_removed_count_counts_the_hidden_results_at_any_depth_on_every_page() {
 
     // The count is page-independent: every page of the same glob reports the
     // same total while its items carry only the visible matches.
-    let first = paged_glob(&fixture, "/**", 1, 2);
+    let first = paged_glob(&fixture, "/**", None, 2);
     assert_eq!(matched(&first), vec!["/b.txt", "/e"], "{first:?}");
     assert_eq!(first.get_int("removed_count"), Some(5), "{first:?}");
-    let second = paged_glob(&fixture, "/**", 2, 2);
+    let next = first.get_text("nextAfterPath").unwrap();
+    let second = paged_glob(&fixture, "/**", Some(next), 2);
     assert_eq!(matched(&second), vec!["/e/h.txt"], "{second:?}");
     assert_eq!(second.get_int("removed_count"), Some(5), "{second:?}");
+    assert_eq!(second.get_text("nextAfterPath"), None, "{second:?}");
     fixture.cleanup();
 }
 

@@ -735,14 +735,15 @@ layerfs-store-service	compare	history_diff_oracle::change_walk_equals_the_full_w
 layerfs-store-service	compare	wide_namespaces::equal_roots_require_no_namespace_scan	0.5
 layerfs-store-service	diff_page_memory	a_page_of_large_files_reads_their_contents_a_part_at_a_time	0.6
 layerfs-store-service	families	branch_count::fork_and_branch_reads_are_independent_of_branch_count	0.5
+layerfs-store-service	filesystem	grep_reads::grep_admits_delivered_prefixes_of_large_text_and_binary_files	0.6
 layerfs-store-service	filesystem	grep_reads::grep_keyset_pages_equal_one_unpaged_scan	2.3
+layerfs-store-service	filesystem	list_entries::cursor_list_and_glob_traverse_10020_entries_in_50_item_pages	4.3
 layerfs-store-service	filesystem	search_demands::a_wide_walk_makes_no_demand_for_the_folders_ahead_alone	0.6
 layerfs-store-service	filesystem	text_scan::grep_and_read_give_the_window_scan_results	8.8
 layerfs-store-service	history	ancestry_oracle::bounded_ancestry_equals_the_whole_history_walk	2.2
 layerfs-store-service	history	depth::merge_and_publish_are_independent_of_history_depth	0.9
 layerfs-store-service	history	level_walk::the_budget_edge_and_a_chunk_of_more_names_than_one_inode_read	1.1
 layerfs-store-service	history	merge_base_candidates::c_random_merge_graphs_equal_the_reference	0.5
-layerfs-store-service	history	saved_namespace_pages::sequential_list_and_glob_pages_cross_the_replay_budget_using_indexed_boundaries	1.3
 layerfs-store-service	history	scale_lineage_cap::a_commits_since_the_layer	0.6
 layerfs-store-service	history	scale_lineage_cap::b_layers_between_two_sides	3.2
 layerfs-store-service	history	scale_lineage_cap::c_fork_from_a_deep_commit	0.8

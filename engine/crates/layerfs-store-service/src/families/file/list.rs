@@ -1,9 +1,11 @@
 //! `file.list`.
-use crate::families::args::{invalid, optional_path, paging, snapshot_in, snapshot_target, Answer};
+use crate::families::args::{
+    invalid, optional_path, paging, reject_page, snapshot_in, snapshot_target, Answer,
+};
 use crate::filesystem::cache::Cached;
 use crate::{
     filesystem::{
-        paged::{query, results},
+        paged::results,
         tree::{positional, visibility},
     },
     StoreService,
@@ -30,11 +32,12 @@ impl AuthenticatedObjects for ListingPages<'_> {
 
 /// `list(path?, { branch, commit?, pageSize?, pagePos?, afterName? })`: one window of a directory.
 pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
+    reject_page(args)?;
     let after = match args.get("afterName") {
         None | Some(SdkValue::Null) => None,
         Some(SdkValue::Text(name)) => {
-            if args.get("page").is_some() || args.get("pagePos").is_some() {
-                return Err(invalid("afterName cannot be combined with page or pagePos"));
+            if args.get("pagePos").is_some() {
+                return Err(invalid("afterName cannot be combined with pagePos"));
             }
             Some(PathName::new(name).map_err(|_| invalid("invalid afterName"))?)
         }
@@ -52,22 +55,12 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
     };
     let entry = visibility::checked(&pages, &snap, &path, &seen)?;
     let removed = seen.hidden_children(&pages, &path, entry.as_ref())?;
-    let answer = if args.get("page").is_some() {
-        results::list(
-            &service.store,
-            &reader,
-            &snap,
-            &path,
-            &seen,
-            query::result_page(args)?,
-        )
-        .map(|value| visibility::with_removed_count(value, removed))
-    } else {
-        // A zero count is exact for this snapshot's listing, the contract of
-        // `hidden_children`: `checked` refused a hidden directory, so only a
-        // child's own marker could hide an entry, and the count looked up
-        // every such marker's name. Debug builds check each listed entry.
-        let filter = (removed > 0).then_some(&seen);
+    // A zero count is exact for this snapshot's listing, the contract of
+    // `hidden_children`: `checked` refused a hidden directory, so only a
+    // child's own marker could hide an entry, and the count looked up
+    // every such marker's name. Debug builds check each listed entry.
+    let filter = (removed > 0).then_some(&seen);
+    let answer =
         positional::list(&pages, &snap, &path, entry, filter, paging(args), after).map(|value| {
             match filter {
                 Some(_) => visibility::with_removed_count(value, removed),
@@ -85,8 +78,7 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
                     visibility::with_removed_count(value, removed)
                 }
             }
-        })
-    };
+        });
     results::pin(
         &service.store,
         &snap,

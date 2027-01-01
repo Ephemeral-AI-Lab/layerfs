@@ -1,11 +1,11 @@
 //! `file.grep`.
 use crate::families::args::{
-    invalid, optional_path, paging, snapshot_in, snapshot_target, text, Answer,
+    invalid, optional_path, paging, reject_page, snapshot_in, snapshot_target, text, Answer,
 };
 use crate::filesystem::cache::Cached;
 use crate::{
     filesystem::{
-        paged::{continuation, query, results},
+        paged::{continuation, results},
         root::Snap,
         text::{grep::Options, search},
         tree::{positional, visibility},
@@ -17,6 +17,7 @@ use layerfs_protocol::sdk::SdkValue;
 
 /// `grep(pattern, { branch, commit?, path?, pageSize?, pagePos? })`: literal matches per line in text files.
 pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
+    reject_page(args)?;
     let (stack, reader, name) = snapshot_target(service, args)?;
     // The call's caches, from the root's open on (#818 R4).
     let cached = Cached::new(&reader)?;
@@ -43,28 +44,6 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
         .map(|path| visibility::checked(&memo, &snap, path, &seen))
         .transpose()?;
     let filters = search::Filters::of(args)?;
-    if args.get("page").is_some() {
-        if filters.any() || options.extended {
-            return Err(crate::families::args::invalid(
-                "page cannot be combined with include, exclude or ignoreCase",
-            ));
-        }
-        return results::pin(
-            &service.store,
-            &snap,
-            &saved.record,
-            &saved.recorded,
-            results::grep(
-                &service.store,
-                &reader,
-                &snap,
-                pattern,
-                path.as_deref().unwrap_or("/"),
-                &seen,
-                query::result_page(args)?,
-            ),
-        );
-    }
     let mut roots = std::collections::BTreeMap::new();
     if let Some((path, entry)) = path.as_ref().zip(first) {
         roots.insert(

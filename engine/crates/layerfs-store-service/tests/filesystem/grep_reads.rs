@@ -732,3 +732,55 @@ fn grep_refuses_orphan_and_mixed_keyset_fields() {
     );
     fixture.cleanup();
 }
+
+#[test]
+fn grep_admits_delivered_prefixes_of_large_text_and_binary_files() {
+    let fixture = Fixture::new("sdk-grep-large-prefix", |source| {
+        let mut data = vec![b'x'; 17 * 1024 * 1024];
+        data[0] = 0;
+        fs::write(source.join("a"), &data).unwrap();
+        data[..14].copy_from_slice(b"needle\nneedle\n");
+        fs::write(source.join("b"), &data).unwrap();
+        2
+    });
+    let base = vec![
+        ("branch", SdkValue::text("main")),
+        ("path", SdkValue::text("/")),
+        ("pattern", SdkValue::text("needle")),
+        ("pageSize", SdkValue::Int(1)),
+    ];
+    let first = fixture.call("file.grep", base.clone());
+    let Some(SdkValue::List(first_items)) = first.get("items") else {
+        panic!("missing items: {first:?}");
+    };
+    assert_eq!(first_items.len(), 1);
+    assert_eq!(first_items[0].get_text("path"), Some("/b"));
+    assert_eq!(first_items[0].get_int("line"), Some(1));
+    assert!(first.get_bool("hasMore"));
+    assert_eq!(first.get_int("skipped"), Some(1));
+
+    let resume = first.get("nextResume").expect("nextResume after first hit");
+    let mut second_args = base;
+    for (field, arg) in [
+        ("path", "afterPath"),
+        ("root", "afterRoot"),
+        ("offset", "afterOffset"),
+        ("line", "afterLine"),
+        ("proof", "afterProof"),
+        ("skipped", "afterSkipped"),
+    ] {
+        if let Some(value) = resume.get(field) {
+            second_args.push((arg, value.clone()));
+        }
+    }
+    let second = fixture.call("file.grep", second_args);
+    let Some(SdkValue::List(second_items)) = second.get("items") else {
+        panic!("missing items: {second:?}");
+    };
+    assert_eq!(second_items.len(), 1);
+    assert_eq!(second_items[0].get_text("path"), Some("/b"));
+    assert_eq!(second_items[0].get_int("line"), Some(2));
+    assert!(!second.get_bool("hasMore"));
+    assert_eq!(second.get_int("skipped"), Some(1));
+    fixture.cleanup();
+}
