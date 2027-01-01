@@ -495,7 +495,7 @@ const ARGS: &[(&str, &str, &str)] = &[
     (
         "workspace.mount",
         "force",
-        "end the project's Store daemon there and close its Workspaces (uncommitted changes lost), then start another, when it is busy, was started with another address or login of its Store or, with --host, runs another build and serves Workspaces; without it such a mount is refused (Busy, or Unavailable for the address or login), naming them",
+        "end the project's Store daemon there and close its Workspaces (uncommitted changes lost), then start another, when it is busy or, with --host, runs another build and serves Workspaces; without it such a mount is refused Busy, naming them. A live daemon is otherwise used as it is: a PostgreSQL Store's address and login change only while nothing uses it",
     ),
     (
         "workspace.exec",

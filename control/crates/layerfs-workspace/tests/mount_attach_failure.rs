@@ -20,7 +20,6 @@ use layerfs_sandbox::lifecycle::registry::{SandboxState, ENVIRONMENTS, SANDBOXES
 use layerfs_sandbox::record::{discovery, DaemonRecord, Local, WorkspaceRecord};
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::{Call, Deploy, Host, Message};
-use layerfs_sandbox::route::place::PLACED;
 use layerfs_workspace::route::dispatch;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -362,8 +361,8 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             refused.message.contains(said) && !refused.message.contains("stays bound"),
             "{tag}: {refused:?}"
         );
-        assert!(refused.detail.get_bool(PLACED), "{tag}: {refused:?}");
         assert_eq!(refused.detail.get_text("fix"), None, "{tag}: {refused:?}");
+        assert_eq!(refused.detail.get("placed"), None, "retired: {refused:?}");
         assert!(discovery::workspaces(&paths::sandbox_dir(&home, sandbox))
             .unwrap()
             .is_empty());
@@ -463,7 +462,8 @@ fn a_bind_refused_for_want_of_a_session_is_said_plainly() {
         assert!(!format!("{refusal:?}").contains("Refused {"), "{refusal:?}");
         let fix = refusal.detail.get_text("fix");
         assert_eq!(fix, Some("layerfs store get shop --with live"));
-        assert!(refusal.detail.get_bool(PLACED), "{refusal:?}");
+        assert!(refusal.detail.get_bool("daemon"), "{refusal:?}");
+        assert_eq!(refusal.detail.get("placed"), None, "retired: {refusal:?}");
         assert_eq!(sent.lock().unwrap().len(), 1, "the bind alone was sent");
         let _ = std::fs::remove_dir_all(home);
     }
@@ -475,9 +475,9 @@ fn a_bind_refused_for_want_of_a_session_is_said_plainly() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// Ephemeral-AI-Lab/layerfs#1277: a full daemon the mount was placed on says
-/// so in the refusal, in a Sandbox and in the host environment: its caller
-/// then records that it dials what this mount carried.
+/// A full daemon the mount was placed on says that it runs in the refusal,
+/// in a Sandbox and in the host environment: its caller then keeps its
+/// entry.
 #[test]
 fn a_mount_refused_for_capacity_was_placed() {
     for (tag, sandbox) in [("full", "s1"), ("full-host", "host")] {
@@ -485,7 +485,7 @@ fn a_mount_refused_for_capacity_was_placed() {
         let refusal = answer.unwrap_err();
         assert_eq!(refusal.code, "Capacity", "{refusal:?}");
         assert!(refusal.detail.get_bool("daemon"), "{refusal:?}");
-        assert!(refusal.detail.get_bool(PLACED), "{refusal:?}");
+        assert_eq!(refusal.detail.get("placed"), None, "retired: {refusal:?}");
         assert!(sent.lock().unwrap().is_empty(), "nothing was bound");
         std::fs::remove_dir_all(home).unwrap();
     }

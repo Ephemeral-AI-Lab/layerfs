@@ -26,7 +26,6 @@ use layerfs_sandbox::lifecycle::serve::WORKSPACES;
 use layerfs_sandbox::record::{discovery, DaemonRecord, WorkspaceRecord};
 use layerfs_sandbox::route::daemon::refusal;
 use layerfs_sandbox::route::machine::Host;
-use layerfs_sandbox::route::place::PLACED;
 use layerfs_sandbox::OperationCause;
 pub use unmount::unmount;
 pub(crate) use unmount::unmount_held;
@@ -104,14 +103,10 @@ fn own_store(host: &Host) -> Result<layerfs_store::admin::open::args::OpenArgs, 
 
 /// A refusal of a mount after its placement: its detail says a daemon of
 /// its Store runs in the Sandbox (`daemon: true`), which the caller records
-/// as started (D6), and that it dials what this mount carried ([`PLACED`]).
+/// as started (D6).
 fn placed(refusal: SdkRefusal) -> SdkRefusal {
-    use layerfs_home::disk::with_field;
-    let detail = with_field(refusal.detail, "daemon", SdkValue::Bool(true));
-    SdkRefusal {
-        detail: with_field(detail, PLACED, SdkValue::Bool(true)),
-        ..refusal
-    }
+    let detail = layerfs_home::disk::with_field(refusal.detail, "daemon", SdkValue::Bool(true));
+    SdkRefusal { detail, ..refusal }
 }
 
 /// `workspace.mount(project, branch, { sandbox, name, writeback, force })`: a new
@@ -134,11 +129,9 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
 /// definitely refuses before it answers. One it could not undo, or whose
 /// outcome is not known, keeps its record, and the refusal names that
 /// Workspace (`mount_failure`). `force` lets the placement end a daemon
-/// that gave no answer in time (one-root §3.4a), one started with another
-/// address or login of its PostgreSQL Store (#1277), or a host daemon of
+/// that gave no answer in time (one-root §3.4a) or a host daemon of
 /// another build that serves Workspaces, closing them (§3.4). A refusal
-/// after the placement says a daemon runs (`daemon: true`) and that it
-/// dials what this mount carried (`placed: true`). A host mount's `target` (`--path`) is the
+/// after the placement says a daemon runs (`daemon: true`). A host mount's `target` (`--path`) is the
 /// existing empty folder its caller checked: the daemon mounts there
 /// instead of in the environment's mount home, and the Workspace's record
 /// keeps that path.

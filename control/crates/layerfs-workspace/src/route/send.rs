@@ -43,8 +43,7 @@ pub struct MountRequest {
     /// the `fuse-user` route or when `/etc/fuse.conf` does not allow it.
     pub allow_other: bool,
     /// End the Store's daemon in that Sandbox, closing its Workspaces, when
-    /// it gave no answer in time (busy, one-root §3.4a), was started with
-    /// another address or login of its Store (#1277) or, in a host mount,
+    /// it gave no answer in time (busy, one-root §3.4a) or, in a host mount,
     /// runs another build and serves Workspaces (§3.4).
     pub force: bool,
     /// The call's caller, kept in the Workspace's record.
@@ -261,7 +260,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     if record.id().is_none() {
         return Err(layerfs_sandbox::family::incomplete_create_refusal(name));
     }
-    let (store, dial_revision, k, added, _host_mount) = {
+    let (store, k, added, _host_mount) = {
         let _lock = layerfs_home::lock::home::take(&home)?;
         // a stopped host machine takes no mount of any Store; a stop from
         // here on sees this one until it returns, its daemon recorded
@@ -290,8 +289,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
             let entry = layerfs_sandbox::record::DaemonEntry::pending(&target.store);
             record.with_daemon_entry(entry).write(&home)?;
         }
-        let dial_revision = target.record.dial_revision().map(str::to_owned);
-        (target.store, dial_revision, k, added, host_mount)
+        (target.store, k, added, host_mount)
     };
     let call = Call::Mount {
         branch: request.branch.clone(),
@@ -338,9 +336,8 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         let _lock = layerfs_home::lock::home::take(&home)?;
         let _sandbox = layerfs_sandbox::record::lock(&home, name)?;
         if let Some(now) = layerfs_sandbox::record::SandboxRecord::read(&home, name)? {
-            let (runs, placed) = daemon_after(&mounted);
-            let dials = dial_revision.as_deref().filter(|_| placed);
-            if let Some(settled) = now.after_mount(&store, k, (runs, added), dials) {
+            let runs = daemon_after(&mounted);
+            if let Some(settled) = now.after_mount(&store, k, (runs, added)) {
                 settled.write(&home)?;
             }
         }
@@ -361,23 +358,18 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
 }
 
 /// What a mount's answer says of its Store's daemon in the Sandbox: whether
-/// one runs (`None`: not known), and whether it is known to dial the address
-/// and login this mount carried, since the mount was placed on it. A refusal
-/// says the second only in so many words (`detail.placed`): one that left a
-/// daemon as it was, not ended or not asked, also says that one runs.
+/// one runs (`None`: not known). A refusal says so in so many words
+/// (`detail.daemon`): one that left a daemon as it was, not ended or not
+/// asked, says that one runs.
 #[doc(hidden)]
-pub fn daemon_after(mounted: &std::result::Result<SdkValue, SdkRefusal>) -> (Option<bool>, bool) {
+pub fn daemon_after(mounted: &std::result::Result<SdkValue, SdkRefusal>) -> Option<bool> {
     match mounted {
-        Ok(_) => (Some(true), true),
-        Err(refusal) => {
-            let runs = match refusal.detail.get_bool("daemon") {
-                true => Some(true),
-                false if refusal.code == "Unknown" => None,
-                false => Some(false),
-            };
-            let placed = layerfs_sandbox::route::place::PLACED;
-            (runs, refusal.detail.get_bool(placed))
-        }
+        Ok(_) => Some(true),
+        Err(refusal) => match refusal.detail.get_bool("daemon") {
+            true => Some(true),
+            false if refusal.code == "Unknown" => None,
+            false => Some(false),
+        },
     }
 }
 

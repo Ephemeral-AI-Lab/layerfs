@@ -17,6 +17,8 @@ first:
 - YYYY-MM-DD (<issue/PR>): <concise summary of the new feature and where it lives>
 ```
 
+- 2026-12-31 (layerfs-project#542): `store connect` changes a PostgreSQL Store's address, user, password or `synchronous_commit` only while nothing uses the Store (`store disconnect`'s check, `InUse` with the safe way through; same values and a missing password always let in; a concurrent connect is `Conflict`); a host mount on its way holds its Store (`built_ins::holds`); the in-process cache reopens a Store at a new `login_revision`; mount-time login comparison, `daemon.login`, `placed`, `dial_revision` and `dials` retired (`connect.rs`, `place.rs`, `cache.rs`).
+
 ---
 
 ## Archived root AGENTS.md (commit `4fd233cf2`)

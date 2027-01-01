@@ -1,19 +1,12 @@
-//! A PostgreSQL Store's running daemon dials what it was started with; once
-//! `store connect` changes the Store's address, user or password, the next
-//! mount must not use it (Ephemeral-AI-Lab/layerfs#1277). One that holds no
-//! Workspace is ended, and one that holds some refuses the mount in plain
-//! words unless `force`. What it holds is asked of the daemon too, since a
-//! mount that could not be released is recorded nowhere. Neither address nor
-//! login is ever shown.
-//!
-//! A daemon is ended only once the server the mount names is reached, and
-//! only on what the records say now: a process that reached an earlier daemon
-//! of the Store takes the one another process started since for what it is.
+//! A mount uses the running daemon of its Store as it is (owner
+//! 2026-12-28, layerfs-project#542): `store connect` changes a PostgreSQL
+//! Store's address or login only while nothing uses the Store, so placement
+//! compares no login, replaces no daemon for one and asks no server. A
+//! process that reached an earlier daemon of the Store takes the one another
+//! process started since for what it is.
 //!
 //! No server and no daemon runs: a stand-in on a loopback port answers what
-//! it holds, and a `sleep` stands for its process. A placement that does end
-//! a daemon and starts another is layerfs-api's `postgres` `changed_login`,
-//! with real daemons and a server.
+//! it holds, and a `sleep` stands for its process.
 use layerfs_home::disk::{private_dir, write_record};
 use layerfs_protocol::daemon::{Answer, Call, DaemonBuild, DaemonPhase, DaemonStatus};
 use layerfs_protocol::daemon::{Reply, Request, StoreSession};
@@ -22,13 +15,12 @@ use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup, Kerne
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_protocol::{DaemonStore, StoreAuthority};
 use layerfs_sandbox::record::{discovery, DaemonRecord, Local, WorkspaceRecord};
-use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::{Deploy, Host, Message};
-use layerfs_sandbox::route::place::{dials_this, place, OTHER_LOGIN, PLACED};
+use layerfs_sandbox::route::place::place;
 use layerfs_store::admin::open::args::PgSelection;
 use layerfs_store::admin::record::store::StoreRecord;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -158,18 +150,6 @@ impl Fixture {
     }
 }
 
-/// A daemon that says it holds `held` Workspaces; `None` refuses to say.
-fn daemon(held: Option<i64>) -> Controls {
-    let endpoint = listening(held, [0; 32], INSTANCE).endpoint;
-    let dial = || Dial {
-        endpoint,
-        secret: CLIENT_PRIVATE,
-        peer: duplex::public_key(&DAEMON_PRIVATE).unwrap(),
-        instance: INSTANCE,
-    };
-    Controls::new(dial().open().unwrap(), dial())
-}
-
 /// A stand-in daemon that listens at `endpoint` until it is [ended](Self::end).
 struct StandIn {
     endpoint: SocketAddr,
@@ -257,100 +237,12 @@ fn serve(stream: TcpStream, held: Option<i64>, sha256: [u8; 32], instance: [u8; 
     }
 }
 
-/// The addresses and logins `store connect` can change it to.
+/// Other addresses and logins of the Store than [`URL`].
 const CHANGED: [&str; 3] = [
     "postgresql://alice:pw-one@new.test:5432/db",
     "postgresql://bob:pw-one@old.test:5432/db",
     "postgresql://alice:pw-two@old.test:5432/db",
 ];
-
-fn asked(
-    fixture: &Fixture,
-    (url, sync): (&str, &str),
-    held: Option<i64>,
-    force: bool,
-) -> Result<bool, SdkRefusal> {
-    let host = fixture.host(url, sync);
-    dials_this(&host, &fixture.folder, &daemon(held), force)
-}
-
-fn refused(answer: Result<bool, SdkRefusal>) -> SdkRefusal {
-    let refusal = answer.unwrap_err();
-    assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
-    assert!(refusal.detail.get_bool(OTHER_LOGIN), "{refusal:?}");
-    assert!(refusal.detail.get_bool("daemon"), "{refusal:?}");
-    let shown = format!("{refusal:?}");
-    for secret in ["pw-one", "pw-two", "alice", "bob", "old.test", "new.test"] {
-        assert!(!shown.contains(secret), "{secret} is shown");
-    }
-    refusal
-}
-
-#[test]
-fn a_daemon_started_with_what_the_mount_carries_is_used() {
-    let fixture = fixture();
-    fixture.record_workspace();
-    for force in [false, true] {
-        // nothing is asked of it: this one would refuse to say
-        assert!(asked(&fixture, (URL, "on"), None, force).unwrap());
-    }
-}
-
-#[test]
-fn an_idle_daemon_of_an_earlier_address_or_login_is_ended() {
-    let fixture = fixture();
-    for url in CHANGED {
-        assert!(!asked(&fixture, (url, "on"), Some(0), false).unwrap());
-    }
-}
-
-#[test]
-fn one_that_holds_workspaces_refuses_the_mount_unless_forced() {
-    let fixture = fixture();
-    fixture.record_workspace();
-    for url in CHANGED {
-        let refusal = refused(asked(&fixture, (url, "on"), Some(1), false));
-        assert!(refusal.message.contains("s1:w"), "{refusal:?}");
-        assert!(refusal.message.contains("--force"), "{refusal:?}");
-        let next = refusal.detail.get("next").unwrap();
-        let named = SdkValue::List(vec![t("s1:w")]);
-        assert_eq!(next.get("workspaces"), Some(&named));
-        assert!(!asked(&fixture, (url, "on"), Some(1), true).unwrap());
-    }
-}
-
-/// A Workspace bound and recorded nowhere, or a daemon that does not say:
-/// neither is idle.
-#[test]
-fn only_a_daemon_that_says_it_holds_none_is_idle() {
-    let fixture = fixture();
-    for held in [Some(1), None] {
-        refused(asked(&fixture, (CHANGED[0], "on"), held, false));
-        assert!(!asked(&fixture, (CHANGED[0], "on"), held, true).unwrap());
-    }
-}
-
-/// Another `synchronous_commit` alone still reaches the Store: an idle
-/// daemon is replaced, one in use is kept, `force` or not.
-#[test]
-fn another_setting_alone_refuses_nothing() {
-    let fixture = fixture();
-    assert!(!asked(&fixture, (URL, "local"), Some(0), false).unwrap());
-    fixture.record_workspace();
-    for force in [false, true] {
-        assert!(asked(&fixture, (URL, "local"), Some(1), force).unwrap());
-    }
-}
-
-/// What it was started with cannot be read: nothing says otherwise.
-#[test]
-fn a_daemon_whose_setup_cannot_be_read_is_used() {
-    let fixture = fixture();
-    let run = fixture.root.join("run").join("daemon").join("shop");
-    let config: &Path = &run.join("config").join("daemon.setup");
-    std::fs::write(config, b"another build's").unwrap();
-    assert!(asked(&fixture, (CHANGED[0], "on"), Some(0), false).unwrap());
-}
 
 /// The host environment, running, with a daemon of PostgreSQL Store `shop`
 /// started with [`URL`]: a process stands for it, and the stand-in answers
@@ -493,23 +385,21 @@ fn placed(held: i64, port: Option<u16>) -> Option<(Placed, Deploy)> {
     Some((placed, deploy))
 }
 
-/// An address nothing listens on ends no daemon: not an idle one, not one in
-/// use that `force` would end, and not one of another setting alone. An
-/// ordinary mount asks no server.
+/// A mount that carries another address, login or setting than the running
+/// daemon was started with (a record of an earlier build, or one changed by
+/// hand) uses that daemon as it is, `force` or not, and asks no server: an
+/// address nothing listens on is not dialled, and nothing is ended or
+/// started.
 #[test]
-fn an_address_not_reached_ends_no_daemon_forced_or_not() {
+fn a_mount_uses_the_running_daemon_and_asks_no_server() {
     let nothing = TcpListener::bind("127.0.0.1:0").unwrap();
     let closed = nothing.local_addr().unwrap();
     drop(nothing);
     let unreached = format!("postgresql://alice:pw-one@{closed}/db");
-    for (held, url, sync, force, older) in [
-        (0, unreached.as_str(), "on", false, false),
-        (1, unreached.as_str(), "on", true, false),
-        // the server of [`URL`] is a name nothing resolves
-        (0, URL, "local", false, false),
-        // a daemon of an older build, which this mount would replace
-        (0, unreached.as_str(), "on", false, true),
-        (1, unreached.as_str(), "on", true, true),
+    for (held, url, sync, force) in [
+        (0, unreached.as_str(), "on", false),
+        (1, unreached.as_str(), "on", true),
+        (0, CHANGED[2], "local", false),
     ] {
         let Some((mut placed, deploy)) = placed(held, None) else {
             return;
@@ -519,32 +409,57 @@ fn an_address_not_reached_ends_no_daemon_forced_or_not() {
             deploy: Some(deploy.clone()),
             ..placed.fixture.host(url, sync)
         };
-        let (_, started) = place(&host(URL, "on"), 4, false).unwrap();
-        assert!(
-            !started,
-            "the daemon that runs is used, and no server asked"
-        );
+        if held > 0 {
+            placed.fixture.record_workspace();
+        }
+        let (state, started) = place(&host(url, sync), 4, force).unwrap();
+        assert!(!started, "the daemon that runs is used");
+        assert_eq!(state.controls.dial().instance, INSTANCE);
+        // it, its records and what it holds are as they were
+        let folder = &placed.fixture.folder;
+        assert!(discovery::daemon_record(folder, "shop").unwrap().is_some());
+        let left = discovery::workspaces(folder).unwrap().len();
+        assert_eq!(left, usize::from(held > 0));
+        assert!(placed.process.try_wait().unwrap().is_none(), "it was ended");
+    }
+}
+
+/// A daemon of an older build, which this mount would replace (one that
+/// holds none, or `force`), is not ended while the server the mount names
+/// is not reached: the refusal says so and that one runs, and the same
+/// daemon is used once its record is this build's again.
+#[test]
+fn an_older_daemon_is_not_ended_for_a_server_not_reached() {
+    let nothing = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = nothing.local_addr().unwrap();
+    drop(nothing);
+    let unreached = format!("postgresql://alice:pw-one@{closed}/db");
+    for (held, force) in [(0, false), (1, true)] {
+        let Some((mut placed, deploy)) = placed(held, None) else {
+            return;
+        };
+        let host = |url: &str, sync: &str| Host {
+            sandbox: Some("host".to_owned()),
+            deploy: Some(deploy.clone()),
+            ..placed.fixture.host(url, sync)
+        };
         if held > 0 {
             placed.fixture.record_workspace();
         }
         let folder = &placed.fixture.folder;
         let file = discovery::daemon_dir(folder, "shop").join("record.json");
         let record = layerfs_home::disk::read_record(&file).unwrap().unwrap();
-        if older {
-            let record = record.clone();
-            let record = layerfs_home::disk::with_field(record, "mount_protocol", SdkValue::Null);
-            write_record(&file, &record).unwrap();
-        }
-        let Err(refusal) = place(&host(url, sync), 4, force) else {
+        let older =
+            layerfs_home::disk::with_field(record.clone(), "mount_protocol", SdkValue::Null);
+        write_record(&file, &older).unwrap();
+        let Err(refusal) = place(&host(&unreached, "on"), 4, force) else {
             panic!("a daemon was started for a server nothing reaches");
         };
         assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
         let said = "cannot reach PostgreSQL Store shop's server";
         assert!(refusal.message.contains(said), "{refusal:?}");
         assert!(refusal.message.contains("nothing was ended"), "{refusal:?}");
-        // one runs, and it is not said to dial what the mount carried
         assert!(refusal.detail.get_bool("daemon"), "{refusal:?}");
-        assert!(!refusal.detail.get_bool(PLACED), "{refusal:?}");
         let shown = format!("{refusal:?}");
         assert!(!shown.contains("pw-one") && !shown.contains("alice"));
         // it, its records and what it holds are as they were
@@ -562,9 +477,9 @@ fn an_address_not_reached_ends_no_daemon_forced_or_not() {
 }
 
 /// A daemon whose process cannot be read (here a record no reopen admits)
-/// is not ended, and the refusal says that one runs, not what it dials.
+/// is not ended, and the refusal says that one runs.
 #[test]
-fn a_daemon_that_could_not_be_ended_is_not_said_to_be_placed() {
+fn a_daemon_that_could_not_be_ended_says_that_it_runs() {
     let Some((mut placed, deploy)) = placed(0, Some(0)) else {
         return;
     };
@@ -577,18 +492,17 @@ fn a_daemon_that_could_not_be_ended_is_not_said_to_be_placed() {
     let refusal = reclaim(&host, "shop").unwrap_err();
     assert_eq!(refusal.code, "Busy", "{refusal:?}");
     assert!(refusal.detail.get_bool("daemon"), "{refusal:?}");
-    assert!(!refusal.detail.get_bool(PLACED), "{refusal:?}");
+    assert_eq!(refusal.detail.get("placed"), None, "retired: {refusal:?}");
     assert!(placed.process.try_wait().unwrap().is_none());
 }
 
 /// A process that lives long (a worker, a server) reached the Store's daemon
-/// once. Another process then found that one gone, or dialling an earlier
-/// login, and started another, which holds Workspace `w`. What the first
+/// once. Another process then found that one gone and started another, which holds Workspace `w`. What the first
 /// process knew says nothing of that one: its next mount is on it, and its
 /// `sandbox remove` is refused for `w`.
 #[test]
 fn a_daemon_another_process_started_is_used_and_not_ended() {
-    // `store connect` changed the login; the daemon had ended by itself
+    // started with another login (an earlier build's record) or the same
     for url in [CHANGED[2], URL] {
         let Some((mut placed, deploy)) = placed(0, None) else {
             return;

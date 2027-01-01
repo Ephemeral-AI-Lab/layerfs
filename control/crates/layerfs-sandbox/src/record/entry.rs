@@ -1,10 +1,10 @@
 //! One daemon a Sandbox's home record names (`daemons`, records layout 5):
 //! the Store it serves, the Workspaces it holds at most (K, read when it
-//! starts) and, for a PostgreSQL Store whose address or login changed since
-//! it was connected, which one its last mount dialled (`dials`, a token,
-//! never a login). One entry per Store: a Sandbox runs at most one daemon
-//! of each Store. As the Sandbox record does, it keeps unknown, null and
-//! mistyped fields as read.
+//! starts). One entry per Store: a Sandbox runs at most one daemon of each
+//! Store. As the Sandbox record does, it keeps unknown, null and mistyped
+//! fields as read: an entry of an earlier build that names the login its
+//! last mount dialled (`dials`, retired by layerfs-project#542) keeps it,
+//! and nothing reads it.
 use layerfs_home::record::fields::{self, Fields};
 use layerfs_protocol::sdk::SdkValue;
 
@@ -13,7 +13,6 @@ use layerfs_protocol::sdk::SdkValue;
 enum Field {
     Store(String),
     Workspaces(i64),
-    Dials(String),
 }
 
 impl fields::Field for Field {
@@ -21,7 +20,6 @@ impl fields::Field for Field {
         Some(match name {
             "store" => Self::Store(fields::text(value)?),
             "workspaces" => Self::Workspaces(fields::int(value)?),
-            "dials" => Self::Dials(fields::text(value)?),
             _ => return None,
         })
     }
@@ -30,14 +28,13 @@ impl fields::Field for Field {
         match self {
             Self::Store(_) => "store",
             Self::Workspaces(_) => "workspaces",
-            Self::Dials(_) => "dials",
         }
     }
 
     fn encode(&self) -> SdkValue {
         match self {
             Self::Workspaces(n) => SdkValue::Int(*n),
-            Self::Store(text) | Self::Dials(text) => SdkValue::text(text),
+            Self::Store(text) => SdkValue::text(text),
         }
     }
 }
@@ -105,23 +102,6 @@ impl DaemonEntry {
     /// The entry with its running daemon's Workspaces limit.
     pub fn with_workspaces(mut self, workspaces: u32) -> Self {
         self.fields.set(Field::Workspaces(i64::from(workspaces)));
-        self
-    }
-
-    /// The Store's `dial_revision` when a mount last found or started its
-    /// daemon with that address and login; `None` for one never changed.
-    pub fn dials(&self) -> Option<&str> {
-        self.fields.get(|f| match f {
-            Field::Dials(text) => Some(text.as_str()),
-            _ => None,
-        })
-    }
-
-    /// The entry of a daemon that dials the Store as of `revision`.
-    pub fn dialling(mut self, revision: Option<&str>) -> Self {
-        if let Some(revision) = revision {
-            self.fields.set(Field::Dials(revision.to_owned()));
-        }
         self
     }
 }

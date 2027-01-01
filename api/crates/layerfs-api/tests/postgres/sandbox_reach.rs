@@ -5,9 +5,9 @@
 //! no daemon left, and a project the schema does not hold is what the started
 //! daemon answers, which then serves the next mount.
 //!
-//! Real daemons in this host's environment, as `changed_login.rs` starts
+//! Real daemons in this host's environment, as `connect_in_use.rs` starts
 //! them; it says what they need.
-use crate::changed_login::{answer, Fixture, SECRET};
+use crate::connect_in_use::{answer, Fixture, SECRET};
 use layerfs_home::disk::{self, paths};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::discovery;

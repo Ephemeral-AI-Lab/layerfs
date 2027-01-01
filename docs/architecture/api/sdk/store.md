@@ -367,12 +367,22 @@ The long `outcome` is `connected`.
 On a connected Store `connect` changes its address, user, password or
 `synchronous_commit`: an omitted user or password keeps the saved one, and
 the server must be reached with the result and hold the same Store (its
-`binding`) before anything is saved. The Store's open connections in this
-process are closed. A running Sandbox's daemon keeps the connection it started
-with until the Store's next mount there, which [replaces
-it](../../control/stores-and-projects/sqlite-and-postgresql.md#a-running-daemon-and-a-changed-address-or-login)
-once it holds no Workspace; `sandbox doctor` warns of it (`daemon.login`).
-Then, as a first connect does, the projects the schema holds that this home
+`binding`) before anything is saved. A change is saved [only while nothing
+uses the
+Store](../../control/stores-and-projects/sqlite-and-postgresql.md#changing-the-address-or-login-of-a-used-store)
+(owner 2026-12-28, layerfs-project#542): under the home and Store locks it
+is refused `InUse`, as `store disconnect` is, while another process holds
+the Store or a Sandbox records a daemon of it (idle, on a machine that does
+not answer, or the host environment's while it runs or a host mount is on
+its way), naming them, with the safe way through (set the old password back
+first on the PostgreSQL server itself, commit, remove the Sandboxes, then
+change it on the server and connect with the new values; `sandbox remove
+--force` loses uncommitted changes). The same values are always let in and
+write nothing; so is the first password of a home that holds none, its
+address, user and setting unchanged. A connect whose record or saved
+password another connect changed while it was checked is `Conflict`. A saved
+change closes the Store's open connections in this process and gives it a
+new `login_revision`. Then, as a first connect does, the projects the schema holds that this home
 has no record of become its project records: those another home made since
 this one connected (#1372). Only missing records are added: a project
 already recorded is left as it is, its `stack` too, so one another home
@@ -430,7 +440,8 @@ Store's saved one is used when none is given. Input refusals (`InvalidInput`,
 | `InvalidInput` | a URL that is not PostgreSQL, names a user or holds a password, holds an `@` or `#`, or that the PostgreSQL client does not read; a bad `--synchronous-commit`; `--user` or the password missing on a first connect; a connected Store whose record names no user or whose password this home does not hold, when none is given |
 | `Exists` | a sqlite Store of that name, or another Store of this home with that database's id |
 | `Unavailable` | no server answered, the server refused the login or the database, or the address holds another Store; `step` says which |
-| `Conflict` | an attached machine does not reach a new address or login (`machines`); the Store was disconnected or connected to another database meanwhile |
+| `InUse` | a change of the address, user, password or `synchronous_commit` while the Store is used (`store disconnect`'s check); the message names what uses it and the safe way through |
+| `Conflict` | an attached machine does not reach a new address or login (`machines`); the Store was disconnected or connected to another database meanwhile, or another connect changed its record or saved password while this one was checked |
 | the failure's own | an update was saved, but the projects made in the Store since could not be recorded ("was updated, but the projects made in it since were not recorded") |
 
 Run on macOS (`macos-host`) against a local `postgres:17`, with a debug build:
@@ -470,7 +481,7 @@ Refusals: `InvalidInput` (a sqlite Store: `store remove` deletes one);
 `InUse` (a Sandbox or Workspace uses the Store, another process holds its
 lease, or a call in this process is running on it;
 [`cache.rs`](../../../../control/crates/layerfs-store/src/admin/open/cache.rs);
-a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md))).
+a host mount on its way holds it from its admission until it returns, with or without its daemon entry (layerfs-project#542, `built_ins::holds`); a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md))).
 
 ### store.attach
 
@@ -557,7 +568,7 @@ no server or machine is contacted. Refused `InUse` while a Sandbox of the
 Store's projects is on the machine (the message counts and names them, `next`
 lists them, and the `fix` removes them before the detach;
 [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs)
-`store_idle_on`; a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md))), `NotFound` when the machine is not attached, and
+`store_idle_on`; a host mount on its way holds it from its admission until it returns, with or without its daemon entry (layerfs-project#542, `built_ins::holds`); a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md))), `NotFound` when the machine is not attached, and
 `InvalidInput` for a sqlite Store. The long form is `ok,
 outcome ("detached"), store, machine`.
 
@@ -620,7 +631,7 @@ and `Unavailable` when that machine's worker does not answer. It replaces `store
 | --- | --- |
 | `InvalidInput` | a PostgreSQL Store; neither side is the host machine |
 | `NotFound` | no such Store or machine; no Store file at snapshot |
-| `InUse` | a live process holds the Store, or a Sandbox of one of its projects is recorded (`detail.related`); the next field `sandboxes` names them, and when no process holds it the `fix` removes them (`layerfs sandbox remove a && layerfs sandbox remove b`; [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle`); a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). |
+| `InUse` | a live process holds the Store, or a Sandbox of one of its projects is recorded (`detail.related`); the next field `sandboxes` names them, and when no process holds it the `fix` removes them (`layerfs sandbox remove a && layerfs sandbox remove b`; [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle`); a host mount on its way holds it from its admission until it returns, with or without its daemon entry (layerfs-project#542, `built_ins::holds`); a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). |
 | `Exists` | the target already holds a Store file of that name |
 | `Capacity` | the target's free disk is below the bytes plus max(1 GiB, 10%) |
 | `Unavailable` | the machine is stopped or its worker gone; `fix: layerfs machine start <machine>` |
@@ -672,7 +683,7 @@ item 5).
 | `InvalidInput` | a PostgreSQL Store (`store disconnect` forgets one) |
 | `NotFound` | no Store of that name |
 | `Busy` | another live process's operation runs on the Store |
-| `InUse` | a live process, or this one, holds it; a Sandbox of one of its projects is recorded: the next field `sandboxes` names them, and when no process holds it the `fix` removes them ([`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle`); a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). |
+| `InUse` | a live process, or this one, holds it; a Sandbox of one of its projects is recorded: the next field `sandboxes` names them, and when no process holds it the `fix` removes them ([`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle`); a host mount on its way holds it from its admission until it returns, with or without its daemon entry (layerfs-project#542, `built_ins::holds`); a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). |
 | `Conflict` | the Store moved to another machine meanwhile; nothing removed |
 | `Failed` | before anything is deleted, an ended restore folder of this Store could not be removed (one naming another Store, or none, holds no remove): nothing changed, the next `store remove` sweeps again. After the deletes, the last step refused (a restore folder left, a lock's 120 s wait, the Store's folder could not be deleted), or a delete was refused after a leftover copy on another machine went: `detail.deleted` names the machines whose file or copy went (the machine whose calls run in this process too once the Store file in the home went, the Store's own or a copy an earlier move left), `detail.cause {code, message, detail}` why the rest did not (`detail` only when the cause has one), and the `op` stays uncertain after the last step; never "nothing was changed" |
 | `Unknown` | the worker's answer was lost; the `op` stays uncertain; remove again. After a leftover copy went, it names it too (`detail.deleted`, `detail.cause`) |
@@ -886,7 +897,7 @@ whatever was asked. A lost reply or killed process leaves `Unknown` with
 
 | Refusal | When | Next |
 | --- | --- | --- |
-| `InUse` | a Workspace of the Store is mounted, a lease is held, a Sandbox uses it, or (sqlite) another process has the file open; a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). | the call that releases it, when known |
+| `InUse` | a Workspace of the Store is mounted, a lease is held, a Sandbox uses it, or (sqlite) another process has the file open; a host mount on its way holds it from its admission until it returns, with or without its daemon entry (layerfs-project#542, `built_ins::holds`); a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). | the call that releases it, when known |
 | `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or live or uncertain `gc_intent` rows this run's process cannot prove dead name this Store (#300: rows proven dead — another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing — settle with the upgrade; an uncertain row, and one this build cannot read, is never settled by the upgrade) | this build does not open the Store before its upgrade: release the rows with the build that wrote it, then upgrade again. An owner that still runs releases its own; a Branch's or project's row whose owner is gone takes `store repair-mount-holders` `settle`, then `release` (a settle alone leaves it uncertain, which still holds the Store); a Store-scope row is cleared at the engine with `gc_mark_uncertain`, then `gc_release`. The refusal names at most three rows this build cannot read and counts the rest |
 | `Unavailable` | the Store's machine is stopped, its worker is of another build, or the OS refused to start the run's cancel watcher thread over a worker (no upgrade request was sent) | as for `store.compact` |
 | `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a 1.x Store, one written before LayerFS 2.0.0 (the message names the release that upgrades it), or one newer than this build (said as such) | `fix: layerfs store disconnect <store>` (PostgreSQL, but not for formats 3 to 5); none for a sqlite Store (#1706) or a newer one. For a LayerFS format without a step the message says to keep the Store; a foreign file gets no such words |

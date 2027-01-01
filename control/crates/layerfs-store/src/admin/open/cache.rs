@@ -13,6 +13,14 @@
 //! a `store get --with live` right after sees the truncated log. A checkpoint that
 //! cannot complete now (another process writing, a reader still in the log)
 //! is left for the idle close and never retried.
+//!
+//! A PostgreSQL Store's entry keeps the login revision of the record it was
+//! opened with. Before a call reuses it, the revision of the record the call
+//! read now is compared (layerfs-project#542): an entry of another revision
+//! (a `store connect` in another process saved a new login since) is closed
+//! and opened again with the saved login, or refused `InUse` while a call
+//! runs on it. The host worker's sessions keep their own check
+//! (`backend::postgresql::pool`).
 use super::checkpoint::{checkpoint, has_log, settle, settled};
 use super::close::{in_use, reaper, release_lease, CloseReport};
 use crate::admin::open::args::OpenArgs;
@@ -38,6 +46,18 @@ pub(super) struct Entry {
     /// None while an idle checkpoint pins the lease, otherwise its last result.
     pub(super) checkpoint: Option<Result<Option<bool>>>,
     pub(super) lease: Option<Lease>,
+    /// A PostgreSQL Store's login revision as the record it opened with
+    /// held it ([`login_of`]); `None` for a sqlite Store.
+    pub(super) login: Option<String>,
+}
+
+/// The login revision of the PostgreSQL Store record a call `args` reads,
+/// if it names one: what the entry it opens is reused at.
+fn login_of(args: &OpenArgs) -> Option<String> {
+    args.postgresql.as_ref()?;
+    let record = args.store_record.as_ref()?;
+    let revision = record.get_text("login_revision")?;
+    (!revision.is_empty()).then(|| revision.to_owned())
 }
 
 pub(super) struct Cached {
@@ -193,6 +213,19 @@ pub(super) fn enter(args: &OpenArgs, lease: Option<Lease>, calls: usize) -> Resu
             return Err(in_use(&path, "host"));
         }
         match &mut cached.state {
+            Slot::Ready(entry) if stale(entry, args) => {
+                // opened at another login: never reused, closed once idle
+                if entry.calls > 0 {
+                    return Err(in_use(&path, "running a call at an earlier login"));
+                }
+                if entry.checkpoint.is_none() {
+                    wait_changed(open);
+                    continue;
+                }
+                let closing = super::close::start_close(&mut open, &path);
+                drop(open);
+                super::close::finish_close(&path, closing)?;
+            }
             Slot::Ready(entry) => {
                 entry.admit(calls);
                 return Ok(path);
@@ -205,6 +238,13 @@ pub(super) fn enter(args: &OpenArgs, lease: Option<Lease>, calls: usize) -> Resu
     };
     opened(&path, args, calls, Route::Direct, pending, || Ok(lease))?;
     Ok(path)
+}
+
+/// Whether open entry `entry` was opened at another login revision than
+/// the record call `args` reads names (a record that names none says
+/// nothing).
+fn stale(entry: &Entry, args: &OpenArgs) -> bool {
+    login_of(args).is_some_and(|now| entry.login.as_deref() != Some(now.as_str()))
 }
 
 pub(super) fn reserve(
@@ -251,6 +291,7 @@ pub(super) fn opened(
                 calls,
                 checkpoint: Some(Ok(None)),
                 lease,
+                login: login_of(args),
             })
         },
         |result| {

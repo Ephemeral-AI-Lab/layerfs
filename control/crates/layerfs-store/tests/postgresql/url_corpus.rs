@@ -877,7 +877,9 @@ fn connect_again(home: &Path) -> Result<SdkValue, layerfs_protocol::sdk::SdkRefu
         dry_run: false,
     };
     let update = layerfs_store::backend::postgresql::connect::prepare(home, &request)?;
-    update.expect("pg is connected").save(home, &request)
+    update
+        .expect("pg is connected")
+        .save(home, &request, layerfs_store::LEASES)
 }
 
 /// The rows of the d194c7e9df review: what each shows, names and fixes.

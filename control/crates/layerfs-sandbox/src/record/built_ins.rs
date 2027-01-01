@@ -18,18 +18,41 @@ pub fn is_host(name: &str) -> bool {
     name == HOST_ENVIRONMENT
 }
 
-/// Whether Sandbox `record` (in `home`) holds Store `store`: it records a
-/// daemon of it, which is not a host daemon that is [`gone`].
+/// Whether Sandbox `record` (in `home`) holds Store `store`: it [`runs`] a
+/// daemon of it, or it is the host environment while a host mount is on its
+/// way ([`mounting`]), whether or not its record still names that Store (a
+/// concurrent mount refused before placement drops the entry it shares).
+/// The Store checks read this one.
 pub fn holds(home: &Path, record: &SandboxRecord, store: &str) -> bool {
+    runs(home, record, store) || (is_host(record.name()) && mounting(home))
+}
+
+/// Whether Sandbox `record` (in `home`) runs a daemon of Store `store`: it
+/// records one, which is not a host daemon that is [`gone`].
+fn runs(home: &Path, record: &SandboxRecord, store: &str) -> bool {
     let host = is_host(record.name());
     record.daemon_of(store).is_some() && !(host && gone(&record.dir(home), store))
 }
 
+/// Whether a host mount of any process is on its way
+/// (`lifecycle::host_mount`): it holds `machine/<host>/mount.lock` from its
+/// admission, under the home lock where it also writes its daemon entry,
+/// until it returns, its daemon recorded or its entry dropped; the system
+/// drops the lock of a process that ends. So a check under the home lock
+/// sees the Store held while any host mount runs (layerfs-project#542:
+/// `store connect` and `store disconnect` alike), with or without its
+/// entry. The lock names no Store: a mount of another Store holds this one
+/// too until it returns. A lock that cannot be read holds.
+fn mounting(home: &Path) -> bool {
+    crate::lifecycle::host_mount::on_its_way(home).unwrap_or(true)
+}
+
 /// Whether Sandbox `record` (in `home`) is the host environment with no
-/// daemon that [`holds`] its Store: it runs nothing, so it holds its
-/// machine no longer. The record itself stays (it is never removed).
+/// daemon that [`runs`]: it holds its machine no longer (a host mount on its
+/// way holds the machine itself, `lifecycle::host_mount`). The record itself
+/// stays (it is never removed).
 pub fn idle(home: &Path, record: &SandboxRecord) -> bool {
-    is_host(record.name()) && (record.stores().iter()).all(|store| !holds(home, record, store))
+    is_host(record.name()) && (record.stores().iter()).all(|store| !runs(home, record, store))
 }
 
 /// Whether the host daemon of Store `store` that host folder `directory`

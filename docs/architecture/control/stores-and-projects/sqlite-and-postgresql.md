@@ -385,43 +385,45 @@ is refused `InvalidInput` with `layerfs store connect <store> <url>
 | Put in again on each call; the full URL is never written to a record, log, trace or `Debug` output | same; [`machine/frame.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/frame.rs) `decode` |
 | The daemon runs `--config <setup file>`; the setup is in neither its arguments nor its environment; `DaemonStore` prints `url` as `[redacted]` | [`spawn/daemon.rs`](../../../../control/crates/layerfs-sandbox/src/spawn/daemon.rs), [`store.rs`](../../../../engine/crates/layerfs-protocol/src/provision/store.rs) |
 
-#### A running daemon and a changed address or login
+#### Changing the address or login of a used Store
 
-A daemon dials what its setup file held when it started. When `store connect`
-changes the Store's address, user or password, a running daemon keeps the
-earlier one, and `store connect` itself ends none. The Store's next mount in
-that Sandbox settles it, under the guard every mount of the Sandbox holds
-(Ephemeral-AI-Lab/layerfs#1277):
+A daemon dials what its setup file held when it started, until it ends. So
+`store connect` changes a PostgreSQL Store's address, user, password or
+`synchronous_commit` only while nothing uses the Store (owner 2026-12-28,
+layerfs-project#542), and a mount never compares, replaces or refuses a
+running daemon for its login: it uses the one that runs, and asks the server
+nothing for it ([`place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs)).
 
 ```text
- mount -> the daemon answers -> its daemon.setup (0600) names this mount's URL?
-   yes                                   used
-   no, it holds no Workspace             to be replaced
-   no, it holds some                     Unavailable, naming them; --force: to be replaced
-   only synchronous_commit differs       to be replaced when it holds none, else used
-   its setup cannot be read              used
-
- to be replaced -> this side reaches the server this mount names?
-   yes                                   ended with what it holds; a new one starts
-   no                                    Unavailable; nothing is ended, --force or not
+ store connect <store> <url> [--user] [--password-stdin] [--synchronous-commit]
+   checked from this computer, then from each attached machine   (no lock held)
+   home lock -> Store lock
+     the record or the saved password changed since they were read?   Conflict
+     the same values?                                                 let in, nothing written
+     only a password this home holds none of (address, user, setting kept)?  let in
+     anything uses the Store (store disconnect's check)?              InUse, naming it
+     else: this process's sessions closed, record (and password) saved, new login_revision
 ```
 
 | Rule | Source |
 | --- | --- |
-| The two URLs are compared in memory on the side that runs the Sandbox, then overwritten; the refusal of a daemon in use names neither address nor login | [`place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `dials` |
-| A daemon holds none when no Workspace of its Store is recorded and it says so itself: a mount that could not be released is recorded nowhere, and one that does not say is not idle | `dials_this`, `holds_none` |
-| The server is checked before the daemon is ended: it answers with this login, is the same Store and holds the project. Only a mount that is to replace a daemon for its address, login or setting, or one of an older build, `--force` or not, makes it: any other daemon that gave no answer in time is ended by `--force` with no such check, whatever it dials | `reaches` in [`place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) and [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
+| What uses the Store is what refuses `store disconnect`, one check under the home lock and the Store's (`Related::store_idle`): another live process's lease; a Sandbox that records a daemon of the Store, whether that daemon is idle or its machine does not answer (the records alone say it, nothing is asked); the host environment while its daemon runs, or while any host mount is on its way (`machine/<host>/mount.lock` held), whether or not its record still names the Store: a concurrent host mount refused before placement drops the entry the others share. An idle host environment holds nothing, and the check forgets its gone daemon | [`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs) `Update::save`; [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle` |
+| The refusal is `InUse`, with the check's message, `detail.related`, next `sandboxes` and fix, and the safe way through: if the PostgreSQL server already has the new password, set the old one back first on the server itself (`store connect` only checks a password and cannot change it there), commit each Workspace's changes, remove its Sandboxes and stop the processes that hold it, then change the password on the server and run `store connect` with the new values; `sandbox remove --force` loses uncommitted changes | `connect.rs` `in_use` |
+| The same values (none given, or those saved) are always let in and write nothing: no session is closed and the login revision stays | `Update::save` |
+| A home that holds no password of the Store takes one while the Store is used, its address, user and setting unchanged: nothing that uses the Store could dial without it, `sandbox remove --force`'s close included | `Update` `fills_in` |
+| The checks dial before any lock; under the locks the record's address, user and setting and the saved password must still be those the connect read, else it is `Conflict` and nothing is saved: a second connect that ran beside one that saved sees its password change | `Update::save` (`read_password`) |
+| A host mount writes its daemon entry and takes `machine/<host>/mount.lock` (shared) under the home lock, and keeps the lock until it returns, its daemon recorded or its entry dropped; the guard's drop releases it on an error or a panic, the system on a process's end. A host daemon that is gone by its records (no daemon record, and no start holding `sandbox/.host.lock`) still holds its Store while that lock is held, so the window after the mount released the home lock and before it took the folder's turn is seen by `store connect` and `store disconnect` alike. The lock names no Store: a host mount of another Store holds this one too, until it returns. A machine's holders are read as before (`built_ins::idle` reads `runs`): `machine stop` sees the mount itself | [`built_ins.rs`](../../../../control/crates/layerfs-sandbox/src/record/built_ins.rs) `holds`, `mounting`; [`host_mount.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/host_mount.rs) |
+| A process that holds the Store open (the in-process cache) keeps the login revision its entry was opened at; a call that reads a record of another revision closes it and opens it again with the saved login, or is refused `InUse` while a call runs on it. The host worker keeps `login_revision` for its sessions (below) | [`cache.rs`](../../../../control/crates/layerfs-store/src/admin/open/cache.rs) `enter`, `stale` |
+| Records of an earlier build: a Store record's `dial_revision` and a daemon entry's `dials` (Ephemeral-AI-Lab/layerfs#1277, retired) are kept as read and read by nothing | [`entry.rs`](../../../../control/crates/layerfs-sandbox/src/record/entry.rs), [`store.rs`](../../../../control/crates/layerfs-store/src/admin/record/store.rs) |
+| The server is checked before a daemon of an [older build](../../api/sdk/workspace.md#workspacemount) is ended (one that holds none, or `--force`): it answers with this login, is the same Store and holds the project; else the mount is `Unavailable` and nothing is ended. Any other daemon that gave no answer in time is ended by `--force` with no such check | `reaches` in [`place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) and [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
 | The check holds the Sandbox folder's guard, so other mounts, unmounts and removals in that Sandbox wait for it: at most 5 s, or the URL's `connect_timeout`, for a server that takes no login, and 5 s more for one that takes it and then says nothing. Each such mount waits anew. The check has a connection of its own, which closes with its answer or at that limit (`closes_at`), so a refused mount leaves no thread and no session behind and no other call waits on it | `reach_in_time` in [`reader.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/reader.rs) |
-| `store connect` writes `dial_revision`, 16 random bytes in hex and no secret, when the address, user or password changes (`login_revision` changes on every connect) | [`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs) `Update::save` |
-| The Sandbox's entry of the daemon keeps the revision of the last mount placed on it (`dials`), told by the mount's answer or by `placed` in its refusal; the doctor compares the two (`daemon.login`) and asks nothing. It says nothing of a mount placed by a worker of a build before `dials` that kept the earlier daemon, of a daemon whose setup file could not be read, or after a `store connect` that ended between saving the login and the revision; the next mount still compares the two URLs | [`entry.rs`](../../../../control/crates/layerfs-sandbox/src/record/entry.rs), [`probe/daemon.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/daemon.rs) `login` |
-| A remaining limit: two logins have no order, so a mount that read the login before a `store connect` saved the new one takes a daemon of the new login for another. While the earlier login still works, it ends that daemon when idle, and with `--force` one in use too, whose Workspaces' changes not committed are lost; without `--force` it is refused. The next mount settles it | |
 | A daemon that can make no session at all (the server is down, or the password was changed there only) refuses the mount `Unavailable` in plain words, with `layerfs store get <store> --with live` as its fix | [`open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) `daemon_session_refused` |
 
-If the earlier address or login stops working, the daemon may be unable to
-Commit or release a mount intent. Restore access before trying to preserve
-edits. `layerfs workspace unmount <workspace>` destroys uncommitted changes
-and can leave cleanup pending. Check the reported Commit outcome and
-[cleanup instructions](../../api/sdk/workspace.md#workspaceunmount).
+Release note (layerfs-project#542): update LayerFS, or free the Store, before
+changing a login. A daemon that an earlier build left running with an
+earlier address or login is no longer noticed: a mount uses it as it is, and
+`sandbox doctor` no longer reports `daemon.login`. If that login stopped
+working, set it back, commit, and remove the Sandbox before changing it again.
 
 #### Held sessions in the host worker (#819 P-B)
 
