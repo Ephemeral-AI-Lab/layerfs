@@ -37,7 +37,7 @@ def group(call, scope=SCOPE):
         row(call, 14, -2, [0] * 55, scope=scope),
         row(call, 16, 0, list(range(42)), scope=scope),
         row(call, 12, 0, [], available=False, scope=scope),
-        row(call, 99, 0, [4, 114, 1], scope=scope),
+        row(call, 99, 0, [5, 117, 1], scope=scope),
     ]
 
 
@@ -46,24 +46,39 @@ class DecoderTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         source = root / "engine/crates/layerfs-daemon/src/application/observed/records.rs"
         match_body = source.read_text(encoding="utf-8").split("fn operation_code(", 1)[1].split("\n}", 1)[0]
-        # Both forms of the same commit operation deliberately share code 2.
-        commit = "Request::Commit(_) | Request::CommitAttempt(_, _) => 2,"
-        self.assertIn(commit, match_body)
-        match_body = match_body.replace(commit, "Request::Commit(_) => 2,", 1)
         pairs = re.findall(r"Request::(\w+).*?=> (\d+),", match_body)
         self.assertEqual(len(pairs), match_body.count("Request::"))
         active = {int(code): name for name, code in pairs}
         self.assertEqual(len(active), len(pairs), "active requests must use distinct codes")
-        retired = {4: "Unmount", 5: "Fork", 6: "History", 11: "ForceUnmount", 13: "Cleanup", 14: "Branches", 27: "ForceUnmount"}
+        retired = {
+            1: "Mount",
+            4: "Unmount",
+            5: "Fork",
+            6: "History",
+            9: "Attach",
+            10: "Locate",
+            11: "ForceUnmount",
+            13: "Cleanup",
+            14: "Branches",
+            16: "MountNamed",
+            17: "MountPlaced",
+            18: "MountNamedPlaced (or legacy AttachNamed)",
+            19: "AttachWith",
+            21: "AttachNamed",
+            27: "ForceUnmount",
+            31: "ReleaseUnattached",
+        }
         self.assertTrue(active.keys().isdisjoint(retired))
-        self.assertEqual(active[18], "MountNamedPlaced")
-        active[18] = "MountNamedPlaced (or legacy AttachNamed)"
         self.assertEqual(decode_observations.OPERATIONS, active | retired)
 
     def test_old_and_new_operation_records(self):
         for code, expected in [
+            (1, "Mount"),
             (2, "Commit"),
+            (4, "Unmount"),
             (5, "Fork"),
+            (9, "Attach"),
+            (10, "Locate"),
             (11, "ForceUnmount"),
             (13, "Cleanup"),
             (16, "MountNamed"),
@@ -78,6 +93,7 @@ class DecoderTests(unittest.TestCase):
             (30, "RevokeForUnmount"),
             (31, "ReleaseUnattached"),
             (32, "ResumeRelease"),
+            (33, "Mount"),
             (999, 999),
         ]:
             [decoded] = decode_observations.decode([row(1, 0, 0, [code, 0, 0])], {})
@@ -96,8 +112,42 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(sections["reader_sql.closed_sum"]["commit_drop_statement_wall_ns"], 0)
         self.assertEqual(sections["commit_storage"]["forced_seals"], 41)
         self.assertIsNone(sections["kernel_mount"], "unavailable stays null, never zero")
-        self.assertEqual(sections["footer"]["records"], 4)
+        self.assertEqual(sections["footer"], {"records": 5, "numbers": 117, "unavailable": 1})
         self.assertNotIn("trace", decoded)
+
+    def test_footer_counts_rows_before_repeated_section_names_collapse(self):
+        rows = [row(1, 33, 0, [0]), row(1, 33, 0, [1])]
+        [intact] = decode_observations.decode([*rows, row(1, 99, 0, [2, 2, 0])], {})
+        self.assertTrue(intact["complete"])
+        [short] = decode_observations.decode([*rows, row(1, 99, 0, [1, 1, 0])], {})
+        self.assertFalse(short["complete"])
+
+    def test_footer_must_match_the_rows_of_its_own_call(self):
+        head = row(1, 0, 0, [2, 18, 65536])
+        unavailable = row(1, 12, 0, [], available=False)
+        footer = row(1, 99, 0, [2, 3, 1])
+        # A missing section must not affect another call with the same id.
+        other = group(1, scope=[9, 8, 7, 6])
+        partial, intact = decode_observations.decode([head, *other, footer], {})
+        self.assertFalse(partial["complete"])
+        self.assertEqual(partial["operation"], "Commit")
+        self.assertEqual(partial["sections"]["footer"]["records"], 2)
+        self.assertTrue(intact["complete"])
+
+        for label, tail in [
+            ("record count", [row(1, 99, 0, [3, 3, 1])]),
+            ("value count", [row(1, 99, 0, [2, 4, 1])]),
+            ("unavailable count", [row(1, 99, 0, [2, 3, 0])]),
+            ("short footer", [row(1, 99, 0, [2, 3])]),
+            ("extra footer value", [row(1, 99, 0, [2, 3, 1, 0])]),
+            ("unavailable footer", [row(1, 99, 0, [], available=False)]),
+            ("duplicate footer", [footer, footer]),
+            ("late row", [footer, row(1, 17, 0, [42])]),
+        ]:
+            with self.subTest(label=label):
+                [decoded] = decode_observations.decode([head, unavailable, *tail], {})
+                self.assertFalse(decoded["complete"])
+                self.assertIsNone(decoded["sections"]["kernel_mount"])
 
     def test_joins_traced_calls_by_scope_and_leaves_others_unjoined(self):
         other = [5, 6, 7, 8]
@@ -115,9 +165,43 @@ class DecoderTests(unittest.TestCase):
         self.assertFalse(decoded[2]["complete"], "no footer means incomplete")
 
     def test_every_named_section_matches_its_source_width(self):
-        widths = {1: 15, 2: 17, 13: 61, 15: 48, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 11, 40: 40}
+        widths = {1: 15, 2: 17, 13: 61, 15: 48, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 8, 40: 40}
         for section, width in widths.items():
             self.assertEqual(len(decode_observations.SECTIONS[section][1]), width, section)
+
+    def test_open_state_names_both_widths_and_refuses_others(self):
+        # Before #469 the row had 11 values with file_reads, lookup_owners
+        # and generation_waits; since, 8. Each width keeps its own names.
+        old = [3, 2, 1, 0, 0, 4, 1, 0, 1, 2, 7]
+        new = [3, 2, 1, 4, 1, 1, 2, 7]
+
+        def open_state(call, values):
+            return [row(call, 32, 0, values), row(call, 99, 0, [1, len(values), 0])]
+
+        lines = [*open_state(5, old), *open_state(6, new)]
+        decoded = {g["call"]: g for g in decode_observations.decode(lines, {})}
+        common = {
+            "kernel_entries": 3,
+            "directory_parents": 2,
+            "file_handles": 1,
+            "file_custody": 4,
+            "orphan_files": 1,
+            "mounts": 1,
+            "directory_handles": 2,
+            "cookie_pages": 7,
+        }
+        self.assertEqual(
+            decoded[5]["sections"]["open_state"],
+            common | {"file_reads": 0, "lookup_owners": 0, "generation_waits": 0},
+        )
+        self.assertEqual(decoded[6]["sections"]["open_state"], common)
+        self.assertTrue(decoded[5]["complete"])
+        self.assertTrue(decoded[6]["complete"])
+        for width in (7, 9, 10, 12):
+            values = list(range(width))
+            [refused] = decode_observations.decode(open_state(7, values), {})
+            self.assertEqual(refused["sections"]["open_state"], {"unsupported_width": width, "values": values})
+            self.assertFalse(refused["complete"], width)
 
     def test_kernel_opcodes_decodes_old_and_current_lengths(self):
         # The 45-value layout predates lookup_missing/served_ns (#359); both
@@ -142,10 +226,14 @@ class DecoderTests(unittest.TestCase):
         split = list(range(47))
         current = list(range(48))
         lines = [
-            *group(7), row(7, 15, 0, old),
-            *group(8), row(8, 15, 0, new),
-            *group(9), row(9, 15, 0, split),
-            *group(13), row(13, 15, 0, current),
+            *group(7),
+            row(7, 15, 0, old),
+            *group(8),
+            row(8, 15, 0, new),
+            *group(9),
+            row(9, 15, 0, split),
+            *group(13),
+            row(13, 15, 0, current),
         ]
         decoded = {g["call"]: g["sections"]["commit_namespace"] for g in decode_observations.decode(lines, {})}
         self.assertEqual(decoded[7]["fresh_points"], 30)

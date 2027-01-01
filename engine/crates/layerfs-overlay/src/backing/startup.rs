@@ -135,7 +135,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             super::profile::readback(&connection, &sql, "PRAGMA user_version", |row| row.get(0))?;
         let application: i64 =
             super::profile::readback(&connection, &sql, "PRAGMA application_id", |row| row.get(0))?;
-        if profile.schema_version != 42 || application != 1279676210 {
+        if profile.schema_version != 43 || application != 1279676210 {
             return Err(crate::OverlayError::Invalid("overlay schema readback"));
         }
         if template.is_some() {
@@ -174,6 +174,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             workspace: Cell::new(None),
             maintenance_ready: Cell::new(false),
             orphan_seen: Cell::new(false),
+            unfollowed: Cell::new(false),
             pieces_seen: Cell::new(false),
             touched: RefCell::default(),
             recent: RefCell::default(),

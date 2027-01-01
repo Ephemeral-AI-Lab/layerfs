@@ -41,6 +41,14 @@ phase is a telemetry child (`uptodate.state`, `capture`, `producer`, `begin`,
 `live`, `publish`, `install`; a merge adds `merge.changed`, an in-lane
 step `merge.lane.changed`, and a fused Commit `publish.fused`).
 
+After the first Save, the Commit thread advances the same candidate through
+the remaining head checks. A definite fused miss checks once before the lane.
+The lane checks once for any intervening change. Each move gets a separate
+Save, counts from the preceding result to the untimed merge root, records
+directory bindings and checks changed serials against the stored result.
+An early validation can be reused only for the same head, base, effective
+root, scope, profile and candidate. A conflict skips publication.
+
 A Commit over its bound head is fused (#768 stage 2,
 [`fused.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/fused.rs)):
 step 3 reads no head and `Save::finish_prepared` holds the Save's last
@@ -80,7 +88,7 @@ and 4 as drawn.
 | `Finish`: `Save::finish`, logical size and the changed directories in one walk, binding hints (those directories read a window at a time, #810), then the lane | none, then the publication lane | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs), [`hints.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/hints.rs) |
 | `Validate`: `checked_base`, `prepare_base_install`, from the objects construction built, else through the Workspace reader; the install gets the ordinary client | none (before the lane); again in the lane only after an in-lane merge changed the candidate | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs), [`install.rs`](../../../../engine/crates/layerfs-vfs/src/binding/install.rs) |
 | `Publish`: `commit_branch` | lane; one history write transaction | [`graph/commit.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/commit.rs) |
-| `Publish`, fused: held publication, hints and Commit | one write transaction that takes the lane row (PostgreSQL) or the writer lock (SQLite) itself | [`fused.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/fused.rs), [`graph/fused.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/fused.rs) |
+| `Publish`, fused: held publication, hints and Commit | one write transaction that takes the Store shared + per-Branch advisory keys (PostgreSQL) or the writer lock (SQLite) itself | [`fused.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/fused.rs), [`graph/fused.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/fused.rs) |
 | `Install` | Workspace lock and base write lock, one job | [`install.rs`](../../../../engine/crates/layerfs-vfs/src/binding/install.rs) |
 
 ## What it does

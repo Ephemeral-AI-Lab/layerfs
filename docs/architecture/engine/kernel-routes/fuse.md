@@ -17,7 +17,7 @@ fuse -> workspace, never back.
 ## Session startup (`session/attach.rs`, `mount.rs`)
 
 ```text
- KernelSession::attach_with_abort(config, queue, services, identity)
+ KernelSession::attach(config, queue, services, identity)
    Filesystem  KernelFilesystem::new (root serial must match the mount)
    Directory   mkdir <mounts>/<new>, 0755; an existing path fails
                (skipped for an adopted explicit target)
@@ -49,7 +49,7 @@ fuse -> workspace, never back.
 | `max_write`, `max_readahead` | `READ_WINDOW` (128 KiB) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_background`, `congestion_threshold` | 1, 1; a writeback mount uses `WRITEBACK_BACKGROUND` (4) for both, chosen by an exploratory measurement | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Time granularity; `page_size` | 1 ns; `sysconf(PAGE_SIZE)` for the symlink-target limit | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
-| Receive loops | `RECEIVE_LOOPS` = `RECEIVE_SLOTS` = 2 | [`state.rs`](../../../../engine/crates/layerfs-fuse/src/session/state.rs), [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs) |
+| Receive loops | `RECEIVE_SLOTS` = 2, one loop per slot | [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs) |
 
 Serving is returned only after the mount exists, INIT completed and every
 receive loop entered; a spawn or a probe of the mount is not that evidence.
@@ -62,9 +62,8 @@ request service and immediately attempts `MNT_DETACH` or `fusermount3 -uz`,
 then verifies `/proc/self/mountinfo` against the mount identity captured at
 attach (rejecting stacked mounts and unreadable tables). A failed detach
 (`StillMounted`) keeps the revoked generation available for an explicit
-ticketed retry. `force_unmount()` is the only teardown of a `KernelSession`,
-for standalone callers of `KernelSession::attach` too: there is no plain,
-reversible detach.
+ticketed retry. `force_unmount()` is the only teardown of a `KernelSession`:
+there is no plain, reversible detach.
 
 The session removes a private directory only while its identity still
 matches. It leaves adopted directories untouched. Worker cleanup never
@@ -202,7 +201,7 @@ READ/WRITE frames ([`accounting.rs`](../../../../engine/crates/layerfs-fuse/src/
 | `attach_user` | `fusermount3` (setuid helper on `PATH`) | `Mounting::User` (the `fuse-user` route): no `allow_other` by default, so only the owner's identity, which the commands share, enters; with `SessionConfig::allow_other` (a host mount's `--allow-other`, below) it is added and any identity enters under `default_permissions`; type `fuse`, source `layerfs` as for `attach` |
 | `detach_lazy` | `umount2(dir, MNT_DETACH)`; `fusermount3 -uz -- dir` for `Mounting::User` | Forced teardown: detaches the mount from the namespace immediately even while external processes hold descriptors or working directories there; bounded by `HELPER_WAIT` on `Mounting::User` |
 | `is_mount_point`, `mount_entry`, `entries`, `mounted_at` | read `/proc/self/mountinfo` | Rejects same-device bind targets and stacked rows at the target or control path; collects target and control in one table scan; sends nothing to the mount. Used after `detach_lazy` to verify the mount left the table before completing forced teardown |
-| `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`). The daemon requires a writable control on both routes: if missing or denied, Attach unwinds the mount and reports `attach:abort` after disposal (or `unmount:still_mounted` if disposal cannot confirm detach). Standalone callers of `KernelSession::attach` may mount without an abort control |
+| `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`). The daemon requires a writable control on both routes: if missing or denied, Attach unwinds the mount and reports `attach:abort` after disposal (or `unmount:still_mounted` if disposal cannot confirm detach). Every `KernelSession::attach` requires it |
 | `abort` | `write(control, "1")` | One write: `Written`, `Short(n)` or `Failed(errno)` |
 
 All in [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs).
@@ -237,8 +236,8 @@ privilege (`KernelRoute::FuseUser`, `Mounting::User`). The setuid
 mount owner, root included in the refusal. WSL2's `\\wsl.localhost` server
 (plan9) runs as root and only sets its filesystem uid to the default user
 per request, so a Windows program is refused every access. An
-`AttachWith { allow_other: true }` (record kind 24, 25 with a target; a
-host mount's `--allow-other`) adds `allow_other` before
+`Attach { allow_other: true }` (flag bit 3; a host mount's
+`--allow-other`) adds `allow_other` before
 `default_permissions`: any identity enters and the kernel checks each access
 against the inode's owner, group and mode with the caller's filesystem
 uid, so the plan9 server acts with the default user's rights. `fusermount3`
@@ -323,7 +322,7 @@ re-run or broaden those proofs.
 
 ## Writeback mounts
 
-A Workspace attached with `AttachWith { writeback: true }` (`--writeback`)
+A Workspace attached with `Attach { writeback: true }` (`--writeback`)
 negotiates `FUSE_WRITEBACK_CACHE`. The kernel then owns the file size and
 `O_APPEND`, keeps written pages dirty and writes them out later as WRITEs
 carrying `FUSE_WRITE_CACHE`. The adapter sends every WRITE of such a mount
@@ -404,12 +403,10 @@ The drain opens every linked file the
 mount holds open through a writable handle by a name the kernel itself gave
 it, checks it, `fsync`s and closes it. A writeback mount records, for each
 regular file the kernel references, every `(parent, name)` it received the
-file under (LOOKUP, a READDIRPLUS entry's own name, CREATE, MKNOD, LINK),
+file under (LOOKUP, CREATE, MKNOD, LINK; FUSE refuses READDIRPLUS with `ENOSYS`),
 moves the name on a rename, removes it on an unlink or a rename over it
 (only that name of a hard-linked file) and drops them all on FORGET (overlay
-`kernel/names.rs`); directories keep their retained parents. `ls -l` and
-`find` list through READDIRPLUS, so the kernel references the listed files
-without a LOOKUP, and their names are recorded there. One name uses a compact
+`kernel/names.rs`); directories keep their retained parents. One name uses a compact
 packed allocation. Multiple aliases use an ordered set keyed by parent and
 raw name, with per-alias edits recorded in the undo journal. Removing all but
 one alias returns the entry to the compact representation. A binding change finds
@@ -479,24 +476,16 @@ swaps the root kernel lookups see, checks the references again: one found
 there to a regular file (a symlink, directory or special file is never
 refused; a writeback mount records a name for exactly the regular files the
 kernel references, so the job knows the kind without a read) refuses the
-install. After the publication that is `LiveConflict` with the Commit
-published and the Workspace not advanced (`LocalFailure`). Its next Commit
-resolves it once, after a drain
-(so a still-open late descriptor's dirty pages are rows it sees) and with the
-same release first. If only kernel references still block it, the install waits:
-the request is refused with that `LiveConflict` again (`Busy`, publication
-known), and rows written meanwhile over files the merge did not change stay
-valid on the merged root. If rows written since the capture overlap what the
-merge changed (a late writer's bytes), the custody is settled instead: the
-capture folds back onto the old base and the Commit continues as an
-ordinary merged Commit with the Branch head that holds the publication. Its
-merge base is the capture's own candidate root, not the old base: the
-publication already holds the capture's changes, so only the rows written
-since and what the head gained since are merged, and another Workspace's
-later delete or revert of the capture's change is kept. An overlap becomes
-the usual content `Conflict` (both sides kept) or a `LiveConflict` while
-referenced, and no byte is dropped. Unmount of a writeback
-mount needs no resolution: it ends the Workspace and the publication stays
-in the Branch.
+install. After publication, an install refusal is handled inside that same original
+Commit call: if installation definitely failed before changing local state and
+release completes cleanly, the capture folds back onto the old base, the
+Workspace returns to `Idle` (`Committed` with `folded: true`, and `merged`
+when merged), and the captured candidate becomes the next merge base so a later Commit merges only later rows
+and later Branch changes while preserving another Workspace's delete or revert
+of the capture's change. If local settlement or release cannot complete safely,
+the Workspace becomes Broken (which can surface as `LocalFailure`). No later
+Commit or writeback unmount reads an old request or installs its root: unmount
+ends the Workspace and the publication stays in the Branch
+([Commit: terminal disposition](../commit/README.md#terminal-disposition)).
 Proofs:
 [`tests/writeback`](../../../../engine/crates/layerfs-daemon/tests/writeback/main.rs).

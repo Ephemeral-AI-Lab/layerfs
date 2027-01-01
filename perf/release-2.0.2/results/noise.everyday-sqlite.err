@@ -1,0 +1,11 @@
+pair 1 arm 0 done at 6 s
+pair 1 arm 1 done at 11 s
+pair 2 arm 1 done at 16 s
+pair 2 arm 0 done at 22 s
+pair 3 arm 0 done at 27 s
+pair 3 arm 1 done at 32 s
+Traceback (most recent call last):
+  File "/b/perf/everyday.py", line 110, in <module>
+    for k, v in res.items(): a, b = v["median"]; print(f"| {k} | {a:,.1f} | {b:,.1f} | {(b-a)/a*100:+.0f}% | {v['pairs']} |")
+                                                                                        ~~~~~^~
+ZeroDivisionError: division by zero

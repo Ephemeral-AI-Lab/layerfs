@@ -32,28 +32,53 @@ pub fn discard(args: &OpenArgs, bound: &[(layerfs_history::BranchId, [u8; 32])])
         return Ok(0);
     }
     with_service(args, |service| {
-        let catalog = service.store.history();
-        let scope = layerfs_history::GcScopeKind::Branch;
         let mut ended = 0;
         for (branch, workspace) in bound {
-            let intents = catalog
-                .gc_intents(scope, branch.as_slice())
-                .map_err(failed)?;
-            let left = intents.iter().filter(|intent| {
-                intent.kind == layerfs_history::GcIntentKind::Mount
-                    && intent.workspace == Some(*workspace)
-            });
-            for intent in left {
-                layerfs_store_service::history::gc_admission::release_or_mark(
-                    catalog,
-                    &intent.op_id,
-                )
-                .map_err(failed)?;
-                ended += 1;
-            }
+            ended += discard_one(service.store.history(), *branch, *workspace)?;
         }
         Ok(ended)
     })
+}
+
+/// [`discard`] in a PostgreSQL Store, of Workspaces bound by project and
+/// Branch name, for a caller whose own answer waits for it: on one session,
+/// which closes at a reach check's limit whatever the server does
+/// (`reader::writes_in_time`). What is not ended by then stays for the
+/// Store's admission.
+pub fn discard_in_time<'a>(
+    args: &OpenArgs,
+    bound: impl Iterator<Item = ([u8; 32], &'a str, &'a str)>,
+) -> Result<()> {
+    use crate::backend::postgresql::reader;
+    let _lease = crate::admin::open::service::lease_of(args)?;
+    let handles = reader::writes_in_time(args)?;
+    for (workspace, project, branch) in bound {
+        // a Branch removed since holds no mount
+        if let Ok((branch, _)) = reader::branch_on(&handles, (project, branch)) {
+            discard_one(&handles.history, branch, workspace)?;
+        }
+    }
+    Ok(())
+}
+
+/// How many mount rows of `workspace` on `branch` it ended in `catalog`.
+fn discard_one(
+    catalog: &dyn layerfs_history::HistoryCatalog,
+    branch: layerfs_history::BranchId,
+    workspace: [u8; 32],
+) -> Result<usize> {
+    let scope = layerfs_history::GcScopeKind::Branch;
+    let intents = (catalog.gc_intents(scope, branch.as_slice())).map_err(failed)?;
+    let left = intents.iter().filter(|intent| {
+        intent.kind == layerfs_history::GcIntentKind::Mount && intent.workspace == Some(workspace)
+    });
+    let mut ended = 0;
+    for intent in left {
+        layerfs_store_service::history::gc_admission::release_or_mark(catalog, &intent.op_id)
+            .map_err(failed)?;
+        ended += 1;
+    }
+    Ok(ended)
 }
 
 /// Settles the intents at `machine` the ordered `incarnation` proves dead,

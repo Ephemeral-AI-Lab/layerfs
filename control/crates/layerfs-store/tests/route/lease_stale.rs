@@ -65,7 +65,7 @@ fn a_bootless_lease_with_another_start_time_is_stale() {
     );
     let reused_pid = child.0.id();
     let observed = layerfs_os::process::LocalProcess::observe(reused_pid).unwrap();
-    let other_start = if observed.start == 1 {
+    let other_start = if observed.start <= 1 {
         2
     } else {
         observed.start - 1
@@ -79,6 +79,11 @@ fn a_bootless_lease_with_another_start_time_is_stale() {
     let matching = dir.join(reused_pid.to_string());
     std::fs::write(&matching, format!("1 {}\n", observed.start)).unwrap();
     assert_eq!(read_holders(home, "s").unwrap(), (vec![reused_pid], vec![]));
+
+    // A zero start records an unknown observation, not a different process.
+    std::fs::write(&matching, "1 0\n").unwrap();
+    assert_eq!(holders(home, "s").unwrap(), vec![reused_pid]);
+    assert!(matching.exists());
 
     std::fs::write(&matching, format!("1 {other_start}\n")).unwrap();
     assert_eq!(read_holders(home, "s").unwrap(), (vec![], vec![reused_pid]));

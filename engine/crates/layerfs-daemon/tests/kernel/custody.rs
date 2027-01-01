@@ -5,7 +5,7 @@ use crate::fixture;
 use crate::mounted;
 use crate::reclaim::Reclaim;
 use layerfs_history::BranchId;
-use layerfs_protocol::daemon::{MountPhase, Reply, WorkspaceToken};
+use layerfs_protocol::daemon::{Reply, WorkspaceToken};
 use mounted::{mount_entry, until, Harness};
 use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path};
 
@@ -42,11 +42,11 @@ fn walk(f: &fixture::Fixture, root: &Path) -> (BTreeMap<u64, u64>, u64) {
 fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
     let reclaim = Reclaim::own();
     let (f, h) = harness("-forget");
-    let helper = h.bind(1);
+    let helper = h.mount(1).token;
     let ready = h.mount(2);
     let token = ready.token;
     let root = Path::new(&ready.directory);
-    let work = || h.status(token).kernel.unwrap().work.unwrap();
+    let work = || h.mount_work(token);
     let quiet = || {
         let work = work();
         work.active == 0
@@ -93,9 +93,9 @@ fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
     // Exactness: a short decrement leaves its row (the count above would not
     // return), an excess one is an underflow failure retained on the lane.
     assert_eq!(after.forget_units, inodes, "one unit per evicted inode");
-    assert_eq!((after.retained, after.terminal), (0, 0));
+    assert_eq!(after.terminal, 0);
     assert_eq!(returned, baseline);
-    assert_eq!(h.phase(token), MountPhase::Ready);
+    assert!(h.mounted(token));
     assert!(mount_entry(&ready.directory).is_some());
 
     // The connection is unchanged: the same names bind the same inodes again,
@@ -117,7 +117,7 @@ fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
     });
     assert!(matches!(
         h.release(helper).unwrap().reply,
-        Reply::Unmounted(_)
+        Reply::ForceUnmounted(done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
     ));
     h.stop();
     f.cleanup();

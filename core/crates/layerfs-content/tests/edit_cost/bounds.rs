@@ -11,9 +11,10 @@ use crate::support;
 
 use layerfs_content::FinalizedConsumer;
 use layerfs_content::{
-    apply_edits, construct_bytes, ConstructionPolicy, ContentError, ContentResult, Edit,
-    EditRequest, EditSource, ObjectId, ObjectRole,
+    construct_bytes, ConstructionPolicy, ContentError, ContentResult, Edit, FileRun,
+    IndexedEditSource, ObjectId, ObjectRole,
 };
+use support::edits::{apply_edits, EditRequest};
 use support::{
     disabled_scope, edits::Edits, edits::Parts, extent_count, mapping_page_sizes, noise, read_back,
     MemoryStore,
@@ -325,17 +326,22 @@ fn a_source_that_ends_early_fails_without_emitting_a_root() {
     struct ShortSource {
         bytes: Vec<u8>,
     }
-    impl EditSource for ShortSource {
-        fn replacement_len(&self, _index: usize) -> u64 {
-            self.bytes.len() as u64
+    impl IndexedEditSource for ShortSource {
+        fn replacement_len(&self, _index: usize) -> ContentResult<u64> {
+            Ok(self.bytes.len() as u64)
         }
-        fn read_at(&self, _index: usize, offset: u64, buffer: &mut [u8]) -> ContentResult<usize> {
+        fn read_run_at(
+            &self,
+            _index: usize,
+            offset: u64,
+            buffer: &mut [u8],
+        ) -> ContentResult<FileRun> {
             // Declares ten bytes but reaches end of input after the first.
             if offset >= 1 {
-                return Ok(0);
+                return Ok(FileRun::End);
             }
             buffer[0] = self.bytes[0];
-            Ok(1)
+            Ok(FileRun::Data(1))
         }
     }
     let base = noise(600_000);

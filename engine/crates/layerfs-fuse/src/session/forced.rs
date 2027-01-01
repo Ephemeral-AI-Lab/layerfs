@@ -49,8 +49,6 @@ impl KernelSession {
         detach_error: Option<nix::errno::Errno>,
     ) -> Box<StillMounted> {
         Box::new(StillMounted {
-            mounting: self.mounting,
-            directory: self.directory.clone(),
             detach_error,
             forced: self.forced(),
             session: self,
@@ -76,8 +74,6 @@ mod tests {
             device: (0, 70),
             filesystem: "fuse".into(),
             source: "layerfs".into(),
-            options: String::new(),
-            super_options: String::new(),
         };
         let mut current = bound.clone();
         assert!(same_mount(&bound, &current));

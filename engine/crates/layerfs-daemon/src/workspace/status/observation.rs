@@ -71,8 +71,10 @@ impl Service {
             .map(|operation| operation.overlay().clone())
             .map_err(Failure::Workspace)
     }
+    /// Observe this generation's FUSE connection through detach and drain.
+    /// The observer cannot detach or join the session and never follows a remount.
     #[cfg(target_os = "linux")]
-    pub(crate) fn observed_kernel(
+    pub fn observed_kernel(
         &self,
         token: WorkspaceToken,
     ) -> Result<Option<layerfs_fuse::session::SessionObserver>, Failure> {
@@ -88,29 +90,22 @@ impl Service {
 
 pub(crate) fn request_token(request: &Request) -> Option<WorkspaceToken> {
     match request {
-        Request::Commit(control) | Request::CommitAttempt(control, _) => Some(control.token),
+        Request::Commit(control, _) => Some(control.token),
         Request::Status(token)
-        | Request::Attach(token)
-        | Request::AttachNamed { token, .. }
-        | Request::AttachWith { token, .. }
         | Request::Drain(token)
         | Request::DetachRevoked(token, _)
         | Request::ResumeRelease(token)
-        | Request::ReleaseUnattached(token)
         | Request::RevokeForUnmount(token) => Some(*token),
         _ => None,
     }
 }
 pub(crate) fn reply_token(reply: &Reply) -> Option<WorkspaceToken> {
     match reply {
-        Reply::Bound { token, .. } | Reply::Unmounted(token) | Reply::Drained(token) => {
+        Reply::Mounted { token, .. } | Reply::Drained(token) => Some(*token),
+        Reply::Revoked(token, _) | Reply::UnmountPending(token, _) | Reply::Unmounted(token, _) => {
             Some(*token)
         }
-        Reply::Revoked(token, _)
-        | Reply::UnmountPending(token, _)
-        | Reply::UnmountedWithCommit(token, _) => Some(*token),
-        Reply::Status(value) | Reply::Located(value) => Some(value.token),
-        Reply::Ready(value) => Some(value.token),
+        Reply::Status(value) => Some(value.token),
         Reply::ForceUnmounted(value) => Some(value.token),
         _ => None,
     }

@@ -1,7 +1,7 @@
 //! Flush the host NFS client before Commit or on an explicit Drain.
 use super::{
     super::{Failure, Service},
-    export::ExportServing,
+    custody::Exported,
     helper::{Address, Helper, Ran},
 };
 use layerfs_protocol::daemon::{ControlCode, WorkspaceToken};
@@ -17,17 +17,9 @@ impl Service {
         let Some(exported) = self.export_for(token, false)? else {
             return Ok(());
         };
-        let server = &exported.server;
-        if let Some(serving) = self.export.as_ref() {
-            let helper = serving.config.mounter.flush.as_ref();
-            serving.flush(
-                helper,
-                &Address::of(server),
-                &exported.ready.directory,
-                PHASE,
-            )?;
-        }
-        server
+        exported.flush(None, PHASE)?;
+        exported
+            .server
             .close_files()
             .map_err(|failure| Failure::kernel(ControlCode::Failed, PHASE, failure.to_string()))?;
         Ok(())
@@ -48,36 +40,27 @@ impl Service {
         let Some(exported) = self.export_for(token, true)? else {
             return Ok(());
         };
-        let Some(serving) = self.export.as_ref() else {
-            return Ok(());
-        };
         // The daemon's own file can be gone (a rebuild, an upgrade): the flush
         // then runs in this process, as a Commit's does.
-        let own = (serving.config.write_back.as_ref())
+        let own = (exported.serving.config.write_back.as_ref())
             .filter(|helper| (helper.0.first()).is_some_and(|file| Path::new(file).exists()));
-        let helper = serving.config.mounter.flush.as_ref().or(own);
-        serving.flush(
-            helper,
-            &Address::of(&exported.server),
-            &exported.ready.directory,
-            phase,
-        )
+        exported.flush(own, phase)
     }
 }
 
-impl ExportServing {
-    /// One flush of the client mounted at `directory`: by `helper`, else the
-    /// export volume's own.
-    fn flush(
-        &self,
-        helper: Option<&Helper>,
-        address: &Address,
-        directory: &str,
-        phase: &'static str,
-    ) -> Result<(), Failure> {
+impl Exported {
+    /// Use the configured helper first, then Drain's executable if available,
+    /// otherwise flush the export volume in this process.
+    fn flush(&self, fallback: Option<&Helper>, phase: &'static str) -> Result<(), Failure> {
+        let serving = &self.serving;
+        let directory = &self.ready.directory;
+        let helper = serving.config.mounter.flush.as_ref().or(fallback);
         let flushed = match helper {
             None => flush_volume(Path::new(directory)),
-            Some(helper) => match self.helpers.run(helper, address, directory) {
+            Some(helper) => match serving
+                .helpers
+                .run(helper, &Address::of(&self.server), directory)
+            {
                 Ran::Done => Ok(()),
                 Ran::Busy(detail)
                 | Ran::Failed(detail)

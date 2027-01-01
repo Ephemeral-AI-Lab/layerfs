@@ -188,23 +188,25 @@ apply to people and agents for every change.
 | **tag** | the log tag `gh:<repo>:<number>` every call of the task carries, naming the GitHub issue |
 | **evidence block** | the part of an issue or pull request body that `scripts/evidence.py` writes from the tagged calls; nobody edits it |
 | **trailers** | three `LayerFS-…` lines that end the git commit message and name the evidence |
-| **final checks** | the `workspace exec` calls on the task Branch after its last change: the tests the pull request reports |
+| **final checks** | the `workspace exec` calls marked `:check` on the current task Branch after its last change |
 | **mini benchmark** | a small script and result for one issue, in the repository's `perf/` folder ([guide](guides/mini-bench.md)) |
 | `<n>` | the issue number |
 | `<repo>` | the GitHub repository's name: `layerfs`, `dsh-layerfs`, `layerfs-project` |
 
 ## The tag
 
-Every call made for an issue carries the tag `gh:<repo>:<n>`, for example
+Every call made for an issue uses the base tag `gh:<repo>:<n>`, for example
 `gh:layerfs:1234`. LayerFS writes it into the home's call log with each
-call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
+call. A check adds `:check` to that tag for the duration of one command.
 
 - **There is no `--tag` option.** The tag is the setting
   `LAYERFS_LOGS_TAG`. A Bash tool call is a new shell, so begin each one
   with `export LAYERFS_LOGS_TAG=gh:<repo>:<n>`, as you pass `--caller` on
   each call.
-- **One tag for the whole task.** Never change it mid-task; never reuse
-  it for another issue.
+- **Keep one base tag per issue.** Leave six bytes for the suffix (122 bytes maximum for the base).
+  Mark a check with `LAYERFS_LOGS_TAG="$LAYERFS_LOGS_TAG:check" layerfs workspace exec <ws> '<command>'`.
+  Keep the base tag on mounts, edits, probes and evidence generation. Pass the base tag to the Rust helper.
+  It marks builds, lint and tests itself. For other checks use `rb run $B <task> '<command>' --check`.
 - **A tag LayerFS cannot use is dropped without a word** (over 128 bytes or
   a control character). After the first call, check it landed:
   `layerfs home log --tag gh:<repo>:<n> --limit 1`.

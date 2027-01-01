@@ -32,8 +32,8 @@ use crate::chains;
 
 use chains::*;
 use layerfs_content::{
-    construct_bytes_with_predecessor, ConstructionPolicy, ContentResult, FinalizedConsumer,
-    FinalizedObject, ObjectId, PredecessorBase,
+    ConstructionPolicy, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId,
+    PredecessorBase,
 };
 use layerfs_persistence::PostgresHandles;
 use layerfs_storage::{location::LocatedChains, port::PackPersistence, Storage};
@@ -97,7 +97,7 @@ fn version(
     let mut emitted = Emitted::default();
     for (bytes, root) in files.iter().zip(roots.iter_mut()) {
         let built = layerfs_telemetry::timer::Timing::disabled("test.construct", |scope| {
-            construct_bytes_with_predecessor(
+            construct_version(
                 policy,
                 &policy.capacities(),
                 bytes,

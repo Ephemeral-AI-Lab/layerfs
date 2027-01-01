@@ -47,10 +47,8 @@ pub struct MountEntry {
     pub id: u64,
     /// Anonymous device major/minor; the minor names the control connection.
     pub device: (u32, u32),
-    pub options: String,
     pub filesystem: String,
     pub source: String,
-    pub super_options: String,
 }
 
 /// Who makes and removes a connection's kernel mount.
@@ -249,8 +247,7 @@ fn pin(path: &Path) -> io::Result<(File, u64)> {
         .ok_or_else(|| io::Error::other("missing mount ID"))?;
     Ok((file, id))
 }
-/// A daemon mount requires the connection's own control. A standalone
-/// session can still detach with no abort control.
+/// Every session requires the connection's own control.
 /// The control tree lists every connection of the kernel, so only this
 /// product's own row names one: an anonymous device (major 0, whose minor is
 /// the connection number) of type `fuse` with this product's source. Any
@@ -321,17 +318,18 @@ fn parse(line: &[u8]) -> Option<MountEntry> {
     fields.nth(1)?;
     let id = std::str::from_utf8(id).ok()?.parse().ok()?;
     let (major, minor) = std::str::from_utf8(device).ok()?.split_once(':')?;
-    let options = text(fields.next()?)?;
+    // Mount options and super options are validated, then not kept.
+    text(fields.next()?)?;
     // Optional propagation fields end at the single dash separator.
     fields.find(|field| *field == b"-")?;
-    Some(MountEntry {
+    let entry = MountEntry {
         id,
         device: (major.parse().ok()?, minor.parse().ok()?),
-        options,
         filesystem: text(fields.next()?)?,
         source: text(&unescape(fields.next()?))?,
-        super_options: text(fields.next()?)?,
-    })
+    };
+    text(fields.next()?)?;
+    Some(entry)
 }
 /// The table writes space, tab, newline and backslash as three octal digits.
 fn unescape(field: &[u8]) -> Vec<u8> {

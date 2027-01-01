@@ -169,7 +169,7 @@ ordinary slots are occupied. Eight ordinary threads and two independently
 reserved management threads serve the admitted connections. Admission uses a
 fixed queue and a capped frame with an absolute deadline. The management
 socket reports worker identity and can request a drain even when every
-ordinary thread is occupied. The drain fences new operations, closes both
+ordinary thread is occupied. The drain fences new operations, closes all three
 listeners, and joins admitted connections before releasing the lifetime lock.
 The idle drain starts after 60 seconds without an admitted call, checked every
 five seconds. Connections that never submit an authenticated operation leave
@@ -183,7 +183,7 @@ The CLI can route bounded local SQLite reads to the host worker after
 argument and scope checks: `file.read`, `file.stat`, `file.list`,
 `file.glob`, `file.grep`, `file.history`, `file.blame`, `commit.get`,
 `commit.list`, `commit.diff`, `branch.list` (which also answers
-`branch.get`), `project.stats` and the Store-wide `store.stats`
+`branch.get`), `project.stats` and the Store-wide `store.get --with stats` (internal `store.stats`)
 (`ReadMethod`: one list, with its argument and answer checks, for both
 Store kinds; layerfs-project#274). Each answers within the engine's own
 reply budget (48 KiB, 64 KiB for commit and branch list pages), far below
@@ -225,7 +225,9 @@ an answer the worker could not deliver are kept under
 `machine/<host>/retained/`. The [doctor tree](doctor/README.md) omits
 the host worker. For a file mutation sent through that worker, check the
 [Commit attempt](machines/workers-and-reach.md) using the request ID.
-SDK calls, PostgreSQL writes and guest Stores use their existing routes.
+SDK calls, PostgreSQL Stores without `login_revision` (or when the host
+machine is stopped or a request does not fit), and guest Stores use their
+existing routes.
 The non-streaming metadata writes `branch.fork`, `branch.remove`,
 `branch.merge`, `branch.publish` and `project.hide_path` go to the worker
 the same way on both Store kinds, as one `store.write` request with no body

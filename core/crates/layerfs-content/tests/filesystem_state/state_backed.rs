@@ -9,8 +9,8 @@ use layerfs_content::filesystem::{
     build_filesystem, build_filesystem_streamed_backed, scope_for_seed, update_filesystem,
     update_filesystem_streamed_backed, DirectoryChangeLookup, DirectoryChangeSource,
     DirectoryHeader, DirectoryHeaderSource, DirectoryUpdate, FilesystemInput, FilesystemObjects,
-    FilesystemRead, FilesystemResources, FilesystemResult, FilesystemRootId, InodeRowSource,
-    InodeUpdate, PathName, SerialRowSource, StreamedFilesystemInput, StreamedRowSource,
+    FilesystemResources, FilesystemResult, FilesystemRootId, InodeRowSource, InodeUpdate, PathName,
+    SerialRowSource, StreamedFilesystemInput, StreamedRowSource,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
@@ -19,7 +19,7 @@ use layerfs_content::{
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use support::filesystem::{name_of, synthetic, value, Session, TreeStore};
+use support::filesystem::{name_of, synthetic, value, Session, TreeReader, TreeStore};
 
 const CONTEXT: u32 = 0x4653_0000;
 const PARENT: u32 = CONTEXT + 1;
@@ -412,7 +412,7 @@ fn backed_new_parent_membership_exceeds_only_the_old_map_allowance_and_drops_emp
     let result = build(&fixture, resources, &mut records, &mut sink).unwrap();
     assert!(records.maximum_job <= 65_536);
     assert_eq!(result.counters.references.final_values, 34);
-    let mut read = FilesystemRead::new(&sink, result.root).unwrap();
+    let read = TreeReader::new(&sink, result.root).unwrap();
     assert_eq!(
         read.resolve_child(1, &name_of("d00032")).unwrap().serial,
         34
@@ -453,7 +453,7 @@ fn backed_initial_counts_and_streamed_final_rows_preserve_real_alias_counts() {
         &mut sink,
     )
     .unwrap();
-    let mut read = FilesystemRead::new(&sink, result.root).unwrap();
+    let read = TreeReader::new(&sink, result.root).unwrap();
     assert_eq!(
         read.resolve_child(1, &name_of("zz-alias")).unwrap().serial,
         2
@@ -806,7 +806,7 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
     .unwrap();
     assert_eq!((actual.root, actual.value), (expected.root, expected.value));
     session.store.absorb(&emitted);
-    let mut read = FilesystemRead::new(&session.store, actual.root).unwrap();
+    let read = TreeReader::new(&session.store, actual.root).unwrap();
     assert_eq!(
         read.resolve_child(1, &name_of("moved")).unwrap().serial,
         dir
@@ -924,7 +924,7 @@ fn a_lost_rebuilt_root_cannot_be_replaced_by_a_supplied_directory_value() {
             &[file],
         )
         .unwrap();
-    let original = FilesystemRead::new(&session.store, FilesystemRootId(session.root))
+    let original = TreeReader::new(&session.store, FilesystemRootId(session.root))
         .unwrap()
         .resolve_inode(1)
         .unwrap()

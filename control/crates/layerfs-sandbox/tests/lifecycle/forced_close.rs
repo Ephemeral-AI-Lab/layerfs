@@ -52,9 +52,36 @@ impl serve::WorkspaceDrain for NoDrain {
     }
 }
 
+struct Reclaim;
+impl serve::WorkspaceDrain for Reclaim {
+    fn drain(
+        &self,
+        host: &Host,
+        _: &str,
+        _: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+        let given = serve::sandbox_name(host.deploy(), "s1").unwrap();
+        let run = paths::run_root(&host.home).join(given).join("daemon/shop");
+        serve::reclaim_daemon_handed(host, "shop").unwrap();
+        assert!(!run.exists());
+        // A second daemon Delete would fail on this ordinary file.
+        // The parent run sweep can remove it without entering it.
+        std::fs::write(run, b"already reclaimed").unwrap();
+    }
+}
+
 #[test]
 fn forced_close_ends_recorded_mount_intent_without_a_daemon_answer() {
-    let home = std::env::temp_dir().join(format!("lfs-force-close-{}", std::process::id()));
+    forced_close("silent", &NoDrain);
+}
+
+#[test]
+fn forced_close_does_not_delete_a_daemon_reclaimed_by_drain_twice() {
+    forced_close("reclaim", &Reclaim);
+}
+
+fn forced_close(tag: &str, drain: &dyn serve::WorkspaceDrain) {
+    let home = std::env::temp_dir().join(format!("lfs-force-close-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     disk::private_dir(&home).unwrap();
     disk::ensure(&home).unwrap();
@@ -169,7 +196,7 @@ fn forced_close_ends_recorded_mount_intent_without_a_daemon_answer() {
         store_record: Some(store_record),
         ..base
     };
-    let answer = serve::close(&host, true, &[], &NoDrain).unwrap();
+    let answer = serve::close(&host, true, &[], drain).unwrap();
     assert_eq!(
         answer.get("left"),
         Some(&SdkValue::List(Vec::new())),

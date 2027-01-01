@@ -224,7 +224,6 @@ pub fn postgresql_kept_texts(handles: &crate::PostgresHandles) -> KeptTexts {
         reads,
         history: vec![
             ("hint blocks", named("hint_blocks_of_groups")),
-            ("newest hint blocks", named("hint_blocks_recent")),
             ("publications", named("layerstack_publications")),
             ("Commits by prefix", named("commit_identity_range")),
             ("Layers by prefix", named("layerstack_identity_range")),

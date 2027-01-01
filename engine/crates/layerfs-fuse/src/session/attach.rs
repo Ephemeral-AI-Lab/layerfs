@@ -1,5 +1,5 @@
 //! One attach attempt: direct mount, handshake and all-loop serving evidence.
-use super::state::{AttachFailure, AttachPhase, KernelSession, SessionConfig, RECEIVE_LOOPS};
+use super::state::{AttachFailure, AttachPhase, KernelSession, SessionConfig};
 use crate::{
     attributes::Identity,
     mount::{self, Mounting},
@@ -15,33 +15,13 @@ impl KernelSession {
     /// completed and every receive loop entered. Neither a successful spawn nor
     /// a filesystem probe substitutes for that evidence. A failure after the
     /// mount call detaches only a verified mount and reports what remains.
+    /// Every session holds an abort control for its terminal unmount: a mount
+    /// whose control is missing or unreadable is abandoned at `Abort`.
     pub fn attach(
         config: SessionConfig,
         queue: MountRequests,
         services: Arc<dyn MountServices>,
         identity: Identity,
-    ) -> Result<Self, Box<AttachFailure>> {
-        Self::attach_inner(config, queue, services, identity, false)
-    }
-
-    /// Daemon mounts need an abort control for every terminal unmount.
-    /// Standalone callers of `attach` may go without one; their teardown is
-    /// `force_unmount` as well.
-    pub fn attach_with_abort(
-        config: SessionConfig,
-        queue: MountRequests,
-        services: Arc<dyn MountServices>,
-        identity: Identity,
-    ) -> Result<Self, Box<AttachFailure>> {
-        Self::attach_inner(config, queue, services, identity, true)
-    }
-
-    fn attach_inner(
-        config: SessionConfig,
-        queue: MountRequests,
-        services: Arc<dyn MountServices>,
-        identity: Identity,
-        require_abort: bool,
     ) -> Result<Self, Box<AttachFailure>> {
         // An adopted directory is neither created nor removed here.
         let owned = !config.adopted;
@@ -138,7 +118,7 @@ impl KernelSession {
         // mount owner; without it (user) only the owner's identity enters,
         // and a user mount that asked for it admits others too (#1207).
         options.acl = SessionACL::All;
-        options.n_threads = Some(RECEIVE_LOOPS);
+        options.n_threads = Some(crate::RECEIVE_SLOTS);
         // The session takes the only descriptor: losing it aborts the connection.
         let kernel = match Session::from_fd(filesystem, device, SessionACL::All, options) {
             Ok(kernel) => kernel,
@@ -177,7 +157,7 @@ impl KernelSession {
             Err(cause) => return Err(session.abandon_with(proof, AttachPhase::Spawn, cause)),
         }
         let loops = monitor.wait_ready(config.ready_wait);
-        if loops.phase != SessionPhase::Serving || loops.entered != RECEIVE_LOOPS {
+        if loops.phase != SessionPhase::Serving || loops.entered != crate::RECEIVE_SLOTS {
             let cause = io::Error::other(format!("receive loops not serving: {loops:?}"));
             return Err(session.abandon_with(proof, AttachPhase::Serving, cause));
         }
@@ -195,7 +175,8 @@ impl KernelSession {
         let abort = mount::abort_control(&entry, &config.control, root);
 
         match abort {
-            Ok(None) if require_abort => {
+            Ok(Some(abort)) => session.abort = Some(abort),
+            Ok(None) => {
                 let cause =
                     io::Error::new(io::ErrorKind::NotFound, "FUSE abort control unavailable");
                 return Err(session.abandon_with(
@@ -204,21 +185,10 @@ impl KernelSession {
                     cause,
                 ));
             }
-            Ok(abort) => session.abort = abort,
-            Err(cause) if require_abort => {
-                return Err(session.abandon_with(
-                    mount::Identity::Recorded(entry),
-                    AttachPhase::Abort,
-                    cause,
-                ))
-            }
-            Err(cause)
-                if config.mounting == Mounting::User
-                    && cause.kind() == io::ErrorKind::PermissionDenied => {}
             Err(cause) => {
                 return Err(session.abandon_with(
                     mount::Identity::Recorded(entry),
-                    AttachPhase::Receipt,
+                    AttachPhase::Abort,
                     cause,
                 ))
             }

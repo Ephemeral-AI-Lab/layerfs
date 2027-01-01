@@ -850,7 +850,7 @@ pub(crate) struct StoreClaim<'a> {
     /// The key level the claim holds, until it is unlocked, and the epoch
     /// of the connection holding it.
     held: Vec<crate::backend::postgresql::session::connection::SessionKey>,
-    epoch: u64,
+    pub(crate) epoch: u64,
 }
 impl HistoryProvider {
     /// Takes this Store's exclusive advisory key without registering an intent

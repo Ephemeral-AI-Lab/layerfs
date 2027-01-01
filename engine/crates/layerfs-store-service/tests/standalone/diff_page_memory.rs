@@ -24,11 +24,17 @@ use support::{paths, write, Fixture};
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+// An odd length below a window identifies a full copy of this fixture.
+const BINARY_LEN: usize = 120_017;
+static FULL_BUFFERS: AtomicUsize = AtomicUsize::new(0);
 struct Counted;
 unsafe impl std::alloc::GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         let ptr = unsafe { std::alloc::System.alloc(layout) };
         if !ptr.is_null() {
+            if layout.size() == BINARY_LEN {
+                FULL_BUFFERS.fetch_add(1, Relaxed);
+            }
             let live = LIVE.fetch_add(layout.size(), Relaxed) + layout.size();
             PEAK.fetch_max(live, Relaxed);
         }
@@ -49,6 +55,43 @@ fn peak<T>(run: impl FnOnce() -> T) -> (T, usize) {
     PEAK.store(before, Relaxed);
     let answer = run();
     (answer, PEAK.load(Relaxed) - before)
+}
+
+/// Rejecting a NUL in a preview must not reread the same bytes through
+/// the scan. Count complete buffers, including the scan's own scratch.
+#[test]
+fn a_binary_preview_does_not_also_scan_the_file() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let copies = |label, show| {
+        let fixture = Fixture::new(label, |source| {
+            std::fs::write(source.join("binary"), vec![0; BINARY_LEN]).unwrap();
+            1
+        });
+        fixture.fork("work");
+        FULL_BUFFERS.store(0, Relaxed);
+        let refusal = fixture
+            .try_call(
+                "file.edit",
+                vec![
+                    ("branch", SdkValue::text("work")),
+                    ("path", SdkValue::text("/binary")),
+                    ("oldText", SdkValue::text("a")),
+                    ("newText", SdkValue::text("b")),
+                    ("showChanges", SdkValue::Bool(show)),
+                ],
+            )
+            .unwrap_err();
+        let buffers = FULL_BUFFERS.load(Relaxed);
+        assert_eq!(refusal.code, "Binary");
+        fixture.cleanup();
+        buffers
+    };
+    let scan = copies("binary-scan", false);
+    let preview = copies("binary-preview", true);
+    assert!(
+        scan > 0 && preview <= scan,
+        "preview {preview}, scan {scan}"
+    );
 }
 
 const FILES: usize = 60;

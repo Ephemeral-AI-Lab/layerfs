@@ -241,38 +241,6 @@ fn mixed(source: &Path) {
     symlink("missing", n.join("dangling")).unwrap();
 }
 
-/// Sets every entry's times under `path` (a directory's after its
-/// children), symlinks themselves included, to the instant
-/// `rt::freeze_times` uses; it never follows a link.
-fn freeze_nofollow(path: &Path) {
-    use nix::sys::stat::{utimensat, UtimensatFlags};
-    use nix::sys::time::TimeSpec;
-    let meta = std::fs::symlink_metadata(path).unwrap();
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(path).unwrap() {
-            freeze_nofollow(&entry.unwrap().path());
-        }
-    }
-    let at = TimeSpec::new(1_700_000_000, 0);
-    utimensat(
-        nix::fcntl::AT_FDCWD,
-        path,
-        &at,
-        &at,
-        UtimensatFlags::NoFollowSymlink,
-    )
-    .unwrap();
-}
-
-/// As `rt::init_shape`, with times fixed by [`freeze_nofollow`].
-fn init_nofollow(store: &mut Store, case: &'static str, build: fn(&Path)) -> InitMeasured {
-    let source = store.dir.join(format!("source-{case}"));
-    build(&source);
-    freeze_nofollow(&source);
-    let outcome = store.init(&source, &mut |_, _| {});
-    InitMeasured { case, outcome }
-}
-
 /// 50 files and 50 hard links to them, interleaved by name in one directory.
 fn hardlinks(source: &Path) {
     let dir = source.join("h");
@@ -303,11 +271,7 @@ fn run(backend: Backend) -> Option<Vec<InitMeasured>> {
             Backend::Sqlite => Store::sqlite(&format!("init-{case}")),
             Backend::Postgresql => Store::postgresql(&format!("init_{case}"))?,
         };
-        out.push(if *case == "mixed" {
-            init_nofollow(&mut store, case, *build)
-        } else {
-            rt::init_shape(&mut store, case, build)
-        });
+        out.push(rt::init_shape(&mut store, case, build));
     }
     out.iter().for_each(templates);
     Some(out)

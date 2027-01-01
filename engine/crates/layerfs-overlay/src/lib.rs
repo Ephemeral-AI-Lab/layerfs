@@ -14,7 +14,6 @@ mod namespace;
 mod open;
 mod payload;
 pub(crate) mod reclaim;
-pub(crate) use backing::close;
 pub(crate) use backing::connection as db;
 pub(crate) use contract::error;
 pub(crate) use namespace::compound;
@@ -31,7 +30,16 @@ pub(crate) use contract::types;
 pub use backing::accounting::{Resources, StoredCounts};
 pub use backing::physical::{AllocationState, AllocationWork, ClosedFile};
 pub use backing::startup::{Creation, CreationWork};
-pub use close::CleanupState;
+/// The indexed operation_record statements, for the tests of their plans.
+#[doc(hidden)]
+pub use backing::statements::{
+    INDEXED_OPERATION_RECORD_ALL_KEYS, INDEXED_OPERATION_RECORD_DELETE,
+    INDEXED_OPERATION_RECORD_DELETE_OPERATION, INDEXED_OPERATION_RECORD_DELETE_REST,
+    INDEXED_OPERATION_RECORD_ENTRIES, INDEXED_OPERATION_RECORD_ENTRIES_AFTER,
+    INDEXED_OPERATION_RECORD_GET, INDEXED_OPERATION_RECORD_KEYS_AFTER,
+    INDEXED_OPERATION_RECORD_PUT, INDEXED_OPERATION_RECORD_RANGE,
+    INDEXED_OPERATION_RECORD_RECLAIM_OPERATION,
+};
 pub use compound::SourceRows;
 pub use contract::custody::{CapturedReader, OpenFile, OperationOwner};
 pub use contract::kernel::{
@@ -55,11 +63,12 @@ pub use generation::captured::cursor::{
     CapturedGap, CapturedRunCursor, CapturedRunReply, CapturedRunStep, CapturedRunWork,
 };
 pub use generation::captured::digest::{CapturedDigest, DIGEST_FLOOR};
-pub use generation::changed::{ChangedFolders, ChangedName, NameRow, CHANGED_ROWS, FOLDER_ROWS};
+pub use generation::changed::{ChangedName, CHANGED_ROWS};
+pub use generation::listed::{ChangePosition, ListedChange, ListedChanges};
 pub use generation::tickets::{ReplyTickets, Settled};
 pub use kernel::names::{KernelEntries, KernelNames};
 pub use metrics::{DatabaseWork, StatementKind, StatementWork};
-pub use namespace::standing::{Standing, Standings, STANDINGS};
+pub use namespace::places::Rebound;
 pub use open::{OpenDisposals, OpenStateCounts};
 pub use payload::{bits::mask_runs, work::PayloadWork};
 pub use profile::{DatabaseProfile, ProfileConfig};
@@ -69,6 +78,6 @@ pub use types::{
     BaseSource, Binding, Capture, Cell, Changes, ClaimedRange, DirectoryEntry,
     DirectoryEntryChange, DirectoryEntryWindow, Generation, Inode, InodeKind, LocalRead,
     NameLayers, PayloadWrite, Publication, ReferenceRange, WorkspaceState, WriteClaims, CELL_BYTES,
-    COMPOUND_DIRECTORY_ENTRIES, COMPOUND_INODES, MASK_BYTES, OPERATION_RECORD_BYTES, PAGE_ROWS,
-    READ_REFERENCES, READ_WINDOW, RECORD_ROWS, RUN_BYTES, WRITE_CLAIMS, WRITE_WINDOW,
+    MASK_BYTES, OPERATION_RECORD_BYTES, PAGE_ROWS, READ_REFERENCES, READ_WINDOW, RECORD_ROWS,
+    RUN_BYTES, WRITE_CLAIMS, WRITE_WINDOW,
 };

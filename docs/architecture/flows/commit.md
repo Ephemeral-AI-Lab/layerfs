@@ -38,7 +38,7 @@
                                         install job (base :=
                                         new root; G+1 stays),
                                         release the hold
-                     <--- Committed | MergeCommitted | Conflict
+                     <--- Committed {merged?, folded} | Conflict
  <== {kind, head, commit, merged, lww} | Conflict refusal ==|
 ```
 

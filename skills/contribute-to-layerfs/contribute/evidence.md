@@ -12,6 +12,12 @@ ran on and, for a pull request, the change itself. Paths, commands and
 messages are not in the log, only their length. So the author names the
 commands of the final checks in the Tests section.
 
+Both issue and pull request summaries include ordinary calls and executions tagged
+`gh:<repo>:<n>:check`. Only those marked executions on the current task mount after
+the last change count as final checks. A failed command keeps its exit code.
+A refusal or a missing exit gives no proof that a check ran. Rerun older unmarked
+checks when generating new evidence. Previously generated blocks remain readable.
+
 ## What it never holds
 
 - Command lines, paths, file contents, Commit messages or refusal

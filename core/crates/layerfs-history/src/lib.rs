@@ -31,7 +31,7 @@ pub use admission::holder::MountHolderView;
 
 pub use catalog::{
     ChainRow, ContextTarget, HistoryCatalog, HistoryCatalogConfig, MountMarkers, NamedSnapshot,
-    NodeRecord, PublishLane, ReadContext, RecentBindings, RecordedBindings,
+    NodeRecord, PublishLane, ReadContext, RecordedBindings,
 };
 pub use error::{
     GcHolder, HistoryError, HistoryResult, MountHolders, OpConflict, UnknownOutcomeState,

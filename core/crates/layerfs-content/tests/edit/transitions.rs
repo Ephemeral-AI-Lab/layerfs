@@ -9,9 +9,9 @@ use crate::support;
 
 use layerfs_content::file::classify;
 use layerfs_content::{
-    apply_edits, construct_bytes, ConstructionPolicy, ContentError, Edit, EditRequest, FileContent,
-    ObjectId,
+    construct_bytes, ConstructionPolicy, ContentError, Edit, FileContent, ObjectId,
 };
+use support::edits::{apply_edits, EditRequest};
 use support::{
     disabled_scope, edits::Edits, edits::Parts, noise, patterned, read_back, MemoryStore,
 };

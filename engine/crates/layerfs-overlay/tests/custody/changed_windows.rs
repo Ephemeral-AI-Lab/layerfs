@@ -3,7 +3,7 @@
 //! an inode with two rows the upper one, once.
 use crate::support::fixture::{kernel_open_file, Temp};
 use layerfs_overlay::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The one fact a consistent caller supplies for a name in a generation: here
 /// whether the immutable base binds it.
@@ -27,6 +27,9 @@ fn kind_of(serial: u64) -> InodeKind {
         _ => InodeKind::File,
     }
 }
+
+/// The mode of every inode in the base.
+const IN_BASE: u16 = 0o123;
 
 type Names = BTreeMap<(u64, Vec<u8>), Option<u64>>;
 
@@ -89,6 +92,7 @@ impl Model {
                 born: 0,
                 entries: 0,
             }],
+            mode_before: Some(IN_BASE),
             ..Changes::default()
         };
         let publication = db.apply(source, &changes).unwrap();
@@ -112,9 +116,10 @@ impl Model {
                     name,
                     serial,
                 };
-                (entry, kind)
+                // These jobs name no inode that lost a name: the folder stands in.
+                (entry, kind, inherited.then_some(parent))
             })
-            .filter(|(entry, _)| entry.serial.is_some() || entry.inherited)
+            .filter(|(entry, ..)| entry.serial.is_some() || entry.inherited)
             .collect()
     }
     fn shown_inodes(&self) -> Vec<(u64, u16)> {
@@ -131,24 +136,26 @@ impl Model {
                 .map(|(parent, name)| (*parent, name.as_slice()));
             let window = db.changed_names(from, rows).unwrap();
             assert!(window.len() <= rows.min(CHANGED_ROWS));
-            let Some((last, _)) = window.last() else {
+            let Some((last, ..)) = window.last() else {
                 break;
             };
             after = Some((last.parent, last.name.clone()));
             names.extend(window);
         }
-        names.retain(|(entry, _)| entry.serial.is_some() || entry.inherited);
+        names.retain(|(entry, ..)| entry.serial.is_some() || entry.inherited);
         assert_eq!(names, self.shown(), "in windows of {rows}");
         let (mut inodes, mut cursor) = (Vec::new(), 0);
         loop {
             let window = db.changed_inodes(cursor, rows).unwrap();
             assert!(window.len() <= rows.min(CHANGED_ROWS));
-            let Some(last) = window.last() else { break };
+            let Some((last, _)) = window.last() else {
+                break;
+            };
             cursor = last.serial;
-            inodes.extend(window.iter().map(|inode| (inode.serial, inode.mode)));
+            assert!(window.iter().all(|(_, mode)| *mode == IN_BASE));
+            inodes.extend(window.iter().map(|(inode, _)| (inode.serial, inode.mode)));
         }
         assert_eq!(inodes, self.shown_inodes(), "in windows of {rows}");
-        self.check_folders(db);
     }
     /// The counts say no less than what the Workspace shows, and no more than
     /// the rows of both generations: what changed in both can count twice.
@@ -171,50 +178,6 @@ impl Model {
                 (0, 0)
             );
         }
-    }
-    /// The names that bind a directory with changed names below it, and those
-    /// that bind some inodes asked for, in the order of the names.
-    fn check_folders(&self, db: &Overlay) {
-        let shown = self.shown();
-        let parents: BTreeSet<u64> = shown.iter().map(|(entry, _)| entry.parent).collect();
-        let wanted: BTreeSet<u64> = (shown.iter().filter_map(|(entry, _)| entry.serial))
-            .step_by(17)
-            .collect();
-        let pass = |down| {
-            let (mut names, mut next, mut windows) = (BTreeSet::new(), None::<NameRow>, 0);
-            loop {
-                let window = db.changed_folders(next.as_ref(), down, &wanted).unwrap();
-                assert!(window.names.len() <= FOLDER_ROWS);
-                names.extend(
-                    (window.names)
-                        .into_iter()
-                        .map(|link| (link.serial, link.parent, link.name)),
-                );
-                windows += 1;
-                let last = std::mem::replace(&mut next, window.next);
-                match (&last, &next) {
-                    (_, None) => break,
-                    (Some(last), Some(next)) => assert_eq!(last < next, !down),
-                    (None, Some(_)) => {}
-                }
-            }
-            assert!(windows <= 2 + 2 * shown.len() / FOLDER_ROWS);
-            names
-        };
-        let marked = pass(false);
-        assert_eq!(pass(true), marked);
-        let expected: Vec<_> = (shown.iter())
-            .filter_map(|(entry, _)| Some((entry.serial?, entry)))
-            .filter(|(serial, _)| wanted.contains(serial) || parents.contains(serial))
-            .collect();
-        // A folder that lost its last change keeps its mark.
-        for (serial, entry) in &expected {
-            assert!(marked.contains(&(*serial, entry.parent, entry.name.clone())));
-        }
-        let shown: BTreeSet<_> = (shown.iter())
-            .filter_map(|(entry, _)| Some((entry.serial?, entry.parent, entry.name.clone())))
-            .collect();
-        assert!(marked.is_subset(&shown));
     }
 }
 
@@ -363,52 +326,119 @@ fn the_counts_stand_still_while_untouched_changes_are_given_back() {
     assert!(steps >= 12, "{steps} steps");
 }
 
-/// A directory of the base that was moved has no changed name below it, and no
-/// row of its own that would tell what it is. The pass over the names keeps it,
-/// and leaves out the files, also when so many places of the inode table
-/// changed that the marks are used up.
+/// The other live generation supplies a missing kind in one batch
+/// without per-name `LAYERS` statements, same-generation rows still win, and
+/// whiteouts return `None` with zero full-table scans (#1959).
 #[test]
-fn a_pass_over_the_names_keeps_a_moved_directory_and_no_file() {
+fn changed_name_kinds_cross_generations_without_per_name_queries() {
     let temp = Temp::new();
     let db = temp.db();
-    db.open_workspace([2; 32]).unwrap();
+    db.open_workspace([5; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
-    let moved = Changes {
-        directory_entries: vec![bind(1, "moved", 50)],
-        moved_directory: Some((50, 1)),
-        ..Changes::default()
-    };
-    change(&db, source, moved);
-    for serial in 100..100 + 3 * FOLDER_ROWS as u64 {
-        let made = Changes {
-            directory_entries: vec![bind(1 + serial % 3, &format!("file-{serial}"), serial)],
-            inodes: vec![file(serial)],
+    change(
+        &db,
+        source,
+        Changes {
+            directory_entries: vec![bind(1, "fallback", 101), bind(1, "same", 100)],
             ..Changes::default()
-        };
-        change(&db, source, made);
-    }
-    let names = |down| {
-        let (mut names, mut next, mut windows) = (Vec::new(), None, 0);
-        loop {
-            let window = (db.changed_folders(next.as_ref(), down, &[107].into())).unwrap();
-            names.extend(window.names.into_iter().map(|link| link.serial));
-            windows += 1;
-            next = window.next;
-            if next.is_none() {
-                return (names, windows);
-            }
-        }
-    };
-    assert_eq!(names(false), (vec![50, 107], 4));
-    assert_eq!(names(true), (vec![107, 50], 4));
-    for place in 1..=4_100 {
-        let changed = Changes {
-            inodes: vec![file(place * 1_000_000)],
+        },
+    );
+    change(
+        &db,
+        source,
+        Changes {
+            directory_entries: vec![DirectoryEntryChange {
+                parent: 1,
+                name: "whiteout".into(),
+                binding: Binding::Removed { inherited: true },
+            }],
             ..Changes::default()
-        };
-        change(&db, source, changed);
-    }
-    assert_eq!(names(false), (vec![50, 107], 4));
-    assert_eq!(names(true), (vec![107, 50], 4));
-    db.release_base_source(source).unwrap();
+        },
+    );
+    change(
+        &db,
+        source,
+        Changes {
+            inodes: vec![
+                Inode {
+                    kind: InodeKind::Directory,
+                    mode: 0o755,
+                    ..file(100)
+                },
+                Inode {
+                    kind: InodeKind::Symlink,
+                    mode: 0o777,
+                    ..file(102)
+                },
+            ],
+            ..Changes::default()
+        },
+    );
+    let capture = db.capture().unwrap();
+    change(
+        &db,
+        source,
+        Changes {
+            directory_entries: vec![bind(1, "active_to_sealed", 102), bind(1, "alias", 102)],
+            ..Changes::default()
+        },
+    );
+    change(
+        &db,
+        source,
+        Changes {
+            inodes: vec![file(100), file(101)],
+            ..Changes::default()
+        },
+    );
+    change(
+        &db,
+        source,
+        Changes {
+            directory_entries: vec![bind(1, "a", 103)],
+            ..Changes::default()
+        },
+    );
+    // Only the untouched binding fits. The other window already read
+    // "fallback", but it must not trigger an inode lookup for this page.
+    let before = db.diagnostics();
+    let first = db.changed_names(None, 1).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0.serial, Some(103));
+    assert_eq!(first[0].1, None);
+    let work = db.diagnostics().since(&before);
+    assert_eq!(work.statements[StatementKind::Inode as usize].attempts, 0);
+    assert_eq!(work.statements[StatementKind::Capture as usize].attempts, 2);
+
+    let before = db.diagnostics();
+    let names = db.changed_names(None, CHANGED_ROWS).unwrap();
+    assert_eq!(names.len(), 6);
+    let kinds: std::collections::BTreeMap<String, Option<InodeKind>> = names
+        .into_iter()
+        .map(|(entry, kind, _)| (String::from_utf8(entry.name).unwrap(), kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("a".to_owned(), None),
+            ("alias".to_owned(), Some(InodeKind::Symlink)),
+            ("active_to_sealed".to_owned(), Some(InodeKind::Symlink)),
+            ("fallback".to_owned(), Some(InodeKind::File)),
+            ("same".to_owned(), Some(InodeKind::Directory)),
+            ("whiteout".to_owned(), None),
+        ]
+        .into_iter()
+        .collect()
+    );
+    let work = db.diagnostics().since(&before);
+    assert_eq!(work.statements[StatementKind::Inode as usize].attempts, 1);
+    assert_eq!(work.statements[StatementKind::Capture as usize].attempts, 2);
+    assert_eq!(
+        work.statements
+            .iter()
+            .map(|s| s.fullscan_steps)
+            .sum::<u64>(),
+        0
+    );
+    db.resolve_failed_capture(capture).unwrap();
 }

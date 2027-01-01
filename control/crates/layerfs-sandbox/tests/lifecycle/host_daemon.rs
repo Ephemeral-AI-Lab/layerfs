@@ -495,8 +495,6 @@ fn cached_controls(held: Option<i64>) -> Controls {
                 Request::Hello(_) => Reply::Hello(DaemonStatus {
                     instance: DAEMON_INSTANCE,
                     phase: DaemonPhase::ControlReady,
-                    overlay_sqlite: Some("3.51.0".to_owned()),
-                    store_sqlite: Some("3.51.0".to_owned()),
                     store_session: StoreSession::Open,
                     build: DaemonBuild {
                         stamp: "unknown".to_owned(),
@@ -571,7 +569,6 @@ fn cache_daemon(fixture: &Fixture, controls: Controls) {
             gid: layerfs_home::lock::flock::egid(),
         },
         controls,
-        mounts: Default::default(),
     });
     layerfs_sandbox::lifecycle::registry::SANDBOXES
         .lock()

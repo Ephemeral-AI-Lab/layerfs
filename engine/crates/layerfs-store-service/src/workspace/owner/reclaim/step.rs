@@ -26,13 +26,12 @@ const HELP_STEPS: usize = WRITE_WINDOW / RUN_BYTES;
 /// runs the queue out first (`make_room`).
 const ROOM_FLOOR: u64 = 64 << 20;
 
-/// The connection a step of this Workspace can run on: it serves, no unmount
-/// holds it and no failure stopped it.
+/// The connection a step of this Workspace can run on: it serves and no
+/// failure stopped it.
 fn serving<'a>(shared: &Shared, state: &'a State) -> Option<&'a Overlay> {
     let serves = !shared.stopping.load(Ordering::Acquire)
         && shared.broken.get().is_none()
-        && state.no_space_maintenance.is_none()
-        && shared.held.load(Ordering::Acquire) == 0;
+        && state.no_space_maintenance.is_none();
     state
         .db
         .as_deref()
@@ -50,13 +49,11 @@ pub fn due(shared: &Shared, state: &State) -> bool {
 /// queue is what it was, and the reclaim thread takes the same item when the
 /// capture hands the queue over. A capture asks once, before it waits: a step
 /// refused again is retained again and ends the capture. It stays in an
-/// engine that has broken since, or while an unmount holds the queue and no
-/// step would run. Any other failure broke the Workspace.
+/// engine that has broken since. Any other failure broke the Workspace.
 pub fn ask_again(shared: &Shared, state: &mut State) {
     if !shared.stopping.load(Ordering::Acquire)
         && state.no_space_maintenance.is_some()
         && state.db.is_some()
-        && shared.held.load(Ordering::Acquire) == 0
     {
         state.no_space_maintenance = None;
     }
@@ -211,8 +208,8 @@ pub fn turn(shared: &Shared) -> bool {
         } else {
             (false, OpenDisposals::default())
         };
-        // A concurrent hold can end without this lock. Only clear the
-        // handoff for conditions a later job must change under the lock.
+        // Only clear the handoff for conditions a later job must change
+        // under the lock.
         if state.no_space_maintenance.is_some()
             || !state
                 .db

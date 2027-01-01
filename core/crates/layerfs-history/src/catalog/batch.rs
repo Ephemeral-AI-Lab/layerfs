@@ -54,34 +54,6 @@ pub fn write_bindings<E>(
 /// Recorded bindings by the inode serial they bind.
 pub type RecordedBindings = BTreeMap<u64, Vec<BindingHint>>;
 
-/// How far a read of recorded bindings has come that takes them in parts,
-/// the newest first ([`HistoryCatalog::recent_bindings`]).
-#[derive(Clone, Debug, Default)]
-pub struct RecentBindings {
-    /// Parts read.
-    pub parts: u32,
-    /// The provider's groups of serials that have older bindings left, each
-    /// with the block of it that the next part starts below.
-    pub older: BTreeMap<i64, i64>,
-}
-
-impl RecentBindings {
-    /// Whether every recorded binding was read.
-    pub fn ended(&self) -> bool {
-        self.parts > 0 && self.older.is_empty()
-    }
-}
-
-/// [`HistoryCatalog::recent_bindings`] in one part.
-pub(super) fn bindings_at_once<C: HistoryCatalog + ?Sized>(
-    catalog: &C,
-    children: &[u64],
-    read: &mut RecentBindings,
-) -> HistoryResult<RecordedBindings> {
-    read.parts += 1;
-    catalog.bindings_of_many(children)
-}
-
 /// [`HistoryCatalog::bindings_of_many`] by one `bindings_of` per child.
 pub(super) fn bindings_one_by_one<C: HistoryCatalog + ?Sized>(
     catalog: &C,

@@ -61,21 +61,18 @@ fn main() {
     }
     let service = rig.service(Arc::new(ExportServing::start(config)));
     let workspace = WorkspaceId::from_authority([41; 32]).unwrap();
-    let token = match service
-        .execute_control(&Request::Mount {
-            workspace,
-            branch: rig.branch,
-        })
-        .expect("Mount")
-        .reply
-    {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    println!("BOUND {token:?}");
-    let ready = match service.execute_control(&Request::Attach(token)) {
+    let (token, ready) = match service.execute_control(&Request::Mount {
+        workspace,
+        target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
+    }) {
         Ok(success) => match success.reply {
-            Reply::Ready(ready) => *ready,
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => (token, *ready),
             other => panic!("{other:?}"),
         },
         Err(failure) => {
@@ -92,9 +89,9 @@ fn main() {
                 .map(|s| s.reply)
             {
                 Ok(Reply::Status(status)) => println!(
-                    "STATUS phase={:?} work={:?} dirty_inodes={:?} held={:?}",
-                    status.kernel.as_ref().map(|k| k.phase),
-                    status.kernel.as_ref().and_then(|k| k.work),
+                    "STATUS mounted={:?} work={:?} dirty_inodes={:?} held={:?}",
+                    status.kernel.as_ref().map(|k| k.mounted),
+                    service.export_activity(token),
                     status.local.as_ref().map(|l| l.dirty_inodes),
                     service.export_held(token)
                 ),
@@ -104,19 +101,30 @@ fn main() {
         }
         if trigger("commit").exists() {
             let at = std::time::Instant::now();
-            let done = service.execute_control(&Request::Commit(CommitControl {
-                caller: None,
-                token,
-                force: false,
-                message: Some("a3 over nfs".into()),
-                expected: None,
-            }));
+            let done = service.execute_control(&Request::Commit(
+                CommitControl {
+                    caller: None,
+                    token,
+                    force: false,
+                    message: Some("a3 over nfs".into()),
+                    expected: None,
+                },
+                None,
+            ));
             let ms = at.elapsed().as_millis();
             match done {
                 Ok(success) => {
                     let kind = match &success.reply {
-                        Reply::Committed(_) => "Committed",
-                        Reply::MergeCommitted(_) => "MergeCommitted",
+                        Reply::Committed {
+                            merged: None,
+                            folded: false,
+                            ..
+                        } => "Committed",
+                        Reply::Committed {
+                            merged: Some(_),
+                            folded: false,
+                            ..
+                        } => "MergeCommitted",
                         Reply::Conflict(_) => "Conflict",
                         _ => "Other",
                     };

@@ -45,29 +45,26 @@ fn writeback_attach_without_kernel_serving_releases_binding() {
     let rig = rig::Rig::new("wb3-attach-refused");
     let before = listing(&rig.fixture.directory);
     let plain = Service::new(rig.store.clone(), &rig.harness.owner);
-    let bound = plain
-        .execute_control(&Request::Mount {
-            workspace: WorkspaceId::from_authority([77; 32]).unwrap(),
-            branch: rig.harness.branch,
-        })
-        .unwrap();
-    let token = match bound.reply {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    let during = listing(&rig.fixture.directory);
-    let refused = plain.execute_control(&Request::AttachWith {
-        token,
-        writeback: true,
-        name: None,
-        target: None,
-        allow_other: false,
+    let workspace = WorkspaceId::from_authority([77; 32]).unwrap();
+    let refused = plain.execute_control(&Request::Mount {
+        workspace,
+        target: layerfs_protocol::daemon::BindTarget::Id(rig.harness.branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions {
+            writeback: true,
+            ..Default::default()
+        },
     });
+    let during = listing(&rig.fixture.directory);
     let text = match &refused {
         Ok(done) => format!("{:?}", done.reply),
         Err(f) => format!("Err {f:?}"),
     };
     println!("WB3 attach_refused: {text}");
+    let token = layerfs_protocol::daemon::WorkspaceToken {
+        workspace,
+        namespace: 1,
+    };
     let status = plain.execute_control(&Request::Status(token));
     let after = listing(&rig.fixture.directory);
     println!(
@@ -112,24 +109,33 @@ fn writeback_attach_without_kernel_serving_releases_binding() {
 #[test]
 fn writeback_attach_over_existing_directory() {
     let rig = rig::Rig::new("wb3-attach-dir");
-    let token = rig.harness.bind(5);
-    let directory = rig.harness.mounts.join(token.namespace.to_string());
+    let directory = rig.harness.mounts.join("1");
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("squatter"), b"mine").unwrap();
-    let refused = rig.harness.try_attach_with(token, true);
+    let refused = rig.harness.try_mount_with(5, true);
     let text = match &refused {
         Ok(done) => format!("{:?}", done.reply),
         Err(f) => format!("Err {f:?}").chars().take(800).collect(),
     };
     println!("WB3 attach_dir: {text}");
-    let status = rig.harness.service.execute_control(&Request::Status(token));
+    let rolled_back = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: WorkspaceId::from_authority([5; 32]).unwrap(),
+        namespace: 1,
+    };
+    let status = rig
+        .harness
+        .service
+        .execute_control(&Request::Status(rolled_back));
     println!("WB3 attach_dir: status after {}", outcome(&status));
     let mut problems = Vec::new();
     if refused
         .as_ref()
-        .is_ok_and(|d| matches!(d.reply, Reply::Ready(_)))
+        .is_ok_and(|d| matches!(d.reply, Reply::Mounted { .. }))
     {
-        problems.push("attached over an existing directory".into());
+        problems.push("mounted over an existing directory".into());
+    }
+    if status.is_ok() {
+        problems.push("failed mount left a binding behind".into());
     }
     if fs::read(directory.join("squatter")).ok().as_deref() != Some(&b"mine"[..]) {
         problems.push("the existing directory's content was touched".into());
@@ -139,11 +145,13 @@ fn writeback_attach_over_existing_directory() {
     }
     fs::remove_file(directory.join("squatter")).unwrap();
     fs::remove_dir(&directory).unwrap();
-    let again = rig.harness.try_attach_with(token, true);
-    println!("WB3 attach_dir: second attach {}", outcome(&again));
+    let again = rig.harness.try_mount_with(5, true);
+    println!("WB3 attach_dir: second mount {}", outcome(&again));
     match again {
         Ok(done) => match done.reply {
-            Reply::Ready(ready) => {
+            Reply::Mounted {
+                ready: Some(ready), ..
+            } => {
                 fs::write(rig::root(&ready).join("x"), b"x").unwrap();
                 let c = crate::bounded_commit(&rig, ready.token, "attach_dir: commit");
                 if c.is_err() {
@@ -152,13 +160,11 @@ fn writeback_attach_over_existing_directory() {
                 rig.harness.unmount(&ready);
             }
             other => {
-                problems.push(format!("second attach: {other:?}"));
-                let _ = rig.harness.try_unmount(token);
+                problems.push(format!("second mount: {other:?}"));
             }
         },
         Err(f) => {
-            problems.push(format!("second attach: {}", crate::short(&f)));
-            let _ = rig.harness.try_unmount(token);
+            problems.push(format!("second mount: {}", crate::short(&f)));
         }
     }
     assert!(

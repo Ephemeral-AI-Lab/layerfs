@@ -222,7 +222,6 @@ fn try_destroy_with(root: &Path, runtime: Runtime) -> Result<Destroyed, SdkRefus
         &host(root),
         &paths::sandbox_dir(root, "s1"),
         runtime,
-        &[],
     )
 }
 
@@ -293,6 +292,73 @@ fn an_unknown_second_daemon_blocks_destroy_before_the_first_effect() {
     assert!(!f.folder.join("destroying.json").exists());
     assert!(f.runs.iter().all(|path| path.exists()));
     for store in STORES {
+        assert_eq!(intents(&f.home, store).len(), 1);
+    }
+}
+
+#[test]
+fn forced_close_validates_every_daemon_before_draining_any_workspace() {
+    struct UnexpectedDrain;
+    impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for UnexpectedDrain {
+        fn drain(
+            &self,
+            _: &Host,
+            _: &str,
+            _: &layerfs_store::data::project::record::discovery::Guard,
+        ) {
+            panic!("drained a Workspace before validating both daemons");
+        }
+    }
+
+    assert_changed_daemon_refused("close-before-drain", true, &UnexpectedDrain);
+}
+
+#[test]
+fn forced_close_refuses_daemon_replaced_during_drain() {
+    struct Replace;
+    impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for Replace {
+        fn drain(
+            &self,
+            host: &Host,
+            _: &str,
+            _: &layerfs_store::data::project::record::discovery::Guard,
+        ) {
+            let folder = paths::sandbox_dir(&host.home, "s1");
+            let path =
+                layerfs_sandbox::record::discovery::daemon_dir(&folder, "shop").join("record.json");
+            let record = disk::read_record(&path).unwrap().unwrap();
+            write_record(&path, &disk::with_field(record, "pid", SdkValue::Int(1))).unwrap();
+        }
+    }
+
+    assert_changed_daemon_refused("close-during-drain", false, &Replace);
+}
+
+fn assert_changed_daemon_refused(
+    tag: &str,
+    before: bool,
+    drain: &dyn layerfs_sandbox::lifecycle::serve::WorkspaceDrain,
+) {
+    let f = fixture(tag);
+    // The shared fixture omits the top-level runtime. On the docker machine
+    // that denotes a retired backend and would only exercise records-only cleanup.
+    let path = paths::sandbox_record(&f.home, "s1");
+    let record = disk::read_record(&path).unwrap().unwrap();
+    write_record(&path, &disk::with_field(record, "runtime", t("process"))).unwrap();
+    let record = |store| {
+        layerfs_sandbox::record::discovery::daemon_dir(&f.folder, store).join("record.json")
+    };
+    // docs sorts first. The second folder carries a readable but foreign record.
+    if before {
+        std::fs::copy(record("docs"), record("shop")).unwrap();
+    }
+    let refusal =
+        layerfs_sandbox::lifecycle::serve::close(&host(&f.home), true, &[], drain).unwrap_err();
+    assert_eq!(refusal.code, "Busy", "{refusal:?}");
+    assert!(!f.folder.join("destroying.json").exists());
+    assert!(f.runs.iter().all(|run| run.exists()));
+    for store in STORES {
+        assert!(record(store).is_file());
         assert_eq!(intents(&f.home, store).len(), 1);
     }
 }

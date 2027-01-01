@@ -317,3 +317,12 @@ pub(crate) fn register_separately(
         }
     }
 }
+
+impl crate::PostgresHandles {
+    /// One Store-wide snapshot of outstanding mounts in operation order.
+    /// The doctor asks for one more than it can judge to detect overflow.
+    pub fn mount_intents(&self, limit: u32) -> HistoryResult<Vec<GcIntent>> {
+        self.history
+            .read(|tx| query(tx, "gc_mount_preview", params![i64::from(limit)]))
+    }
+}

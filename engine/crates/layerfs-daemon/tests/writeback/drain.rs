@@ -1,8 +1,8 @@
 //! The drain skips an open file that has no name left (it is not
-//! committed). A file whose directory was renamed in the Workspace is found
-//! by the kernel's own name chain at its current name, while it stays open.
-//! One whose directory a merge renamed, which no kernel name reaches any
-//! more, is found by its live-view name.
+//! committed). A file whose directory was renamed, in the Workspace or by a
+//! merge, is found by the kernel's own name chain at its current name, while it
+//! stays open. One that lost the name it was opened by, and has another that
+//! nobody looked up, is found by its live-view name.
 //! Hard links, renames of the file, deep paths and hostile names are in the
 //! `writeback_faults` area.
 #![cfg(target_os = "linux")]
@@ -69,8 +69,8 @@ fn a_file_under_a_renamed_directory_is_drained_at_its_current_name() {
     rig.finish();
 }
 
-/// A merge renamed the directories of two open files, and something is mounted
-/// over the first. The drain names both from the live view, is refused at the
+/// Two open files lost the names they were opened by and have another each, and
+/// something is mounted over the first. The drain names both from the live view, is refused at the
 /// first and must not touch the second: an `fsync` whose answer nobody records
 /// could consume a write-out error for good. The reply to the next write-out is
 /// held, so a drain that went on would not answer.
@@ -83,27 +83,27 @@ fn a_file_under_a_renamed_directory_is_drained_at_its_current_name() {
 #[test]
 fn a_refused_drain_leaves_the_files_after_it_alone() {
     let rig = Rig::built("wb-refused", |source| {
-        for (directory, file) in [("one", "a"), ("two", "b")] {
+        for (directory, file) in [("first", "a"), ("second", "b")] {
             fs::create_dir(source.join(directory)).unwrap();
-            fs::write(source.join(directory).join(file), file).unwrap();
+            // Deeper than the other name: the base is searched from its root.
+            fs::create_dir_all(source.join("opened/by").join(file)).unwrap();
+            fs::write(source.join("opened/by").join(file).join(file), file).unwrap();
+            fs::hard_link(
+                source.join("opened/by").join(file).join(file),
+                source.join(directory).join(file),
+            )
+            .unwrap();
         }
         fs::write(source.join("other"), b"other").unwrap();
     });
     let ready = rig.mount_writeback(1);
     let other = rig.mount(2);
-    let mut writer = Writer::open(root(&ready), &["one/a", "two/b"]);
+    let mut writer = Writer::open(root(&ready), &["opened/by/a/a", "opened/by/b/b"]);
     writer.write(0, 1, "1");
     writer.write(1, 1, "1");
-    passed(
-        &bash_in(
-            crate::mounted::COMMAND,
-            root(&other),
-            "mv one first && mv two second",
-        ),
-        "another Workspace renames both directories",
-    );
-    rig.committed(other.token, "the other Workspace publishes the renames");
-    rig.commit(ready.token).expect("merged with the renames");
+    for file in ["opened/by/a/a", "opened/by/b/b"] {
+        fs::remove_file(root(&ready).join(file)).unwrap();
+    }
     // The kernel may write a dirty page out whenever it weighs the mount.
     let held = hold_dirty_pages(root(&ready)).expect("dirty-page setup");
     let before = revision(&rig, ready.token);
@@ -124,13 +124,16 @@ fn a_refused_drain_leaves_the_files_after_it_alone() {
     let (service, token) = (rig.harness.service.clone(), ready.token);
     let (tell, answer) = mpsc::channel();
     thread::spawn(move || {
-        let _ = tell.send(service.execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        })));
+        let _ = tell.send(service.execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        )));
     });
     let refused = answer.recv_timeout(Duration::from_secs(5));
     let after = revision(&rig, ready.token);
@@ -154,9 +157,8 @@ fn a_refused_drain_leaves_the_files_after_it_alone() {
 }
 
 /// The file is held open with dirty pages while another Workspace renames
-/// its directory and the merge installs here: the kernel's name for it
-/// (`src/a.rs`) no longer walks, so the drain names it from the live view
-/// (`lib/a.rs`), and the bytes written after the merge land there.
+/// its directory and the merge installs here: the drain finds it where it is
+/// now (`lib/a.rs`), and the bytes written after the merge land there.
 #[test]
 fn a_file_whose_directory_a_merge_renamed_is_drained_by_its_live_name() {
     let rig = Rig::built("wb-merge-renamed", |source| {

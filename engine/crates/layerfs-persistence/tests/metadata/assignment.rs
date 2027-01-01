@@ -2,12 +2,16 @@
 use crate::support::Temp;
 use layerfs_content::{
     build_filesystem, construct_bytes,
-    filesystem::{scope_for_seed, tree::attribute::PortableMetadata, FilesystemRootId},
+    filesystem::{
+        scope_for_seed,
+        tree::{attribute::PortableMetadata, entries::TreeTable},
+        FilesystemRootId,
+    },
     inode_leaf::{InodeKind, InodeMetadata, InodeValue},
     merge::{merge_roots, MergeInput, RulesFrom, WalkSide},
     AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult, DirectoryUpdate,
-    FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources, FinalizedConsumer,
-    FinalizedObject, InodeUpdate, ObjectId, PathName,
+    FilesystemInput, FilesystemObjects, FilesystemResources, FinalizedConsumer, FinalizedObject,
+    InodeUpdate, ObjectId, PathName,
 };
 use layerfs_persistence::MergeScratch;
 use layerfs_telemetry::timer::Timing;
@@ -175,10 +179,11 @@ fn backed_assignments_reuse_links_across_the_record_boundary() {
     .unwrap();
     assert!(merged.conflicts.is_empty());
     assert_eq!(serials.next(), Some(FRESH + DISTINCT));
-    let mut read = FilesystemRead::new(&pool, merged.root).unwrap();
+    let tree = TreeTable::open(&pool, merged.root).unwrap();
     for (index, slot) in (0..DISTINCT).chain(REPEAT).enumerate() {
-        let file = read.resolve_child(1, &name(BEFORE + index as u64)).unwrap();
-        assert_eq!(file.serial, FRESH + slot);
+        let file = tree.lookup(&pool, 1, &name(BEFORE + index as u64)).unwrap();
+        assert_eq!(file, Some(FRESH + slot));
+        assert!(tree.value(&pool, FRESH + slot).unwrap().is_some());
     }
     // The bounded route holds the records in memory. Both walks must
     // assign the same serials, producing the same canonical root.

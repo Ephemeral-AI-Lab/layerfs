@@ -27,12 +27,12 @@ fn connect(address: std::net::SocketAddr) -> duplex::Connection {
 }
 
 // The previous client's first Dial::hello_kept call and the corresponding
-// answer in LFSA v4, unreadable to its LFSA v3 decoder. Keep the exchange
+// answer in LFSA v5, unreadable to its LFSA v4 decoder. Keep the exchange
 // independent of the current encoder and decoder.
-const OLD_HELLO: &[u8] = b"LFSC\x02\0\0\0\0\0\0\0\x01\x07\x01\
+const OLD_HELLO: &[u8] = b"LFSC\x03\0\0\0\0\0\0\0\x01\x07\x01\
         \x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\
         \x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\0";
-const VERSION_REFUSAL: &[u8] = b"LFSA\x04\0\0\0\0\0\0\0\x01\x07\x06\0\x0dhello:version\0\0\0\x46\
+const VERSION_REFUSAL: &[u8] = b"LFSA\x05\0\0\0\0\0\0\0\x01\x07\x06\0\x0dhello:version\0\0\0\x46\
         this daemon runs another LayerFS build, whose control protocol differs";
 
 #[test]
@@ -50,7 +50,7 @@ fn daemon_sends_hello_version_refusal_before_closing_on_mismatched_version() {
         assert!(previous.receive.receive().is_err());
     }
 
-    for (version_byte, id) in [(1u8, 77u64), (2u8, 78u64), (9u8, 88u64)] {
+    for (version_byte, id) in [(1u8, 77u64), (2u8, 78u64), (3u8, 79u64), (9u8, 88u64)] {
         let mut conn = connect(address);
         let mut frame = Call {
             id,

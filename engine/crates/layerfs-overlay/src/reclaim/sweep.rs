@@ -2,7 +2,6 @@
 use crate::{
     custody::orphan::{Orphan, DOMAIN},
     db::unsigned,
-    layers::Layer,
     reclaim::{Item, Page, CELLS, PAGE, SWEEP},
     sql, Overlay, OverlayError, OverlayResult, StatementKind, CELL_BYTES,
 };
@@ -231,139 +230,119 @@ impl Overlay {
             return self.drop_orphan(serial);
         }
         let layers = self.release_layers(serial, &orphan)?;
-        let mut totals = (0_u64, 0_u64);
+        let mut bytes = 0;
         for gen in layers {
             if page.rows == 0 {
                 self.enqueue_remove_layer(serial, gen)?;
                 continue;
             }
             let mut state = SweepState::remove();
-            let done = self.sweep_layer_stages(serial, gen, &mut state, page, &mut totals)?;
-            if !done {
+            if !self.sweep_layer_stages(serial, gen, &mut state, page, &mut bytes)? {
                 self.save_sweep(serial, gen, &state)?;
             }
         }
         self.drop_orphan(serial)
     }
-    fn hidden_cells_step(
+    fn sweep_hidden(
         &self,
-        serial: i64,
-        gen: i64,
-        layer: Option<Layer>,
-        bound: i64,
-        below: i64,
+        item: &Item,
+        state: &mut SweepState,
         page: &mut Page,
-    ) -> OverlayResult<(u64, u64, i64, bool)> {
+        bytes: &mut u64,
+    ) -> OverlayResult<bool> {
         let kind = StatementKind::Reclaim;
+        let (serial, gen) = (item.resource, item.target);
+        let layer = self.layers(serial, gen, gen - 1)?.pop();
         let now = layer.map_or(i64::MAX, |l| l.epoch);
-        let below = if below == -1 { i64::MAX } else { below };
-        let rows = self.query(
-            kind,
-            HIDDEN_CELL_PAGE,
-            &[&serial, &gen, &bound, &now, &below],
-            40,
-            |r| Ok((r.get(0)?, r.get(1)?, unsigned(r, 2)?)),
-        )?;
-        let asked = match rows.first() {
-            Some((_, stamp, size)) if *stamp < now => Page::asked(*size),
-            _ => PAGE.rows,
-        };
-        let (mut seen, mut bytes, mut new_below, mut run) = (0_usize, 0_u64, below, None);
-        let (mut newest, mut stopped) = (None, false);
-        for &(offset, stamp, size) in &rows {
-            if page.rows == 0 {
-                stopped = true;
-                break;
-            }
-            let hidden = match layer {
-                None => true,
-                Some(ref held) if stamp == held.epoch || held.height == 0 => false,
-                Some(ref held) => {
-                    let (boundary, epoch) = match newest {
-                        Some(step) => step,
-                        None => *newest.insert(self.step(serial, gen, held.height)?),
+        let mut newest = None;
+        while state.phase != HIDDEN_STEPS {
+            let below = if state.aux == -1 { i64::MAX } else { state.aux };
+            let bound = state.bound;
+            // Both indexes descend by offset. Pieces have no stored payload
+            // here, so they charge only one row against the shared page.
+            let (rows, drop, asked) = match state.phase {
+                HIDDEN_CELLS => {
+                    let rows = self.query(
+                        kind,
+                        HIDDEN_CELL_PAGE,
+                        &[&serial, &gen, &bound, &now, &below],
+                        40,
+                        |r| Ok((r.get(0)?, r.get(1)?, unsigned(r, 2)?)),
+                    )?;
+                    let asked = match rows.first() {
+                        Some((_, stamp, size)) if *stamp < now => Page::asked(*size),
+                        _ => PAGE.rows,
                     };
-                    if offset >= boundary {
-                        stamp < epoch
-                    } else {
-                        self.stale(serial, held, offset, stamp)?
-                    }
+                    (rows, HIDDEN_CELL_DROP, asked)
                 }
+                HIDDEN_PIECES => {
+                    let rows = self.query(
+                        kind,
+                        HIDDEN_PIECE_PAGE,
+                        &[&gen, &serial, &bound, &below],
+                        40,
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, 0)),
+                    )?;
+                    (rows, HIDDEN_PIECE_DROP, PAGE.rows)
+                }
+                _ => return Err(OverlayError::Invalid("sweep phase")),
             };
-            if hidden {
-                if size != 0 {
-                    let (fit, held) = page.fit([size].into_iter());
-                    if fit == 0 {
-                        stopped = true;
-                        break;
-                    }
-                    page.bytes -= held;
+            let before = page.rows;
+            let mut run = None;
+            state.aux = below;
+            for &(offset, stamp, size) in &rows {
+                if page.rows == 0 {
+                    break;
                 }
-                run = Some((offset, run.map_or(offset, |(_, to)| to)));
-                bytes += size;
-            } else {
-                self.hidden_run(serial, gen, run.take(), HIDDEN_CELL_DROP)?;
-                new_below = offset;
+                let hidden = match layer {
+                    None => true,
+                    Some(ref held) if stamp == held.epoch || held.height == 0 => false,
+                    Some(ref held) => {
+                        let (boundary, epoch) = match newest {
+                            Some(step) => step,
+                            None => *newest.insert(self.step(serial, gen, held.height)?),
+                        };
+                        if offset >= boundary {
+                            stamp < epoch
+                        } else {
+                            self.stale(serial, held, offset, stamp)?
+                        }
+                    }
+                };
+                if hidden {
+                    if size != 0 {
+                        let (fit, held) = page.fit([size].into_iter());
+                        if fit == 0 {
+                            break;
+                        }
+                        page.bytes -= held;
+                        *bytes += size;
+                    }
+                    run = Some((offset, run.map_or(offset, |(_, to)| to)));
+                } else {
+                    self.hidden_run(serial, gen, run.take(), drop)?;
+                    state.aux = offset;
+                }
+                page.rows -= 1;
             }
-            seen += 1;
-            page.rows -= 1;
-        }
-        self.hidden_run(serial, gen, run, HIDDEN_CELL_DROP)?;
-        let done = !stopped && seen == rows.len() && seen < asked;
-        Ok((seen as u64, bytes, new_below, done))
-    }
-    fn hidden_pieces_step(
-        &self,
-        serial: i64,
-        gen: i64,
-        layer: Option<Layer>,
-        bound: i64,
-        below: i64,
-        page: &mut Page,
-    ) -> OverlayResult<(u64, i64, bool)> {
-        let kind = StatementKind::Reclaim;
-        let below = if below == -1 { i64::MAX } else { below };
-        let rows = self.query(
-            kind,
-            HIDDEN_PIECE_PAGE,
-            &[&gen, &serial, &bound, &below],
-            40,
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )?;
-        let (mut seen, mut new_below, mut run) = (0_usize, below, None);
-        let (mut newest, mut stopped) = (None, false);
-        for &(offset, stamp) in &rows {
+            self.hidden_run(serial, gen, run, drop)?;
+            if before - page.rows != rows.len() || rows.len() >= asked {
+                return Ok(false);
+            }
+            state.phase += 1;
+            state.aux = -1;
             if page.rows == 0 {
-                stopped = true;
-                break;
+                return Ok(false);
             }
-            let hidden = match layer {
-                None => true,
-                Some(ref held) if stamp == held.epoch || held.height == 0 => false,
-                Some(ref held) => {
-                    let (boundary, epoch) = match newest {
-                        Some(step) => step,
-                        None => *newest.insert(self.step(serial, gen, held.height)?),
-                    };
-                    if offset >= boundary {
-                        stamp < epoch
-                    } else {
-                        self.stale(serial, held, offset, stamp)?
-                    }
-                }
-            };
-            if hidden {
-                run = Some((offset, run.map_or(offset, |(_, to)| to)));
-            } else {
-                self.hidden_run(serial, gen, run.take(), HIDDEN_PIECE_DROP)?;
-                new_below = offset;
-            }
-            seen += 1;
-            page.rows -= 1;
         }
-        self.hidden_run(serial, gen, run, HIDDEN_PIECE_DROP)?;
-        let done = !stopped && seen == rows.len() && seen < PAGE.rows;
-        Ok((seen as u64, new_below, done))
+        let most = page.rows.min(PAGE.rows);
+        if most == 0 {
+            return Ok(false);
+        }
+        let floor = layer.map_or(0, |l| l.height).max(state.cursor);
+        let count = self.drop_layer_steps((serial, gen), floor, most)? as usize;
+        page.rows -= count;
+        Ok(count < most)
     }
     fn hidden_run(
         &self,
@@ -387,91 +366,32 @@ impl Overlay {
         serial: i64,
         gen: i64,
         page: &mut Page,
-    ) -> OverlayResult<(u64, u64, bool)> {
+        bytes: &mut u64,
+    ) -> OverlayResult<bool> {
         let kind = StatementKind::Reclaim;
-        let (mut removed, mut bytes) = (0_u64, 0_u64);
         loop {
             let rows = self.query(kind, LAYER_PAGE, &[&serial, &gen], 16, |r| {
                 Ok((r.get::<_, i64>(0)?, unsigned(r, 1)?))
             })?;
             if rows.is_empty() {
-                return Ok((removed, bytes, true));
+                return Ok(true);
             }
             let first = rows[0].1;
             let (fit, held) = page.fit(rows.iter().map(|row| row.1));
             if fit == 0 {
-                return Ok((removed, bytes, false));
+                return Ok(false);
             }
             if let Some((last, _)) = rows[..fit].last() {
                 self.execute(kind, LAYER_PAGE_DROP, &[&serial, &gen, last], 24)?;
             }
-            let stored = rows[..fit].iter().map(|row| row.1).sum::<u64>();
-            removed += fit as u64;
-            bytes += stored;
+            *bytes += rows[..fit].iter().map(|row| row.1).sum::<u64>();
             page.rows -= fit;
             page.bytes -= held;
             if fit < rows.len() {
-                return Ok((removed, bytes, false));
+                return Ok(false);
             }
             if fit < Page::asked(first) || page.spent() {
-                return Ok((removed, bytes, fit < Page::asked(first)));
-            }
-        }
-    }
-    fn sweep_hidden(
-        &self,
-        item: &Item,
-        state: &mut SweepState,
-        page: &mut Page,
-        totals: &mut (u64, u64),
-    ) -> OverlayResult<bool> {
-        let (serial, gen) = (item.resource, item.target);
-        let layer = self.layers(serial, gen, gen - 1)?.pop();
-        loop {
-            match state.phase {
-                HIDDEN_CELLS => {
-                    let (rows, bytes, below, done) =
-                        self.hidden_cells_step(serial, gen, layer, state.bound, state.aux, page)?;
-                    totals.0 += rows;
-                    totals.1 += bytes;
-                    state.aux = below;
-                    if !done {
-                        return Ok(false);
-                    }
-                    state.phase = HIDDEN_PIECES;
-                    state.aux = -1;
-                    if page.rows == 0 {
-                        return Ok(false);
-                    }
-                }
-                HIDDEN_PIECES => {
-                    let (rows, below, done) =
-                        self.hidden_pieces_step(serial, gen, layer, state.bound, state.aux, page)?;
-                    totals.0 += rows;
-                    state.aux = below;
-                    if !done {
-                        return Ok(false);
-                    }
-                    state.phase = HIDDEN_STEPS;
-                    if page.rows == 0 {
-                        return Ok(false);
-                    }
-                }
-                HIDDEN_STEPS => {
-                    let most = page.rows.min(PAGE.rows);
-                    if most == 0 {
-                        return Ok(false);
-                    }
-                    let floor = layer.map_or(0, |l| l.height).max(state.cursor);
-                    let count = self.drop_layer_steps((serial, gen), floor, most)?;
-                    totals.0 += count;
-                    page.rows -= count as usize;
-                    if count as usize == most {
-                        return Ok(false);
-                    }
-                    return Ok(true);
-                }
-                _ => return Err(OverlayError::Invalid("sweep phase")),
+                return Ok(fit < Page::asked(first));
             }
         }
     }
@@ -481,73 +401,59 @@ impl Overlay {
         gen: i64,
         state: &mut SweepState,
         page: &mut Page,
-        totals: &mut (u64, u64),
+        bytes: &mut u64,
     ) -> OverlayResult<bool> {
-        loop {
-            if state.phase == REMOVE_CELLS {
-                let (rows, bytes, done) = self.delete_layer_cells_page(serial, gen, page)?;
-                totals.0 += rows;
-                totals.1 += bytes;
-                if !done {
-                    return Ok(false);
-                }
-                state.phase = REMOVE_CELLS + 1;
-            } else if state.phase == REMOVE_CELLS + 1 {
-                if !self.pieces_seen.get() {
-                    state.phase = REMOVE_CELLS + 2;
-                    continue;
-                }
-                let most = page.rows.saturating_sub(1);
-                if most == 0 {
-                    return Ok(false);
-                }
-                let count = self.drop_pieces(serial, gen, most)?;
-                totals.0 += count;
-                page.rows -= count as usize;
-                if count as usize == most {
-                    return Ok(false);
-                }
-                state.phase = REMOVE_CELLS + 2;
-            } else if state.phase == REMOVE_CELLS + 2 {
-                let most = page.rows.saturating_sub(1);
-                if most == 0 {
-                    return Ok(false);
-                }
-                let count = self.drop_layer_steps((serial, gen), 0, most)?;
-                totals.0 += count;
-                page.rows -= count as usize;
-                if count as usize == most {
-                    return Ok(false);
-                }
-                state.phase = REMOVE_INODE;
-            } else {
-                if page.rows == 0 {
-                    return Ok(false);
-                }
-                let removable = if gen == DOMAIN {
-                    true
-                } else {
-                    let state = self.state()?;
-                    gen <= state.installed
-                        || self
-                            .query(
-                                StatementKind::Inode,
-                                sql::LAYER_SUPERSEDED,
-                                &[&serial, &gen, &state.installed, &state.active.0],
-                                24,
-                                |r| r.get::<_, bool>(0),
-                            )?
-                            .pop()
-                            .ok_or(OverlayError::Stale)?
-                };
-                if removable {
-                    self.drop_inode(StatementKind::Reclaim, serial, gen)?;
-                }
-                totals.0 += 1;
-                page.rows -= 1;
-                return Ok(true);
+        if state.phase == REMOVE_CELLS {
+            if !self.delete_layer_cells_page(serial, gen, page, bytes)? {
+                return Ok(false);
             }
+            state.phase += 1;
         }
+        // Pieces and steps share the remaining row budget, reserving one
+        // row for the final inode check. A full chunk resumes this stage.
+        while state.phase < REMOVE_INODE {
+            let pieces = state.phase == REMOVE_CELLS + 1;
+            if !pieces || self.pieces_seen.get() {
+                let most = page.rows.saturating_sub(1);
+                if most == 0 {
+                    return Ok(false);
+                }
+                let count = if pieces {
+                    self.drop_pieces(serial, gen, most)?
+                } else {
+                    self.drop_layer_steps((serial, gen), 0, most)?
+                } as usize;
+                page.rows -= count;
+                if count == most {
+                    return Ok(false);
+                }
+            }
+            state.phase += 1;
+        }
+        if page.rows == 0 {
+            return Ok(false);
+        }
+        let removable = if gen == DOMAIN {
+            true
+        } else {
+            let state = self.state()?;
+            gen <= state.installed
+                || self
+                    .query(
+                        StatementKind::Inode,
+                        sql::LAYER_SUPERSEDED,
+                        &[&serial, &gen, &state.installed, &state.active.0],
+                        24,
+                        |r| r.get::<_, bool>(0),
+                    )?
+                    .pop()
+                    .ok_or(OverlayError::Stale)?
+        };
+        if removable {
+            self.drop_inode(StatementKind::Reclaim, serial, gen)?;
+        }
+        page.rows -= 1;
+        Ok(true)
     }
     pub(crate) fn maintain_sweep(
         &self,
@@ -560,17 +466,18 @@ impl Overlay {
             aux: item.aux,
             bound: item.bound,
         };
+        let before = page.rows;
         let mut page = page;
-        let mut totals = (0_u64, 0_u64);
+        let mut bytes = 0;
         let done = if state.phase <= HIDDEN_STEPS {
-            self.sweep_hidden(item, &mut state, &mut page, &mut totals)?
-        } else if state.phase >= REMOVE_CELLS && state.phase <= REMOVE_INODE {
+            self.sweep_hidden(item, &mut state, &mut page, &mut bytes)?
+        } else if (REMOVE_CELLS..=REMOVE_INODE).contains(&state.phase) {
             self.sweep_layer_stages(
                 item.resource,
                 item.target,
                 &mut state,
                 &mut page,
-                &mut totals,
+                &mut bytes,
             )?
         } else {
             return Err(OverlayError::Invalid("sweep phase"));
@@ -580,6 +487,6 @@ impl Overlay {
         } else {
             self.save_sweep(item.resource, item.target, &state)?;
         }
-        Ok((totals.0, totals.1, done))
+        Ok(((before - page.rows) as u64, bytes, done))
     }
 }

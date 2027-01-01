@@ -111,8 +111,10 @@ fn a_recorded_start_time_without_a_boot_still_rejects_a_reused_pid() {
 
     let pid = std::process::id();
     let (start, _boot) = me().expect("this kernel reports process start time and boot id");
-    let other_start = if start == 1 { 2 } else { start - 1 };
+    let other_start = if start <= 1 { 2 } else { start - 1 };
 
+    assert!(alive_as(pid, None, None));
+    assert!(alive_as(pid, Some(0), None));
     assert!(alive_as(pid, Some(start), None));
     assert!(!alive_as(pid, Some(other_start), None));
 

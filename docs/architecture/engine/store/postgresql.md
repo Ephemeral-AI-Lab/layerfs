@@ -1000,6 +1000,50 @@ A refusal preserves the settled generation and the operation ID. A later
 explicit compaction can claim the key and finish the release without
 marking, swapping, or settling the totals again.
 
+#### Dead imports and compactions
+
+A killed import leaves its `gc_intent` label, and may leave rows in the three
+`init_*` tables. A compaction removes both in one transaction, right after it
+has claimed the Store key and read the generation
+([`compact/run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/compact/run.rs)
+`discard_dead_work`). It asks no boot id and no process id, so an import
+killed on another host or in a container blocks nothing:
+
+- An import takes the Store key shared before it writes its label and holds it
+  on its one connection until it ends. That connection never reopens. A
+  compaction that holds the key alone therefore finds dead imports only, and
+  a live one, of any version, refuses the claim: as `BusyOp`, as `Unresolved`
+  when its label is marked uncertain, as `MountsActive` beside a mount. The
+  refusal names one import label, and that can be the label of an older import
+  that is dead: the next compaction that gets the key removes it. The clean-up
+  runs only on the connection that took the key, so a session that reopened
+  meanwhile answers `UnknownOutcome` and removes nothing.
+- An import of the compaction's own session does not refuse the claim, because
+  a session's keys never exclude each other. Its label stays, and the
+  registration then refuses `BusyOp`. While the session holds any operation of
+  its own, every row stays too, also a dead import's: the next compaction
+  removes those.
+- What dead imports left goes also when their label is marked uncertain, since
+  nothing can still commit for them, and also when the compaction is refused
+  afterwards, for example by a mount.
+- The computer that died is no exception after a reboot, nor one that lost only
+  its connection: its home's marker of the dead call gives way to the key
+  ([`compact.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact.rs)
+  `recover`).
+- A compaction holds the key alone from before its label until it ends, and its
+  session never reopens either. One that died in its mark left no `gc_op`
+  record, only its label, which goes the same way, also when it is marked
+  uncertain. With a record, the label stays until the record is settled. Until
+  the next compaction such a label still refuses imports, mounts and removals,
+  unless it is not marked uncertain and the caller can tell that its owner is
+  dead, as on the same computer before a reboot.
+- Labels of mounts and merges stay: those sessions reopen and take their keys
+  again. Labels of removals stay too, and `done` labels as the operator's
+  audit.
+- The rows go with one `TRUNCATE ... CONTINUE IDENTITY`, so no operation id is
+  used twice. A reader that holds one of the tables longer than `lock_timeout`
+  makes the call `Busy`, and neither labels nor rows have changed.
+
 ### GC admission
 
 A mount registers a shared `gc_intent` row and holds advisory keys on the
@@ -1544,7 +1588,7 @@ is lent for a file's bytes need not be the one that located the file.
 | [`reader_idle.rs`](../../../../engine/crates/layerfs-store-service/tests/postgresql/reader_idle.rs) | the pool reader's idle check at checkout: under the threshold no check query is sent; past it, a reset path and a silently dead backend both get the demand a fresh reader, the second within the 5 s bound; a reader silent past the threshold is checked at its next checkout |
 | [`fault_drop.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_drop.rs), [`fault_kill.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_kill.rs) | a dropped connection, and a terminated backend, at every step of a repeated mount and of an unmount (`support/mount_sweep.rs`): an answered mount holds its row and three keys (unless the backend ended after every reply); an answered unmount left neither; a failed call whose service still works left nothing (a mount) or kept both (an unmount); an unknown one closed the writer's connection, so no key, at most its row, and the next call reopened the writer (at most once): a mount's row is released by the reopen, an unmount's row is kept, and the old backend has ended; a backend terminated after every reply of a mount loses its keys, which the reopen takes again; a fresh service mounts; no backend is left in a transaction |
 | [`reopen.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/reopen.rs) | Writer sessions reopen independently of the mount that lost its reply. Its Commit stays terminal. An independent writer preserves the history chain. |
-| [`races.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/races.rs), [`orphan_release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/orphan_release.rs), [`writer_reopen_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/standalone/writer_reopen_sweep.rs), [`control_reader.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/control_reader.rs) | Racing calls preserve mount keys. Faults across writer reopen keep live holders and never replay on a broken mount. A server restart leaves that mount terminal. |
+| [`races.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/races.rs), [`orphan_release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/orphan_release.rs), [`writer_reopen_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/store_service_cases/writer_reopen_sweep.rs), [`control_reader.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/control_reader.rs) | Racing calls preserve mount keys. Faults across writer reopen keep live holders and never replay on a broken mount. A server restart leaves that mount terminal. |
 | [`custody.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/custody.rs), [`lost_backend.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/lost_backend.rs), [`one_call.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/one_call.rs) | Lost backend evidence and mount admission survive a second fault. Tests requiring server control need an isolated PostgreSQL container. |
 | [`release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/release.rs) | A release whose flight prepares its statements and loses the prepare's reply quarantines the writer with nothing sent; its row is an orphan the next reopen deletes (keys gone, compaction admitted) |
 
@@ -1967,11 +2011,11 @@ statements in [`sql/postgresql/fused`](../../../../engine/crates/layerfs-persist
     lock_timeout; set_config('layerfs.attempt', <nonce>, true);
     generation fence 1/(catalog_incarnation = G)             simple text
  2  pack bodies, INSERT ... FROM unnest                      only with packs
- 3  attempt check; Store key shared + per-Branch advisory key simple text
- 4  the Branch at the expected head and base (branch_snapshot filters), its
+ 3  the binding hint blocks via binding_hint_seq             only with hints
+ 4  attempt check; Store key shared + per-Branch advisory key simple text
+ 5  the Branch at the expected head and base (branch_snapshot filters), its
     root as expected, project_epoch.epoch kept in layerfs.epoch
- 5  the publication's rows (publish_rows, checked)           only with rows
- 6  the binding hint blocks                                  only with hints
+ 6  the publication's rows (publish_rows, checked)           only with rows
  7  the next serial and the Commit insert with its attempt, one statement
  8  the lineage, the parent's line read in SQL
  9  the Branch advance, exactly one row
@@ -1991,18 +2035,18 @@ first refusal decides:
 | Request | Refusal | Outcome |
 | --- | --- | --- |
 | 1 | `22012` (generation moved) | `StaleStore` |
-| 3 | `55P03`, `40P01` (lock wait) | `Busy` |
-| 4 | `22012` (Branch moved, absent or retired; root differs) | race |
-| 4 | `22P02` (the Workspace's own label is not live) | `Conflict("holder label is gone")` |
-| 4 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
-| 5 | `22012` (an object already stored: a lost identity) | race |
-| 5 | `22003` (a value block or signature refused) | `Integrity` |
+| 4, 6 | `55P03`, `40P01` (lock wait) | `Busy` |
+| 5 | `22P02` (the Workspace's own label is not live) | `Conflict("holder label is gone")` |
+| 5 | `22012` (Branch moved, absent or retired; root differs) | race |
+| 5 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
+| 6 | `22012` (an object already stored: a lost identity) | race |
+| 6 | `22003` (a value block or signature refused) | `Integrity` |
 | 7 | `22012` (the Commit identity exists) | race |
 | 8, 9 | `22012` (no parent line; the Branch moved) | race |
 | 10 | `22012` (the epoch moved or its row went) | `Conflict("project epoch")` |
 | any | another SQLSTATE with a definite rule (`rows::sqlstate`) | that refusal |
 | any | a request the client never sent (unencodable, or after one that was), the pipeline's `ROLLBACK` of what it sent acknowledged | that client refusal, definite |
-| 4, 5, 7, 8, 9 | `22012`, then a later reply of the message lost (the session quarantined) | `Conflict("fused race refusal on a lost session")`, definite, no fallback |
+| 5, 6, 7, 8, 9 | `22012`, then a later reply of the message lost (the session quarantined) | `Conflict("fused race refusal on a lost session")`, definite, no fallback |
 | any | a SQLSTATE without one, `25P02` first, no reply, or an unsent request whose `ROLLBACK` failed | `UnknownOutcome`, session quarantined |
 
 The outcome is decided while the session's turn and lock are still held
@@ -2049,7 +2093,7 @@ A `COMMIT` the backend made is then found by the attempt
 The fence statement holds `AccessShareLock` on `history_meta` until
 `COMMIT`; the Store advisory key (shared) and per-Branch advisory key are taken by the transaction itself,
 on the writer connection (the held-lane connection is not used); the epoch
-is read under the lane at step 4 and re-checked `FOR SHARE` last. A race
+is read under the lane at step 5 and re-checked `FOR SHARE` last. A race
 (`Fused::Race`) wrote nothing: the Store service publishes the held tail
 and the hints on their own and continues on the separate path in the same
 call, once, from its head read. The tail and hints are written in phase
@@ -2111,11 +2155,11 @@ Behaviour that differs from the separate path:
   a race here, and the separate path then makes the Commit at a new time;
   SQLite's fused transaction runs `commit_branch`, which reuses the verified
   row.
-- A retired or missing bound Branch is a race here (step 4), after which the
+- A retired or missing bound Branch is a race here (step 5), after which the
   separate path's head read answers `Context("bound Branch is absent")`;
   SQLite answers `Missing(Branch)` from `commit_branch`. Neither is reachable
   while the Workspace's mount registration holds the Branch.
-- Step 4 does not check the LayerStack's profile and scope as
+- Step 5 does not check the LayerStack's profile and scope as
   `commit_branch` does: the request's profile and scope come from a real
   Branch snapshot, so a mismatch is not reachable from a Workspace Commit.
 - `Store::fused_counts` counts as a fallback every `Fused::Race`, including
@@ -2152,9 +2196,9 @@ transaction come from the held batch. This is the owner's decision; it
 gives up a defence in depth (a Store read-back that would catch a
 publication that stored other bytes than were built), not a known defect.
 A fused Commit known published whose Save then fails to settle its held
-batch locally (`PreparedTail::acknowledged`) keeps its custody as a failed
-install after a known publication does (phase `Install`): the next Commit's
-resolution installs it.
+batch locally (`PreparedTail::acknowledged`) fails before install and breaks
+the binding; it does not fold back, and no later Commit or unmount reads an old
+request or installs its root (`workspace/commit/fused.rs`, [Commit: terminal disposition](../commit/README.md#terminal-disposition)).
 
 The fused transaction and a held lane assume one writable server, as the
 lane barrier does. Writable sessions and `store.connect` refuse multi-host
@@ -2327,6 +2371,7 @@ reuses an operation id
 | --- | --- | --- |
 | [`open_check.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_session/open_check.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_session open_check` | `Full` and `Light` refusals |
 | [`acquisition_compaction.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_gc/acquisition_compaction.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_gc acquisition_compaction` | Compaction after the last release, never touching a live operation |
+| [`dead_imports.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_gc/dead_imports.rs) | same, `--test postgresql_gc dead_imports` | [Dead imports and compactions](#dead-imports-and-compactions): a label and rows of a killed import on another host go, and the label of a compaction killed in its mark; a live import (also one marked uncertain, or registered by the same session meanwhile), a mount, a merge and a slow reader refuse |
 | [`placement.rs`](../../../../engine/crates/layerfs-persistence/tests/acquisition/placement.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test acquisition placement` | Set-window placement gives the per-row loop's first refusal, rows and charges (repeated names and positions, unsigned positions, stored-row dependencies, all-hardlink and large mixed directories), both backends |
 | [`placement_fault.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/placement_fault.rs) | same, `--test postgresql_acquisition placement_fault` | Drop and kill at every step of a placement unit's replies (`fault_proxy::steps`): the unit is atomic, never replayed |
 | [`placement_reads.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/placement_reads.rs) | same, `--test postgresql_acquisition placement_reads` | One directory placed in many small windows reads each child a few times, with no statistics and with those of an earlier operation (counted, not timed) |

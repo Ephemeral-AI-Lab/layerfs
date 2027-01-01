@@ -5,14 +5,15 @@ use crate::support;
 use layerfs_content::filesystem::root::FilesystemRootId;
 use layerfs_content::filesystem::tree::attribute::{encode_attribute_page, AttributePage};
 use layerfs_content::filesystem::tree::directory::{encode_directory_page, DirectoryPage};
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::tree::inode::{encode_inode_page, InodePage};
 use layerfs_content::filesystem::{
     profile_id, scope_for_seed, FilesystemRoot, PathName, SymlinkTarget,
 };
 use layerfs_content::object::{InodeKind, InodeValue};
 use layerfs_content::{
-    encode_whole_file_payload, read_range, AuthenticatedObjects, FilesystemRead, FinalizedObject,
-    LogicalPath, ObjectId, ObjectRole,
+    encode_whole_file_payload, read_range, AuthenticatedObjects, FinalizedObject, ObjectId,
+    ObjectRole,
 };
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
@@ -158,15 +159,14 @@ fn admitted_complete_root_closes_and_reconstructs_through_the_real_store() {
     assert!(save.read_canonical(root).is_ok());
     save.finish().unwrap();
     let reader = storage.reader().unwrap();
-    let mut fs = FilesystemRead::new(&reader, FilesystemRootId(root)).unwrap();
-    let resolved = fs.resolve(&LogicalPath::new("index").unwrap()).unwrap();
-    assert_eq!(resolved.value.content_root, file);
-    assert_eq!(
-        fs.readlink(&LogicalPath::new("link").unwrap())
-            .unwrap()
-            .as_bytes(),
-        b"index"
-    );
+    let tree = TreeTable::open(&reader, FilesystemRootId(root)).unwrap();
+    let content = |path: &str| {
+        let serial = tree.at(&reader, path).unwrap().unwrap();
+        tree.value(&reader, serial).unwrap().unwrap().content_root
+    };
+    assert_eq!(content("index"), file);
+    let link = reader.read_canonical(content("link")).unwrap();
+    assert_eq!(SymlinkTarget::decode(&link).unwrap().as_bytes(), b"index");
     let mut bytes = Vec::new();
     Timing::disabled("read", |timing| {
         read_range(&reader, file, 0..11, &mut bytes, timing.child("file"))

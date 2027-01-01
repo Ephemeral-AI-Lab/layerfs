@@ -5,19 +5,20 @@ use layerfs_content::file::mapping::{
     ExtentSlice, NodeSummary,
 };
 use layerfs_content::{
-    apply_edits, AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult, Edit,
-    EditRequest, EditSource, FileRun, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
+    AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult, Edit, FileRun,
+    FinalizedConsumer, FinalizedObject, IndexedEditSource, ObjectId, ObjectRole,
     PredecessorProvenance,
 };
 use std::cell::Cell;
 use support::edit_runs::{Counted, Piece, Sparse};
+use support::edits::{apply_edits, EditRequest};
 use support::{build_file, disabled_scope, edits::Edits, noise, read_back, MemoryStore};
 
 fn run(
     reader: &dyn AuthenticatedObjects,
     root: ObjectId,
     edits: &Edits,
-    source: &dyn EditSource,
+    source: &dyn IndexedEditSource,
     consumer: &mut dyn FinalizedConsumer,
 ) -> ContentResult<layerfs_content::ConstructedFile> {
     let policy = ConstructionPolicy::frozen_default();
@@ -66,7 +67,7 @@ fn mixed_runs_keep_the_byte_route_root_across_localized_and_representation_trans
             Piece::Zero(211_117),
             Piece::Data(noise(13)),
         ]);
-        let replacement_len = sparse.replacement_len(0);
+        let replacement_len = sparse.replacement_len(0).unwrap();
         let edits = Edits::new(base_len as u64, vec![Edit::new(11, 29, replacement_len)]).unwrap();
         let dense = sparse.materialize();
         let mut bytes = MemoryStore::new();
@@ -446,12 +447,9 @@ fn malformed_runs_and_original_late_source_failure_preserve_one_attempt() {
         kind: usize,
         calls: Cell<usize>,
     }
-    impl EditSource for Bad {
-        fn replacement_len(&self, _: usize) -> u64 {
-            600_000
-        }
-        fn read_at(&self, _: usize, _: u64, _: &mut [u8]) -> ContentResult<usize> {
-            panic!("run override")
+    impl IndexedEditSource for Bad {
+        fn replacement_len(&self, _: usize) -> ContentResult<u64> {
+            Ok(600_000)
         }
         fn read_run_at(&self, _: usize, _: u64, output: &mut [u8]) -> ContentResult<FileRun> {
             self.calls.set(self.calls.get() + 1);
@@ -488,12 +486,9 @@ fn malformed_runs_and_original_late_source_failure_preserve_one_attempt() {
         data: Vec<u8>,
         calls: Cell<usize>,
     }
-    impl EditSource for Late {
-        fn replacement_len(&self, _: usize) -> u64 {
-            600_000
-        }
-        fn read_at(&self, _: usize, _: u64, _: &mut [u8]) -> ContentResult<usize> {
-            panic!("run override")
+    impl IndexedEditSource for Late {
+        fn replacement_len(&self, _: usize) -> ContentResult<u64> {
+            Ok(600_000)
         }
         fn read_run_at(&self, _: usize, offset: u64, output: &mut [u8]) -> ContentResult<FileRun> {
             self.calls.set(self.calls.get() + 1);
@@ -555,7 +550,7 @@ fn sparse_emission_preserves_predecessor_and_ends_at_the_first_refusal() {
     let source = Sparse::one(vec![Piece::Zero(2 * 1024 * 1024)]);
     let edits = Edits::new(
         base.len() as u64,
-        vec![Edit::insert(19, source.replacement_len(0))],
+        vec![Edit::insert(19, source.replacement_len(0).unwrap())],
     )
     .unwrap();
     let mut seen = Seen {
@@ -590,12 +585,9 @@ fn equal_length_comparison_end_is_one_invalid_replacement_without_output() {
     struct End {
         calls: Cell<usize>,
     }
-    impl EditSource for End {
-        fn replacement_len(&self, _: usize) -> u64 {
-            10
-        }
-        fn read_at(&self, _: usize, _: u64, _: &mut [u8]) -> ContentResult<usize> {
-            panic!("comparison must consume the run port")
+    impl IndexedEditSource for End {
+        fn replacement_len(&self, _: usize) -> ContentResult<u64> {
+            Ok(10)
         }
         fn read_run_at(&self, _: usize, _: u64, _: &mut [u8]) -> ContentResult<FileRun> {
             self.calls.set(self.calls.get() + 1);

@@ -31,12 +31,12 @@ use layerfs_telemetry::timer::Timing;
 
 mod support;
 
-use support::{Edits, Parts};
+use support::{apply_edits, EditRequest, Edits, Parts};
 
 use layerfs_content::file::mapping::{decode_file_state, decode_node_with_context, ExtentNode};
 use layerfs_content::{
-    apply_edits, construct_bytes, AuthenticatedObjects, ConstructionPolicy, ContentResult, Edit,
-    EditRequest, FinalizedConsumer, FinalizedObject, ObjectId,
+    construct_bytes, AuthenticatedObjects, ConstructionPolicy, ContentResult, Edit,
+    FinalizedConsumer, FinalizedObject, ObjectId,
 };
 
 /// Prepared base objects, served to the edit with demand accounting.

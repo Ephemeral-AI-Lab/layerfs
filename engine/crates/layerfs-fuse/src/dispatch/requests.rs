@@ -4,7 +4,6 @@ use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::{mount::Fence, wait::wait};
 use std::{
     any::Any,
-    fmt,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -70,15 +69,6 @@ pub struct Received {
 }
 pub struct RequestOwner {
     received: Received,
-}
-pub struct InputFailure {
-    pub reason: DispatchError,
-    _received: Received,
-}
-impl fmt::Debug for InputFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.reason.fmt(f)
-    }
 }
 impl MountRequests {
     pub fn new(mount: KernelMount) -> Self {
@@ -272,12 +262,11 @@ impl Received {
         }
         state.threads.is_empty() && state.quiescent_waiters != 0
     }
-    pub fn request(self, input_bytes: usize) -> Result<RequestOwner, InputFailure> {
+    /// An oversized input is refused; `self` drops with the refusal, which
+    /// releases the receive slot exactly as a served request does.
+    pub fn request(self, input_bytes: usize) -> Result<RequestOwner, DispatchError> {
         if input_bytes > super::MAX_INPUT_BYTES {
-            Err(InputFailure {
-                reason: DispatchError::Capacity,
-                _received: self,
-            })
+            Err(DispatchError::Capacity)
         } else {
             Ok(RequestOwner { received: self })
         }

@@ -1,15 +1,15 @@
-//! Which attach request a mount sends: `Attach` or `AttachNamed` without
-//! writeback, `AttachWith` with it, the Workspace's name kept either way.
-//! The host route names every mount, so a writeback mount that dropped to
-//! `AttachNamed` would silently lose its writeback. `allow_other` (#1207)
-//! is `AttachWith` too, never dropped.
+//! What the one attach request of a mount carries: the Workspace's name, the
+//! channel's writeback and `allow_other` (#1207), each kept, never dropped.
+//! The host route names every mount, so a named writeback mount must still
+//! ask for writeback.
 //!
 //! Nothing runs: a stand-in daemon answers Hello and refuses everything
 //! else, recording what it was sent.
-use layerfs_history::WorkspaceId;
+use crate::by_id::ById as _;
+use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::daemon::{
-    Answer, Call, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus, Reply, Request,
-    WorkspaceToken,
+    Answer, BindTarget, Call, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus, MountOptions,
+    MountPlace, Reply, Request,
 };
 use layerfs_protocol::duplex;
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
@@ -41,8 +41,6 @@ fn serve(stream: TcpStream, seen: &Sent) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),
@@ -96,50 +94,80 @@ fn sent_with(writeback: bool, allow_other: bool, name: Option<&str>) -> Request 
         .with_writeback(writeback)
         .with_allow_other(allow_other);
     let answer = match name {
-        Some(name) => api.attach_named(token(), name),
-        None => api.attach(token()),
+        Some(name) => api.mount_named(workspace_id(), ("shop", "dev"), Some(name)),
+        None => api.mount(workspace_id(), branch_id()),
     };
-    assert!(answer.is_err(), "the stand-in refuses every attach");
+    assert!(answer.is_err(), "the stand-in refuses every mount");
     let mut requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 1, "{requests:?}");
     requests.remove(0)
 }
 
-fn token() -> WorkspaceToken {
-    WorkspaceToken {
-        workspace: WorkspaceId::from_authority([3; 32]).unwrap(),
-        namespace: 7,
-    }
+fn workspace_id() -> WorkspaceId {
+    WorkspaceId::from_authority([3; 32]).unwrap()
+}
+
+fn branch_id() -> BranchId {
+    BranchId::from_authority([4; 16])
 }
 
 #[test]
 fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
-    assert_eq!(sent(false, None), Request::Attach(token()));
+    assert_eq!(
+        sent(false, None),
+        Request::Mount {
+            workspace: workspace_id(),
+            target: BindTarget::Id(branch_id()),
+            place: MountPlace::default(),
+            options: MountOptions::default(),
+        }
+    );
     assert_eq!(
         sent(false, Some("feature-login")),
-        Request::AttachNamed {
-            token: token(),
-            name: "feature-login".into(),
+        Request::Mount {
+            workspace: workspace_id(),
+            target: BindTarget::Named {
+                project: "shop".into(),
+                branch: "dev".into(),
+            },
+            place: MountPlace::default(),
+            options: MountOptions {
+                writeback: false,
+                name: Some("feature-login".into()),
+                target: None,
+                allow_other: false,
+            },
         }
     );
     assert_eq!(
         sent(true, None),
-        Request::AttachWith {
-            token: token(),
-            writeback: true,
-            name: None,
-            target: None,
-            allow_other: false,
+        Request::Mount {
+            workspace: workspace_id(),
+            target: BindTarget::Id(branch_id()),
+            place: MountPlace::default(),
+            options: MountOptions {
+                writeback: true,
+                name: None,
+                target: None,
+                allow_other: false,
+            },
         }
     );
     assert_eq!(
         sent(true, Some("feature-login")),
-        Request::AttachWith {
-            token: token(),
-            writeback: true,
-            name: Some("feature-login".into()),
-            target: None,
-            allow_other: false,
+        Request::Mount {
+            workspace: workspace_id(),
+            target: BindTarget::Named {
+                project: "shop".into(),
+                branch: "dev".into(),
+            },
+            place: MountPlace::default(),
+            options: MountOptions {
+                writeback: true,
+                name: Some("feature-login".into()),
+                target: None,
+                allow_other: false,
+            },
         }
     );
 }
@@ -148,22 +176,33 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
 fn an_allow_other_mount_asks_for_it_with_and_without_a_name() {
     assert_eq!(
         sent_with(false, true, None),
-        Request::AttachWith {
-            token: token(),
-            writeback: false,
-            name: None,
-            target: None,
-            allow_other: true,
+        Request::Mount {
+            workspace: workspace_id(),
+            target: BindTarget::Id(branch_id()),
+            place: MountPlace::default(),
+            options: MountOptions {
+                writeback: false,
+                name: None,
+                target: None,
+                allow_other: true,
+            },
         }
     );
     assert_eq!(
         sent_with(false, true, Some("feature-login")),
-        Request::AttachWith {
-            token: token(),
-            writeback: false,
-            name: Some("feature-login".into()),
-            target: None,
-            allow_other: true,
+        Request::Mount {
+            workspace: workspace_id(),
+            target: BindTarget::Named {
+                project: "shop".into(),
+                branch: "dev".into(),
+            },
+            place: MountPlace::default(),
+            options: MountOptions {
+                writeback: false,
+                name: Some("feature-login".into()),
+                target: None,
+                allow_other: true,
+            },
         }
     );
 }

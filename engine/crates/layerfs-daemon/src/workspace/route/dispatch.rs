@@ -1,6 +1,5 @@
 //! Explicit control operations with short local admission and original receipts.
 use super::super::{
-    receipts::KernelFailure,
     registry::{bound_mut, Binding, Entry, UnwindGuard},
     Failure, Service, Success,
 };
@@ -10,7 +9,8 @@ use layerfs_content::merge::{Conflict, ConflictKind};
 use layerfs_history::BranchSnapshot;
 use layerfs_overlay::Capture;
 use layerfs_protocol::daemon::{
-    ConflictReport, ControlCode, MergedCommit, MountPlace, Reply, Request, WorkspaceToken,
+    BindTarget, ConflictReport, ControlCode, MergedCommit, MountPlace, Reply, Request,
+    WorkspaceToken,
 };
 use layerfs_storage::Save;
 use layerfs_store_service::lookup::{no_branch as missing_branch, no_project as missing_project};
@@ -22,13 +22,17 @@ use std::sync::Arc;
 /// The reply of a Commit with a known result.
 fn committed(commit: &CommitSuccess) -> Reply {
     match (&commit.history, &commit.merge) {
-        (Some(outcome), None) => Reply::Committed(outcome.clone()),
-        (Some(outcome), Some(merge)) => Reply::MergeCommitted(Box::new(MergedCommit {
+        (Some(outcome), merge) => Reply::Committed {
             outcome: outcome.clone(),
-            from: merge.from,
-            head: merge.head,
-            lww: merge.lww.clone(),
-        })),
+            merged: merge.as_ref().map(|merge| {
+                Box::new(MergedCommit {
+                    from: merge.from,
+                    head: merge.head,
+                    lww: merge.lww.clone(),
+                })
+            }),
+            folded: false,
+        },
         (None, merge) => Reply::Conflict(Box::new(ConflictReport {
             head: merge.as_ref().and_then(|merge| merge.head),
             base: merge.as_ref().and_then(|merge| merge.from),
@@ -60,7 +64,7 @@ impl Service {
         ) -> Result<FilesystemRootId, CommitError>,
     ) -> Result<Success, Failure> {
         match request {
-            Request::Commit(control) => layerfs_persistence::one_call(|| {
+            Request::Commit(control, None) => layerfs_persistence::one_call(|| {
                 self.commit(control.token, |workspace, _| workspace.commit(construct))
             }),
             other => self.execute_control(other),
@@ -109,94 +113,39 @@ impl Service {
                 ControlCode::Invalid,
                 "daemon Hello requires application startup owner",
             )),
-            Request::Mount { workspace, branch } => {
-                crate::telemetry::timed("sandbox.mount.bind", |timing| {
-                    let request = BindRequest {
+            Request::Mount {
+                workspace,
+                target,
+                place,
+                options,
+            } => crate::telemetry::timed("sandbox.mount", |timing| {
+                let intent = match target {
+                    BindTarget::Id(branch) => BindIntent::Id(BindRequest {
                         workspace: *workspace,
                         branch: *branch,
-                    };
-                    self.mount(BindIntent::Id(request), MountPlace::default(), timing)
-                })
-            }
-            Request::MountPlaced {
-                workspace,
-                branch,
-                place,
-            } => crate::telemetry::timed("sandbox.mount.bind", |timing| {
-                let request = BindRequest {
-                    workspace: *workspace,
-                    branch: *branch,
+                    }),
+                    BindTarget::Named { project, branch } => BindIntent::Named(NamedBindRequest {
+                        workspace: *workspace,
+                        project: project.clone(),
+                        branch: branch.clone(),
+                    }),
                 };
-                self.mount(BindIntent::Id(request), place.clone(), timing)
-            }),
-            Request::MountNamed {
-                workspace,
-                project,
-                branch,
-            } => crate::telemetry::timed("sandbox.mount.bind", |timing| {
-                let request = NamedBindRequest {
-                    workspace: *workspace,
-                    project: project.clone(),
-                    branch: branch.clone(),
-                };
-                self.mount(BindIntent::Named(request), MountPlace::default(), timing)
-            }),
-            Request::MountNamedPlaced {
-                workspace,
-                project,
-                branch,
-                place,
-            } => crate::telemetry::timed("sandbox.mount.bind", |timing| {
-                let request = NamedBindRequest {
-                    workspace: *workspace,
-                    project: project.clone(),
-                    branch: branch.clone(),
-                };
-                self.mount(BindIntent::Named(request), place.clone(), timing)
+                self.mount(intent, place.clone(), options, timing)
             }),
             Request::Status(token) => self.status(*token),
-            Request::Commit(control) | Request::CommitAttempt(control, _) => self.commit(control.token, |workspace, writeback| {
-                let attempt = match request {
-                    Request::CommitAttempt(_, attempt) => Some(*attempt),
-                    _ => None,
-                };
+            Request::Commit(control, attempt) => self.commit(control.token, |workspace, writeback| {
                 workspace.commit_captured_attempt(&CommitOptions {
                     force: control.force,
                     message: control.message.clone(),
                     caller: control.caller.clone(),
                     expected: control.expected,
                     writeback,
-                }, attempt)
+                }, *attempt)
             }),
             Request::ResumeRelease(token) => self.resume_release(*token),
-        Request::ReleaseUnattached(token) => self.release_unattached(*token),
             Request::RevokeForUnmount(token) => self.revoke_for_unmount(*token),
             Request::DetachRevoked(token, ticket) => self.detach_revoked(*token, false, *ticket),
-            Request::Attach(token) => crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                self.attach(*token, None, (false, false), None, timing)
-            }),
-            Request::AttachNamed { token, name } => {
-                crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                    self.attach(*token, Some(name.as_str()), (false, false), None, timing)
-                })
-            }
-            Request::AttachWith {
-                token,
-                writeback,
-                name,
-                target,
-                allow_other,
-            } => crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                self.attach(
-                    *token,
-                    name.as_deref(),
-                    (*writeback, *allow_other),
-                    target.as_deref(),
-                    timing,
-                )
-            }),
             Request::Drain(token) => self.drain_request(*token),
-            Request::Locate(workspace) => self.locate(*workspace),
         }
     }
     /// Binds one new Workspace of the Branch `intent` selects. A named bind
@@ -206,19 +155,22 @@ impl Service {
         &self,
         intent: BindIntent,
         place: MountPlace,
+        options: &layerfs_protocol::daemon::MountOptions,
         timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
+        if let Some(refused) = self.unserved(options) {
+            return Ok(Success::reply(refused));
+        }
         let workspace = intent.workspace();
         {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             // An idle ending decided under this lock: refused before any effect.
             if self.is_ending() {
-                return Err(Failure::Kernel(Box::new(KernelFailure {
-                    code: ControlCode::Busy,
-                    phase: "mount:ending",
-                    detail: "the daemon is ending after its idle period; start another".into(),
-                    evidence: None,
-                })));
+                return Err(Failure::kernel(
+                    ControlCode::Busy,
+                    "mount:ending",
+                    "the daemon is ending after its idle period; start another",
+                ));
             }
             if entries.contains_key(&workspace) {
                 return Err(Failure::Rejected(
@@ -277,41 +229,30 @@ impl Service {
             .workspace
             .snapshot()
             .expect("new unshared binding metadata");
-        let success = Success {
-            reply: Reply::Bound {
-                token,
-                binding: snapshot.clone(),
-            },
-            commit: None,
-            observation_failure: None,
-            kernel: None,
-        };
-        let installed = self.entries.lock().map(|mut entries| {
-            entries.insert(
-                workspace,
-                Entry::Bound(Box::new(Binding {
-                    retirement: None,
-                    kernel: super::super::kernel::Kernel::Unattached,
-                    workspace: Arc::new(bound.workspace),
-                    snapshot,
-                    work: Work::Idle,
-                    since_ms: super::super::registry::now_ms(),
-                    epoch: 1,
-                    published: None,
-                    writeback: false,
-                    attach_started: false,
-                    target: None,
-                })),
-            )
-        });
-        if installed.is_err() {
-            return Err(Failure::After {
-                phase: "control settlement",
-                cause: Box::new(Failure::Poisoned),
-                original: Box::new(success),
-            });
-        }
-        Ok(success)
+        self.entries.lock().map_err(|_| Failure::Poisoned)?.insert(
+            workspace,
+            Entry::Bound(Box::new(Binding {
+                retirement: None,
+                kernel: super::super::kernel::Kernel::Unattached,
+                workspace: Arc::new(bound.workspace),
+                snapshot: snapshot.clone(),
+                work: Work::Idle,
+                since_ms: super::super::registry::now_ms(),
+                epoch: 1,
+                published: None,
+                writeback: false,
+                attach_started: false,
+                target: None,
+            })),
+        );
+        self.attach(
+            token,
+            snapshot,
+            options.name.as_deref(),
+            (options.writeback, options.allow_other),
+            options.target.as_deref(),
+            timing,
+        )
     }
     fn commit(
         &self,
@@ -440,14 +381,16 @@ impl Service {
                     && failed.published.is_some() =>
             {
                 let outcome = failed.published.take().expect("checked publication");
-                Ok(Success::reply(match failed.folded_merge {
-                    Some(merge) => Reply::MergeFolded(Box::new(MergedCommit {
-                        outcome,
-                        from: merge.from,
-                        head: merge.head,
-                        lww: merge.lww,
-                    })),
-                    None => Reply::Folded(outcome),
+                Ok(Success::reply(Reply::Committed {
+                    outcome,
+                    merged: failed.folded_merge.map(|merge| {
+                        Box::new(MergedCommit {
+                            from: merge.from,
+                            head: merge.head,
+                            lww: merge.lww,
+                        })
+                    }),
+                    folded: true,
                 }))
             }
             Err(failed) => match (&failed.error, failed.locally_settled, update) {
@@ -474,39 +417,6 @@ impl Service {
                 _ => Err(Failure::Commit(failed)),
             },
         }
-    }
-    /// Poison recovery stores this exact owner only; a poisoned registry never
-    /// authorizes another product operation.
-    pub(crate) fn settle(
-        &self,
-        token: WorkspaceToken,
-        kernel: super::super::kernel::Kernel,
-        activity: Work,
-    ) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(binding) = bound_mut(&mut entries, token) {
-            if activity == Work::Idle && matches!(kernel, super::super::kernel::Kernel::Unattached)
-            {
-                binding.attach_started = false;
-                binding.target = None;
-            }
-            binding.kernel = kernel;
-            binding.enter(activity);
-            binding.epoch = binding.epoch.saturating_add(1);
-        }
-    }
-    /// Hands an attach's hold on its explicit mount point to its binding,
-    /// before any kernel effect, so the hold lasts until it is detached. A
-    /// binding that cannot take it refuses the attach (the hold is
-    /// released); a poisoned registry answers `Poisoned` as elsewhere.
-    pub(crate) fn hold_target(
-        &self,
-        token: WorkspaceToken,
-        reserved: Option<super::super::kernel::Reserved>,
-    ) -> Result<(), Failure> {
-        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        bound_mut(&mut entries, token)?.target = reserved;
-        Ok(())
     }
     /// After a Commit's answer, hands the overlay reclamation its releases
     /// left queued to the overlay's `layerfs-reclaim` thread and returns: one

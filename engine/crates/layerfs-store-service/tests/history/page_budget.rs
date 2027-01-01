@@ -1,59 +1,44 @@
-//! Operator history listings charge each item as it is answered, always take
-//! a page's first item and never answer `hasMore` without a way to continue.
+//! History listings charge each item as it is answered, always take a page's
+//! first item and never answer `hasMore` without a way to continue.
 use crate::support;
 
-use layerfs_protocol::sdk::{SdkCall, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::filesystem::{facts::value_bytes, text::window::BYTES};
-use layerfs_store_service::{families::operator, lookup};
+use layerfs_store_service::lookup;
 use std::fs;
-use support::Fixture;
+use support::{items, Fixture};
 
 fn t(value: &str) -> SdkValue {
     SdkValue::text(value)
 }
 
-fn operate(f: &Fixture, method: &str, mut fields: Vec<(&str, SdkValue)>) -> SdkValue {
-    fields.push(("project", t("installed")));
-    let call = SdkCall {
-        method: method.into(),
-        args: SdkValue::Map(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
-    };
-    operator::dispatch(&f.service, &call).unwrap()
-}
-
-/// Every page of `method` through `nextAfter` alone at the largest page
-/// size: each fits the answer budget, and each that says more has items and
-/// a cursor. Returns the items and the number of pages.
-fn keyed_pages(f: &Fixture, method: &str, fields: &[(&str, SdkValue)]) -> (Vec<SdkValue>, usize) {
-    let (mut items, mut after) = (Vec::new(), None::<SdkValue>);
+/// Every page of `file.history` through its continuation alone at the largest
+/// page size: each answer fits the budget, and each that says more has items
+/// and a continuation. Returns the items and the number of pages.
+fn continued_pages(f: &Fixture, fields: &[(&str, SdkValue)]) -> (Vec<SdkValue>, usize) {
+    let (mut all, mut next) = (Vec::new(), None::<SdkValue>);
     for pages in 1..=1_000 {
         let mut args = fields.to_vec();
         args.push(("pageSize", SdkValue::Int(1000)));
-        if let Some(after) = &after {
-            args.push(("after", after.clone()));
+        if let Some(next) = &next {
+            args.push(("continuation", next.clone()));
         }
-        let page = operate(f, method, args);
-        let Some(SdkValue::List(found)) = page.get("items") else {
-            panic!("{method} answers items: {page:?}");
-        };
+        let page = f.call("file.history", args);
         assert!(
-            value_bytes(&SdkValue::List(found.clone())) <= BYTES,
-            "{method} page {pages} holds {} bytes",
-            value_bytes(&SdkValue::List(found.clone()))
+            value_bytes(&page) <= BYTES,
+            "page {pages} holds {} bytes",
+            value_bytes(&page)
         );
-        items.extend(found.iter().cloned());
+        all.extend(items(&page).iter().cloned());
         if !page.get_bool("hasMore") {
-            return (items, pages);
+            return (all, pages);
         }
-        assert!(
-            !found.is_empty(),
-            "{method} says more with no item: {page:?}"
-        );
-        let next = page.get("nextAfter").cloned().unwrap_or_default();
-        assert_ne!(next, SdkValue::Null, "{method} says more with no cursor");
-        after = Some(next);
+        assert!(!items(&page).is_empty(), "more with no item: {page:?}");
+        let token = page.get("continuation").cloned().unwrap_or_default();
+        assert_ne!(token, SdkValue::Null, "more with no continuation");
+        next = Some(token);
     }
-    panic!("{method} did not finish");
+    panic!("file.history did not finish");
 }
 
 #[test]
@@ -99,23 +84,27 @@ fn revisions_charge_escaped_messages_and_always_continue() {
         );
     }
     let fields = [("branch", t("work")), ("path", t("/f.txt"))];
-    let (items, pages) = keyed_pages(&f, "backend.store.fs.list_revisions", &fields);
+    let (items, pages) = continued_pages(&f, &fields);
     let messages = items
         .iter()
         .filter(|item| item.get_text("message").is_some_and(|m| m.len() == 4_096))
         .count();
     assert_eq!(messages, writes);
     assert!(pages >= 3, "{writes} escaped messages fit {pages} pages");
-    let mut ids: Vec<_> = items.iter().map(|i| i.get_text("commit")).collect();
+    assert_eq!(items.len(), writes + 1);
+    let mut ids: Vec<_> = items
+        .iter()
+        .map(|i| i.get("ref").unwrap().get_text("id"))
+        .collect();
     ids.dedup();
     assert_eq!(ids.len(), items.len());
     f.cleanup();
 }
 
 /// A merge Commit whose units alone exceed the answer budget still lists:
-/// its storage row is charged as answered, not as the whole Commit.
+/// its row is charged as answered, not as the whole Commit.
 #[test]
-fn commit_storage_lists_a_merge_whose_units_exceed_the_budget() {
+fn a_commit_list_holds_a_merge_whose_units_exceed_the_budget() {
     let f = Fixture::new("operator-page-budget-units", |source| {
         fs::write(source.join("a.txt"), "a\n").unwrap();
         fs::write(source.join("b.txt"), "b\n").unwrap();
@@ -151,11 +140,11 @@ fn commit_storage_lists_a_merge_whose_units_exceed_the_budget() {
         ],
     );
     let commit = merged.get_text("commit").unwrap().to_owned();
-    let (items, _) = keyed_pages(
-        &f,
-        "backend.store.branch.list_commit_storage",
-        &[("branch", t("m"))],
+    let listed = f.call(
+        "commit.list",
+        vec![("branch", t("m")), ("limit", SdkValue::Int(1000))],
     );
-    assert_eq!(items[0].get_text("commit"), Some(commit.as_str()));
+    assert_eq!(items(&listed)[0].get_text("commit"), Some(commit.as_str()));
+    assert!(value_bytes(&listed) <= BYTES, "{listed:?}");
     f.cleanup();
 }

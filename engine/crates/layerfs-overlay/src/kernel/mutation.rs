@@ -83,14 +83,11 @@ impl Overlay {
             let name = name
                 .map(|entry| entry.name.as_slice())
                 .ok_or(OverlayError::Invalid("kernel entry binding"))?;
-            self.set_kernel_parent(mount, serial, parent, name)?;
-        } else if let Some(entry) = name.filter(|_| {
-            changes
-                .inodes
-                .iter()
-                .any(|inode| inode.serial == serial && inode.kind == crate::InodeKind::File)
-        }) {
-            self.note_kernel_name(mount, serial, parent, &entry.name)?;
+            self.set_kernel_parent(mount, serial, (parent, true), name)?;
+        } else if let Some(entry) = name {
+            let regular = (changes.inodes.iter())
+                .any(|inode| inode.serial == serial && inode.kind == crate::InodeKind::File);
+            self.note_kernel_name(mount, (serial, regular), parent, &entry.name)?;
         }
         Ok(KernelApplied { publication, file })
     }
@@ -155,8 +152,9 @@ impl Overlay {
     /// it was recorded under. Every step is an indexed point read of a row
     /// this connection recorded at LOOKUP, MKDIR, a READDIRPLUS handle or a
     /// move; a missing step is Stale, never an assumed root. No reverse index
-    /// or subtree is read. An install does not rewrite these rows, so a
-    /// caller that relies on the chain checks each link against its view.
+    /// or subtree is read. The rows that an installed merge moved
+    /// are corrected only right after the install, so a caller that relies on the
+    /// chain checks each link against its view.
     pub fn kernel_ancestors(
         &self,
         mount: KernelMount,

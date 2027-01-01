@@ -42,6 +42,9 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
         "gc_lock_xact_exclusive" => Ok(include_str!(
             "../../../../sql/postgresql/gc/lock_xact_exclusive.sql"
         )),
+        "gc_mount_preview" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent/mount_preview.sql"
+        )),
         "gc_advisory_holder" => Ok(include_str!(
             "../../../../sql/postgresql/gc/advisory_holder.sql"
         )),
@@ -220,9 +223,6 @@ pub(crate) fn arrays(key: &str) -> Option<&'static str> {
         )),
         "hint_blocks_of_groups" => Some(include_str!(
             "../../../../sql/postgresql/history/index/hint_blocks_of_groups.sql"
-        )),
-        "hint_blocks_recent" => Some(include_str!(
-            "../../../../sql/postgresql/history/index/hint_blocks_recent.sql"
         )),
         _ => None,
     }

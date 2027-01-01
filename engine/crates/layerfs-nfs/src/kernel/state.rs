@@ -34,7 +34,8 @@ pub const COOKIES_HELD: usize = 65_536;
 pub(super) const REFUSED_HELD: usize = 1024;
 /// Remembered names beyond which a handle of a forgotten serial is stale.
 pub(super) const NAMES_HELD: usize = 4 * 1024 * 1024;
-/// Parents resolved again for one handle at most (directory depth).
+/// Directory depth: parents resolved again for one handle, and the depth one
+/// refreshed path is built to, at most.
 pub(super) const DEPTH: usize = 4096;
 /// Serials used within this many most recent uses are never collected: a
 /// call another connection is serving may be about to use them.
@@ -170,6 +171,13 @@ impl Table {
         if !aliases.iter().any(|alias| alias == named) {
             aliases.push(named.clone());
         }
+    }
+    /// A name that `serial` still has, as far as the export knows.
+    pub(crate) fn name_of(&self, serial: u64) -> Option<Named> {
+        let aliases = self.aliases.get(&serial).into_iter().flatten();
+        (self.names.get(&serial).into_iter().chain(aliases))
+            .find(|named| self.by_name.get(*named) == Some(&serial))
+            .cloned()
     }
     /// Drops `named`, which `serial` no longer holds. Returns whether it did.
     pub(crate) fn unbind_name(&mut self, named: &Named, serial: u64) -> bool {

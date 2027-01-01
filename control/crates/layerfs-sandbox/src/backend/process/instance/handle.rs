@@ -8,16 +8,15 @@
 //! stays a zombie of this process.
 use super::groups;
 use crate::backend::process::host_os as os;
+use crate::spawn::Teardown;
 use crate::spawn::LOG;
 use crate::LocalRecord;
 use crate::{ContainerId, RuntimeError, WireFailure};
 use layerfs_os::process::LocalProcess;
 use nix::sys::signal::Signal;
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Read, Seek, SeekFrom},
+    fs, io,
     net::{Ipv4Addr, SocketAddr},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Child,
     sync::Mutex,
@@ -40,14 +39,11 @@ pub struct Sandbox {
     /// The daemon this process started, kept so its exit is reaped here and
     /// it does not stay a zombie of this process. `None` after a reopen.
     pub(crate) child: Mutex<Option<Child>>,
-    pub(super) stop_attempted: bool,
-    pub(super) stopped: bool,
+    teardown: Teardown,
     /// An environment: folders only, no daemon of its own.
     pub(super) environment: bool,
     /// Its process groups were killed and found empty (by its stop).
     pub(super) ended: bool,
-    pub(super) delete_attempted: bool,
-    pub(super) deleted: bool,
 }
 
 impl Sandbox {
@@ -64,12 +60,9 @@ impl Sandbox {
             process: None,
             port: 0,
             child: Mutex::new(None),
-            stop_attempted: false,
-            stopped: false,
+            teardown: Teardown::Open,
             environment: false,
             ended: false,
-            delete_attempted: false,
-            deleted: false,
         }
     }
     /// Reopens a recorded Sandbox whose daemon still runs: the same process
@@ -116,13 +109,11 @@ impl Sandbox {
         if !self.environment {
             return self.endpoint().map(drop);
         }
-        if self.stop_attempted || self.delete_attempted {
+        if self.teardown != Teardown::Open {
             return Err(self.invalid("running environment admission"));
         }
         if !self.directory.is_dir() {
-            let mut failure = self.invalid(crate::runtime::STOPPED);
-            failure.observed_container = Some(self.id);
-            return Err(failure);
+            return Err(WireFailure::stopped(self.id));
         }
         Ok(())
     }
@@ -163,8 +154,7 @@ impl Sandbox {
         let mut owner = Self::unstarted(id, directory, labels);
         owner.process = Some(process);
         owner.port = port;
-        owner.stop_attempted = true;
-        owner.stopped = true;
+        owner.teardown = Teardown::Stopped;
         owner
     }
     /// Its identity: random at create, recorded, never an Engine's.
@@ -193,15 +183,7 @@ impl Sandbox {
     }
     /// The facts its record keeps, for reopening this exact Sandbox later.
     pub fn local_record(&self) -> Option<LocalRecord> {
-        let process = self.process()?;
-        Some(LocalRecord {
-            name: self.directory().file_name()?.to_str()?.to_owned(),
-            pid: process.pid,
-            start_time: process.start,
-            boot: process.boot,
-            port: self.port(),
-            labels: self.labels().to_vec(),
-        })
+        LocalRecord::capture(self.directory(), self.process()?, self.port, &self.labels)
     }
     /// The daemon's recorded endpoint, used for operations only. Exact-process
     /// evidence, never this address, decides whether it is gone. One this process started and
@@ -211,17 +193,12 @@ impl Sandbox {
         if self.environment {
             return Err(self.invalid("an environment has no daemon endpoint"));
         }
-        if self.process.is_none() {
-            return Err(self.invalid("running endpoint admission"));
-        }
-        if self.port == 0 || self.stop_attempted || self.delete_attempted {
+        if self.process.is_none() || self.port == 0 || self.teardown != Teardown::Open {
             return Err(self.invalid("running endpoint admission"));
         }
         let started = lock_child(&self.child).is_some();
         if started && self.reap() {
-            let mut failure = self.invalid(crate::runtime::STOPPED);
-            failure.observed_container = Some(self.id);
-            return Err(failure);
+            return Err(WireFailure::stopped(self.id));
         }
         Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)))
     }
@@ -239,10 +216,10 @@ impl Sandbox {
     /// Recorded host reclaim must clear the dead daemon's FUSE mounts
     /// before Delete waits for its blocked children.
     pub(crate) fn stop_leader(&mut self, seconds: u16) -> Result<(), Box<WireFailure>> {
-        if self.stop_attempted || self.delete_attempted {
+        if self.teardown != Teardown::Open {
             return Err(self.invalid("original local Stop admission"));
         }
-        self.stop_attempted = true;
+        self.teardown = Teardown::StopAttempted;
         // A live NFS server can finish client writeback during detach. A
         // failed detach does not prevent crash teardown; Delete retains its
         // existing checked detach before removing anything through a mount.
@@ -262,7 +239,7 @@ impl Sandbox {
                 return Err(self.invalid("local daemon still runs after KILL"));
             }
         }
-        self.stopped = true;
+        self.teardown = Teardown::Stopped;
         Ok(())
     }
 
@@ -280,10 +257,10 @@ impl Sandbox {
     /// nothing writes into it or is removed through a mount. The shared
     /// Store is outside it and never touched.
     pub fn delete(&mut self) -> Result<(), Box<WireFailure>> {
-        if self.delete_attempted || (self.process.is_some() && !self.stopped) {
+        if !self.teardown.can_delete(self.process.is_some()) {
             return Err(self.invalid("original local Delete admission; known stop required"));
         }
-        self.delete_attempted = true;
+        self.teardown = Teardown::DeleteAttempted;
         self.reap();
         if self.process.is_some_and(LocalProcess::alive) {
             return Err(self.invalid("local daemon runs again; nothing was deleted"));
@@ -295,36 +272,16 @@ impl Sandbox {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(self.io(error)),
         }
-        self.deleted = true;
         Ok(())
     }
     /// The daemon output's last `lines` lines, keeping only the final `cap`
     /// bytes. Read-only and never retried.
     pub fn log_tail(&self, lines: u16, cap: usize) -> Result<Vec<u8>, Box<WireFailure>> {
-        if self.delete_attempted {
+        if self.teardown == Teardown::DeleteAttempted {
             return Err(self.invalid("log read before Delete"));
         }
-        let read = || -> io::Result<Vec<u8>> {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-                .open(self.directory.join(LOG))?;
-            let length = file.metadata()?.len();
-            // a line is rarely longer than this; the window bounds the read
-            let window = (cap as u64).saturating_mul(4).max(64 * 1024);
-            file.seek(SeekFrom::Start(length.saturating_sub(window)))?;
-            let mut bytes = Vec::new();
-            file.take(window).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        let bytes = read().map_err(|error| self.io(error))?;
-        let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-        let start = (body.iter().enumerate().rev())
-            .filter(|(_, b)| **b == b'\n')
-            .nth(usize::from(lines).saturating_sub(1))
-            .map_or(0, |(i, _)| i + 1);
-        let tail = &bytes[start..];
-        Ok(tail[tail.len().saturating_sub(cap)..].to_vec())
+        crate::spawn::log_tail(&self.directory.join(LOG), lines, cap)
+            .map_err(|error| self.io(error))
     }
     /// Names the process group `pid` leads or is about to lead: a process
     /// started at `start` by a command of this Sandbox in a session of its
@@ -341,15 +298,7 @@ impl Sandbox {
     /// Reaps the daemon this process started, if it exited. True when no
     /// daemon this process started is left unreaped.
     pub(crate) fn reap(&self) -> bool {
-        let mut child = self.child.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(started) = child.as_mut() else {
-            return true;
-        };
-        let reaped = matches!(started.try_wait(), Ok(Some(_)));
-        if reaped {
-            *child = None;
-        }
-        reaped
+        crate::spawn::reap(&self.child)
     }
     /// The daemon has ended and, if this process started it, is reaped. Its
     /// main thread can end (a zombie id, so not alive) while its other
@@ -385,18 +334,7 @@ impl Sandbox {
         self.failure(RuntimeError::Io(error))
     }
     pub(super) fn failure(&self, cause: RuntimeError) -> Box<WireFailure> {
-        Box::new(WireFailure {
-            attempted: false,
-            sent_bytes: 0,
-            request_header_bytes: 0,
-            sent_body_bytes: 0,
-            pending_request: Default::default(),
-            status: None,
-            cause,
-            fence_error: None,
-            observed_container: None,
-            requested_container: Some(self.id),
-        })
+        WireFailure::requested(self.id, cause)
     }
 }
 

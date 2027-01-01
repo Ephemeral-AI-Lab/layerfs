@@ -12,8 +12,7 @@ use layerfs_daemon::workspace::{
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    CommitControl, ControlCode, DetachDisposition, ForcedCleanup, MountPhase, ReadyMount, Reply,
-    Request, WorkspaceToken,
+    CommitControl, ControlCode, ForcedCleanup, ReadyMount, Reply, Request, WorkspaceToken,
 };
 use std::{
     fs,
@@ -56,46 +55,59 @@ fn mounted_path(log: &Path, ready: &ReadyMount) -> String {
     let path = logged.lines().find_map(|logged| logged.strip_prefix(&line));
     path.expect("the mount helper's line").to_owned()
 }
-fn bind(service: &Service, tag: u8, branch: layerfs_history::BranchId) -> WorkspaceToken {
+fn try_mount_at(
+    service: &Service,
+    tag: u8,
+    branch: layerfs_history::BranchId,
+    target: Option<&Path>,
+) -> Result<layerfs_daemon::workspace::Success, Failure> {
     let workspace = WorkspaceId::from_authority([tag; 32]).unwrap();
-    match service
-        .execute_control(&Request::Mount { workspace, branch })
-        .unwrap()
-        .reply
-    {
-        Reply::Bound { token, .. } => token,
+    service.execute_control(&Request::Mount {
+        workspace,
+        target: layerfs_protocol::daemon::BindTarget::Id(branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions {
+            target: target.map(|path| path.display().to_string()),
+            ..Default::default()
+        },
+    })
+}
+fn mount(
+    service: &Service,
+    tag: u8,
+    branch: layerfs_history::BranchId,
+) -> (WorkspaceToken, ReadyMount) {
+    match try_mount_at(service, tag, branch, None).unwrap().reply {
+        Reply::Mounted {
+            token,
+            ready: Some(ready),
+            ..
+        } => (token, *ready),
         other => panic!("{other:?}"),
     }
 }
-fn attach(service: &Service, token: WorkspaceToken) -> ReadyMount {
-    match service
-        .execute_control(&Request::Attach(token))
-        .unwrap()
-        .reply
-    {
-        Reply::Ready(ready) => *ready,
-        other => panic!("{other:?}"),
-    }
-}
-fn phase(service: &Service, token: WorkspaceToken) -> MountPhase {
+fn kernel_mounted(service: &Service, token: WorkspaceToken) -> bool {
     match service
         .execute_control(&Request::Status(token))
         .unwrap()
         .reply
     {
-        Reply::Status(status) => status.kernel.expect("kernel block").phase,
+        Reply::Status(status) => status.kernel.expect("kernel block").mounted,
         other => panic!("{other:?}"),
     }
 }
 fn commit(service: &Service, token: WorkspaceToken) -> Reply {
     service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: Some("over nfs".into()),
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: Some("over nfs".into()),
+                expected: None,
+            },
+            None,
+        ))
         .unwrap()
         .reply
 }
@@ -103,7 +115,6 @@ fn unmount(service: &Service, token: WorkspaceToken) -> Result<(), Failure> {
     match service.unmount(token)?.reply {
         Reply::ForceUnmounted(done) => {
             assert_eq!(done.token, token);
-            assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
             Ok(())
         }
         other => panic!("{other:?}"),
@@ -145,19 +156,17 @@ fn workspace_control_over_the_nfs_route() {
     let service = rig.service(export);
     assert!(service.serves_nfs());
 
-    // Mount + Attach: Ready with an NFS receipt; the helper mounted it.
-    let token = bind(&service, 31, rig.branch);
-    let spill_dir = mounts
-        .join(".appledouble")
-        .join(token.namespace.to_string());
+    // Single Mount: Ready with an NFS receipt; the helper mounted it.
+    // Rig::new uses namespace 1 for its initial view, so the first mounted Workspace gets 2.
+    let spill_dir = mounts.join(".appledouble").join("2");
     fs::create_dir_all(&spill_dir).unwrap();
     let stale_spill = spill_dir.join("stale-from-crashed-daemon");
     fs::write(&stale_spill, b"stale").unwrap();
-    assert_eq!(phase(&service, token), MountPhase::Unattached);
-    let ready = attach(&service, token);
+    let (token, ready) = mount(&service, 31, rig.branch);
+    assert_eq!(token.namespace, 2);
     assert!(
         !stale_spill.exists(),
-        "Attach cleans any leftover companion spill directory"
+        "Mount cleans any leftover companion spill directory"
     );
     assert_eq!(ready.receipt.abi_major, 0);
     assert_eq!(
@@ -165,13 +174,13 @@ fn workspace_control_over_the_nfs_route() {
         mounts.join(token.namespace.to_string()).to_str().unwrap()
     );
     assert!(Path::new(&ready.directory).is_dir());
-    assert_eq!(phase(&service, token), MountPhase::Ready);
+    assert!(kernel_mounted(&service, token));
     let port = ready.receipt.mount_id;
     let logged = fs::read_to_string(&log).unwrap();
     let path = mounted_path(&log, &ready);
     assert_eq!(logged, format!("mount {port} {} {path}\n", ready.directory));
-    // A second Attach of the same Workspace is refused before effects.
-    assert!(service.execute_control(&Request::Attach(token)).is_err());
+    // A second Mount of the same Workspace is refused before effects.
+    assert!(try_mount_at(&service, 31, rig.branch, None).is_err());
 
     // Writes through the export.
     let mut nfs = connect(&ready);
@@ -191,17 +200,21 @@ fn workspace_control_over_the_nfs_route() {
         .reply
     {
         Reply::Status(status) => {
-            let block = status.kernel.unwrap();
-            assert!(block.work.unwrap().served > 10, "{block:?}");
+            assert!(status.kernel.unwrap().mounted);
+            assert!(service.export_activity(token).unwrap().0 > 10);
             assert!(status.local.unwrap().dirty_inodes > 0);
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(phase(&service, token), MountPhase::Ready);
+    assert!(kernel_mounted(&service, token));
 
     // Commit: the flush helper ran first, then the product Commit.
     match commit(&service, token) {
-        Reply::Committed(_) => {}
+        Reply::Committed {
+            merged: None,
+            folded: false,
+            ..
+        } => {}
         other => panic!("{other:?}"),
     }
     assert!(fs::read_to_string(&log)
@@ -248,7 +261,7 @@ fn workspace_control_over_the_nfs_route() {
     assert_eq!(refusal.phase, "unmount:still_mounted", "{refusal:?}");
     assert_eq!(refusal.code, ControlCode::Failed, "{refusal:?}");
     assert!(refusal.detail.contains("busy"), "{refusal:?}");
-    assert_eq!(phase(&service, token), MountPhase::Ready);
+    assert!(kernel_mounted(&service, token));
     // A refused detach keeps the owner, but revocation fences the old handle.
     assert_eq!(nfs.read(&made.handle, 0, 4096), Err(5)); // NFS3ERR_IO
     fs::remove_file(&busy).unwrap();
@@ -260,12 +273,9 @@ fn workspace_control_over_the_nfs_route() {
         panic!("expected a final detach receipt");
     };
     assert_eq!(done.token, token);
-    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-    assert_ne!(done.outcome.cleanup, ForcedCleanup::Unobserved);
+    assert_ne!(done.cleanup, ForcedCleanup::Unobserved);
     assert!(closed.observation_failure.is_none());
     assert!(closed.kernel.is_none());
-    let work = done.outcome.work;
-    assert_eq!((work.loops_exited, work.loops_joined), (1, 1));
     assert!(!Path::new(&ready.directory).exists());
     assert!(!spill_dir.exists());
     let released = service.export_released(token).unwrap();
@@ -275,8 +285,7 @@ fn workspace_control_over_the_nfs_route() {
     assert!(service.execute_control(&Request::Status(token)).is_err());
 
     // Unmount a second Workspace with uncommitted changes.
-    let second = bind(&service, 32, rig.branch);
-    let ready2 = attach(&service, second);
+    let (second, ready2) = mount(&service, 32, rig.branch);
     let mut nfs = connect(&ready2);
     let root = nfs.mnt(&mounted_path(&log, &ready2));
     nfs.touch(&root, b"lost.txt", 0o644).unwrap();
@@ -328,11 +337,12 @@ fn an_export_is_mounted_by_its_own_path_alone() {
     };
     let config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
     let service = rig.service(Arc::new(ExportServing::start(config)));
-    let tokens = [
-        bind(&service, 91, rig.branch),
-        bind(&service, 92, rig.branch),
+    let mounted_pairs = [
+        mount(&service, 91, rig.branch),
+        mount(&service, 92, rig.branch),
     ];
-    let mounted = tokens.map(|token| attach(&service, token));
+    let tokens = [mounted_pairs[0].0, mounted_pairs[1].0];
+    let mounted = [mounted_pairs[0].1.clone(), mounted_pairs[1].1.clone()];
     let paths = [
         mounted_path(&log, &mounted[0]),
         mounted_path(&log, &mounted[1]),
@@ -415,8 +425,7 @@ fn a_refused_mount_does_not_tell_the_path() {
         };
         let config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
         let service = rig.service(Arc::new(ExportServing::start(config)));
-        let token = bind(&service, tag, rig.branch);
-        let refused = match service.execute_control(&Request::Attach(token)) {
+        let refused = match try_mount_at(&service, tag, rig.branch, None) {
             Err(failure) => format!("{failure:?}"),
             Ok(done) => panic!("{:?}", done.reply),
         };
@@ -526,29 +535,25 @@ fn an_explicit_target_is_adopted_and_kept() {
     let mut config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
     config.spill_root = work.join("appledouble");
     let service = rig.service(Arc::new(ExportServing::start(config)));
-    let token = bind(&service, 61, rig.branch);
-    let attach_at = |target: &Path| {
-        service.execute_control(&Request::AttachWith {
-            token,
-            writeback: false,
-            name: None,
-            target: Some(target.display().to_string()),
-            allow_other: false,
-        })
-    };
     for refused in ["full", "file", "link", "missing"] {
-        match attach_at(&places.join(refused)) {
+        match try_mount_at(&service, 61, rig.branch, Some(&places.join(refused))) {
             Err(Failure::Kernel(kernel)) => {
                 assert_eq!(kernel.code, ControlCode::Invalid, "{refused}");
                 assert_eq!(kernel.phase, "attach:target", "{refused}");
             }
             other => panic!("{refused}: {other:?}"),
         }
-        assert_eq!(phase(&service, token), MountPhase::Unattached, "{refused}");
     }
     assert!(!log.exists(), "no helper ran before the refusals");
-    let ready = match attach_at(&places.join("empty")).unwrap().reply {
-        Reply::Ready(ready) => *ready,
+    let (token, ready) = match try_mount_at(&service, 61, rig.branch, Some(&places.join("empty")))
+        .unwrap()
+        .reply
+    {
+        Reply::Mounted {
+            token,
+            ready: Some(ready),
+            ..
+        } => (token, *ready),
         other => panic!("{other:?}"),
     };
     let canonical = fs::canonicalize(places.join("empty")).unwrap();
@@ -604,15 +609,6 @@ fn an_explicit_target_is_held_by_one_workspace() {
     let mut config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
     config.spill_root = work.join("appledouble");
     let service = rig.service(Arc::new(ExportServing::start(config)));
-    let attach_at = |token: WorkspaceToken, target: &Path| {
-        service.execute_control(&Request::AttachWith {
-            token,
-            writeback: false,
-            name: None,
-            target: Some(target.display().to_string()),
-            allow_other: false,
-        })
-    };
     let held = |outcome: Result<_, Failure>, what: &str| match outcome {
         Err(Failure::Kernel(kernel)) => {
             assert_eq!(
@@ -627,43 +623,50 @@ fn an_explicit_target_is_held_by_one_workspace() {
         }
         other => panic!("{what}: {other:?}"),
     };
-    // Sequential: the second attach, by the same and by another spelling.
-    let (first, second) = (
-        bind(&service, 81, rig.branch),
-        bind(&service, 82, rig.branch),
-    );
-    assert!(matches!(
-        attach_at(first, &places.join("one")).unwrap().reply,
-        Reply::Ready(_)
-    ));
+    // Sequential: the second mount, by the same and by another spelling.
+    let Reply::Mounted {
+        token: first,
+        ready: Some(_),
+        ..
+    } = try_mount_at(&service, 81, rig.branch, Some(&places.join("one")))
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Mounted with ready");
+    };
     let mounted = fs::read_to_string(&log).unwrap().lines().count();
-    held(attach_at(second, &places.join("one")), "same spelling");
     held(
-        attach_at(second, &places.join("race/../one")),
+        try_mount_at(&service, 82, rig.branch, Some(&places.join("one"))),
+        "same spelling",
+    );
+    held(
+        try_mount_at(&service, 82, rig.branch, Some(&places.join("race/../one"))),
         "another spelling",
     );
-    assert_eq!(phase(&service, second), MountPhase::Unattached);
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), mounted);
     unmount(&service, first).unwrap();
     // Released at the detach: the other Workspace takes it now.
-    assert!(matches!(
-        attach_at(second, &places.join("one")).unwrap().reply,
-        Reply::Ready(_)
-    ));
+    let Reply::Mounted {
+        token: second,
+        ready: Some(_),
+        ..
+    } = try_mount_at(&service, 82, rig.branch, Some(&places.join("one")))
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Mounted with ready");
+    };
     unmount(&service, second).unwrap();
-    // Concurrent: two attaches race for one target; exactly one holds it.
-    let tokens = [
-        bind(&service, 83, rig.branch),
-        bind(&service, 84, rig.branch),
-    ];
+    // Concurrent: two mounts race for one target; exactly one holds it.
+    let tags = [83u8, 84u8];
     let barrier = std::sync::Barrier::new(2);
     let outcomes: Vec<_> = std::thread::scope(|scope| {
-        let racers: Vec<_> = (tokens.iter())
-            .map(|&token| {
-                let (barrier, attach_at, places) = (&barrier, &attach_at, &places);
+        let racers: Vec<_> = (tags.iter())
+            .map(|&tag| {
+                let (barrier, service, branch, places) = (&barrier, &service, rig.branch, &places);
                 scope.spawn(move || {
                     barrier.wait();
-                    attach_at(token, &places.join("race"))
+                    try_mount_at(service, tag, branch, Some(&places.join("race")))
                 })
             })
             .collect();
@@ -672,19 +675,24 @@ fn an_explicit_target_is_held_by_one_workspace() {
             .map(|racer| racer.join().unwrap())
             .collect()
     });
-    let won: Vec<_> = (tokens.iter().zip(outcomes))
-        .filter_map(|(&token, outcome)| match outcome {
-            Ok(success) => {
-                assert!(matches!(success.reply, Reply::Ready(_)));
-                Some(token)
-            }
+    let won: Vec<_> = outcomes
+        .into_iter()
+        .filter_map(|outcome| match outcome {
+            Ok(success) => match success.reply {
+                Reply::Mounted {
+                    token,
+                    ready: Some(_),
+                    ..
+                } => Some(token),
+                other => panic!("{other:?}"),
+            },
             refused => {
                 held(refused, "race");
                 None
             }
         })
         .collect();
-    assert_eq!(won.len(), 1, "exactly one attach holds the target");
+    assert_eq!(won.len(), 1, "exactly one mount holds the target");
     unmount(&service, won[0]).unwrap();
     drop(service);
     drop(rig);

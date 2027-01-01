@@ -18,8 +18,7 @@ use crate::SandboxRecord;
 use crate::{CommandIdentity, ExecExit, ExecSlot, Sandbox};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::SdkRefusal;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The image a host-process Sandbox records and reports, and the `runtime` of a
 /// record from the former `local` runtime, which is never used (a record of
@@ -150,6 +149,16 @@ pub fn kind(runtime: &Sandbox) -> &'static str {
 /// (only the retired docker backend wrote none).
 pub fn runtime_name(record: &crate::record::DaemonRecord) -> &str {
     record.runtime().unwrap_or("docker")
+}
+
+/// The mount home of the daemons of the Sandbox in folder `directory`: the
+/// home's `sandbox/<name>/workspaces` for a process daemon (#846), and
+/// `/layerfs/workspaces` in the Sandbox's own root for a `namespaces` one.
+pub fn mount_home(directory: &Path, namespaces: bool) -> PathBuf {
+    match namespaces {
+        true => PathBuf::from(crate::SANDBOX_MOUNTS),
+        false => directory.join("workspaces"),
+    }
 }
 
 /// The image a Sandbox reports: the digest a namespaces Sandbox's root is

@@ -346,7 +346,7 @@ fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_n
         (file.serial, file.kind, file.size),
         (2, InodeKind::File, 10)
     );
-    b.overlay.kernel_forget(mount, 2, 1).unwrap();
+    b.overlay.kernel_forget_owner(mount, 2, 1, None).unwrap();
     let before = snapshot(&b);
 
     // This constructor serves LOOKUP and GETATTR alone (OPEN has its own);
@@ -388,7 +388,7 @@ fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_n
     assert!(matches!(unreferenced.result, Err(OverlayError::Stale)));
     assert!(unreferenced.decision.is_none());
     assert_eq!(snapshot(&b), before);
-    b.overlay.kernel_forget(mount, 4, 2).unwrap();
+    b.overlay.kernel_forget_owner(mount, 4, 2, None).unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
 
@@ -728,7 +728,9 @@ fn facts_of_another_base_are_ignored_and_read_again_for_the_present_one() {
     assert_eq!((inode.serial, inode.kind), (serial, InodeKind::Directory));
     b.overlay.reply_attempted(publication).unwrap();
     assert_eq!(b.lookup(1, "file").unwrap().serial, serial);
-    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, serial, 1, None)
+        .unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
 
@@ -1070,7 +1072,9 @@ fn a_visit_through_a_read_only_descriptor_is_refused_and_changes_nothing() {
     b.overlay
         .kernel_close_file(mount, serial, file.owner_id())
         .unwrap();
-    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    b.overlay
+        .kernel_forget_owner(mount, serial, 1, None)
+        .unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
 

@@ -384,13 +384,16 @@ impl Kept {
 /// Any stored root, the Branch's current one or not, walked completely
 /// through the client of a short bind that is closed again.
 fn stored(rig: &Rig, tag: u8, root: ObjectId) -> Flat {
-    let token = rig.harness.bind(tag);
+    let token = rig.harness.mount(tag).token;
     let operation = rig.harness.service.operation(token).unwrap();
     let flat = model::canonical(operation.client(), root);
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
     let closed = rig.harness.release(token).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    assert!(matches!(
+        closed.reply,
+        Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     flat
 }
 
@@ -815,11 +818,7 @@ fn stopped(
     when: &str,
     error: &dyn std::fmt::Display,
 ) -> ! {
-    let work = rig
-        .harness
-        .status(ready.token)
-        .kernel
-        .and_then(|kernel| kernel.work);
+    let work = crate::mounted::mount_work(&rig.harness.service, ready.token);
     println!("MOUNT STOPPED {when}: {error}");
     println!("MOUNT STOPPED work={work:?}");
     if let Some(mut writer) = writer {
@@ -1355,7 +1354,14 @@ fn an_open_append_descriptor_writes_at_the_merged_end() {
     rig.committed(b.token, "B publishes L2");
     let done = rig.commit(a.token).expect("A commits");
     assert!(
-        matches!(done.reply, Reply::MergeCommitted(_)),
+        matches!(
+            done.reply,
+            Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            }
+        ),
         "A's Commit merges: {:?}",
         done.reply
     );

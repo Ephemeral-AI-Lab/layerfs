@@ -43,7 +43,6 @@ fn namespace_destroy_fault_child() {
         &host,
         &directory,
         layerfs_sandbox::lifecycle::destroy::Runtime::Stop(0),
-        &[],
     );
     result.unwrap();
 }
@@ -107,7 +106,6 @@ fn namespace_destroy_fault_gates_are_retryable() {
             &host,
             &directory,
             layerfs_sandbox::lifecycle::destroy::Runtime::Stop(0),
-            &[],
         )
         .unwrap();
         assert!(!directory.exists(), "{point}");

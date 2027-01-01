@@ -1,0 +1,6 @@
+sqlite flat, 12 pairs, 27 s, load 22.5
+  first listing             395.0 ->     408.9     +4%  second slower in 8/12; paired median +3%
+  second listing             45.5 ->      45.7     +0%  second slower in 6/12; paired median -2%
+  first read of 2,000       283.1 ->     287.5     +2%  second slower in 8/12; paired median +2%
+  daemon peak MB             37.4 ->      36.5     -2%  second slower in 0/12; paired median -2%
+  daemon CPU ms             405.0 ->     415.0     +2%  second slower in 6/12; paired median +1%

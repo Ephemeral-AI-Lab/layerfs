@@ -88,6 +88,9 @@ pub fn alive_as(pid: u32, start: Option<u64>, boot: Option<u128>) -> bool {
         return false;
     }
     match start {
+        // A legacy lease can be removed only on evidence of exit or reuse.
+        // Zero is an unknown start, and a failed observation proves neither.
+        Some(start) if boot.is_none() => !LocalProcess { pid, start, boot }.gone(),
         Some(start) => LocalProcess { pid, start, boot }.alive(),
         None => true,
     }

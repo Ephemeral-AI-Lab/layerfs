@@ -83,15 +83,6 @@ impl HistoryCatalog for HistoryProvider {
         }
         Ok(read.found())
     }
-    fn recent_bindings(
-        &self,
-        children: &[u64],
-        read: &mut RecentBindings,
-    ) -> HistoryResult<RecordedBindings> {
-        let part = hints::Recent::of(children, read);
-        let rows = self.read_statement(|tx| hints::recent(tx, &part))?;
-        part.take(&rows, read)
-    }
     fn node_roots(
         &self,
         nodes: &[NodeId],

@@ -8,15 +8,15 @@
 use crate::fusectl;
 use crate::mounted;
 use crate::rig;
+use crate::support::{brief, exited, quiet, reap, row, within, Checks, Mounted, WAIT};
 use layerfs_daemon::workspace::Failure;
 use layerfs_protocol::daemon::{
-    AbortDisposition, Activity, CommitControl, CommitKnowledge, ControlCode, DetachDisposition,
-    ForcedOutcome, MountPhase, MountWork, Reply, Request, WorkspaceToken,
+    AbortDisposition, Activity, CommitControl, CommitKnowledge, ControlCode, ForceUnmounted, Reply,
+    Request, WorkspaceToken,
 };
 use mounted::{mount_entry, Harness, COMMAND};
 use rig::{bash_in, passed, root, Rig};
 use std::{
-    fmt::Debug,
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
@@ -27,11 +27,8 @@ use std::{
     process::{Child, ChildStdin, Command as Process, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
-
-/// Every bounded readiness or completion observation of the test.
-const WAIT: Duration = Duration::from_secs(5);
 
 /// The errnos Linux gives a caller of an aborted connection.
 const ABORTED: [&str; 2] = ["ENOTCONN", "ECONNABORTED"];
@@ -87,83 +84,6 @@ say("signals %d" % len(seen))
 sys.exit(0)
 "#;
 
-fn within(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !condition() {
-        assert!(
-            Instant::now() < deadline,
-            "bounded observation expired: {what}"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
-}
-/// A bounded description of an original value for an evidence line.
-fn brief(value: &impl Debug) -> String {
-    let mut text = format!("{value:?}");
-    let mut end = text.len().min(700);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    text
-}
-/// Product expectations that did not hold. Reported after every process is
-/// reaped and every mount is gone, so a deviation leaves its whole evidence.
-#[derive(Default)]
-struct Checks(Vec<String>);
-impl Checks {
-    fn that(&mut self, holds: bool, what: impl FnOnce() -> String) {
-        if !holds {
-            let what = what();
-            println!("FORCED_DEVIATION {what}");
-            self.0.push(what);
-        }
-    }
-    fn done(self, name: &str) {
-        assert!(
-            self.0.is_empty(),
-            "{name}: {} product expectations did not hold: {:#?}",
-            self.0.len(),
-            self.0
-        );
-    }
-}
-/// Never leaves a kernel mount behind: if the test unwinds, one lazy
-/// umount(8) launched and reaped by the test detaches what is still there.
-struct Mounted(String);
-impl Drop for Mounted {
-    fn drop(&mut self) {
-        if mount_entry(&self.0).is_some() {
-            let done = Process::new("umount").arg("-l").arg(&self.0).output();
-            println!(
-                "FORCED_GUARD lazy umount of {} by the test: {:?}",
-                self.0,
-                done.map(|output| output.status)
-            );
-        }
-    }
-}
-/// The child's exit status, or `None` if it has not exited within `wait`.
-fn exited(child: &mut Child, wait: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
-            _ => return None,
-        }
-    }
-}
-/// Guard path only: kill, then a bounded reap.
-fn reap(child: &mut Child, what: &str) {
-    let _ = child.kill();
-    if exited(child, Duration::from_secs(3)).is_none() {
-        println!(
-            "FORCED_GUARD {what} (pid {}) was killed and is not reaped",
-            child.id()
-        );
-    }
-}
 /// One external process of the command identity, launched by plain exec and
 /// registered with nothing. Killed and reaped, bounded, on drop.
 struct Proc {
@@ -307,41 +227,13 @@ fn errno(answer: &str) -> Option<&str> {
         .flatten()
 }
 
-/// This mount namespace's whole mount-table row of `directory`: mount id,
-/// parent, device, root, options and filesystem.
-fn row(directory: &str) -> Option<String> {
-    let table = fs::read_to_string("/proc/self/mountinfo").unwrap();
-    table
-        .lines()
-        .rev()
-        .find(|line| {
-            line.split_once(" - ")
-                .is_some_and(|(before, _)| before.split(' ').nth(4) == Some(directory))
-        })
-        .map(str::to_owned)
-}
-fn work(rig: &Rig, token: WorkspaceToken) -> MountWork {
-    rig.harness.status(token).kernel.unwrap().work.unwrap()
-}
-/// Two consecutive observations with nothing received or admitted and no
-/// request completed in between. A readiness wait before one attempt.
-fn quiet(rig: &Rig, token: WorkspaceToken) {
-    let mut last = None;
-    within("connection quiescent", || {
-        let now = work(rig, token);
-        let settled = now.active == 0 && last == Some(now.completed);
-        last = Some(now.completed);
-        thread::sleep(Duration::from_millis(10));
-        settled
-    });
-}
 /// One forced terminal unmount, attempted once.
-fn force(harness: &Harness, token: WorkspaceToken) -> ForcedOutcome {
+fn force(harness: &Harness, token: WorkspaceToken) -> ForceUnmounted {
     match harness.try_unmount(token) {
         Ok(done) => match &done.reply {
             Reply::ForceUnmounted(closed) => {
                 assert_eq!(closed.token, token);
-                closed.outcome.clone()
+                closed.as_ref().clone()
             }
             other => panic!("forced unmount replied {other:?}"),
         },
@@ -375,34 +267,50 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         served == "errno 2 ENOENT" || served.starts_with("ok "),
         "{name}: the holder's call before the teardown: {served}"
     );
-    quiet(&rig, token);
+    quiet(&rig.harness, token);
     let before = rig.harness.status(token);
     assert_eq!(before.activity, Activity::Idle);
     let service = &rig.harness.service;
+    let generation = mounted::doctor_generation(service).expect("the doctor's generation");
+    // A second Mount of the same Workspace id: this one still holds it.
     assert!(matches!(
-        service.execute_control(&Request::ReleaseUnattached(token)),
-        Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
+        rig.harness.try_mount_options(1, Default::default()),
+        Err(Failure::Rejected(ControlCode::Busy, _))
     ));
     assert!(matches!(
         service.execute_control(&Request::DetachRevoked(token, 0)),
         Err(Failure::Rejected(ControlCode::Invalid, _))
     ));
-    assert_eq!(rig.harness.status(token).epoch, before.epoch);
+    // Both refusals changed nothing: the same four Status facts, and the
+    // same doctor generation, so no entry's control epoch moved either.
+    let after = rig.harness.status(token);
+    assert_eq!(
+        (
+            after.activity,
+            &after.binding,
+            &after.published,
+            &after.broken
+        ),
+        (
+            before.activity,
+            &before.binding,
+            &before.published,
+            &before.broken
+        )
+    );
+    assert_eq!(mounted::doctor_generation(service), Some(generation));
     println!(
-        "{name} before: holder_pid={pid} holds={mode} holder_call={served:?} abort_bound={} minor={} own_connection={} phase={:?} epoch={}",
+        "{name} before: holder_pid={pid} holds={mode} holder_call={served:?} abort_bound={} minor={} own_connection={} mounted={:?}",
         ready.receipt.abort_bound,
         connection.minor,
         connection.exists(),
-        before.kernel.as_ref().unwrap().phase,
-        before.epoch
+        before.kernel.as_ref().unwrap().mounted
     );
 
     let outcome = force(&rig.harness, token);
     checks.that(
-        outcome.facts.abort == AbortDisposition::Written
-            && outcome.facts.detach == DetachDisposition::Detached
-            && outcome.facts.commit == CommitKnowledge::Absent,
-        || format!("{name}: unexpected forced facts: {:?}", outcome.facts),
+        outcome.abort == AbortDisposition::Written && outcome.commit == CommitKnowledge::Absent,
+        || format!("{name}: unexpected forced facts: {:?}", outcome),
     );
     // The mount is immediately gone from `/proc/self/mountinfo` and routing,
     // even while the external holder is still running.
@@ -445,9 +353,8 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         .join(format!("{}.sqlite", token.namespace));
     within("overlay file released", || !overlay.exists());
     println!(
-        "{name} after_force: abort={:?} detach={:?} mount_row=None holder_alive={alive} holder_call={refused:?} holder_exit={:?} {signals:?}",
-        outcome.facts.abort,
-        outcome.facts.detach,
+        "{name} after_force: abort={:?} mount_row=None holder_alive={alive} holder_call={refused:?} holder_exit={:?} {signals:?}",
+        outcome.abort,
         exit.code(),
     );
     if mode == "mapping" {
@@ -515,8 +422,7 @@ fn mount_cycle_50_rounds_leaves_no_thread_leak() {
         let file_path = Path::new(&dir).join("probe.txt");
         fs::write(&file_path, b"x").unwrap();
         let held = (round % 2 != 0).then(|| fs::File::open(&file_path).unwrap());
-        let outcome = force(&rig.harness, ready.token);
-        assert_eq!(outcome.facts.detach, DetachDisposition::Detached);
+        let _outcome = force(&rig.harness, ready.token);
         assert!(
             mount_entry(&dir).is_none(),
             "round {round} left mount row at {dir}"
@@ -630,24 +536,25 @@ fn still_mounted_marks_aborted_session_broken_and_allows_force_retry() {
             Reply::Status(st) => Some(st),
             _ => None,
         });
-    let commit_after = harness
-        .service
-        .execute_control(&Request::Commit(CommitControl {
+    let commit_after = harness.service.execute_control(&Request::Commit(
+        CommitControl {
             caller: None,
             token,
             force: false,
             message: None,
             expected: None,
-        }));
+        },
+        None,
+    ));
     assert!(harness.service.operation(token).is_err());
     let retry_ticket = revoke();
     assert_ne!(first_ticket, retry_ticket);
     assert!(detach(first_ticket).is_err());
+    // A second Mount of the same id is refused, and spends no ticket: the one
+    // just issued still detaches below.
     assert!(matches!(
-        harness
-            .service
-            .execute_control(&Request::ReleaseUnattached(token)),
-        Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
+        harness.try_mount_options(2, Default::default()),
+        Err(Failure::Rejected(ControlCode::Busy, _))
     ));
     assert!(mount_entry(&ready.directory).is_some());
     let retry_force = detach(retry_ticket);
@@ -735,17 +642,15 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
     }
     let mut holder = Holder::spawn("cwd", root(&a));
     assert_eq!(holder.ask("probe"), "errno 2 ENOENT");
-    quiet(&rig, a.token);
-    quiet(&rig, b.token);
+    quiet(&rig.harness, a.token);
+    quiet(&rig.harness, b.token);
     let b_row = row(&b.directory).expect("B's mount row");
 
-    let b_before = work(&rig, b.token);
+    let b_before = rig.harness.mount_work(b.token);
     let outcome = force(&rig.harness, a.token);
-    checks.that(
-        outcome.facts.abort == AbortDisposition::Written
-            && outcome.facts.detach == DetachDisposition::Detached,
-        || format!("{name}: A forced facts: {:?}", outcome.facts),
-    );
+    checks.that(outcome.abort == AbortDisposition::Written, || {
+        format!("{name}: A forced facts: {:?}", outcome)
+    });
     let alive = holder.alive();
     let refused = holder.ask("probe");
     checks.that(
@@ -764,7 +669,7 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
         "set -eu; printf 'after\\n' >> own.txt; cat own.txt",
     );
     let wrote = writer.wait(WAIT);
-    let b_after = work(&rig, b.token);
+    let b_after = rig.harness.mount_work(b.token);
     let b_status = rig.harness.status(b.token);
     checks.that(
         wrote
@@ -772,13 +677,13 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
             .is_some_and(|(status, output)| status.success() && output == b"b\nafter\n")
             && b_after.completed > b_before.completed
             && b_after.terminal == 0
-            && b_status.kernel.as_ref().map(|kernel| kernel.phase) == Some(MountPhase::Ready)
+            && b_status.kernel.as_ref().map(|kernel| kernel.mounted) == Some(true)
             && row(&b.directory).as_deref() == Some(b_row.as_str())
             && on_b.exists(),
         || {
             format!(
                 "{name}: B after Force on A: write {wrote:?}, {b_before:?} -> {b_after:?}, phase {:?}",
-                b_status.kernel.as_ref().map(|kernel| kernel.phase)
+                b_status.kernel.as_ref().map(|kernel| kernel.mounted)
             )
         },
     );
