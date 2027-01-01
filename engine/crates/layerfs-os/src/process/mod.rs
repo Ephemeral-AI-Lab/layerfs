@@ -9,7 +9,8 @@
 //! `umount -f` use after a KILL (`retained.rs`), and the macOS mount table
 //! under a deadline (`mount_table.rs`), and freed heap memory given back to
 //! the kernel (`trim.rs`, the fourth audited file, layerfs-project#352) once
-//! a serving process goes quiet (`heap.rs`). It sits below the
+//! a serving process goes quiet, or limited from the start in the `layerfs`
+//! command (`heap.rs`, layerfs-project#544). It sits below the
 //! control layer so the home and the drivers share it without an edge
 //! between them.
 #[cfg(target_os = "macos")]

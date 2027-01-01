@@ -8,7 +8,7 @@
 // process/inherit.rs (a spawned child's descriptors marked close-on-exec
 // between fork and exec, #833), process/exit_on.rs (a signal handler
 // that ends the process with a chosen code, layerfs-project#373) and
-// process/trim.rs (glibc's malloc_trim, layerfs-project#352)
+// process/trim.rs (glibc's malloc_trim, layerfs-project#352; mallopt, #544)
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 #[cfg(unix)]
