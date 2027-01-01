@@ -2,12 +2,13 @@
 use crate::support;
 use layerfs_content::file::{apply_indexed_edits_view, IndexedEditRequest, IndexedEditSource};
 use layerfs_content::{
-    apply_edits, AuthenticatedObjects, ConstructedFile, ConstructionCapacities, ConstructionPolicy,
-    ContentError, ContentResult, Edit, EditRequest, EditSequence, EditSource, FileRun, FileView,
-    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
+    AuthenticatedObjects, ConstructedFile, ConstructionCapacities, ConstructionPolicy,
+    ContentError, ContentResult, Edit, EditSequence, FileRun, FileView, FinalizedConsumer,
+    FinalizedObject, ObjectId, ObjectRole,
 };
 use std::cell::{Cell, RefCell};
 use support::edit_runs::{Counted, Piece, Sparse};
+use support::edits::{apply_edits, EditRequest};
 use support::{build_file, disabled_scope, edits::Edits, noise, read_back, MemoryStore};
 
 struct Indexed {
@@ -47,7 +48,7 @@ impl IndexedEditSource for Indexed {
                 return Err(original);
             }
         }
-        Ok(self.sparse.replacement_len(index))
+        self.sparse.replacement_len(index)
     }
     fn read_run_at(&self, index: usize, offset: u64, output: &mut [u8]) -> ContentResult<FileRun> {
         assert!(!self.failed.get(), "read replay after original failure");
@@ -108,11 +109,12 @@ fn configured(
         )
     })
 }
-fn legacy(
+/// The same edit over a view opened for it.
+fn reopened(
     store: &MemoryStore,
     root: ObjectId,
     edits: &Edits,
-    source: &dyn EditSource,
+    source: &dyn IndexedEditSource,
 ) -> ConstructedFile {
     let policy = ConstructionPolicy::frozen_default();
     let mut output = MemoryStore::new();
@@ -127,7 +129,7 @@ fn legacy(
                 source,
             },
             &mut output,
-            scope.child("legacy"),
+            scope.child("reopened"),
         )
     })
     .unwrap()
@@ -146,7 +148,7 @@ fn retained_view_and_fallible_runs_keep_the_byte_route_and_transition_roots() {
         let (store, built) = build_file(&base);
         let source = Indexed::new(vec![vec![Piece::Zero(replacement)]]);
         let edits = Edits::new(base_len as u64, vec![Edit::new(start, end, replacement)]).unwrap();
-        let expected = legacy(&store, built.root, &edits, &source.sparse);
+        let expected = reopened(&store, built.root, &edits, &source.sparse);
         let reader = Counted::new(&store);
         let view = open(&reader, built.root);
         // A reacquisition would receive this original refusal. The view still
@@ -189,6 +191,7 @@ fn original_indexed_length_refusals_stop_before_reads_or_output() {
             Edit::overwrite(11, 29),
             Edit::insert(11, 18),
             Edit::delete(0, base_len as u64),
+            Edit::delete(11, 11),
         ] {
             let reader = Counted::new(&store);
             let view = open(&reader, built.root);

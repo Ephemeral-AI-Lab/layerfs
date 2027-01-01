@@ -20,10 +20,12 @@ use layerfs_content::filesystem::tree::attribute::patch::{
 };
 use layerfs_content::filesystem::tree::attribute::portable::PortableMetadata;
 use layerfs_content::filesystem::tree::attribute::value::emit_value;
+use layerfs_content::filesystem::tree::directory::read::{list_after, DirectoryReadWork};
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::{
-    build_filesystem_timed, update_filesystem_timed, DirectoryUpdate, FilesystemInput,
-    FilesystemObjects, FilesystemPhases, FilesystemRead, FilesystemResources, FilesystemResult,
-    FilesystemRootId, InodeUpdate, LogicalPath, ObjectWork, PathName,
+    build_filesystem_timed, update_filesystem_timed, DirectoryRoot, DirectoryUpdate,
+    FilesystemInput, FilesystemObjects, FilesystemPhases, FilesystemResources, FilesystemResult,
+    FilesystemRootId, InodeUpdate, ObjectWork, PathName,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
@@ -499,10 +501,17 @@ fn main() {
     let result = run.result;
     bag.objects.extend(run.sink.objects);
     drop(backing);
-    let mut read = FilesystemRead::new(&bag, FilesystemRootId(result.root.0)).expect("reader");
-    let listing = read
-        .list(&LogicalPath::root(), None, 16, 4096)
-        .expect("list");
+    let tree = TreeTable::open(&bag, result.root).expect("tree");
+    let root = tree.value(&bag, tree.root_serial()).expect("root");
+    let listing = list_after(
+        &bag,
+        DirectoryRoot(root.expect("root inode").content_root),
+        None,
+        16,
+        4096,
+        &mut DirectoryReadWork::default(),
+    )
+    .expect("list");
     let mut text = String::new();
     text.push_str(&format!("case {}\n", config.case));
     text.push_str(&format!("root {}\n", result.root.0));

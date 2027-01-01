@@ -6,10 +6,8 @@
 //! reads. A page's recorded byte total is the encoded row width.
 
 use crate::error::{ContentError, ContentResult};
-use crate::filesystem::limits::{MAXIMUM_INODE_BRANCH_CHILDREN, MAXIMUM_INODE_LEAF_ROWS};
 use crate::filesystem::tree::pages::format::{
-    CompactInodes, Format, PageView, RowView, EMPTY_PAGE_BYTES, INODE_BRANCH_ROLE,
-    INODE_BRANCH_ROW_BYTES, INODE_LEAF_ROLE,
+    CompactInodes, Format, PageView, RowView, INODE_BRANCH_ROLE, INODE_LEAF_ROLE,
 };
 use crate::object::inode_leaf::{InodeValue, LEAF_ROW_BYTES};
 use crate::object::ObjectId;
@@ -138,33 +136,12 @@ pub fn encode_inode_page(page: &InodePage) -> ContentResult<Vec<u8>> {
     }
 }
 
-/// Exact canonical bytes one inode page of this shape needs.
-pub fn page_bytes(page: &InodePage) -> ContentResult<usize> {
-    Ok(match page {
-        InodePage::Leaf { entries } => EMPTY_PAGE_BYTES
-            .checked_add(entries.len() * LEAF_ROW_BYTES)
-            .ok_or(ContentError::LengthOverflow)?,
-        InodePage::Branch { children, .. } => EMPTY_PAGE_BYTES
-            .checked_add(children.len() * INODE_BRANCH_ROW_BYTES)
-            .ok_or(ContentError::LengthOverflow)?,
-    })
-}
-
 /// True when a page of this shape satisfies the non-root fill rule.
 pub fn filled_page(rows: usize, level: u8) -> bool {
     if level == 0 {
         rows as u64 >= crate::filesystem::limits::MINIMUM_INODE_LEAF_ROWS
     } else {
         rows as u64 >= crate::filesystem::limits::MINIMUM_INODE_BRANCH_CHILDREN
-    }
-}
-
-/// Largest rows one page of `level` may hold.
-pub const fn maximum_rows(level: u8) -> u64 {
-    if level == 0 {
-        MAXIMUM_INODE_LEAF_ROWS
-    } else {
-        MAXIMUM_INODE_BRANCH_CHILDREN
     }
 }
 

@@ -1,7 +1,14 @@
 #![allow(dead_code)]
 use layerfs_content::{
-    filesystem::tree::attribute::read::{read_portable, AttributeReadWork},
-    read_all, FilesystemRead, LogicalPath,
+    filesystem::{
+        tree::{
+            attribute::read::{read_portable, AttributeReadWork},
+            directory::read::{list_after, DirectoryReadWork},
+            entries::TreeTable,
+        },
+        DirectoryRoot, FilesystemRootId,
+    },
+    read_all,
 };
 use layerfs_history::{HistoryCatalog, HistoryName, LayerStackId};
 use layerfs_project::{init, InitRequest, Initialized};
@@ -102,16 +109,12 @@ impl Fixture {
         let root = initialized.root;
         let stack = history.layer_stack(initialized.stack.id).unwrap().unwrap();
         assert_eq!(history.layer(stack.head_layer).unwrap().unwrap().root, root);
-        let mut filesystem = FilesystemRead::new(
-            &reader,
-            layerfs_content::filesystem::root::FilesystemRootId(root),
-        )
-        .unwrap();
+        let tree = TreeTable::open(&reader, FilesystemRootId(root)).unwrap();
         let mut seen = BTreeMap::new();
         let mut pending = vec![String::new()];
         while let Some(path) = pending.pop() {
-            let logical = LogicalPath::new(&path).unwrap();
-            let inode = filesystem.resolve(&logical).unwrap().value;
+            let serial = tree.at(&reader, &path).unwrap().expect(&path);
+            let inode = tree.value(&reader, serial).unwrap().expect(&path);
             let portable = read_portable(
                 &reader,
                 inode.metadata_root,
@@ -126,9 +129,15 @@ impl Fixture {
             if metadata.is_dir() {
                 let mut after = None;
                 loop {
-                    let page = filesystem
-                        .list(&logical, after.as_ref(), 128, 16384)
-                        .unwrap();
+                    let page = list_after(
+                        &reader,
+                        DirectoryRoot(inode.content_root),
+                        after.as_ref(),
+                        128,
+                        16384,
+                        &mut DirectoryReadWork::default(),
+                    )
+                    .unwrap();
                     for (name, _) in page.entries {
                         pending.push(if path.is_empty() {
                             name.as_str().to_owned()

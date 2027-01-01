@@ -9,13 +9,18 @@ use super::common::Store;
 use layerfs_content::{
     filesystem::{
         tree::{
-            attribute::{decode_attribute_page, read_value, AttributeEntry, AttributePage},
+            attribute::{
+                decode_attribute_page, read_portable, read_value, AttributeEntry, AttributePage,
+                AttributeReadWork,
+            },
+            directory::read::{list_after, DirectoryReadWork},
+            entries::TreeTable,
             inode::codec::{decode_inode_page, InodePage},
         },
-        FilesystemRead, FilesystemRootId, PathName,
+        DirectoryRoot, FilesystemRootId, PathName, SymlinkTarget,
     },
     object::inode_leaf::{InodeKind, InodeMetadata, InodeValue},
-    read_all, AuthenticatedObjects, ContentError, ObjectId,
+    read_all, AuthenticatedObjects, ObjectId,
 };
 use layerfs_telemetry::timer::Timing;
 use std::collections::{BTreeMap, BTreeSet};
@@ -409,9 +414,9 @@ impl Walked {
 /// Every row of the root's inode table, read by decoding its pages directly:
 /// the table itself, not what a name happens to reach.
 pub fn table(store: &Store, root: FilesystemRootId) -> BTreeMap<u64, InodeValue> {
-    let reader = FilesystemRead::new(store, root).unwrap();
+    let tree = TreeTable::open(store, root).unwrap();
     let mut rows = BTreeMap::new();
-    let mut pending = vec![reader.root().inode_table()];
+    let mut pending = vec![tree.root.inode_table()];
     let mut visited = BTreeSet::new();
     while let Some(id) = pending.pop() {
         assert!(visited.insert(id), "an inode page is referenced twice");
@@ -478,23 +483,30 @@ fn extra(store: &Store, metadata_root: InodeMetadata, what: &str) -> Vec<Extra> 
     others
 }
 pub fn walk(store: &Store, root: FilesystemRootId) -> Walked {
-    let mut reader = FilesystemRead::new(store, root).unwrap();
+    let tree = TreeTable::open(store, root).unwrap();
     let mut rows = Vec::new();
     let mut files = Vec::new();
-    let mut pending = vec![(Vec::new(), reader.root().root_inode().serial())];
+    let mut pending = vec![(Vec::new(), tree.root_serial())];
     while let Some((path, serial)) = pending.pop() {
-        let value = reader
-            .resolve_inode(serial)
+        let value = tree
+            .value(store, serial)
             .unwrap_or_else(|error| panic!("{}: serial {serial}: {error:?}", short(&path)))
-            .value;
-        let metadata = reader.read_portable_inode(serial).unwrap();
+            .unwrap_or_else(|| panic!("{}: serial {serial}: absent", short(&path)));
+        let work = &mut AttributeReadWork::default();
+        let metadata = read_portable(store, value.metadata_root, value.kind, work).unwrap();
         let (kind, payload) = match value.kind {
             InodeKind::Directory => {
                 let mut after: Option<PathName> = None;
                 loop {
-                    let page = reader
-                        .list_inode(serial, after.as_ref(), 64, 32_768)
-                        .unwrap();
+                    let page = list_after(
+                        store,
+                        DirectoryRoot(value.content_root),
+                        after.as_ref(),
+                        64,
+                        32_768,
+                        &mut DirectoryReadWork::default(),
+                    )
+                    .unwrap();
                     assert!(page.entries.len() <= 64);
                     for (name, child) in &page.entries {
                         pending.push((join(&path, name.as_bytes()), *child));
@@ -519,7 +531,10 @@ pub fn walk(store: &Store, root: FilesystemRootId) -> Walked {
             }
             InodeKind::Symlink => (
                 Kind::Symlink,
-                reader.readlink_inode(serial).unwrap().as_bytes().to_vec(),
+                SymlinkTarget::decode(&store.read_canonical(value.content_root).unwrap())
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
             ),
             InodeKind::RegularFile => {
                 let mut bytes = Vec::new();
@@ -617,10 +632,9 @@ pub fn assert_tree(store: &Store, root: FilesystemRootId, model: &Model, what: &
 /// Whether the root's inode table has no value at all for this serial: both
 /// Content's point read and the decoded table say so.
 pub fn absent(store: &Store, root: FilesystemRootId, serial: u64) -> bool {
-    let mut reader = FilesystemRead::new(store, root).unwrap();
-    let point = match reader.resolve_inode(serial) {
-        Err(ContentError::PathNotFound) => true,
-        Ok(_) => false,
+    let tree = TreeTable::open(store, root).unwrap();
+    let point = match tree.value(store, serial) {
+        Ok(value) => value.is_none(),
         Err(error) => panic!("serial {serial}: {error:?}"),
     };
     assert_eq!(
@@ -632,6 +646,6 @@ pub fn absent(store: &Store, root: FilesystemRootId, serial: u64) -> bool {
 }
 /// The stored inode value of one serial, for root-identity comparisons.
 pub fn value(store: &Store, root: FilesystemRootId, serial: u64) -> InodeValue {
-    let mut reader = FilesystemRead::new(store, root).unwrap();
-    reader.resolve_inode(serial).unwrap().value
+    let tree = TreeTable::open(store, root).unwrap();
+    tree.value(store, serial).unwrap().expect("stored inode")
 }

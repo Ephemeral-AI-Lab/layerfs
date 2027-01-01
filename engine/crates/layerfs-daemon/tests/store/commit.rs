@@ -5,8 +5,8 @@ mod held_writer;
 mod history_boundary;
 use crate::installed as support;
 use layerfs_content::filesystem::{
-    FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources, FilesystemRoot,
-    FilesystemRootId, InodeScope, InodeUpdate, PathName,
+    tree::entries::TreeTable, FilesystemInput, FilesystemObjects, FilesystemResources,
+    FilesystemRoot, FilesystemRootId, InodeScope, InodeUpdate, PathName,
 };
 use layerfs_content::{
     AuthenticatedObjects, ConstructionPolicy, FinalizedObject, ObjectId, ObjectRole,
@@ -163,34 +163,30 @@ fn read(workspace: &BoundWorkspace) -> Vec<u8> {
 fn construct(
     save: &Save<'_>,
     snapshot: &BranchSnapshot,
-    value: &[u8],
+    bytes: &[u8],
     policy: ConstructionPolicy,
 ) -> Result<FilesystemRootId, CommitError> {
-    let mut reader = FilesystemRead::new(save, FilesystemRootId(snapshot.effective_root))?;
-    let root = reader.root();
-    let mut file =
-        reader.resolve_child(root.root_inode().serial(), &PathName::new("file-000000")?)?;
+    let tree = TreeTable::open(save, FilesystemRootId(snapshot.effective_root))?;
+    let serial = tree.at(save, "/file-000000")?.expect("a bound name");
+    let mut value = tree.value(save, serial)?.expect("its inode");
     let mut sink = save.sink();
     let built = Timing::disabled("commit.file", |scope| {
         layerfs_content::construct_bytes(
             policy,
             &policy.capacities(),
-            value,
+            bytes,
             &mut sink,
             scope.child("construct"),
         )
     })
     .0?;
-    file.value.content_root = built.root;
+    value.content_root = built.root;
     let input = FilesystemInput {
         base: Some(FilesystemRootId(snapshot.effective_root)),
-        scope: root.scope(),
-        root_serial: root.root_inode().serial(),
+        scope: tree.root.scope(),
+        root_serial: tree.root_serial(),
         directories: &[],
-        inodes: &[InodeUpdate {
-            serial: file.serial,
-            value: file.value,
-        }],
+        inodes: &[InodeUpdate { serial, value }],
         new_inodes: &[],
         resources: FilesystemResources::default(),
     };

@@ -167,7 +167,14 @@ pub fn pair<T: Send + 'static>(
 pub fn oracle(installed: &InstalledStore, overlay: &Path) {
     use layerfs_content::{
         file::FileView,
-        filesystem::{FilesystemRead, FilesystemRootId, LogicalPath},
+        filesystem::{
+            tree::{
+                directory::read::{list_after, DirectoryReadWork},
+                entries::TreeTable,
+            },
+            DirectoryRoot, FilesystemRootId, SymlinkTarget,
+        },
+        AuthenticatedObjects,
     };
     let owner = Owner::start(
         overlay,
@@ -190,26 +197,25 @@ pub fn oracle(installed: &InstalledStore, overlay: &Path) {
         let operation = bound.workspace.operation().unwrap();
         let root = bound.workspace.snapshot().unwrap().effective_root;
         assert_eq!(root.to_bytes(), installed.manifest.root);
-        let mut tree = FilesystemRead::new(operation.client(), FilesystemRootId(root)).unwrap();
-        let root_names = tree.list(&LogicalPath::root(), None, 32, 4096).unwrap();
-        assert_eq!(root_names.entries.len(), 3);
-        let git_names = tree
-            .list(&LogicalPath::new(".git").unwrap(), None, 32, 4096)
-            .unwrap();
-        assert_eq!(git_names.entries.len(), 2);
-        let file = tree.resolve(&LogicalPath::new("file").unwrap()).unwrap();
-        assert_eq!(
-            file,
-            tree.resolve(&LogicalPath::new("alias").unwrap()).unwrap()
-        );
+        let tree = TreeTable::open(operation.client(), FilesystemRootId(root)).unwrap();
+        let resolve = |path: &str| {
+            let serial = tree.at(operation.client(), path).unwrap().expect(path);
+            let value = tree.value(operation.client(), serial).unwrap();
+            (serial, value.expect(path))
+        };
+        let list = |path: &str| {
+            let root = DirectoryRoot(resolve(path).1.content_root);
+            let work = &mut DirectoryReadWork::default();
+            list_after(operation.client(), root, None, 32, 4096, work).unwrap()
+        };
+        assert_eq!(list("").entries.len(), 3);
+        assert_eq!(list(".git").entries.len(), 2);
+        assert_eq!(resolve("file"), resolve("alias"));
         for name in ["file", "alias", ".git/index"] {
-            let resolved = tree.resolve(&LogicalPath::new(name).unwrap()).unwrap();
+            let (_, value) = resolve(name);
             Timing::disabled("installed.oracle", |timer| {
-                let view = FileView::open(
-                    operation.client(),
-                    resolved.value.content_root,
-                    timer.child("open"),
-                )?;
+                let view =
+                    FileView::open(operation.client(), value.content_root, timer.child("open"))?;
                 let expected = if name == ".git/index" { 14 } else { FILE_BYTES };
                 assert_eq!(view.logical_len(), expected as u64);
                 for start in (0..expected).step_by(16 * 1024) {
@@ -235,10 +241,10 @@ pub fn oracle(installed: &InstalledStore, overlay: &Path) {
             .0
             .unwrap();
         }
+        let link = resolve(".git/link").1.content_root;
+        let link = operation.client().read_canonical(link).unwrap();
         assert_eq!(
-            tree.readlink(&LogicalPath::new(".git/link").unwrap())
-                .unwrap()
-                .as_bytes(),
+            SymlinkTarget::decode(&link).unwrap().as_bytes(),
             b"../opaque-\xff"
         );
         assert!(operation.ports().failure().unwrap().is_none());

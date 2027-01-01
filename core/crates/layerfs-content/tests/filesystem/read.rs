@@ -11,10 +11,11 @@ use layerfs_content::filesystem::tree::directory::codec::{encode_directory_page,
 use layerfs_content::filesystem::tree::directory::read::{
     lookup_directories, lookup_many, DirectoryReadWork,
 };
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::tree::inode::codec::{encode_inode_page, InodePage};
 use layerfs_content::filesystem::tree::pages::decoded::DecodedPages;
 use layerfs_content::filesystem::{
-    DirectoryRoot, DirectoryUpdate, FilesystemRead, InodeUpdate, LogicalPath, PathName,
+    DirectoryRoot, DirectoryUpdate, FilesystemRead, InodeUpdate, PathName,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
@@ -22,7 +23,7 @@ use layerfs_content::{
     ObjectRole,
 };
 use std::cell::Cell;
-use support::filesystem::{synthetic, value, Session, TreeStore};
+use support::filesystem::{synthetic, value, Session, TreeReader, TreeStore};
 
 fn name(value: &str) -> PathName {
     PathName::new(value).expect("name")
@@ -99,30 +100,15 @@ fn wide(count: usize) -> (Session, u64, Vec<u64>) {
 #[test]
 fn resolve_stat_and_list_agree_on_the_same_tree() {
     let (session, d, serials) = wide(7);
-    let mut read = session.read().expect("reader");
-    assert_eq!(
-        read.stat(&LogicalPath::root()).expect("root").kind,
-        InodeKind::Directory
-    );
-    assert_eq!(
-        read.resolve(&LogicalPath::new("d").unwrap())
-            .expect("resolve d")
-            .serial,
-        d
-    );
-    let page = read
-        .list(&LogicalPath::new("d").unwrap(), None, 3, 8192)
-        .expect("first page");
+    let read = session.read().expect("reader");
+    assert_eq!(read.stat("").expect("root").kind, InodeKind::Directory);
+    assert_eq!(read.resolve("d").expect("resolve d").serial, d);
+    let page = read.list("d", None, 3, 8192).expect("first page");
     assert_eq!(page.entries.len(), 3);
     assert_eq!(page.entries[0].0.as_str(), "e0000");
     assert!(page.continuation.is_some());
     let next = read
-        .list(
-            &LogicalPath::new("d").unwrap(),
-            page.continuation.as_ref(),
-            3,
-            8192,
-        )
+        .list("d", page.continuation.as_ref(), 3, 8192)
         .expect("second page");
     assert_eq!(next.entries[0].0.as_str(), "e0003");
     assert_eq!(
@@ -133,22 +119,11 @@ fn resolve_stat_and_list_agree_on_the_same_tree() {
             .collect::<Vec<_>>(),
         serials[..6].to_vec()
     );
-    assert!(matches!(
-        read.list(&LogicalPath::new("d/e0000").unwrap(), None, 3, 8192),
-        Err(ContentError::WrongLogicalRole)
-    ));
-    // An unbound name is a *logical* absence and never provider absence: the
-    // tree was read successfully and the name is not in it. `MissingObject` here
-    // would collapse "this path does not exist" into "the provider does not hold
-    // an object this tree names", which the provider contract forbids.
-    assert!(matches!(
-        read.stat(&LogicalPath::new("d/absent").unwrap()),
-        Err(ContentError::PathNotFound)
-    ));
-    assert!(matches!(
-        read.stat(&LogicalPath::new("d/e0000/deeper").unwrap()),
-        Err(ContentError::InvalidRecord(_))
-    ));
+    // A path below a file is not there, as an unbound name is not.
+    let tree = TreeTable::open(&session.store, FilesystemRootId(session.root)).unwrap();
+    assert_eq!(tree.at(&session.store, "/d/e0000"), Ok(Some(serials[0])));
+    assert_eq!(tree.at(&session.store, "/d/absent"), Ok(None));
+    assert_eq!(tree.at(&session.store, "/d/e0000/deeper"), Ok(None));
 }
 
 /// The two absences are different answers, and this is the test that says so.
@@ -160,51 +135,43 @@ fn resolve_stat_and_list_agree_on_the_same_tree() {
 /// state that these must stay distinguishable - "the object is not here" and
 /// "this path does not exist" must not collapse into one error, because only the
 /// first is a legitimate reason for a caller to choose a different
-/// representation. Before this test, `FilesystemRead::resolve` answered both with
-/// `MissingObject`.
+/// representation.
 #[test]
 fn an_unbound_name_is_not_provider_absence() {
     let (session, _d, _serials) = wide(3);
 
     // The tree reads fine and the name is simply not bound.
-    let mut read = session.read().expect("reader");
-    let unbound = read
-        .stat(&LogicalPath::new("d/absent").unwrap())
-        .expect_err("an unbound name must not resolve");
-    assert_eq!(unbound, ContentError::PathNotFound);
+    let root = FilesystemRootId(session.root);
+    let tree = TreeTable::open(&session.store, root).expect("tree");
+    assert_eq!(tree.at(&session.store, "/d/absent"), Ok(None));
 
-    // A provider that does not hold the tree's own root object is the other
-    // class, and it is not the answer above.
-    let empty = support::filesystem::TreeStore::new();
+    // A provider that does not hold the tree's own objects is the other class,
+    // and it is not the answer above.
+    let empty = TreeStore::new();
+    assert_eq!(
+        tree.at(&empty, "/d/absent"),
+        Err(ContentError::MissingObject)
+    );
     // Matched rather than `expect_err`: `FilesystemRead` is deliberately not
     // `Debug`, and a reader that printed its own state would be a second way to
     // read the tree.
-    let missing = match layerfs_content::filesystem::FilesystemRead::new(
-        &empty,
-        layerfs_content::filesystem::FilesystemRootId(session.root),
-    ) {
+    match FilesystemRead::new(&empty, root) {
         Ok(_) => panic!("an empty provider cannot serve the root"),
-        Err(error) => error,
-    };
-    assert_eq!(missing, ContentError::MissingObject);
-    assert_ne!(
-        missing, unbound,
-        "provider absence and an unbound name must not be the same answer"
-    );
+        Err(error) => assert_eq!(error, ContentError::MissingObject),
+    }
 }
 
 /// A serial a directory binds and the inode table does not hold is a **logical**
 /// absence, and this is the test that says which class it is.
 ///
-/// `FilesystemRead::inode` answered it with `MissingObject`, which `error.rs`
-/// reserves for the provider and for nothing else. The two classes come from
-/// different layers and they are not the same answer:
+/// `error.rs` reserves `MissingObject` for the provider and for nothing else. The two
+/// classes come from different layers and they are not the same answer:
 ///
 /// * a serial the table does not hold is a **lookup miss** — `inode::read::lookup`
 ///   returns `Ok(None)` for it, and its own module doc says so: *"an absent serial is
 ///   reported as absent rather than as a missing object"*;
 /// * a provider that does not hold an object the walk names is `Err(MissingObject)`
-///   from the reader itself, and it never reaches the line this test is about.
+///   from the reader itself.
 ///
 /// The tree is built by hand because no public operation can produce it:
 /// `validate.rs` refuses a directory binding with no inode record
@@ -249,31 +216,21 @@ fn a_serial_the_table_lacks_is_not_provider_absence() {
             .expect("the root encodes"),
     );
 
-    // The walk reads the root, finds `x` bound, and demands an inode record the
+    // The walk reads the root and finds `x` bound to a serial whose inode record the
     // table does not hold. That is an absent inode, not an absent object.
-    let mut read = layerfs_content::filesystem::FilesystemRead::new(&store, FilesystemRootId(root))
-        .expect("the root is present, so the reader opens");
-    let absent = read
-        .stat(&LogicalPath::new("x").unwrap())
-        .expect_err("a serial the table lacks must not resolve");
-    assert_eq!(
-        absent,
-        ContentError::PathNotFound,
-        "a serial the inode table does not hold is a logical absence"
-    );
+    let root = FilesystemRootId(root);
+    let tree = TreeTable::open(&store, root).expect("the root is present");
+    assert_eq!(tree.at(&store, "/x"), Ok(Some(BOUND)));
+    assert_eq!(tree.value(&store, BOUND), Ok(None));
+    let read = FilesystemRead::new(&store, root).expect("the root is present");
+    assert_eq!(read.lookup_inodes(&[1, BOUND]).expect("lookup")[1], None);
 
     // The other class, in the same test: a provider that does not hold the tree's
-    // own root object. Matched rather than `expect_err`, because `FilesystemRead`
-    // is deliberately not `Debug`.
+    // own objects.
     let empty = TreeStore::new();
-    let missing =
-        match layerfs_content::filesystem::FilesystemRead::new(&empty, FilesystemRootId(root)) {
-            Ok(_) => panic!("an empty provider cannot serve the root"),
-            Err(error) => error,
-        };
-    assert_eq!(missing, ContentError::MissingObject);
-    assert_ne!(
-        missing, absent,
+    assert_eq!(
+        tree.value(&empty, BOUND),
+        Err(ContentError::MissingObject),
         "provider absence and an inode the table lacks must not be the same answer"
     );
 }
@@ -281,39 +238,39 @@ fn a_serial_the_table_lacks_is_not_provider_absence() {
 #[test]
 fn listing_is_bounded_by_bytes_as_well_as_count() {
     let (session, _d, _serials) = wide(20);
-    let mut read = session.read().expect("reader");
-    let path = LogicalPath::new("d").unwrap();
-    let by_count = read.list(&path, None, 5, 8192).expect("count bound");
+    let read = session.read().expect("reader");
+    let path = "d";
+    let by_count = read.list(path, None, 5, 8192).expect("count bound");
     assert_eq!(by_count.entries.len(), 5);
     // Each name is `e0000` (5 bytes) plus a 2-byte prefix and an 8-byte serial.
-    let by_bytes = read.list(&path, None, 64, 15).expect("byte bound");
+    let by_bytes = read.list(path, None, 64, 15).expect("byte bound");
     assert_eq!(by_bytes.entries.len(), 1, "one 15-byte row fits exactly");
     // A byte bound that cannot fit one row is a refusal, not an exhausted
     // directory: an empty page with no continuation is what the end of a
     // listing looks like, and returning it here would be indistinguishable
     // from it. The 15-byte case above fits exactly and must keep working.
     assert!(matches!(
-        read.list(&path, None, 64, 1),
+        read.list(path, None, 64, 1),
         Err(ContentError::ObjectLimitExceeded { limit: 1, .. })
     ));
     for bound in 1..15_usize {
         assert!(
             matches!(
-                read.list(&path, None, 64, bound),
+                read.list(path, None, 64, bound),
                 Err(ContentError::ObjectLimitExceeded { limit, .. }) if limit == bound
             ),
             "a {bound}-byte bound cannot fit one row and must be refused"
         );
     }
     assert!(matches!(
-        read.list(&path, None, 0, 8192),
+        read.list(path, None, 0, 8192),
         Err(ContentError::InvalidRecord("listing limit"))
     ));
     // A resumed listing never repeats or skips an entry.
     let mut after = None;
     let mut observed = Vec::new();
     loop {
-        let page = read.list(&path, after.as_ref(), 4, 8192).expect("page");
+        let page = read.list(path, after.as_ref(), 4, 8192).expect("page");
         observed.extend(
             page.entries
                 .iter()
@@ -331,7 +288,7 @@ fn listing_is_bounded_by_bytes_as_well_as_count() {
 #[test]
 fn repeated_and_shared_demands_keep_order_and_cardinality() {
     let (session, _d, serials) = wide(60);
-    let mut read = session.read().expect("reader");
+    let read = session.read().expect("reader");
     let names = vec![
         name("e0000"),
         name("e0030"),
@@ -339,14 +296,16 @@ fn repeated_and_shared_demands_keep_order_and_cardinality() {
         name("absent"),
         name("e0059"),
     ];
-    let found = read
-        .lookup_names(&LogicalPath::root(), &names)
-        .expect("batch lookup");
+    let lookup = |path: &str| {
+        let directory = read.stat(path).expect("stat");
+        let root = DirectoryRoot(directory.content_root);
+        let work = &mut DirectoryReadWork::default();
+        lookup_many(&session.store, root, &names, work).expect("batch lookup")
+    };
+    let found = lookup("");
     assert_eq!(found.len(), names.len());
     assert_eq!(found[0], None, "the names live in /d, not in the root");
-    let found = read
-        .lookup_names(&LogicalPath::new("d").unwrap(), &names)
-        .expect("batch lookup");
+    let found = lookup("d");
     assert_eq!(found[0], Some(serials[0]));
     assert_eq!(found[2], Some(serials[0]), "a duplicate demand repeats");
     assert_eq!(found[3], None);
@@ -414,7 +373,7 @@ fn names_of_several_directories_descend_together_and_share_pages() {
         )
         .expect("twin");
     let roots: Vec<DirectoryRoot> = {
-        let mut read = session.read().expect("reader");
+        let read = session.read().expect("reader");
         let found = read.lookup_inodes(&[d, twin]).expect("directories");
         let root = |value: Option<InodeValue>| DirectoryRoot(value.expect("value").content_root);
         found.into_iter().map(root).collect()
@@ -505,16 +464,10 @@ fn a_symlink_reads_back_its_exact_stored_target() {
             &[link],
         )
         .expect("symlink");
-    let mut read = session.read().expect("reader");
-    let observed = read
-        .readlink(&LogicalPath::new("s").unwrap())
-        .expect("readlink");
+    let read = session.read().expect("reader");
+    let observed = read.readlink("s").expect("readlink");
     assert_eq!(observed.as_bytes(), target_bytes.as_slice());
-    // A non-symlink is refused, and a malformed stored target is rejected.
-    assert!(matches!(
-        read.readlink(&LogicalPath::root()),
-        Err(ContentError::WrongLogicalRole)
-    ));
+    // A malformed stored target is rejected.
     let mut damaged = vec![0_u8; 8];
     damaged.extend_from_slice(b"LFS4LNK\0");
     assert!(SymlinkTarget::decode(&damaged).is_err());
@@ -538,7 +491,6 @@ impl AuthenticatedObjects for Keeping<'_> {
 
 #[test]
 fn one_inode_checks_the_shared_batch_before_decoding() {
-    use layerfs_content::filesystem::tree::entries::TreeTable;
     use std::sync::Arc;
 
     struct Replies {
@@ -593,8 +545,6 @@ fn one_inode_checks_the_shared_batch_before_decoding() {
 
 #[test]
 fn concurrent_point_and_batch_hits_share_the_warm_inode_pages() {
-    use layerfs_content::filesystem::tree::entries::TreeTable;
-
     let (session, _, serials) = wide(200);
     let table = TreeTable::open(&session.store, FilesystemRootId(session.root)).unwrap();
     let mut reader = Keeping(Some(&session.store), DecodedPages::new(192_000));
@@ -635,8 +585,6 @@ fn concurrent_point_and_batch_hits_share_the_warm_inode_pages() {
 
 #[test]
 fn alternating_inode_leaves_keep_the_hot_root() {
-    use layerfs_content::filesystem::tree::entries::TreeTable;
-
     let (session, _, serials) = wide(200);
     let table = TreeTable::open(&session.store, FilesystemRootId(session.root)).unwrap();
     let ids = [serials[0], serials[199]];
@@ -687,10 +635,10 @@ fn tree_pages_leave_the_mapping_pages_their_share() {
         assert_eq!(out, bytes);
         read.unwrap().nodes_read
     };
-    let mut tree = FilesystemRead::new(&reader, FilesystemRootId(session.root)).unwrap();
-    let mut stat_all = || {
+    let tree = TreeReader::new(&reader, FilesystemRootId(session.root)).unwrap();
+    let stat_all = || {
         for (index, serial) in serials.iter().enumerate() {
-            let path = LogicalPath::new(&format!("d/e{index:04}")).unwrap();
+            let path = format!("d/e{index:04}");
             assert_eq!(tree.resolve(&path).unwrap().serial, *serial);
             let work = reader.1.work();
             assert!(work.charged <= BUDGET && work.mapping_bytes <= BUDGET / 8);

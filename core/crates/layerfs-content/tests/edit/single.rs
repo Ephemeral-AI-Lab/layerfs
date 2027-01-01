@@ -7,7 +7,8 @@
 
 use crate::support;
 
-use layerfs_content::{apply_edits, construct_bytes, Edit, EditRequest, ObjectId};
+use layerfs_content::{construct_bytes, Edit, ObjectId};
+use support::edits::{apply_edits, EditRequest};
 use support::{
     build_file, disabled_scope, edits::Edits, edits::Parts, noise, patterned, read_back, repeat,
     MemoryStore,
@@ -234,11 +235,11 @@ fn an_edit_reads_and_decodes_the_base_root_once() {
     let mut consumer = MemoryStore::new();
     let policy = layerfs_content::ConstructionPolicy::frozen_default();
     let result = disabled_scope(|scope| {
-        layerfs_content::apply_edits(
+        apply_edits(
             policy,
             &policy.capacities(),
             &counter,
-            layerfs_content::EditRequest {
+            EditRequest {
                 root: constructed.root,
                 edits: &edits,
                 source: &replacements,
@@ -307,11 +308,11 @@ fn an_edit_over_a_chunked_base_reads_and_decodes_the_base_root_once() {
     let mut consumer = MemoryStore::new();
     let policy = layerfs_content::ConstructionPolicy::frozen_default();
     let result = disabled_scope(|scope| {
-        layerfs_content::apply_edits(
+        apply_edits(
             policy,
             &policy.capacities(),
             &counter,
-            layerfs_content::EditRequest {
+            EditRequest {
                 root: constructed.root,
                 edits: &edits,
                 source: &replacements,

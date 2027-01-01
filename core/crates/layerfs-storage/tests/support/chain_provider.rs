@@ -1,10 +1,13 @@
 //! A provider that answers chain locates and group reads (#758) over the
 //! memory engine, with switches that make its answers wrong on purpose.
 #![allow(dead_code)]
+#[path = "../../../layerfs-content/tests/support/versions.rs"]
+mod versions;
+
 use super::metadata::MemoryMetadata;
 use layerfs_content::{
-    construct_bytes_with_predecessor, ConstructionPolicy, ContentResult, FinalizedConsumer,
-    FinalizedObject, ObjectId, ObjectRole, PredecessorBase,
+    ConstructionPolicy, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
+    PredecessorBase,
 };
 use layerfs_storage::{
     location::{
@@ -23,6 +26,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
+
+use versions::construct_version;
 
 type Edit = Box<dyn FnMut(&mut LocatedChains) + Send>;
 type Step = Box<dyn FnOnce() + Send>;
@@ -600,7 +605,7 @@ pub fn history_with(
             .zip(&roots)
             .map(|(bytes, base)| {
                 layerfs_telemetry::timer::Timing::disabled("test.construct", |scope| {
-                    construct_bytes_with_predecessor(
+                    construct_version(
                         policy,
                         &policy.capacities(),
                         bytes,

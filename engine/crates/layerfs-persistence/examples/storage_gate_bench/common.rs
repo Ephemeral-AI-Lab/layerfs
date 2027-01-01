@@ -2,9 +2,12 @@
 //! Store ports and the strict-hints hook. The generators, seeds and sizes are
 //! byte-for-byte those of `delta_hint_bench.rs` (#758 prototype, built from
 //! `343c59b2ca`), so B1/B2 compare 1:1 with the baselines it produced.
+#[path = "../../../../../core/crates/layerfs-content/tests/support/versions.rs"]
+mod versions;
+
 use layerfs_content::{
-    construct_bytes_with_predecessor, ConstructionPolicy, ContentResult, FinalizedConsumer,
-    FinalizedObject, ObjectId, PredecessorBase,
+    ConstructionPolicy, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId,
+    PredecessorBase,
 };
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{
@@ -13,6 +16,7 @@ use layerfs_persistence::{
 use layerfs_storage::{port::PackPersistence, Storage, StoragePolicy};
 use std::sync::Arc;
 use std::time::Instant;
+use versions::construct_version;
 
 pub const BINDING: &[u8] = b"delta-hint-bench";
 pub const CURSOR: [u8; 32] = [58; 32];
@@ -207,7 +211,7 @@ pub fn construct(
 ) -> ObjectId {
     let policy = ConstructionPolicy::frozen_default();
     layerfs_telemetry::timer::Timing::disabled("bench.construct", |scope| {
-        construct_bytes_with_predecessor(
+        construct_version(
             policy,
             &policy.capacities(),
             bytes,

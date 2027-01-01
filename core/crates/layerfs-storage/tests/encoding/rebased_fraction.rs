@@ -14,10 +14,11 @@
 //! region replaced since the root was written.
 use crate::metadata;
 use crate::support;
+use crate::versions::construct_version;
 
 use layerfs_content::{
-    construct_bytes_with_predecessor, AdvisoryPredecessors, ConstructionPolicy, ContentResult,
-    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole, PredecessorBase,
+    AdvisoryPredecessors, ConstructionPolicy, ContentResult, FinalizedConsumer, FinalizedObject,
+    ObjectId, ObjectRole, PredecessorBase,
 };
 use layerfs_storage::{Storage, StoragePolicy, WriteOutcome};
 use std::sync::Arc;
@@ -179,7 +180,7 @@ fn construct(storage: &Storage, bytes: &[u8], base: Option<ObjectId>) -> (Object
     let reader = storage.reader().unwrap();
     let mut emitted = Emitted::default();
     let file = layerfs_telemetry::timer::Timing::disabled("test.construct", |scope| {
-        construct_bytes_with_predecessor(
+        construct_version(
             policy,
             &policy.capacities(),
             bytes,

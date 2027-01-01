@@ -13,6 +13,7 @@ use std::io::Read;
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
+use super::runs::Hints;
 use crate::error::{ContentError, ContentResult};
 use crate::file::mapping::{self, FileState, MappingBuild, PredecessorBase};
 use crate::object::{
@@ -232,17 +233,18 @@ pub fn construct_bytes(
 }
 
 /// Constructs a complete file from a known byte slice, offering a stored earlier
-/// version as the positional delta-base correspondence for a chunked result.
+/// version as the delta base of a whole-file result.
 ///
 /// `base` is the earlier version's stored root together with the provider that
-/// serves it. A chunked result consults it: each chunk is offered the base extent
-/// its byte range corresponds to, and a base that is itself a whole-file object
-/// offers no chunk anything, because admitting a base across the representation
-/// transition is the deferred cross-role half and is not part of this design. A
-/// whole-file result is offered the base root itself as its explicit predecessor
-/// without reading it, as a whole-file edit is (#88); Storage decides whether that
-/// root is a usable base of the same role. With no base this is byte for byte
+/// serves it. A whole-file result is offered the base root itself as its explicit
+/// predecessor without reading it, as a whole-file edit is (#88); Storage decides
+/// whether that root is a usable base of the same role. Any other result is
+/// offered nothing, but the base's root and branch pages are still read, so a
+/// damaged one of them is refused; [`construct_runs_with_predecessor`] is the
+/// constructor that offers a base to chunks. With no base this is byte for byte
 /// `construct_bytes`, and the constructed root never depends on the base.
+///
+/// [`construct_runs_with_predecessor`]: super::runs::construct_runs_with_predecessor
 pub fn construct_bytes_with_predecessor(
     policy: ConstructionPolicy,
     capacities: &ConstructionCapacities,
@@ -291,7 +293,8 @@ fn construct_bytes_in(
             })
         }
         Representation::Empty | Representation::Chunked => {
-            construct_chunked(capacities, bytes, base, consumer, construct)
+            Hints::new(base, construct).page_hints()?;
+            construct_chunked(capacities, bytes, consumer, construct)
         }
     }
 }
@@ -329,7 +332,6 @@ pub fn construct_stream<R: Read>(
         construct_chunked(
             capacities,
             std::io::Cursor::new(prefix).chain(source),
-            None,
             consumer,
             construct,
         )
@@ -345,20 +347,12 @@ fn read_at_most<R: Read>(source: &mut R, limit: u64, prefix: &mut Vec<u8>) -> Co
 fn construct_chunked<R: Read>(
     capacities: &ConstructionCapacities,
     source: R,
-    base: Option<PredecessorBase<'_>>,
     consumer: &mut dyn FinalizedConsumer,
     scope: &TimingScope<'_, Active>,
 ) -> ContentResult<ConstructedFile> {
-    let build = scope.child("content.chunk").run(|chunk| {
-        // Opening the correspondence is one read of the base root, and it is the
-        // read that declines a base which is not chunked. No base is opened when
-        // none was offered, so a base-less construction performs no read at all.
-        let mut cursor = match base {
-            Some(base) => mapping::PredecessorCursor::open(base, chunk)?,
-            None => None,
-        };
-        mapping::build_streaming_with_predecessor(capacities, source, cursor.as_mut(), consumer)
-    })?;
+    let build = scope
+        .child("content.chunk")
+        .run(|_| mapping::build_streaming(capacities, source, consumer))?;
     let mapping_root = match build.root {
         Some(root) => root,
         None => {

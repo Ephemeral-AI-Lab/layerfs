@@ -40,9 +40,7 @@ use super::adversary::{
     self, commit, verdict, wait_until, write, Node, Service, TestStore, Tree, Verdict,
 };
 use super::fault_proxy::{steps, take::part, Fault, FaultProxy, Take, Window};
-use layerfs_content::filesystem::{
-    name::path::LogicalPath, read::FilesystemRead, root::FilesystemRootId,
-};
+use layerfs_content::filesystem::{tree::entries::TreeTable, FilesystemRootId};
 use layerfs_history::{CommitId, ForkSource};
 use layerfs_persistence::Handles;
 use layerfs_storage::Storage;
@@ -276,13 +274,12 @@ fn spread_base(store: &TestStore) -> ForkSource {
     {
         let storage = Storage::new(handles.storage.clone()).unwrap();
         let reader = storage.reader().unwrap();
-        let mut filesystem = FilesystemRead::new(&reader, FilesystemRootId(record.root)).unwrap();
+        let tree = TreeTable::open(&reader, FilesystemRootId(record.root)).unwrap();
         let mut admin = store.admin();
         for directory in SPREAD_DIRECTORIES {
-            let page = filesystem
-                .stat(&LogicalPath::new(directory.trim_start_matches('/')).unwrap())
-                .unwrap()
-                .content_root;
+            let serial = tree.at(&reader, directory).unwrap().expect(directory);
+            let value = tree.value(&reader, serial).unwrap().expect(directory);
+            let page = value.content_root;
             let bytes: Option<i32> = admin
                 .query_one(
                     "SELECT octet_length(ancestors) FROM object_location WHERE object_id = $1",

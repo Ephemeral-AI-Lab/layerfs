@@ -16,12 +16,12 @@ use std::collections::BTreeMap;
 use layerfs_content::filesystem::tree::directory::codec::decode_directory_page;
 use layerfs_content::filesystem::tree::inode::codec::decode_inode_page;
 use layerfs_content::filesystem::{
-    build_filesystem, update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemRead,
-    FilesystemResources, FilesystemRootId, InodeUpdate, LogicalPath, PathName,
+    build_filesystem, update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemResources,
+    FilesystemRootId, InodeUpdate, PathName,
 };
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{ObjectId, ObjectRole};
-use support::filesystem::{resources, synthetic, value, TreeStore};
+use support::filesystem::{resources, synthetic, value, TreeReader, TreeStore};
 
 mod manifest {
     include!("../fixtures/filesystem/manifest.rs");
@@ -358,9 +358,9 @@ fn updates_match_the_sealed_reference_operation() {
             case.name
         );
         // Read-back parity: the final logical state must match the sealed finals.
-        let mut read = FilesystemRead::new(&store, FilesystemRootId(expected)).expect("read root");
+        let mut read = TreeReader::new(&store, FilesystemRootId(expected)).expect("read root");
         let mut seen = BTreeMap::new();
-        collect_bindings(&mut read, &LogicalPath::root(), &mut seen).expect("walk");
+        collect_bindings(&mut read, "", &mut seen).expect("walk");
         for record in case.finals {
             let entry = seen.get(&record.serial).unwrap_or_else(|| {
                 panic!("case {}: serial {} unreachable", case.name, record.serial)
@@ -420,8 +420,8 @@ fn base_store_serials(case: &manifest::FixtureCase) -> Vec<u64> {
 
 /// Walks a filesystem and records every reachable inode.
 fn collect_bindings(
-    read: &mut FilesystemRead<'_>,
-    path: &LogicalPath,
+    read: &mut TreeReader<'_>,
+    path: &str,
     seen: &mut BTreeMap<u64, layerfs_content::object::inode_leaf::InodeValue>,
 ) -> layerfs_content::ContentResult<()> {
     use layerfs_content::object::inode_leaf::InodeKind;
@@ -436,7 +436,7 @@ fn collect_bindings(
     loop {
         let page = read.list(path, after.as_ref(), 64, 8192)?;
         for (name, serial) in &page.entries {
-            let child = path.join(name)?;
+            let child = format!("{path}/{}", name.as_str());
             let child_value = read.resolve(&child)?;
             assert_eq!(child_value.serial, *serial, "binding/serial mismatch");
             collect_bindings(read, &child, seen)?;

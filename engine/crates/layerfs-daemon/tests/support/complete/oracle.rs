@@ -3,11 +3,15 @@ use super::{bytes, fixture};
 use layerfs_content::{
     file::mapping::decode_file_state,
     filesystem::{
-        tree::attribute::read::{read_portable, AttributeReadWork},
-        FilesystemRead, LogicalPath, PathName,
+        tree::{
+            attribute::{read_portable, AttributeReadWork, PortableMetadata},
+            directory::read::{list_after, DirectoryReadWork, ListingPage},
+            entries::TreeTable,
+        },
+        DirectoryRoot, PathName, SymlinkTarget,
     },
-    object::inode_leaf::InodeKind,
-    AuthenticatedObjects,
+    object::inode_leaf::{InodeKind, InodeValue},
+    AuthenticatedObjects, ObjectId,
 };
 use layerfs_daemon::store::StoreOperation;
 use layerfs_telemetry::timer::Timing;
@@ -19,16 +23,12 @@ use std::{
 pub fn run(f: &fixture::Fixture, operation: &StoreOperation) {
     let start = Instant::now();
     let base = operation.workspace().base().unwrap();
-    let mut reader = FilesystemRead::new(operation.client(), base.identity()).unwrap();
-    assert_eq!(
-        reader
-            .read_portable(&LogicalPath::new("").unwrap())
-            .unwrap(),
-        f.root_metadata
-    );
+    let tree = TreeTable::open(operation.client(), base.identity()).unwrap();
+    let root = inode(&tree, operation, "");
+    assert_eq!(portable(operation, &root.1), f.root_metadata);
     match f.shape {
-        fixture::Shape::Mixed => mixed(f, &mut reader, operation),
-        fixture::Shape::Wide => wide(f, &mut reader, operation),
+        fixture::Shape::Mixed => mixed(f, &tree, operation),
+        fixture::Shape::Wide => wide(f, &tree, operation),
         fixture::Shape::Dense | fixture::Shape::Sparse => {
             let file = base
                 .child(
@@ -88,13 +88,32 @@ pub fn run(f: &fixture::Fixture, operation: &StoreOperation) {
         f.shape
     );
 }
-fn mixed(f: &fixture::Fixture, reader: &mut FilesystemRead<'_>, operation: &StoreOperation) {
+fn inode(tree: &TreeTable, operation: &StoreOperation, path: &str) -> (u64, InodeValue) {
+    let serial = tree.at(operation.client(), path).unwrap().expect(path);
+    let value = tree.value(operation.client(), serial).unwrap();
+    (serial, value.expect(path))
+}
+fn portable(operation: &StoreOperation, value: &InodeValue) -> PortableMetadata {
+    let work = &mut AttributeReadWork::default();
+    read_portable(operation.client(), value.metadata_root, value.kind, work).unwrap()
+}
+fn page(
+    operation: &StoreOperation,
+    directory: ObjectId,
+    after: Option<&PathName>,
+    entries: usize,
+    bytes: usize,
+) -> ListingPage {
+    let work = &mut DirectoryReadWork::default();
+    let root = DirectoryRoot(directory);
+    list_after(operation.client(), root, after, entries, bytes, work).unwrap()
+}
+fn mixed(f: &fixture::Fixture, tree: &TreeTable, operation: &StoreOperation) {
     for (path, metadata) in &f.metadata {
-        let logical = LogicalPath::new(path).unwrap();
-        let inode = reader.resolve(&logical).unwrap();
-        assert_eq!(reader.read_portable(&logical).unwrap(), *metadata, "{path}");
+        let (_, value) = inode(tree, operation, path);
+        assert_eq!(portable(operation, &value), *metadata, "{path}");
         if fixture::DIRS.contains(&path.as_str()) {
-            assert_eq!(inode.value.kind, InodeKind::Directory);
+            assert_eq!(value.kind, InodeKind::Directory);
             let expected = f
                 .metadata
                 .iter()
@@ -106,7 +125,7 @@ fn mixed(f: &fixture::Fixture, reader: &mut FilesystemRead<'_>, operation: &Stor
             let mut names = BTreeSet::new();
             let mut after = None;
             loop {
-                let page = reader.list(&logical, after.as_ref(), 2, 1024).unwrap();
+                let page = page(operation, value.content_root, after.as_ref(), 2, 1024);
                 for (name, _) in page.entries {
                     assert!(names.insert(name.as_str().to_owned()));
                 }
@@ -117,10 +136,14 @@ fn mixed(f: &fixture::Fixture, reader: &mut FilesystemRead<'_>, operation: &Stor
             }
             assert_eq!(names, expected, "{path}");
         } else if let Some((_, target)) = fixture::LINKS.iter().find(|(name, _)| *name == path) {
-            assert_eq!(inode.value.kind, InodeKind::Symlink);
-            assert_eq!(reader.readlink(&logical).unwrap().as_bytes(), *target);
+            assert_eq!(value.kind, InodeKind::Symlink);
+            let stored = operation
+                .client()
+                .read_canonical(value.content_root)
+                .unwrap();
+            assert_eq!(SymlinkTarget::decode(&stored).unwrap().as_bytes(), *target);
         } else {
-            assert_eq!(inode.value.kind, InodeKind::RegularFile);
+            assert_eq!(value.kind, InodeKind::RegularFile);
             let expected = fixture::FILES
                 .iter()
                 .find(|(name, _)| *name == path)
@@ -129,7 +152,7 @@ fn mixed(f: &fixture::Fixture, reader: &mut FilesystemRead<'_>, operation: &Stor
             Timing::disabled("q1.small.read", |scope| {
                 layerfs_content::read_all(
                     operation.client(),
-                    inode.value.content_root,
+                    value.content_root,
                     &mut actual,
                     scope.child("file"),
                 )
@@ -139,39 +162,31 @@ fn mixed(f: &fixture::Fixture, reader: &mut FilesystemRead<'_>, operation: &Stor
             assert_eq!(actual, expected, "{path}");
         }
     }
-    let a = reader
-        .resolve(&LogicalPath::new(".git/index").unwrap())
-        .unwrap();
-    let b = reader
-        .resolve(&LogicalPath::new(".cache/index-alias").unwrap())
-        .unwrap();
-    let c = reader
-        .resolve(&LogicalPath::new("output/index-copy").unwrap())
-        .unwrap();
-    assert_eq!(a.serial, b.serial);
-    assert_ne!(a.serial, c.serial);
-    assert_eq!(a.value.namespace_ref_count, 2);
-    assert_eq!(c.value.namespace_ref_count, 1);
-    assert_eq!(a.value.content_root, c.value.content_root);
-    assert!(reader
-        .resolve(&LogicalPath::new("external").unwrap())
-        .is_err());
+    let a = inode(tree, operation, ".git/index");
+    let b = inode(tree, operation, ".cache/index-alias");
+    let c = inode(tree, operation, "output/index-copy");
+    assert_eq!(a.0, b.0);
+    assert_ne!(a.0, c.0);
+    assert_eq!(a.1.namespace_ref_count, 2);
+    assert_eq!(c.1.namespace_ref_count, 1);
+    assert_eq!(a.1.content_root, c.1.content_root);
+    assert_eq!(tree.at(operation.client(), "external").unwrap(), None);
     println!("Q1_MIXED paths={} hard_links=exact separate_equal_file=distinct raw_targets=exact portable_metadata=all",f.metadata.len());
 }
-fn wide(f: &fixture::Fixture, reader: &mut FilesystemRead<'_>, operation: &StoreOperation) {
-    let root = reader.root().root_inode().serial();
+fn wide(f: &fixture::Fixture, tree: &TreeTable, operation: &StoreOperation) {
+    let (_, root) = inode(tree, operation, "");
     let mut after = None;
     let mut n = 0;
     let mut windows = 0;
     loop {
-        let page = reader.list_inode(root, after.as_ref(), 64, 32768).unwrap();
+        let page = page(operation, root.content_root, after.as_ref(), 64, 32768);
         let serials = page
             .entries
             .iter()
             .map(|(_, serial)| *serial)
             .collect::<Vec<_>>();
-        let values = reader
-            .lookup_inodes(&serials)
+        let values = tree
+            .values(operation.client(), &serials)
             .unwrap()
             .into_iter()
             .map(Option::unwrap)
@@ -186,14 +201,7 @@ fn wide(f: &fixture::Fixture, reader: &mut FilesystemRead<'_>, operation: &Store
             assert_eq!(name.as_str(), fixture::name(n));
             assert_eq!(value.kind, InodeKind::RegularFile);
             assert_eq!(value.namespace_ref_count, 1);
-            let metadata = read_portable(
-                operation.client(),
-                value.metadata_root,
-                value.kind,
-                &mut AttributeReadWork::default(),
-            )
-            .unwrap();
-            assert_eq!(metadata, f.file_metadata);
+            assert_eq!(portable(operation, value), f.file_metadata);
             let mut actual = Vec::new();
             Timing::disabled("q1.wide.read", |scope| {
                 layerfs_content::read_all(

@@ -1,6 +1,6 @@
 //! Sorted initial and final directory bindings, with semantic edge observation.
 
-use crate::error::{ContentError, ContentResult};
+use crate::error::ContentResult;
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::objects::FilesystemObjects;
 use crate::filesystem::tree::pages::finish::{
@@ -41,12 +41,4 @@ pub fn build_directory(
         MAXIMUM_SCRATCH_BYTES,
         &mut |_, _| Ok(()),
     )
-}
-
-/// Checks one requested binding change for order and duplicate keys.
-pub fn check_change_order(changes: &[(PathName, Option<u64>)]) -> ContentResult<()> {
-    if changes.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-        return Err(ContentError::NonCanonicalOrdering);
-    }
-    Ok(())
 }
