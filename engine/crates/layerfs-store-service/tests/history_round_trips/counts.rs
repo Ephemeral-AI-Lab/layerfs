@@ -1,6 +1,7 @@
 //! #818 history pins (lane RH owns this file): the counted SQL work of
-//! `file.blame` and `file.history` through the method table on the Store as
-//! the SDK opens it, on SQLite and on PostgreSQL. The `diff_files` case named
+//! `file.blame` and `file.history` through the method table on SQLite and
+//! on PostgreSQL (with the harness's 64 KiB worst-case `CanonicalCache`;
+//! see below). The `diff_files` case named
 //! in the notes below left with the `fs.diff_files` method (#830).
 //!
 //! Setup (not counted): the #818 probe's Store (`fs_call_round_trips.rs`):
@@ -8,7 +9,9 @@
 //! `/hist/a.txt` (one line appended each time) and `/hist/other.txt`. `hN`
 //! is the history up to the N-th of those Commits (V = N Commits on the
 //! Branch above its base Layer). Each case runs on a **new Store open**
-//! (`.cold`) and then once more on that open (`.warm`), except
+//! (`.cold`) and then once more on that open (`.warm`) with the harness's
+//! 64 KiB worst-case object cache (`rt::CACHE_BYTES`; production `StoreService`
+//! uses 16 MiB `SDK_CACHE_BYTES`, measured identical on all cases here), except
 //! `revision.h10`, which is there only for the formula check.
 //!
 //! Counts per role (support `round_trips.rs`): writer, control reader

@@ -8,7 +8,8 @@
 //!
 //! Calls go through the SDK's own route, as the probe
 //! `fs_call_round_trips.rs` does: Init through `layerfs_project::init`, then
-//! `open_store_observed` with the SDK's reader capacity and cache, a
+//! `open_store_observed` with the SDK's reader capacity and the probe's 64 KiB
+//! worst-case cache (not the SDK's 16 MiB `SDK_CACHE_BYTES`), a
 //! `StoreService` and `methods::call`.
 //!
 //! Both backends Init the same source directory, so Init facts (root, head
@@ -58,8 +59,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BINDING: &[u8] = b"sdk-round-trip-equivalence";
 const CURSOR: [u8; 32] = [83; 32];
 const PROJECT: &str = "eq";
-/// The SDK Store service's reader capacity and object cache
-/// (`store_service.rs`: `CALLS`, `CACHE_BYTES`), as the probe opens it.
+/// The SDK Store service's reader capacity (`CALLS`) and the probe's 64 KiB
+/// worst-case small object cache (NOT the SDK service's 16 MiB `SDK_CACHE_BYTES`).
 const CALLS: usize = 64;
 const CACHE_BYTES: usize = 64 * 1024;
 /// The one seed of every generated name, content and choice.
@@ -576,8 +577,8 @@ fn private_dir(path: &Path) {
         .unwrap();
 }
 
-/// Inits `source` as project `eq` with `main`, opens the Store as the SDK
-/// does and runs `scenario`; returns the Init facts and the transcript.
+/// Inits `source` as project `eq` with `main` and runs `scenario` with the
+/// 64 KiB probe cache. Returns the Init facts and the transcript.
 fn run_backend(
     backend: &Backend,
     work: &Path,

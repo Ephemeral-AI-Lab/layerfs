@@ -870,7 +870,9 @@ layerfs-store-service	write_round_trips	bind_named_fault::a_backend_killed_at_an
 layerfs-store-service	write_round_trips	bind_named_fault::a_connection_dropped_at_any_message_of_a_private_named_bind	1.3
 layerfs-store-service	write_round_trips	copied_folder::postgresql_a_copied_folder_holds_what_the_folder_holds	0.7
 layerfs-store-service	write_round_trips	counts::postgresql_write_counts	3.2
+layerfs-store-service	write_round_trips	counts::postgresql_write_sdk_counts	3.4
 layerfs-store-service	write_round_trips	counts::sqlite_write_counts	0.5
+layerfs-store-service	write_round_trips	counts::sqlite_write_sdk_counts	0.9
 layerfs-store-service	write_round_trips	edit_large::postgresql_edit_large_counts	5.5
 layerfs-store-service	write_round_trips	edit_large::sqlite_edit_large_counts	1.4
 layerfs-store-service	write_round_trips	kept_markers::postgresql_hidden_check_from_kept_markers_and_fallback	0.5

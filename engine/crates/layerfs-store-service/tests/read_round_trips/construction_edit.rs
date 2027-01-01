@@ -1,13 +1,13 @@
 //! #272 construction arm: Commits that edit a 16 MiB text file written by
 //! `file.write`, so chunked by content (CDC) as real Commits build it. Three
-//! edit shapes: SDK `file.edit` calls (each one fused, one-message Commit),
+//! edit shapes: SDK `file.edit` calls,
 //! `edit.line_mid` replacing one line in the middle and `edit.every_1000th`
 //! (`replaceAll`) changing every thousandth line; and `mounted.write_mid`,
 //! a kernel write of 4 KiB at 8 MiB through a bound Workspace and its
 //! Commit, as a mounted editor's partial write is. An SDK edit reads the
 //! whole file before it builds the Commit; the mounted write reads none of
 //! it, so construction reads the base's retained ranges itself. Ignored: run by hand,
-//! one cold sample per case (a new Store open per case):
+//! one cold sample per case with a fresh 16 MiB SDK cache.
 //!
 //! ```text
 //! cargo test -p layerfs-store-service --test read_round_trips construction_edit -- --ignored --nocapture
@@ -121,7 +121,7 @@ fn scenarios(store: &mut Store) {
         ),
     ];
     for (case, old, new, all) in cases {
-        let opened = store.open(case);
+        let opened = store.open_sdk(case);
         let mut fields = vec![
             branch(),
             path("/big.txt"),
@@ -145,7 +145,7 @@ fn scenarios(store: &mut Store) {
         opened.stop();
     }
     let case = "mounted.write_mid";
-    let opened = store.open(case);
+    let opened = store.open_sdk(case);
     let before = (opened.work(), opened.service.store.work(), store.snapshot());
     let started = Instant::now();
     mounted_write(&opened, "/big.txt", 8 << 20, &[b'#'; 4096]);
