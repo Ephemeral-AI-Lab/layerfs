@@ -1,7 +1,6 @@
 //! Behaviour asks a machine's platform, not its name: the machine whose
 //! calls run in this process, and the built-in machines' state without a
 //! record.
-#![cfg(feature = "machine")]
 use layerfs_home::reply::state::State;
 use layerfs_machine::status::state::unrecorded;
 use layerfs_machine::{in_process, provided};

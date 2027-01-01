@@ -1,0 +1,150 @@
+{
+  "main": "5bff1560ba82efa5bdec09dc411d74295e375f59",
+  "change": "12d609fd9985e8",
+  "env": {
+    "os": "Linux-6.12.122+deb13-cloud-amd64-x86_64-with-glibc2.41",
+    "cpu": "x86_64, 30 cores"
+  },
+  "integration_test_binaries": {
+    "main": 271,
+    "change": 217,
+    "delta": -54
+  },
+  "changed_packages": {
+    "layerfs-api": {
+      "main": 36,
+      "change": 30,
+      "delta": -6
+    },
+    "layerfs-cli": {
+      "main": 15,
+      "change": 12,
+      "delta": -3
+    },
+    "layerfs-content": {
+      "main": 19,
+      "change": 16,
+      "delta": -3
+    },
+    "layerfs-daemon": {
+      "main": 24,
+      "change": 22,
+      "delta": -2
+    },
+    "layerfs-fuse": {
+      "main": 3,
+      "change": 2,
+      "delta": -1
+    },
+    "layerfs-inspect": {
+      "main": 13,
+      "change": 7,
+      "delta": -6
+    },
+    "layerfs-machine": {
+      "main": 19,
+      "change": 17,
+      "delta": -2
+    },
+    "layerfs-nfs": {
+      "main": 7,
+      "change": 3,
+      "delta": -4
+    },
+    "layerfs-overlay": {
+      "main": 7,
+      "change": 5,
+      "delta": -2
+    },
+    "layerfs-protocol": {
+      "main": 3,
+      "change": 2,
+      "delta": -1
+    },
+    "layerfs-sandbox": {
+      "main": 22,
+      "change": 19,
+      "delta": -3
+    },
+    "layerfs-store": {
+      "main": 14,
+      "change": 11,
+      "delta": -3
+    },
+    "layerfs-store-service": {
+      "main": 33,
+      "change": 29,
+      "delta": -4
+    },
+    "layerfs-workspace": {
+      "main": 17,
+      "change": 3,
+      "delta": -14
+    }
+  },
+  "rs": {
+    "main": {
+      "test_rs_files": 1621,
+      "test_rs_lines": 525929,
+      "src_rs_lines": 366521
+    },
+    "change": {
+      "test_rs_files": 1635,
+      "test_rs_lines": 525967,
+      "src_rs_lines": 366521
+    }
+  },
+  "md": {
+    "main": {
+      "md_files": 534,
+      "md_lines": 86489,
+      "md_bytes": 6226349
+    },
+    "change": {
+      "md_files": 534,
+      "md_lines": 86489,
+      "md_bytes": 6226404
+    }
+  },
+  "build_link_bench": {
+    "measured_at_commit": "12a09a2408fa56c233ede19975ff326201bc756460194cde9b55778dcbe5f6f6c8",
+    "runs": 1,
+    "size_ratio_exe_mib": 52.5,
+    "size_ratio_bin_count": 5.33,
+    "metrics": [
+      "wall_ms",
+      "new_exes",
+      "exe_mib",
+      "disk_added_mib"
+    ],
+    "method": "cargo test --locked -j 8 -p <pkg> --lib --no-run (warm), then single timed cargo test --locked -j 8 -p <pkg> --tests --no-run in layerfs-rust-1.85:local (before restoring upgrade_cancel in layerfs-api; neither crate below was changed afterwards)",
+    "layerfs-protocol": {
+      "main": {
+        "wall_ms": 3803.0,
+        "new_exes": 3,
+        "exe_mib": 5.0,
+        "disk_added_mib": 7.4
+      },
+      "change": {
+        "wall_ms": 3247.2,
+        "new_exes": 2,
+        "exe_mib": 3.7,
+        "disk_added_mib": 6.1
+      }
+    },
+    "layerfs-workspace": {
+      "main": {
+        "wall_ms": 8638.0,
+        "new_exes": 16,
+        "exe_mib": 262.3,
+        "disk_added_mib": 264.5
+      },
+      "change": {
+        "wall_ms": 6493.1,
+        "new_exes": 2,
+        "exe_mib": 64.8,
+        "disk_added_mib": 67.0
+      }
+    }
+  }
+}

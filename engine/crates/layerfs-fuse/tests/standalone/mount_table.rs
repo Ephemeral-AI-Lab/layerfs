@@ -1,5 +1,4 @@
 //! The preflight must distinguish an empty result from no mount table.
-#![cfg(target_os = "linux")]
 use layerfs_fuse::mount::is_mount_point;
 use std::{io::ErrorKind, path::Path};
 

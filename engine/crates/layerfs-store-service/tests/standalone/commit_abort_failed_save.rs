@@ -21,21 +21,8 @@
 //!   (`support/verify768y.rs`) and every tree reads back.
 //!
 //! The PostgreSQL tests need `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
-#[path = "../support/verify/adversary.rs"]
-#[allow(dead_code)]
-mod adversary;
-#[allow(dead_code)]
-#[path = "../../../../../core/crates/layerfs-storage/tests/support/take.rs"]
-mod take;
-#[path = "../support/verify/core.rs"]
-#[allow(dead_code)]
-mod verify768;
-#[path = "../support/verify/allocation_reads.rs"]
-#[allow(dead_code)]
-mod verify768x;
-#[path = "../support/verify/id_bookkeeping.rs"]
-#[allow(dead_code)]
-mod verify768y;
+use crate::fault_proxy::take;
+use crate::{adversary, verify768x, verify768y};
 
 use adversary::{
     apply, commit, seed_tree, verdict, write, Kind, Node, Op, Service, TestStore, Tree, Verdict,

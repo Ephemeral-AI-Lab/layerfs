@@ -2,15 +2,7 @@
 //! breaks only the submitting mount. Observe the final chain independently
 //! after backend settlement, and submit any missing input on a fresh mount.
 //! With every step a sweep takes close to the limit of one test: it is two.
-#[path = "../support/verify/adversary.rs"]
-#[allow(dead_code)]
-mod adversary;
-#[path = "../support/fault/proxy.rs"]
-#[allow(dead_code)]
-mod fault_proxy;
-#[path = "../support/verify/reopen_rig.rs"]
-#[allow(dead_code)]
-mod testerwr;
+use crate::{adversary, fault_proxy, testerwr};
 
 use adversary::{assert_linear, commit, verdict, write, Node, Verdict};
 use fault_proxy::{take::part, Fault, Take};
@@ -19,6 +11,7 @@ use layerfs_store_service::store::CommitError;
 use testerwr::*;
 
 fn sweep(tag: &str, fault: Fault, half: usize) {
+    let _slot = crate::verify768::sweep_slot();
     let Some(rig) = rig(tag) else {
         return;
     };

@@ -1,13 +1,5 @@
 //! A late attribute observation must not determine the end of an NFS READ.
-#[allow(dead_code)]
-#[path = "support/client.rs"]
-mod client;
-#[allow(dead_code)]
-#[path = "support/rig.rs"]
-mod rig;
-#[allow(dead_code)]
-#[path = "support/spy.rs"]
-mod spy;
+use crate::{client, rig, spy};
 
 use client::Client;
 use layerfs_content::{filesystem::PathName, ContentError, ObjectId};

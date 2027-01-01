@@ -1,13 +1,5 @@
 //! NFS cache retirement must preserve in-flight data visits.
-#[allow(dead_code)]
-#[path = "support/client.rs"]
-mod client;
-#[allow(dead_code)]
-#[path = "support/rig.rs"]
-mod rig;
-#[allow(dead_code)]
-#[path = "support/spy.rs"]
-mod spy;
+use crate::{client, rig, spy};
 
 use client::Client;
 use std::{

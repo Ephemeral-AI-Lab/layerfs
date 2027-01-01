@@ -4,15 +4,7 @@
 //! reservations), the export's own handling of client silly renames and
 //! AppleDouble names, and a product Commit whose tree equals what the same
 //! operations made of a host directory.
-#[allow(dead_code)]
-#[path = "../support/client.rs"]
-mod client;
-#[allow(dead_code)]
-#[path = "../support/rig.rs"]
-mod rig;
-#[allow(dead_code)]
-#[path = "../support/spy.rs"]
-mod spy;
+use crate::{client, rig, spy};
 #[allow(dead_code)]
 #[path = "../support/tree.rs"]
 mod tree;
@@ -1274,6 +1266,7 @@ fn run_alone(marker: &str, name: &str) {
         .arg(name)
         .arg("--test-threads=1")
         .env(marker, "1")
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("the test binary starts again");
     let started = std::time::Instant::now();
@@ -1288,7 +1281,15 @@ fn run_alone(marker: &str, name: &str) {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    assert!(status.success(), "{name} failed in its own process");
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        use std::io::Read;
+        stdout.read_to_string(&mut out).expect("child stdout");
+    }
+    assert!(
+        status.success() && out.contains("test result: ok. 1 passed"),
+        "{name} did not run and pass exactly 1 test in its own process ({status}): {out}"
+    );
 }
 
 /// An export whose process has no descriptor left waits between its accepts
@@ -1300,7 +1301,7 @@ fn an_export_out_of_descriptors_serves_again_and_still_stops() {
     if std::env::var_os(FD_LIMIT_CHILD).is_none() {
         run_alone(
             FD_LIMIT_CHILD,
-            "an_export_out_of_descriptors_serves_again_and_still_stops",
+            "write::an_export_out_of_descriptors_serves_again_and_still_stops",
         );
         return;
     }
@@ -1364,7 +1365,7 @@ fn spilled_companions_outnumber_the_open_file_limit() {
     if std::env::var_os(FD_LIMIT_CHILD).is_none() {
         run_alone(
             FD_LIMIT_CHILD,
-            "spilled_companions_outnumber_the_open_file_limit",
+            "write::spilled_companions_outnumber_the_open_file_limit",
         );
         return;
     }

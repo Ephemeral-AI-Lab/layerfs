@@ -1,11 +1,8 @@
 //! Check the private spill boundary without exporting a test hook.
-use layerfs_content::{
-    error, filesystem, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
-    EditRecordKey, IndexedEditBacking,
-};
+use layerfs_content::{ContentResult, IndexedEditBacking};
 
 #[allow(dead_code)]
-#[path = "../src/merge/plan/spill.rs"]
+#[path = "../../src/merge/plan/spill.rs"]
 mod spill;
 
 #[test]

@@ -50,29 +50,14 @@ path = "tests/standalone/home_get.rs"
 name = "native_start"
 path = "tests/standalone/native_start.rs"
 
-[[test]]
-name = "machine_stats"
-path = "tests/standalone/machine_stats.rs"
 
-[[test]]
-name = "inspect_admission"
-path = "tests/standalone/inspect_admission.rs"
 
-[[test]]
-name = "doctor_remedy_proofs"
-path = "tests/standalone/doctor_remedy_proofs.rs"
 
 [[test]]
 name = "doctor_747"
 path = "tests/standalone/doctor_747.rs"
 
-[[test]]
-name = "doctor_748"
-path = "tests/standalone/doctor_748.rs"
 
-[[test]]
-name = "doctor_749"
-path = "tests/standalone/doctor_749.rs"
 
 [[test]]
 name = "doctor_store_session"

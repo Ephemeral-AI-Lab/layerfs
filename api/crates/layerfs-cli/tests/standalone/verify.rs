@@ -1,8 +1,5 @@
 //! The public CLI returns a partial answer on its first signal.
-#![cfg(any(target_os = "macos", target_os = "linux"))]
-#[path = "../../layerfs-api/tests/support/root.rs"]
-mod root;
-mod support;
+use crate::{common as support, root};
 
 use layerfs_api::json;
 use layerfs_protocol::sdk::SdkValue;

@@ -1,12 +1,7 @@
 //! Acceptance check for `WorkspaceStatus.broken` on `Request::Status`:
 //! a broken Workspace reports its first cause in `broken`, while a healthy peer
 //! on the same daemon reports `broken: None`.
-#[allow(dead_code)]
-#[path = "support/install/control_fixture.rs"]
-mod fixture;
-#[allow(dead_code)]
-#[path = "support/install/host.rs"]
-mod support;
+use crate::fixture;
 
 use layerfs_daemon::ServiceClass;
 use layerfs_history::{BranchId, WorkspaceId};

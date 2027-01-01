@@ -7,9 +7,7 @@
 //! daemon record in the home, with no worker log.
 //!
 //! The permits are the process's, so every test here takes one lock.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "../../../layerfs-machine/tests/support/shortened.rs"]
-mod shortened;
+use crate::shortened;
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::MachineName;
 use layerfs_os::process::LocalProcess;
@@ -19,7 +17,7 @@ use shortened::shortened;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::{mpsc, MutexGuard};
 use std::time::{Duration, Instant};
 use {
     layerfs_inspect::{self, Window},
@@ -31,16 +29,11 @@ const SOFT_NOW: Duration = Duration::from_millis(1_500);
 const HARD_NOW: Duration = Duration::from_millis(2_250);
 const SHORT: (&str, u64) = ("LAYERFS_TEST_INSPECT_SOFT_MS", 1_500);
 
-static PROCESS: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// The test's turn, once no earlier test's helper is still running.
 fn serial() -> MutexGuard<'static, ()> {
-    let guard = PROCESS.lock().unwrap_or_else(|poison| poison.into_inner());
-    until(Duration::from_secs(15), "earlier helpers", || {
-        layerfs_inspect::running() == 0
-    });
-    guard
+    crate::inspect_serial()
 }
 
 fn until(within: Duration, what: &str, done: impl Fn() -> bool) {
@@ -145,7 +138,7 @@ fn code(outcome: Result<SdkValue, layerfs_protocol::sdk::SdkRefusal>) -> String 
 #[test]
 fn the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline() {
     assert_eq!((PERMITS, SOFT.as_secs(), HARD.as_secs()), (2, 4, 6));
-    let name = "the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline";
+    let name = "inspect_admission::the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline";
     if !shortened(name, &[SHORT]) {
         return;
     }
@@ -227,7 +220,7 @@ fn the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline()
 
 #[test]
 fn work_past_its_soft_budget_answers_what_it_has_so_far() {
-    let name = "work_past_its_soft_budget_answers_what_it_has_so_far";
+    let name = "inspect_admission::work_past_its_soft_budget_answers_what_it_has_so_far";
     if !shortened(name, &[SHORT]) {
         return;
     }

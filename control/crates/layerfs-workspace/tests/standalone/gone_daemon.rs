@@ -10,7 +10,6 @@
 //! gone (a boot id that is not this kernel's) and a loopback port nothing
 //! listens on. The home records no Store `docs`, so the mount stops at its
 //! placement after what it closed.
-#![cfg(target_os = "macos")]
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::{HOST_ENVIRONMENT, HOST_MACHINE};
 use layerfs_protocol::sdk::SdkValue;
