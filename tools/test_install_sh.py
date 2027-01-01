@@ -205,6 +205,9 @@ class InstallTests(unittest.TestCase):
         (self.root / "page-1").rename(self.root / "page-2")
         (self.root / "page-1").write_text(json.dumps([{"tag_name": "v1", "prerelease": False}] * 10, indent=2))
         tools = ["awk", "cat", "cp", "grep", "gzip", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "shasum", "tar"]
+        # The WSL path check resolves the prefix and home before downloading.
+        if shutil.which("realpath"):
+            tools.append("realpath")
         for program in tools:
             (self.tools / program).symlink_to(shutil.which(program))
         self.env["PATH"] = str(self.tools)

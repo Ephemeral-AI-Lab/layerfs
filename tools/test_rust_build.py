@@ -13,10 +13,64 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sandbox_plan as sandbox
+
 HELPER = Path(__file__).resolve().parents[1] / "skills/develop-in-layerfs/examples/rust_build.py"
 SPEC = importlib.util.spec_from_file_location("rust_build", HELPER)
 rb = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(rb)
+
+
+class SandboxTests(unittest.TestCase):
+    def test_only_mount_only_tests_are_set_aside_in_a_mixed_program(self):
+        selection = sandbox.test_selection
+        with (
+            patch.object(selection, "metadata"),
+            patch.object(selection, "mount_targets", return_value=[("p", "t", "mount")]),
+            patch.object(selection, "BOTH_HALVES", {("p", "t", "mount::shared")}),
+            patch.object(
+                sandbox.run_tests,
+                "listed",
+                side_effect=[
+                    ["mount::ignored"],
+                    [
+                        "mount::ignored",
+                        "mount::shared",
+                        "mount::one",
+                        "plain",
+                    ],
+                ],
+            ),
+        ):
+            rows = list(sandbox.plan({"/deps/t-abc": "p/t", "/deps/u-abc": "p/u"}))
+        self.assertEqual(rows, [("/deps/t-abc", "mount::one", "default --mount")])
+
+    def test_database_and_listener_requirements(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIn("PostgreSQL", sandbox.requirement(sandbox.POSTGRES, set()))
+            os.environ["LAYERFS_TEST_POSTGRES_URL"] = "dbname=scratch"
+            self.assertIsNone(sandbox.requirement(sandbox.POSTGRES, set()))
+        for key in sandbox.LISTENER:
+            self.assertIn("listener", sandbox.requirement(key, set()))
+
+    def test_status_distinguishes_partial_and_older_full_reports(self):
+        args = SimpleNamespace(build="build/demo", source_branch="main", task=None)
+        report = {"tested": "abc", "programs": 1, "passed": 3, "failing": {}, "new": []}
+        with (
+            patch.object(rb, "settings", return_value={"source": "src/demo", "built": "abc"}),
+            patch.object(rb, "head", return_value="abc"),
+            patch.object(rb, "changed", return_value=set()),
+            patch.object(rb, "saved", return_value=report),
+        ):
+            with redirect_stdout(io.StringIO()) as full:
+                rb.c_status(args)
+            self.assertIn("last full test run", full.getvalue())
+            report["skipped"] = 1
+            with redirect_stdout(io.StringIO()) as partial:
+                rb.c_status(args)
+            self.assertNotIn("full test run", partial.getvalue())
+            self.assertIn("INCOMPLETE: 1 skip reports", partial.getvalue())
 
 
 class EvidenceTests(unittest.TestCase):
@@ -160,7 +214,7 @@ class CargoTests(unittest.TestCase):
             '#[test] fn good() { assert_eq!(std::env::current_dir().unwrap(), std::path::Path::new(env!("CARGO_MANIFEST_DIR"))); }\n'
         )
 
-    def cargo(self, wanted, *args, doc=False):
+    def cargo(self, wanted, *args, doc=False, bulk=False):
         words = ["cargo", "test", "--offline", *(["--doc"] if doc else ["--tests", "--no-run"])]
         request = {
             "cargo": words,
@@ -170,6 +224,7 @@ class CargoTests(unittest.TestCase):
             "limit": 1,
             "quiet": False,
             "doc": doc,
+            "bulk": bulk,
         }
         proc = subprocess.run(
             [sys.executable, "-B", HELPER.with_name("rust_test.py")],
@@ -191,6 +246,25 @@ class CargoTests(unittest.TestCase):
             self.assertIn("could not compile", proc.stderr)
             return proc.returncode, None
         return proc.returncode, json.loads(proc.stdout)
+
+    def test_bulk_plan_excludes_exact_names_and_keeps_named_runs(self):
+        hook = self.root / "tools/sandbox_plan.py"
+        hook.parent.mkdir(parents=True)
+        hook.write_text(
+            'import json, sys\nprint(json.dumps([[next(iter(json.load(sys.stdin))), "good", "mount"]]))\n'
+        )
+        (self.root / "tests/b.rs").write_text("#[test] fn good() {} #[test] fn good_neighbor() {}")
+        code, got = self.cargo(["demo/b"], bulk=True)
+        self.assertEqual((code, got["passed"], got["skipped"]), (2, 1, ["demo/b good: needs mount"]))
+        self.assertEqual(self.cargo(["demo/b"])[1]["passed"], 2)
+        self.assertEqual(self.cargo(["demo/b"], "--exact", "good", bulk=True)[0], 0)
+
+    def test_nested_failure_is_counted_once(self):
+        (self.root / "tests/b.rs").write_text(
+            '#[test] fn bad() { println!("test bad ... FAILED\\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;"); panic!(); }'
+        )
+        code, got = self.cargo(["demo/b"])
+        self.assertEqual((code, got["failed"], got["failing"]), (1, 1, ["demo/b bad"]))
 
     def test_failure_then_success_and_missing_results(self):
         code, got = self.cargo(["demo/a", "demo/b"], "--skip", "slow", "--nocapture")
