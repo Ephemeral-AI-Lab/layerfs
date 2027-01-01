@@ -395,3 +395,37 @@ fn project_export_stopped_after_finalize_keeps_the_export() {
     assert_next_export_cleans(&home, &scratch, &big);
     cleanup(home, scratch);
 }
+
+/// A refused export of 100 folders in each other, in a process that may
+/// open 64 files: its clean-up needs no open file for each folder.
+#[test]
+fn a_refused_export_of_deep_folders_leaves_nothing() {
+    let home = tempdir("exp-deep-home");
+    let scratch = tempdir("exp-deep-scratch");
+    let (src, deep) = (scratch.join("src"), vec!["d"; 100].join("/"));
+    let name = "f".repeat(200);
+    std::fs::create_dir_all(src.join(&deep)).unwrap();
+    std::fs::write(src.join(&deep).join(&name), b"deep\n").unwrap();
+    call(&home, &["home", "init"]);
+    call(&home, &["store", "create", "s"]);
+    call(&home, &["project", "init", "s/p", src.to_str().unwrap()]);
+    // so far down that only the file's path is too long
+    let mut far = scratch.join("far");
+    while far.join(&deep).join(&name).as_os_str().len() + 33 < 4096 {
+        far.push("p".repeat(100));
+    }
+    std::fs::create_dir_all(&far).unwrap();
+    let out = run(Command::new("sh")
+        .args(["-c", "ulimit -n 64; exec \"$0\" project export s/p \"$1\""])
+        .args([Path::new(LAYERFS), &far.join("out")])
+        .env("LAYERFS_ROOT", crate::root::root_of(&home)));
+    let told = text(&out.stderr);
+    assert!(told.contains("File name too long"), "{told}");
+    assert!(staging_left(&far).is_empty(), "{:?}", staging_left(&far));
+    assert!(
+        tracking_left(&home).is_empty(),
+        "{:?}",
+        tracking_left(&home)
+    );
+    cleanup(home, scratch);
+}
