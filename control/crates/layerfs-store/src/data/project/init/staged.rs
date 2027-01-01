@@ -159,6 +159,12 @@ fn apply(dir: &Path, part: &[u8]) -> Result<u64> {
 /// The folders a [`Writer`] holds open below its staging folder, at most.
 const HELD: usize = 8;
 
+/// Whether `name` is one entry's name in a folder: not empty, `.` or `..`,
+/// and no path.
+pub fn plain(name: &[u8]) -> bool {
+    !(matches!(name, b"" | b"." | b"..") || name.contains(&b'/') || name.contains(&0))
+}
+
 /// Writes records under a staging folder. It holds that folder open and the
 /// last ones on the way to its last record: a folder is opened from the one
 /// above it and through no link, and not checked again for every entry.
@@ -292,7 +298,6 @@ impl Writer {
     /// message, and the entry's name there. Only plain names are taken: no
     /// `.`, `..` or empty one.
     fn place<'a>(&mut self, path: &'a [u8]) -> Result<(PathBuf, &'a [u8])> {
-        let plain = |name: &[u8]| !(matches!(name, b"" | b"." | b"..") || name.contains(&0));
         if !path.split(|&b| b == b'/').all(plain) {
             let path = String::from_utf8_lossy(path);
             return Err(failed(format_args!("an entry path {path:?} is not plain")));
