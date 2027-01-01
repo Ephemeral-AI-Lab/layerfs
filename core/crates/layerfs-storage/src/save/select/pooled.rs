@@ -34,6 +34,8 @@ struct Base {
     read_depth: u8,
     chain_canonical: u64,
     chain_encoded: u64,
+    /// Unpooled canonical bytes, kept only when write-side retention tracking is active.
+    canonical: Option<Vec<u8>>,
 }
 
 /// Candidate filter of one value: a 64-bit mix of all 73 bytes. A filter of
@@ -168,6 +170,9 @@ impl State<'_> {
         body: &[u8],
         full: &[u8],
     ) -> StorageResult<Option<EncodedRecord>> {
+        if self.retention_mode == crate::encoding::delta::retention::MetadataDeltaMode::AlwaysFull {
+            return Ok(None);
+        }
         let capacities = self.storage.capacities();
         let cap = capacities.metadata_delta_max_depth;
         for base in bases {
@@ -206,6 +211,32 @@ impl State<'_> {
             super::super::SaveProfile::charge(&mut self.profile.delta_ns, started);
             if let Some(program) = program? {
                 if program.len() < full.len() {
+                    if let (Some(tracker), Some(base_canonical)) =
+                        (self.retention.as_deref_mut(), base.canonical.as_deref())
+                    {
+                        let source = WaveSource {
+                            fetch: &self.storage.source,
+                            packer: &self.packer,
+                            signatures: &self.signatures,
+                            values: &self.values,
+                        };
+                        let saving = full.len().saturating_sub(program.len());
+                        if tracker.should_store_full(
+                            ObjectRole::InodeLeaf,
+                            base.id,
+                            base_canonical,
+                            object.canonical(),
+                            saving,
+                            &source,
+                            &capacities,
+                            &mut self.packs,
+                            &mut self.pool,
+                            &mut self.groups,
+                            &mut self.decode,
+                        ) {
+                            break;
+                        }
+                    }
                     self.pool_stats.delta_leaves += 1;
                     let depth = base.depth.saturating_add(1);
                     crate::encoding::delta::select::note_depth(&mut self.pool_stats.depths, depth);
@@ -307,6 +338,10 @@ impl State<'_> {
                 known.entry(row.value).or_insert(pooled.ordinal);
             }
             let (read_depth, chain_canonical) = self.pool.chain_read();
+            let base_canonical = self
+                .retention
+                .is_some()
+                .then(|| canonical.as_bytes().to_vec());
             bases.push(Base {
                 id: *id,
                 body,
@@ -314,6 +349,7 @@ impl State<'_> {
                 read_depth,
                 chain_canonical,
                 chain_encoded: self.pool.chain_encoded_bytes(),
+                canonical: base_canonical,
             });
         }
         Ok(bases)

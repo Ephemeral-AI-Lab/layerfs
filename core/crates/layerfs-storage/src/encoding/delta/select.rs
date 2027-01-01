@@ -484,6 +484,33 @@ pub(crate) fn select_after_trial(
     ring_lost: bool,
     ahead: Option<AheadTrial>,
 ) -> StorageResult<EncodedRecord> {
+    select_after_trial_with_retention(
+        input,
+        id,
+        canonical,
+        role,
+        advisory,
+        encode,
+        ring_lost,
+        ahead,
+        super::retention::MetadataDeltaMode::KeepAll,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_after_trial_with_retention(
+    input: &mut SelectInput<'_>,
+    id: ObjectId,
+    canonical: &[u8],
+    role: ObjectRole,
+    advisory: &[ObjectId],
+    encode: &mut CompressionWorkspace,
+    ring_lost: bool,
+    ahead: Option<AheadTrial>,
+    retention_mode: super::retention::MetadataDeltaMode,
+    retention: Option<&mut super::retention::RetentionTracker>,
+) -> StorageResult<EncodedRecord> {
     if matches!(
         role,
         ObjectRole::ExtentLeaf
@@ -520,7 +547,15 @@ pub(crate) fn select_after_trial(
             }
         };
         if crate::encoding::pool::program_page::is_program_role(role) {
-            return super::program_page::select(input, id, role, canonical, advisory, record);
+            if retention_mode == super::retention::MetadataDeltaMode::AlwaysFull
+                && super::retention::MetadataDeltaMode::is_reference_bearing_delta_role(role)
+            {
+                super::program_page::note_full(input, role);
+                return Ok(record);
+            }
+            return super::program_page::select(
+                input, id, role, canonical, advisory, record, retention,
+            );
         }
         return Ok(record);
     }

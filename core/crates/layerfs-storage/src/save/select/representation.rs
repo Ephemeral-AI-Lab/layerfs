@@ -5,7 +5,7 @@ use crate::{
         delta::{
             candidates::signature,
             record::{prefix_cannot_win, HEADER_BYTES},
-            select::{acquires, prepare_full, select_after_trial, SelectInput},
+            select::{acquires, prepare_full, select_after_trial_with_retention, SelectInput},
         },
         encode_prefix, raw_payload, EncodedRecord,
     },
@@ -26,6 +26,9 @@ impl State<'_> {
         object: &FinalizedObject,
         base: Option<ObjectId>,
     ) -> StorageResult<()> {
+        if let Some(tracker) = self.retention.as_deref_mut() {
+            tracker.note_emitted(object.role(), object.references());
+        }
         let storage = self.storage;
         let site = storage.source.locate_site(LocateSite::Reference);
         for reference in object.references() {
@@ -181,7 +184,7 @@ impl State<'_> {
                 counters: &mut self.delta,
                 profile: &mut self.profile,
             };
-            select_after_trial(
+            select_after_trial_with_retention(
                 &mut input,
                 object.id(),
                 object.canonical(),
@@ -190,6 +193,8 @@ impl State<'_> {
                 &mut self.compression,
                 ring_lost,
                 trial,
+                self.retention_mode,
+                self.retention.as_deref_mut(),
             )?
         };
         drop(site);
@@ -197,6 +202,11 @@ impl State<'_> {
         // of this Save's own that is not stored yet is noted, and the record
         // checked before it is sent; a leaf waited for its base above.
         let mut measured = None;
+        if let (Some(base), Some(tracker)) = (record.base, self.retention.as_deref_mut()) {
+            if matches!(object.role(), ObjectRole::WholeFile | ObjectRole::Chunk) {
+                tracker.note_prefix_base(base);
+            }
+        }
         match record.base {
             Some(base) if object.role() != ObjectRole::InodeLeaf && self.unstored(base) => {
                 self.note_base(object.id(), base);

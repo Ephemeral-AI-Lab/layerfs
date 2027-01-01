@@ -88,6 +88,8 @@ pub struct Store {
     pub(super) counts: Arc<Counts>,
     /// Unconsumed local serials below which a create refills early.
     pub(super) serial_low_water: AtomicU64,
+    /// In-memory write-side metadata delta retention mode (#1601); default `KeepAll`.
+    metadata_delta_mode: Mutex<layerfs_storage::encoding::delta::retention::MetadataDeltaMode>,
     /// The write recognizer's fixed slots, shared by every Workspace.
     pub(crate) recognizer: super::Recognizer,
     saves: Mutex<SaveCounters>,
@@ -235,6 +237,9 @@ impl Store {
             cache,
             counts,
             serial_low_water: AtomicU64::new(0),
+            metadata_delta_mode: Mutex::new(
+                layerfs_storage::encoding::delta::retention::MetadataDeltaMode::KeepAll,
+            ),
             recognizer: super::Recognizer::new(),
             saves: Mutex::default(),
             idle_producer: Default::default(),
@@ -320,6 +325,16 @@ impl Store {
     pub fn set_serial_low_water(&self, serials: u64) {
         self.serial_low_water.store(serials, Ordering::Relaxed);
     }
+    /// Sets the in-memory write-side metadata delta retention mode for new
+    /// producer handles on this Store (#1601); default is `KeepAll`.
+    pub fn set_metadata_delta_mode(
+        &self,
+        mode: layerfs_storage::encoding::delta::retention::MetadataDeltaMode,
+    ) {
+        if let Ok(mut slot) = self.metadata_delta_mode.lock() {
+            *slot = mode;
+        }
+    }
     /// Whether the opened writer reads known chains in one wave (#816: a
     /// PostgreSQL writer). A Store with no opened writer provider plans no
     /// batched reads: SQLite's deferred writer (whose provider keeps the
@@ -340,7 +355,17 @@ impl Store {
                 .ok_or(layerfs_storage::port::PersistenceError::BackendUnavailable)?,
         };
         self.counts.producers.fetch_add(1, Ordering::Relaxed);
+        let mode = *self
+            .metadata_delta_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let storage = Storage::with_reservations(writer, self.reservations)?;
+        let storage =
+            if mode != layerfs_storage::encoding::delta::retention::MetadataDeltaMode::KeepAll {
+                storage.with_metadata_delta_mode(mode)
+            } else {
+                storage
+            };
         // A Save over a PostgreSQL writer (batched chain reads) may spill the
         // packs it drops from memory into this process's merge spill folder,
         // so it reads them back there instead of from the Store (#414). A

@@ -11,6 +11,7 @@ mod lazy_candidate_ring;
 mod losing_chunk_bases;
 #[path = "../support/memory_metadata.rs"]
 mod metadata;
+mod metadata_retention;
 mod program_pages;
 mod rebased_fraction;
 mod region_pool;

@@ -115,6 +115,16 @@ impl Storage {
         self.keeps_ordinals = true;
         self
     }
+    /// Overrides the in-memory write-side metadata delta retention mode (#1601)
+    /// without altering the Store's persisted policy.
+    #[must_use]
+    pub fn with_metadata_delta_mode(
+        mut self,
+        mode: crate::encoding::delta::retention::MetadataDeltaMode,
+    ) -> Self {
+        self.policy = self.policy.with_metadata_delta_mode(mode);
+        self
+    }
     /// Saves of this handle spill the packs they drop from memory to
     /// `spills` (#414, [`crate::policy::SAVE_SPILL_BYTES`]) and read them
     /// back from there; without it they read them from the Store again.

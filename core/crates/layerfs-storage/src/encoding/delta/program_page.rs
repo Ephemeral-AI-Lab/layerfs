@@ -87,6 +87,14 @@ fn counters(counters: &mut super::select::DeltaCounters, role: ObjectRole) -> &m
     }
 }
 
+/// Records a program page stored FULL without attempting a delta trial.
+pub(super) fn note_full(input: &mut SelectInput<'_>, role: ObjectRole) {
+    let branch = counters(input.counters, role);
+    branch.branches = branch.branches.saturating_add(1);
+    branch.full_branches = branch.full_branches.saturating_add(1);
+    note_depth(&mut branch.depths, 0);
+}
+
 /// Chooses the record of one program page of `role` whose whole record is
 /// `full`.
 pub(super) fn select(
@@ -96,10 +104,11 @@ pub(super) fn select(
     canonical: &[u8],
     advisory: &[ObjectId],
     full: EncodedRecord,
+    retention: Option<&mut super::retention::RetentionTracker>,
 ) -> StorageResult<EncodedRecord> {
     let class = counters(input.counters, role);
     class.branches = class.branches.saturating_add(1);
-    if let Some(record) = trial(input, id, role, canonical, advisory, &full)? {
+    if let Some(record) = trial(input, id, role, canonical, advisory, &full, retention)? {
         return Ok(record);
     }
     let branch = counters(input.counters, role);
@@ -115,6 +124,7 @@ fn trial(
     canonical: &[u8],
     advisory: &[ObjectId],
     full: &EncodedRecord,
+    retention: Option<&mut super::retention::RetentionTracker>,
 ) -> StorageResult<Option<EncodedRecord>> {
     let Some(base_id) = advisory.first().copied() else {
         return Ok(None);
@@ -126,6 +136,7 @@ fn trial(
         return Ok(None);
     }
     let capacities = input.capacities;
+    let orig_advisory = base_id;
     let mut base_id = base_id;
     let mut rebased = false;
     let (mut base, mut chain) = match acquire(input, location) {
@@ -165,6 +176,11 @@ fn trial(
         let branch = counters(input.counters, role);
         branch.rebased = branch.rebased.saturating_add(1);
     } else if capped {
+        if let Some(tracker) = retention {
+            if super::retention::MetadataDeltaMode::is_reference_bearing_delta_role(role) {
+                tracker.note_broken_base(orig_advisory);
+            }
+        }
         return Ok(None);
     }
     let branch = counters(input.counters, role);
@@ -187,6 +203,30 @@ fn trial(
         let branch = counters(input.counters, role);
         branch.rebased_full = branch.rebased_full.saturating_add(1);
         return Ok(None);
+    }
+    if let Some(tracker) = retention {
+        if super::retention::MetadataDeltaMode::is_reference_bearing_delta_role(role) {
+            let mut groups = crate::encoding::GroupCache::new();
+            let saving = full.record.len().saturating_sub(program.len());
+            if tracker.should_store_full(
+                role,
+                base_id,
+                &base,
+                canonical,
+                saving,
+                input.connection,
+                input.capacities,
+                input.packs,
+                input.pool,
+                &mut groups,
+                input.decode,
+            ) {
+                if rebased {
+                    tracker.note_broken_base(orig_advisory);
+                }
+                return Ok(None);
+            }
+        }
     }
     let branch = counters(input.counters, role);
     branch.delta_branches = branch.delta_branches.saturating_add(1);
