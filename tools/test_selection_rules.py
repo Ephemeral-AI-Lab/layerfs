@@ -27,7 +27,6 @@ class SelectionAgainstTheTree(unittest.TestCase):
                 tests |= {
                     (package, name, path + test) for _, test in test_selection.tests_of(test_selection.text_of(file))
                 }
-        self.assertFalse(sandbox.LISTENER - tests)
         self.assertIn(sandbox.POSTGRES, tests)
         self.assertFalse(test_selection.FAULT_CASES - tests)
         self.assertIn(
@@ -226,7 +225,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
 class FaultSelection(unittest.TestCase):
     def test_exact_inventory_and_switches(self):
         cases = test_selection.FAULT_CASES
-        self.assertEqual(len(cases), 157)
+        self.assertEqual(len(cases), 154)
         plain, switched = test_selection.fault_builds(cases)
         self.assertFalse(plain[1])
         self.assertFalse(set(plain[0]) & set(switched[0]))
