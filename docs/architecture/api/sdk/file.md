@@ -744,12 +744,19 @@ same bounded numbered preview as `file.edit` for text edits and patches.
 | `edit` | `path`, `old_string`, `new_string`, `replace_all` | replace a text |
 | `mkdir` | `path`, `mode` | make it and missing parents |
 | `chmod` | `path`, `mode` | set permission bits |
-| `rm` | `path`, `recursive` | remove a path |
+| `rm` | `path`, `recursive` | remove a path; a folder that is not empty only with `recursive: true` |
 | `cp` | `path`, `to`, `from`, `overwrite` | copy, keeping hard links: `file.cp`'s fields, `from` the Branch or Commit copied from; one without `path` is refused `InvalidInput` |
 | `mv` | `from`, `to` | move |
+| `patch` | `path`, `action` (`modify`, `add` or `delete`), `patch` (its hunks), `mode` (permission bits: an `add` or a `modify` sets them, a `delete` ignores them; the diff form gives them only for an added file) | one file of a unified diff, as the diff form gives it |
 
-Any other field is refused `InvalidInput`, so a folder scope sees every path
-([`file/apply.rs`](../../../../api/crates/layerfs-api/src/families/file/apply.rs)).
+A change takes `op` and its own row's fields only, each once. A non-null
+field from another row (such as `overwrite` on a `write`) gives `InvalidInput`
+naming the field and listing the allowed fields. A repeated field in a Rust
+change gives `InvalidInput` naming the duplicate. The CLI rejects repeated
+JSON keys while reading the input. A known field given as `null` counts as
+omitted. In particular, `"recursive": null` leaves `rm` non-recursive.
+A field the table does not name is refused whatever its value
+([`data/file/apply.rs`](../../../../control/crates/layerfs-store/src/data/file/apply.rs)).
 
 For a [large replacement](#fileedit), keep one `op: "edit"` entry with the
 full `new_string`. Since v2.0.2, all its pieces and the other changes in the
