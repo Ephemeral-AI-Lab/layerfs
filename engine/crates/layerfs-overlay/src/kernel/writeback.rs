@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 impl Overlay {
     /// The attached mount, unless it is revoked or there is none.
-    fn live_kernel_mount(&self) -> Option<KernelMount> {
+    pub(super) fn live_kernel_mount(&self) -> Option<KernelMount> {
         match self.open.borrow().mount {
             Some((mount, false)) => Some(mount),
             _ => None,

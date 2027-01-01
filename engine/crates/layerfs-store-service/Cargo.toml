@@ -19,6 +19,8 @@ layerfs-telemetry = { path = "../../../core/crates/layerfs-telemetry" }
 layerfs-persistence = { path = "../layerfs-persistence" }
 nix = { version = "=0.31.3", default-features = false, features = ["fs", "user"] }
 layerfs-os = { path = "../layerfs-os" }
+# The vector search `regex` is built on, for a literal and for line ends.
+memchr = "=2.8.3"
 regex = "=1.13.1"
 
 [dev-dependencies]

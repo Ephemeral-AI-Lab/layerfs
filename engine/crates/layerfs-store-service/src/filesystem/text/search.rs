@@ -1,5 +1,5 @@
-//! Literal search for `file.grep`: the standard library's substring search over
-//! a whole text part, with line numbers counted across the gaps and line
+//! Literal search for `file.grep`: a vector substring search over a whole
+//! text part, with line numbers counted across the gaps and line
 //! bounds found only around a match. A call scans each content once.
 use super::window::{self, after_last_newline, newlines, Line, Open};
 use layerfs_content::merge::{Rule, Rules};
@@ -227,6 +227,7 @@ pub fn matches_bounded_from(
     let never = pattern.as_bytes()[..pattern.len() - 1].contains(&b'\n');
     // The open line's last bytes, for a match that crosses into the next part.
     let keep = pattern.len() - 1;
+    let finder = memchr::memmem::Finder::new(pattern.as_bytes());
     let (mut open, mut matched, mut tail, mut stopped) =
         (Open::from_line(start_line), false, String::new(), false);
     let mut offset = start_offset;
@@ -241,10 +242,7 @@ pub fn matches_bounded_from(
             return Ok(true);
         }
         if !matched && !tail.is_empty() {
-            let line = bytes
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |i| i + 1);
+            let line = memchr::memchr(b'\n', bytes).map_or(bytes.len(), |i| i + 1);
             let mut reach = line.min(keep);
             while !text.is_char_boundary(reach) {
                 reach += 1;
@@ -254,7 +252,7 @@ pub fn matches_bounded_from(
         let mut at = 0;
         loop {
             if matched {
-                let Some(i) = text[at..].find('\n') else {
+                let Some(i) = memchr::memchr(b'\n', &bytes[at..]) else {
                     open.take(&bytes[at..], prefix);
                     return Ok(true);
                 };
@@ -268,7 +266,7 @@ pub fn matches_bounded_from(
                 tail.clear();
                 continue;
             }
-            let found = hay[at..].find(pattern).map(|i| at + i);
+            let found = finder.find(&hay.as_bytes()[at..]).map(|i| at + i);
             let end = found.unwrap_or(bytes.len());
             let gap = &bytes[at..end];
             let begin = match after_last_newline(gap) {

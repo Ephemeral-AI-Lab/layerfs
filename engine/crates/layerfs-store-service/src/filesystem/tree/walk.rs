@@ -22,6 +22,7 @@ use layerfs_content::{
 };
 use layerfs_protocol::sdk::SdkRefusal;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 /// Names and inode demands acquired together, bounded independently of the tree.
@@ -36,11 +37,14 @@ pub const WIDE_DIRECTORY_WINDOW: usize = 256;
 /// it needs and those it comes to next, in its order: as many as it has come
 /// to, at least and at most these. The first below the folder it starts from
 /// it reads alone, so a search that ends there asks for no other; one that
-/// ends early has read few folders it did not come to. Any other walk reads a
-/// folder when it comes to it: the calls of a host worker share one reader of
-/// a SQLite Store, and the small reads beside a search wait for each of its
-/// demands.
+/// ends early has read few folders it did not come to. Where a demand is no
+/// round trip (SQLite), a search does so once it has come to [`ALONE`] folders
+/// and while its page is nearly empty: what a page that fills soon would not
+/// come to costs more than the folders together save. Any other walk reads a
+/// folder when it comes to it.
 const REACH: std::ops::RangeInclusive<usize> = 16..=64;
+/// Folders a search reads one at a time at first, where that is no round trip.
+const ALONE: usize = 256;
 /// Leaf pages a folder's first window lies on at most, with the name behind
 /// it: a page below a root page is filled to two fifths at least.
 const WINDOW_LEAVES: usize = 3;
@@ -118,6 +122,9 @@ pub struct Walker<'a> {
     window: usize,
     /// How it reads ahead; `None` for a walk that does not.
     reach: Option<std::ops::RangeInclusive<usize>>,
+    /// Whether the page of a search is nearly empty; `None` where a demand is a
+    /// round trip, which reads ahead in any case.
+    few: Option<&'a Cell<bool>>,
     /// Folders the walk has come to.
     came: usize,
     /// First pages read before the walk reached their folders, by the
@@ -260,6 +267,7 @@ impl<'a> Walker<'a> {
             within,
             window: DIRECTORY_WINDOW,
             reach: None,
+            few: None,
             came: 0,
             ahead: HashMap::new(),
             held: 0,
@@ -359,6 +367,9 @@ impl<'a> Walker<'a> {
                 self.held -= page.entries.len();
                 return Ok(page);
             }
+        } else if self.few.is_some_and(Cell::get) {
+            // A search that goes on in a folder takes what a page may hold.
+            self.window = WIDE_DIRECTORY_WINDOW;
         }
         let after = self.stack.last().and_then(|frame| frame.after.as_ref());
         let mut pages = (self.list(&self.memo, folder, after))
@@ -377,7 +388,8 @@ impl<'a> Walker<'a> {
         let more = self.came.clamp(*reach.start(), *reach.end()) - 1;
         // It has come to the folder it starts from and to this one.
         let first = self.came == 2;
-        if first || self.held >= HELD_NAMES {
+        let alone = (self.few).is_some_and(|few| self.came < ALONE || !few.get());
+        if first || alone || self.held >= HELD_NAMES {
             return;
         }
         let mut folders = self.upcoming(more, excluded);
@@ -560,12 +572,34 @@ pub fn walk_excluding_after<'a>(
     after: Option<&str>,
     inclusive: bool,
     excluded: impl Fn(&str) -> bool,
+    visit: impl FnMut(&str, EntryFacts) -> Result<bool, SdkRefusal>,
+) -> Result<(), SdkRefusal> {
+    let none = Cell::new(false);
+    let few = (!wide).then_some(&none);
+    search(
+        memo, snap, path, entry, within, few, after, inclusive, excluded, visit,
+    )
+}
+
+/// [`walk_excluding_after`] of a search that fills a page: `few` says whether
+/// the page is nearly empty, and is `None` for a `wide` one.
+#[allow(clippy::too_many_arguments)]
+pub fn search<'a>(
+    memo: Memo<'a>,
+    snap: &'a root::Snap,
+    path: &str,
+    entry: EntryFacts,
+    within: Option<String>,
+    few: Option<&'a Cell<bool>>,
+    after: Option<&str>,
+    inclusive: bool,
+    excluded: impl Fn(&str) -> bool,
     mut visit: impl FnMut(&str, EntryFacts) -> Result<bool, SdkRefusal>,
 ) -> Result<(), SdkRefusal> {
     let mut walker = Walker::from_entry_after(memo, snap, path, entry, within, after, inclusive)?;
-    if wide {
+    (walker.reach, walker.few) = (Some(REACH), few);
+    if few.is_none() {
         walker.window = WIDE_DIRECTORY_WINDOW;
-        walker.reach = Some(REACH);
     }
     if walker
         .stack

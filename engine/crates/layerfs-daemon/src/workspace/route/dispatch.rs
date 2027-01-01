@@ -304,8 +304,8 @@ impl Service {
         self.phase(token, "publish");
         #[cfg(feature = "daemon-fault")]
         crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::CommitPublish);
-        let notifier = self.entry_notifier(token, writeback);
-        let result = workspace.with_entry_notifier(notifier, || run(&workspace, writeback));
+        let notices = self.kernel_notices(token);
+        let result = workspace.with_kernel_notices(notices, || run(&workspace, writeback));
         // Persist any known publication immediately so unwinding during kernel
         // invalidation or post-run hooks preserves `LocalFailure` + `published`.
         let published = match &result {
@@ -327,11 +327,12 @@ impl Service {
         // in the kernel before the answer.
         let invalidated = match &result {
             Ok(CommitSuccess {
-                replaced: Some((shown, installed)),
+                replaced: Some(roots),
+                announced,
                 ..
             }) => {
                 self.phase(token, "invalidate");
-                self.invalidate(token, &workspace, *shown, *installed)
+                self.invalidate(token, &workspace, *roots, announced.as_ref())
             }
             _ => Ok(()),
         };

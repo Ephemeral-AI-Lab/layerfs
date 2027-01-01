@@ -432,6 +432,62 @@ fn an_index_is_newer_than_the_files_it_vouches_for() {
     assert!((begun..=ended).contains(&time("future")));
 }
 
+/// Files as new as the import: their index moves behind them all the same, for
+/// no mount can change a file before the import is published. A file changed
+/// in the second of its `git add`, to as many other bytes, has the stat data
+/// its entry records; it stays one git compares, however new the index is.
+#[test]
+fn an_index_moves_behind_files_written_after_the_import_began() {
+    use std::os::unix::fs::MetadataExt;
+    let seconds = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let fixture = Fixture::new(0);
+    let new = seconds().as_secs() + 1;
+    for (path, bytes) in [("edited", b"HELLO\n"), ("same", b"hello\n")] {
+        write(&fixture.source.join(path), bytes);
+        at(&fixture.source.join(path), new);
+    }
+    let edited = fs::metadata(fixture.source.join("edited")).unwrap();
+    let tracked = [
+        entry("edited", FILE, HELLO, 6),
+        entry("same", FILE, HELLO, 6),
+    ];
+    let recorded = |entry: &Entry| {
+        if entry.path == "same" {
+            return elsewhere(entry);
+        }
+        let time = [edited.ctime(), edited.ctime_nsec(), edited.mtime(), 5];
+        let [c, cn, m, mn] = time.map(|time| time as u32);
+        let inode = [edited.dev() as u32, edited.ino() as u32];
+        let (uid, gid) = (edited.uid(), edited.gid());
+        [c, cn, m, mn, inode[0], inode[1], entry.mode, uid, gid, 6]
+    };
+    let written = fixture.source.join(".git/index");
+    write(&written, &index(2, &tracked, recorded, &UNCHECKED));
+    at(&written, new);
+    let acquisition = MemoryAcquisition::default();
+    acquisition.before("put_entries", 1, move || {
+        let over = Duration::from_secs(new + 1);
+        std::thread::sleep(over.saturating_sub(seconds()));
+    });
+    let store = support::storage(Arc::new(MemoryMetadata::default()));
+    let done = fixture.run_with(&store, &MemoryHistory::default(), &acquisition);
+    let imported = Imported { store, done };
+    let inode = imported.inode("same");
+    let expected = index(
+        2,
+        &tracked,
+        |entry| match entry.path {
+            "same" => {
+                let time = new as u32;
+                [time, 5, time, 5, 0, inode, entry.mode, 501, 20, entry.len]
+            }
+            _ => unknown(entry),
+        },
+        &UNCHECKED,
+    );
+    assert_eq!(imported.file(".git/index"), (expected, new as i64 + 1));
+}
+
 /// git does not look at a file whose stat data is the entry's and older than
 /// the index; nor does Init. The object of these entries is no file's here,
 /// which tells an entry taken over from one compared.

@@ -119,13 +119,18 @@ impl KernelSession {
         // and a user mount that asked for it admits others too (#1207).
         options.acl = SessionACL::All;
         options.n_threads = Some(crate::RECEIVE_SLOTS);
-        // The session takes the only descriptor: losing it aborts the connection.
+        let notices = match device.try_clone() {
+            Ok(notices) => notices,
+            Err(cause) => return Err(session.abandon_with(proof, AttachPhase::Handshake, cause)),
+        };
+        // The session takes the descriptor; the other one goes with its
+        // invalidator. Losing both aborts the connection.
         let kernel = match Session::from_fd(filesystem, device, SessionACL::All, options) {
             Ok(kernel) => kernel,
             Err(cause) => return Err(session.abandon_with(proof, AttachPhase::Handshake, cause)),
         };
         session.negotiation = negotiated.get().copied();
-        let invalidator = super::Invalidator::new(kernel.notifier(), identity);
+        let invalidator = super::Invalidator::new(kernel.notifier(), notices, identity);
         session.invalidator = Some(invalidator.clone());
         let owner_id = session.mount.owner_id();
         // Started before any request is served; it ends with the callbacks.

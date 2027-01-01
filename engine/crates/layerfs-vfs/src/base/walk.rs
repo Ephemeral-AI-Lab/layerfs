@@ -46,6 +46,11 @@ const LISTED_ENTRIES: usize = 256;
 const LISTED_BYTES: usize = 64 * 1024;
 /// Multi-leaf directory scans tracked across all Workspaces (at most ~19 KiB).
 const DIR_SCANS: usize = 32;
+/// Directories whose looked-at pages are kept, across all Workspaces.
+const FOLDERS: usize = 32;
+/// Pages of a directory looked at in one demand, about 256 names each: as
+/// many names as one planned level asks the values of.
+const LEAVES_AT_ONCE: usize = 4;
 /// Most serials one bounded inode-leaf prefetch wave examines from cached
 /// directory leaves (matches 32 directory leaves of ~256 entries).
 const PREFETCH_INODE_SERIALS: usize = 8_192;
@@ -131,6 +136,89 @@ impl DirScans {
     }
 }
 
+/// The directories whose files were asked for last, for programs that go
+/// through one against the order of its names, as one with a stack of its own
+/// does. [`DirScans`] has nothing for them: all it reads lies after the name
+/// asked for, where they have been.
+#[derive(Default)]
+pub(crate) struct Folders(VecDeque<(Binding, Seen)>);
+
+/// The whole pages of one directory that were looked at, by the branch above
+/// them.
+#[derive(Clone, Default)]
+pub(crate) struct Seen {
+    /// The name asked for last.
+    last: Option<Box<[u8]>>,
+    /// Looks that went back one after the other.
+    times: u8,
+    /// Whether a program goes back here: two looks did, or the first one came
+    /// from a folder where it did, and none went forward since.
+    sure: bool,
+    branch: Option<ObjectId>,
+    /// One bit for each child of `branch`.
+    taken: Vec<u64>,
+}
+impl Seen {
+    /// How many pages to take beside the one asked for: none for the first
+    /// files a program asks of a directory, more once it keeps coming back.
+    pub(crate) fn more(&self) -> usize {
+        match self.times {
+            0..=3 => 0,
+            4..=6 => 1,
+            _ => LEAVES_AT_ONCE - 1,
+        }
+    }
+    pub(crate) fn holds(&self, branch: ObjectId, place: usize) -> bool {
+        self.branch == Some(branch)
+            && (self.taken.get(place / 64)).is_some_and(|bits| (bits >> (place % 64)) & 1 == 1)
+    }
+}
+impl Folders {
+    /// Notes a look for `name` in `folder`, whose length nothing remembers.
+    /// What was seen of the folder, when a program goes back through it. One
+    /// look back does not tell: of files asked for in no order, every other one
+    /// lies before the last.
+    pub(crate) fn look(&mut self, folder: Binding, name: &[u8]) -> Option<Seen> {
+        let at = self.0.iter().rposition(|(seen, _)| *seen == folder);
+        let mut seen = at
+            .and_then(|at| self.0.remove(at))
+            .map_or_else(Seen::default, |(_, seen)| seen);
+        match seen.last.as_deref() {
+            Some(last) if name < last => {
+                seen.times = seen.times.saturating_add(1);
+                seen.sure |= seen.times > 1;
+            }
+            Some(_) => (seen.times, seen.sure) = (0, false),
+            None => {
+                seen.sure = self.0.back().is_some_and(|(_, before)| before.sure);
+                seen.times = u8::from(seen.sure);
+            }
+        }
+        seen.last = Some(name.into());
+        if self.0.len() == FOLDERS {
+            self.0.pop_front();
+        }
+        self.0.push_back((folder, seen.clone()));
+        seen.sure.then_some(seen)
+    }
+    /// The pages at `places` of `branch` were looked at.
+    pub(crate) fn took(&mut self, folder: Binding, branch: ObjectId, places: &[usize]) {
+        let Some((_, seen)) = self.0.iter_mut().rev().find(|(seen, _)| *seen == folder) else {
+            return;
+        };
+        if seen.branch != Some(branch) {
+            seen.branch = Some(branch);
+            seen.taken.clear();
+        }
+        for place in places {
+            if seen.taken.len() <= place / 64 {
+                seen.taken.resize(place / 64 + 1, 0);
+            }
+            seen.taken[place / 64] |= 1 << (place % 64);
+        }
+    }
+}
+
 /// The walks one cache allowance follows, the one heard of last at the end.
 /// They live with the cache and not with a client, as its read streams do.
 #[derive(Default)]
@@ -152,6 +240,8 @@ struct Walk {
     looks_at_files: bool,
     /// The directories of its last window, when that asked for no lengths.
     unmeasured: Vec<u64>,
+    /// The last directory with files whose lengths it asked for.
+    measured: Option<u64>,
 }
 impl Walk {
     fn new(root: ObjectId) -> Self {
@@ -163,6 +253,7 @@ impl Walk {
             window: 0,
             looks_at_files: false,
             unmeasured: Vec::new(),
+            measured: None,
         }
     }
 }
@@ -193,6 +284,7 @@ impl Walks {
         walk.more = None;
         walk.window = 0;
         walk.unmeasured.clear();
+        walk.measured = None;
         (walk, false)
     }
 
@@ -221,6 +313,14 @@ impl Walks {
             walk.looks_at_files = true;
             std::mem::take(&mut walk.unmeasured)
         })
+    }
+    /// The walk that looked at a file of `directory` has the lengths of its last
+    /// window, whose last directory with files is `last`.
+    fn measured(&mut self, root: ObjectId, directory: u64, last: Option<u64>) {
+        let walk = (self.0.iter_mut()).find(|walk| walk.root == root && walk.last == directory);
+        if let Some(walk) = walk {
+            walk.measured = last;
+        }
     }
 }
 
@@ -378,7 +478,8 @@ impl BaseView {
             walk.ahead.extend(below.map(|(_, entry)| entry.serial));
         }
         if walk.looks_at_files {
-            return self.measure(&read);
+            walk.measured = self.measure(&read, walk.measured)?;
+            return Ok(());
         }
         walk.unmeasured = read.iter().map(|directory| directory.serial).collect();
         Ok(())
@@ -404,11 +505,14 @@ impl BaseView {
             return Ok(());
         }
         let view = self.with_client(client.guessing());
-        view.measure(&view.listed(&window)?.0)
+        let last = view.measure(&view.listed(&window)?.0, None)?;
+        client.state()?.walks.measured(root, directory, last);
+        Ok(())
     }
 
-    /// Remembers the lengths of the files of `read`, asked for in one demand.
-    fn measure(&self, read: &[Listed]) -> WorkspaceResult<()> {
+    /// Remembers the lengths of the files of `read`, asked for in one demand, and
+    /// that these directories follow `before`. The last one with files.
+    fn measure(&self, read: &[Listed], mut before: Option<u64>) -> WorkspaceResult<Option<u64>> {
         let client = self.client();
         let files = read
             .iter()
@@ -426,8 +530,17 @@ impl BaseView {
                 })
                 .collect();
             client.remember_siblings((self.identity().0, directory.serial), &siblings)?;
+            if !siblings.is_empty() {
+                let mut state = client.state()?;
+                if let Some(before) = before {
+                    state
+                        .streams
+                        .follows((self.identity().0, before), directory.serial);
+                }
+                before = Some(directory.serial);
+            }
         }
-        Ok(())
+        Ok(before)
     }
 
     /// Directories following `after` in `directory` that are already in memory,

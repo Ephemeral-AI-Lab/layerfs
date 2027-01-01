@@ -889,31 +889,60 @@ fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() 
     b.overlay.reply_attempted(publication).unwrap();
     assert_eq!(b.content(serial), b"visited twice");
 
-    // An input and a descriptor that do not agree are refused with no effect:
-    // a write without its handle, and a named operation through one.
+    // Without a descriptor a write names the file by the kernel's lookup
+    // reference alone: a mount that is asked no OPEN sends every write so.
+    let bare = || KernelInput::Write {
+        position: Position::At(0),
+        data: b"VISITED".as_slice().into(),
+        cached: false,
+    };
+    let outcome = mutate(&b, resident(&b), through(11, None, bare(), None));
+    let Ok(JobOutcome::Applied { publication, .. }) = outcome.result else {
+        panic!("the write without a descriptor was not published: {outcome:?}")
+    };
+    b.overlay.reply_attempted(publication).unwrap();
+    assert_eq!(b.content(serial), b"VISITED twice");
+
+    // Nothing below has an effect.
     let before = snapshot(&b);
     let other = b.workspace.next_serial(&b.allocator).unwrap();
+    // The same write to a file this mount never looked up.
+    let unknown = KernelVisitRequest {
+        serial: other,
+        ..through(20, None, bare(), None)
+    };
+    let outcome = mutate(&b, resident(&b), unknown);
+    assert!(
+        matches!(
+            outcome.result,
+            Err(WorkspaceError::Overlay(OverlayError::Stale))
+        ),
+        "a write without a descriptor or a lookup reference: {outcome:?}"
+    );
+    assert_eq!(snapshot(&b), before, "the write to an unknown file");
     // A mapped store names its offset: it has no end position.
-    let store_at_end = KernelInput::Write {
+    let store_at_end = || KernelInput::Write {
         position: Position::End,
         data: b"never".as_slice().into(),
         cached: true,
     };
-    for request in [
-        through(11, None, write(), None),
-        through(19, Some(file.owner_id()), store_at_end, None),
-        through(
-            12,
-            Some(file.owner_id()),
-            KernelInput::Named(mkdir(1, "never")),
-            Some(other),
-        ),
-    ] {
-        assert!(matches!(
-            mutate(&b, resident(&b), request).result,
-            Ok(JobOutcome::Refused(Refusal::Invalid))
-        ));
+    for handle in [Some(file.owner_id()), None] {
+        let outcome = mutate(&b, resident(&b), through(19, handle, store_at_end(), None));
+        assert!(
+            matches!(outcome.result, Ok(JobOutcome::Refused(Refusal::Invalid))),
+            "a mapped store at the end, descriptor {handle:?}: {outcome:?}"
+        );
     }
+    let named_through = KernelInput::Named(mkdir(1, "never"));
+    let outcome = mutate(
+        &b,
+        resident(&b),
+        through(12, Some(file.owner_id()), named_through, Some(other)),
+    );
+    assert!(
+        matches!(outcome.result, Ok(JobOutcome::Refused(Refusal::Invalid))),
+        "a named operation through a descriptor: {outcome:?}"
+    );
     // A handle that is not this mount's descriptor of that inode is no visit.
     assert!(matches!(
         mutate(

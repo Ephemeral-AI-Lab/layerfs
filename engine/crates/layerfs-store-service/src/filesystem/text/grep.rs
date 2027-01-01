@@ -126,8 +126,8 @@ impl Options {
             return false;
         };
         bytes.len() <= MATCH_BYTES
-            && !bytes.contains(&0)
-            && !(cr && bytes.contains(&b'\r'))
+            && memchr::memchr(0, bytes).is_none()
+            && !(cr && memchr::memchr(b'\r', bytes).is_some())
             && std::str::from_utf8(bytes).is_ok_and(|text| !find.is_match(text))
     }
 

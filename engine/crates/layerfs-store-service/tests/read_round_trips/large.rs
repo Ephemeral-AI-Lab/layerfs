@@ -44,9 +44,11 @@ const NONE: Counts = [0, 0, 0, 0];
 ///   takes the range read's trip); `grep.large` stays within [`SPREAD`].
 /// - #412: a read finds the caches the last call left: statements
 ///   `glob.large.warm` 22 → 15.
+/// - layerfs-project#461: a grep reads its files in the order their packs hold
+///   them: `grep.large` SQLite cold 226 → 215, warm 186 → 135 statements.
 const SQLITE: &[Pin] = &[
-    pin("grep.large.cold", NONE, [0, 0, 226, 5], NONE),
-    pin("grep.large.warm", NONE, [0, 0, 186, 5], NONE),
+    pin("grep.large.cold", NONE, [0, 0, 215, 5], NONE),
+    pin("grep.large.warm", NONE, [0, 0, 135, 5], NONE),
     pin("glob.large.cold", NONE, [0, 0, 40, 5], NONE),
     pin("glob.large.warm", NONE, [0, 0, 15, 5], NONE),
 ];

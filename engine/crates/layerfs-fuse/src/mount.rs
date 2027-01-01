@@ -399,13 +399,24 @@ pub fn writeback_absent(error: &io::Error) -> bool {
 pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Result<Negotiation> {
     let offered = config.capabilities();
     let defaults = InitFlags::FUSE_ASYNC_READ | InitFlags::FUSE_BIG_WRITES;
-    if !offered.contains(defaults) {
-        return Err(io::Error::new(
+    let absent = || {
+        io::Error::new(
             io::ErrorKind::Unsupported,
             "required kernel capability absent",
-        ));
+        )
+    };
+    if !offered.contains(defaults) {
+        return Err(absent());
     }
-    let mut selected = defaults | (offered & InitFlags::FUSE_MAX_PAGES);
+    // Without writeback OPEN is answered `ENOSYS`: only a kernel that offers
+    // this takes the answer as "open files yourself".
+    let unasked = if writeback {
+        InitFlags::empty()
+    } else {
+        InitFlags::FUSE_NO_OPEN_SUPPORT
+    };
+    config.add_capabilities(unasked).map_err(|_| absent())?;
+    let mut selected = defaults | unasked | (offered & InitFlags::FUSE_MAX_PAGES);
     let background = if writeback {
         config
             .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)

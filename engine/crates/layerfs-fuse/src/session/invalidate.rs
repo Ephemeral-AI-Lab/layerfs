@@ -10,15 +10,28 @@ use crate::attributes::Identity;
 use fuser::{Errno, Notifier};
 use std::{
     ffi::OsStr,
-    io,
+    fs::File,
+    io::{self, Write},
+    os::fd::OwnedFd,
     sync::{mpsc, Arc, OnceLock},
     thread,
 };
+
+/// Any name a folder may have: [`Invalidator::answered`] asks for its
+/// folder's lock, not for the name. A file of this name is looked up again.
+const ANY_NAME: &[u8] = b".layerfs";
+
+/// `FUSE_NOTIFY_INVAL_ENTRY` and its flag `FUSE_EXPIRE_ONLY` (ABI 7.38).
+const INVAL_ENTRY: i32 = 3;
+const EXPIRE_ONLY: u32 = 1;
 
 /// Sends entry and inode invalidations to one mounted connection.
 #[derive(Clone)]
 pub struct Invalidator {
     notifier: Notifier,
+    /// The connection `notifier` writes to, for [`Self::expire`], which it
+    /// does not have. As `notifier` does, it keeps the connection open.
+    device: Arc<File>,
     identity: Identity,
 }
 
@@ -27,8 +40,13 @@ fn errno(errno: Errno) -> io::Error {
 }
 
 impl Invalidator {
-    pub(super) fn new(notifier: Notifier, identity: Identity) -> Self {
-        Self { notifier, identity }
+    pub(super) fn new(notifier: Notifier, device: OwnedFd, identity: Identity) -> Self {
+        let device = Arc::new(device.into());
+        Self {
+            notifier,
+            device,
+            identity,
+        }
     }
 
     /// Drops the attributes and every cached page (or directory listing) of
@@ -36,6 +54,23 @@ impl Invalidator {
     pub fn inode(&self, serial: u64) -> io::Result<()> {
         let inode = self.identity.inode(serial).map_err(errno)?;
         self.notifier.inval_inode(inode, 0, 0)
+    }
+
+    /// Drops the attributes of the folder with this serial, not its listing:
+    /// the kernel asks for them before the next step into it.
+    pub fn attributes(&self, serial: u64) -> io::Result<()> {
+        let inode = self.identity.inode(serial).map_err(errno)?;
+        self.notifier.inval_inode(inode, -1, 0)
+    }
+
+    /// Returns once the kernel took in every LOOKUP answer this folder was
+    /// sent before the call. The kernel makes the inode an answer names only
+    /// when the program that asked runs again, and until then an
+    /// [`Self::inode`] of it finds nothing to drop. The program holds the
+    /// folder's lock from its question to that point, and an entry
+    /// notification takes the same lock.
+    pub fn answered(&self, folder: u64) -> io::Result<()> {
+        self.entry_bytes(folder, ANY_NAME)
     }
 
     /// Drops the cached binding of `name` in the directory with this serial.
@@ -48,6 +83,31 @@ impl Invalidator {
         use std::os::unix::ffi::OsStrExt;
         let inode = self.identity.inode(parent).map_err(errno)?;
         self.notifier.inval_entry(inode, OsStr::from_bytes(name))
+    }
+
+    /// Ends the lifetime of the cached binding of `name`: the kernel looks it
+    /// up before it uses it again. The binding, its file and the pages stay,
+    /// and are used on when the answer is the same file. A kernel before 6.2
+    /// does not know the flag and drops them ([`Self::entry_bytes`]).
+    pub fn expire(&self, parent: u64, name: &[u8]) -> io::Result<()> {
+        let inode = self.identity.inode(parent).map_err(errno)?;
+        let long = |_| io::Error::from(io::ErrorKind::InvalidInput);
+        // `fuse_out_header`, `fuse_notify_inval_entry_out`, the name, a NUL.
+        let mut notice = vec![0; 32];
+        notice.extend_from_slice(name);
+        notice.push(0);
+        let length = u32::try_from(notice.len()).map_err(long)?;
+        let name = u32::try_from(name.len()).map_err(long)?;
+        notice[..4].copy_from_slice(&length.to_ne_bytes());
+        notice[4..8].copy_from_slice(&INVAL_ENTRY.to_ne_bytes());
+        notice[16..24].copy_from_slice(&inode.0.to_ne_bytes());
+        notice[24..28].copy_from_slice(&name.to_ne_bytes());
+        notice[28..32].copy_from_slice(&EXPIRE_ONLY.to_ne_bytes());
+        // One write is one notification, taken whole or refused.
+        match (&*self.device).write_all(&notice) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            sent => sent,
+        }
     }
 }
 

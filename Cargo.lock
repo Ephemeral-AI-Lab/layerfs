@@ -938,6 +938,7 @@ dependencies = [
  "layerfs-storage",
  "layerfs-telemetry",
  "layerfs-vfs",
+ "memchr",
  "nix",
  "postgres",
  "regex",

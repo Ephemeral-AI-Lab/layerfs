@@ -88,7 +88,9 @@ would skip the base names between
 | ctime | Not stored: portable metadata reports mtime as ctime | — |
 
 `SetAttributes` addresses a serial; `SetOpenAttributes` an open descriptor,
-which also works on a removed file. A smaller size is a logical cut-off:
+which also works on a removed file. So do `SetAttributes` and the writes of a
+kernel request without a descriptor: the kernel's reference on the file, which
+the visit has checked, stands for it. A smaller size is a logical cut-off:
 discarded bytes are hidden at once and never read again after a regrow.
 Access checks belong to the mount's default-permissions identity
 ([`attributes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/attributes.rs),
@@ -209,8 +211,10 @@ inode is still `InvalidRecord`.
 ## Kernel mutations
 
 `kernel_mutation_visit` wraps the ordinary `NamespaceJob` in one owner job.
-The descriptor the kernel names becomes the `OpenFile` of a handle-addressed
-operation; on publication, `effect` hands the reply its kernel custody
+The descriptor a request names (writeback mounts and NFS) becomes the
+`OpenFile` of a handle-addressed operation; a request without one names the
+file by its serial (`Write`, `Store` for a mapped store, `SetAttributes`). On
+publication, `effect` hands the reply its kernel custody
 ([`mutation.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/mutation.rs)).
 
 | Operation | Custody the applied reply takes |

@@ -138,7 +138,7 @@ impl Overlay {
             // LOOKUP of it gives the extra one back, as one answered by
             // `entry_taken`.
             for entry in &offer.handled {
-                self.add_kernel_lookup(directory.mount, entry.serial)?;
+                self.add_kernel_lookup(directory.mount, entry.serial, directory.serial)?;
                 if entry.directory {
                     self.set_kernel_parent(
                         directory.mount,

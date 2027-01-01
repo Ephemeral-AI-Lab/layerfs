@@ -210,6 +210,8 @@ pub struct CommitSuccess {
     /// in its place (a merge, clean or with markers); the kernel may cache
     /// what changed between them.
     pub replaced: Option<(ObjectId, ObjectId)>,
+    /// What changed between them, when the walk before the install kept it.
+    pub announced: Option<super::announced::Announced>,
 }
 /// No part of an original failed attempt is inferred from a subsequent read.
 #[derive(Debug)]

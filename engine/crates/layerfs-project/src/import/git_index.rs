@@ -157,8 +157,6 @@ pub(crate) struct Written {
 pub(crate) struct GitIndexes {
     user: CommandUser,
     source: PathBuf,
-    /// When this Init began, in seconds, before it read any tracked file.
-    began: i64,
     /// Where `copies` is made.
     directory: PathBuf,
     /// The indexes one behind the other, in a file without a name; none
@@ -174,11 +172,9 @@ impl GitIndexes {
     /// The indexes of `source`, for mounts that show every file as `user`'s,
     /// copied to a file in `directory`.
     pub(crate) fn new(source: &Path, user: CommandUser, directory: PathBuf) -> Self {
-        let began = SystemTime::now().duration_since(UNIX_EPOCH);
         Self {
             user,
             source: source.to_owned(),
-            began: began.map_or(0, |began| began.as_secs() as i64),
             directory,
             copies: None,
             chains: Vec::new(),
@@ -384,6 +380,8 @@ impl GitIndexes {
         let Some(mut copies) = self.copies.as_ref() else {
             return Ok(written);
         };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |now| now.as_secs() as i64);
         for index in &self.indexes {
             let Some(position) = index.position.get() else {
                 continue;
@@ -420,11 +418,11 @@ impl GitIndexes {
             };
             // git reads a file again whose recorded time is not older than
             // its index: a change within that second would show the same
-            // time. What Init compared can change in a mount only after Init
-            // began, so an index that is not newer than a file it was written
-            // with moves behind it, and no index moves past that beginning.
+            // time. What Init compared can change in a mount only after this
+            // Save is published, so an index that is not newer than a file it
+            // was written with moves behind it, and no index moves past now.
             let own = index.stamp.mtime;
-            let mtime_seconds = own.max(i64::from(newest) + 1).min(self.began);
+            let mtime_seconds = own.max(i64::from(newest) + 1).min(now);
             written.push(Written {
                 position: *position,
                 root,

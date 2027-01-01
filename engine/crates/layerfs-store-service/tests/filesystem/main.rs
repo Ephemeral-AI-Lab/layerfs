@@ -1,6 +1,7 @@
 mod glob_patterns;
 mod grep_lines;
 mod grep_reads;
+mod grep_windows;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;

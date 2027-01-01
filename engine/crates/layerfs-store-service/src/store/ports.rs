@@ -7,7 +7,10 @@ use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, ObjectId, VerifiedObject,
 };
 use layerfs_history::{HistoryError, ReserveRequest, WorkspaceId};
-use layerfs_storage::{read::CapturedLocators, StorageError};
+use layerfs_storage::{
+    read::{CapturedLocators, Place, Scan},
+    StorageError,
+};
 use layerfs_vfs::{
     CanonicalClient, FileLengths, InodeSerials, SiblingReads, Workspace, WorkspaceError,
     WorkspaceResult,
@@ -373,6 +376,25 @@ impl StorePorts {
     ) -> Result<Vec<ObjectRead>, Arc<PortError>> {
         self.attempt(|| each(ids.len(), self.reader()?.objects_each_with(cache, ids)?))
     }
+    /// [`ReadSession::places`].
+    pub fn places(&self, ids: &[ObjectId]) -> Result<Option<Vec<Option<Place>>>, Arc<PortError>> {
+        self.attempt(|| self.reader()?.places(ids))
+    }
+    /// [`ReadSession::window`]. What only its files are to blame for
+    /// ([`PortError::object_owned`]) is no failure of this operation: the page
+    /// that asks may end before them.
+    pub fn window(
+        &self,
+        window: &mut Scan,
+        ids: &[ObjectId],
+        places: &[Option<Place>],
+        take: &mut dyn FnMut(usize, layerfs_storage::StorageResult<&[u8]>),
+    ) -> Result<usize, Arc<PortError>> {
+        self.attempt_keeping(
+            || self.reader()?.window(window, ids, places, take),
+            |error| !error.object_owned(),
+        )
+    }
     /// Whether the Store pays a round trip per demand and reads a grouped
     /// demand in one (PostgreSQL; `Store::batched_reads`).
     pub fn batched_reads(&self) -> bool {
@@ -523,7 +545,7 @@ impl SiblingReads for StorePorts {
 impl StorePorts {
     fn sibling_objects(&self, ids: &[ObjectId]) -> ContentResult<Vec<VerifiedRead>> {
         self.attempt(|| {
-            let results = each(ids.len(), self.reader()?.objects_each_verified(ids)?)?;
+            let results = each(ids.len(), self.reader()?.small_files(ids)?)?;
             if let Some(Err(cause)) = results.first() {
                 return Err(cause.clone());
             }

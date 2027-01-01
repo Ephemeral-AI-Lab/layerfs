@@ -35,6 +35,15 @@ fn absent() -> Errno {
         unsupported::Absent::NotImplemented => Errno::ENOSYS,
     }
 }
+impl KernelFilesystem {
+    /// The engine's descriptor a request names. Only a writeback mount has
+    /// them: on any other the kernel opens files without asking (`open`), its
+    /// handles name nothing, and the reference its lookups hold until FORGET
+    /// says that a file is in use.
+    fn descriptor(&self, handle: FileHandle) -> Option<u64> {
+        self.writeback.then_some(handle.0)
+    }
+}
 
 impl Filesystem for KernelFilesystem {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
@@ -94,7 +103,7 @@ impl Filesystem for KernelFilesystem {
             permit,
             req.unique().0,
             serial,
-            handle.map(|handle| handle.0),
+            handle.and_then(|handle| self.descriptor(handle)),
             KernelReadOperation::Getattr { serial },
             reply,
         );
@@ -120,6 +129,13 @@ impl Filesystem for KernelFilesystem {
     }
     fn open(&self, req: &Request, inode: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let _timed = self.shared.accounting.timed(Opcode::Open);
+        // `ENOSYS` is sticky: the kernel opens every later file by itself,
+        // keeps its pages (`FOPEN_KEEP_CACHE`) and sends no RELEASE for it.
+        // A writeback mount needs each: its drain opens the files that are
+        // open for writing.
+        if !self.writeback {
+            return self.refuse(Opcode::Open, reply, ReplyOpen::error, absent());
+        }
         let Some((permit, reply)) =
             self.receive_request(Opcode::Open, ReadReply::Open(reply, false), 0)
         else {
@@ -170,7 +186,7 @@ impl Filesystem for KernelFilesystem {
             permit,
             req.unique().0,
             serial,
-            Some(handle.0),
+            self.descriptor(handle),
             KernelReadOperation::Data { serial },
             reply,
         );
@@ -186,6 +202,11 @@ impl Filesystem for KernelFilesystem {
         reply: ReplyEmpty,
     ) {
         let _timed = self.shared.accounting.timed(Opcode::Release);
+        // The close of a file that CREATE opened before the first OPEN was
+        // answered; CREATE recorded no descriptor.
+        let Some(handle) = self.descriptor(handle) else {
+            return self.inline(Opcode::Release, reply, ReplyEmpty::error, ReplyEmpty::ok);
+        };
         let Some((permit, reply)) =
             self.receive_reply(Opcode::Release, 0, reply, ReplyEmpty::error)
         else {
@@ -202,7 +223,7 @@ impl Filesystem for KernelFilesystem {
                     let serial =
                         serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
                     let services = shared.request()?;
-                    drop(services.close_file(mount, serial, handle.0).await?);
+                    drop(services.close_file(mount, serial, handle).await?);
                     Ok::<_, layerfs_vfs::ports::mount::ServiceError>(())
                 }
                 .await;
@@ -218,7 +239,7 @@ impl Filesystem for KernelFilesystem {
                             mount,
                             KernelInput::Release {
                                 inode: inode.0,
-                                handle: handle.0,
+                                handle,
                                 directory: false,
                             },
                             error,
@@ -345,7 +366,8 @@ impl Filesystem for KernelFilesystem {
     ) {
         let _timed = self.shared.accounting.timed(Opcode::Setattr);
         let serial = self.shared.identity.serial(inode);
-        let reply = MutationReply::Attr(reply, serial.unwrap_or(0));
+        let by_path = size.is_some() && handle.is_none();
+        let reply = MutationReply::Attr(reply, serial.unwrap_or(0), by_path);
         let Some((permit, reply)) =
             self.receive_reply(Opcode::Setattr, 0, reply, MutationReply::error)
         else {
@@ -369,9 +391,10 @@ impl Filesystem for KernelFilesystem {
             size,
             mtime,
         };
-        // Only a size change travels through the descriptor: it must keep
-        // working after the last name is removed.
-        let handle = handle.filter(|_| size.is_some()).map(|handle| handle.0);
+        // Only a size change travels through a descriptor.
+        let handle = handle
+            .filter(|_| size.is_some())
+            .and_then(|handle| self.descriptor(handle));
         let identity = (self.shared.identity.uid, self.shared.identity.gid);
         self.mutate(
             permit,
@@ -611,7 +634,7 @@ impl Filesystem for KernelFilesystem {
             permit,
             req.unique().0,
             serial,
-            Some(handle.0),
+            self.descriptor(handle),
             None,
             reply,
             Box::new(move |_| input),
@@ -629,14 +652,15 @@ impl Filesystem for KernelFilesystem {
     ) {
         let _timed = self.shared.accounting.timed(Opcode::Create);
         let writable = OpenFlags(flags).acc_mode() != OpenAccMode::O_RDONLY;
+        let open = self.writeback.then_some(writable);
         self.named(
             Opcode::Create,
             req.unique().0,
             parent,
             [name],
             0,
-            Some(writable),
-            MutationReply::Created(reply),
+            open,
+            MutationReply::Created(reply, open.is_some()),
             move |parent, [name], _| Ok(MutationInput::Named(create::create(parent, name, mode))),
         );
     }

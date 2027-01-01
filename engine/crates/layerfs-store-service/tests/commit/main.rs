@@ -24,6 +24,7 @@ mod reclaim;
 mod reclaim_pin;
 mod refused_again;
 mod relink_commit;
+mod removed_files;
 mod replaced_files;
 mod sealed_unlink;
 mod settle;

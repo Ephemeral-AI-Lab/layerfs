@@ -7,12 +7,28 @@ use crate::{BaseSource, CapturedReader, Inode, KernelMount, OpenFile, OperationO
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// One file's lookup row of the mount: its owner and the kernel's count of
-/// it, which only the mount's own root holds at zero.
+/// The folder of a lookup row whose file the kernel looked up in several
+/// folders, or in one this mount does not know. No file has this serial.
+pub(crate) const ANY_FOLDER: u64 = 0;
+/// In place of a lookup row's folder: no answer with the file is on its way
+/// to the kernel. No file has this serial.
+pub(crate) const ARRIVED: u64 = u64::MAX;
+/// One file's lookup row of the mount: its owner, the kernel's count of it,
+/// which only the mount's own root holds at zero, and the one folder whose
+/// LOOKUPs gave it out, else `ANY_FOLDER` or `ARRIVED`.
 #[derive(Clone, Copy)]
 pub(crate) struct KernelReference {
     pub owner: u64,
     pub count: u64,
+    pub folder: u64,
+}
+impl KernelReference {
+    /// Whether a request that names the file tells something new: the file
+    /// was given out once, so the kernel has its inode from that answer. Of
+    /// several answers one may still be on its way.
+    pub fn arrives(&self) -> bool {
+        self.count == 1 && self.folder != ARRIVED
+    }
 }
 /// One kernel-known directory's retained position: the mount owner that
 /// knows it, its parent and its name in that parent when it was recorded.
@@ -109,11 +125,9 @@ pub(crate) struct OpenState {
     /// Orphans no one holds whose release waits for others, with the payload
     /// cells each may hold (`reclaim/forgotten.rs`).
     pub forgotten: JournalMap<i64, usize>,
-    /// Files followed as appends for their whole-content digest (#364).
+    /// Files followed as appends for their whole-content digest (#364), at
+    /// most `FOLLOWED_FILES`.
     pub digests: JournalMap<i64, crate::generation::captured::digest::Digesting>,
-    /// The last file finished with no descriptor: serial, content sequence
-    /// and followed state, so its next chunked append resumes. One slot.
-    pub resumable: JournalMap<(), (i64, i64, crate::generation::captured::digest::Digesting)>,
     /// One attached/revoked mount, restored by whole-job rollback.
     pub mount: Option<(KernelMount, bool)>,
     /// Directory handles by owner; requests are (kernel mount owner, request).
@@ -138,7 +152,6 @@ impl OpenState {
         self.orphans.commit();
         self.forgotten.commit();
         self.digests.commit();
-        self.resumable.commit();
         self.directories.commit();
         self.operations.commit();
         self.captured.commit();
@@ -157,7 +170,6 @@ impl OpenState {
         self.orphans.rollback();
         self.forgotten.rollback();
         self.digests.rollback();
-        self.resumable.rollback();
         self.directories.rollback();
         self.operations.rollback();
         self.captured.rollback();

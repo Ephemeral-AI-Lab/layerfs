@@ -57,6 +57,9 @@ pub struct Published<'a> {
     pub detached: Option<&'a ViewStat>,
     /// The inode a RENAME moved.
     pub moved: Option<&'a ViewStat>,
+    /// The next install removes the addressed inode, which this mutation left
+    /// as it was: one that changed it refuses that install.
+    pub outgoing: bool,
 }
 pub(super) struct Custody {
     services: Arc<dyn RequestServices>,
@@ -192,6 +195,7 @@ impl KernelMutation {
             wcc: &outcome.wcc,
             detached: outcome.detached.as_ref(),
             moved: outcome.moved.as_ref(),
+            outgoing: outcome.outgoing,
         })
     }
     /// Keeps a decided mutation whose reply could not be composed. Its ticket

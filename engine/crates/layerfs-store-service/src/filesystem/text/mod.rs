@@ -2,4 +2,5 @@
 pub mod blame;
 pub mod grep;
 pub mod search;
+pub mod sift;
 pub mod window;

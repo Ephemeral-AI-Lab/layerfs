@@ -25,10 +25,8 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
     if pattern.is_empty() {
         return Err(invalid("pattern is empty"));
     }
-    // Whole texts are not searched on a SQLite Store, whose one reader the
-    // calls of a host worker share: a search that computes less between its
-    // demands leaves the small reads beside it fewer gaps to take it in.
-    let options = Options::of(args, pattern, cached.wide())?;
+    // Most files have no line for the page: each is searched as a whole first.
+    let options = Options::of(args, pattern, true)?;
     let path =
         if options.paths.is_empty() || args.get_text("path").is_some_and(|path| !path.is_empty()) {
             Some(optional_path(args)?)

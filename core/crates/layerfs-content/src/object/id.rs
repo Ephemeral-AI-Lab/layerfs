@@ -66,6 +66,12 @@ impl ObjectId {
         Self(*hasher.finalize().as_bytes())
     }
 
+    /// Identity of an object whose canonical bytes follow [`OBJECT_DOMAIN`] in
+    /// `separated`, as [`crate::payload_front`] begins them.
+    pub fn for_separated(separated: &[u8]) -> Self {
+        Self(*blake3::hash(separated).as_bytes())
+    }
+
     /// The same digest with the chunks of the hash laid out for its widest
     /// path. BLAKE3 hashes up to sixteen 1 KiB chunks at once, but only from
     /// one contiguous, aligned run: after the short separator alone, every

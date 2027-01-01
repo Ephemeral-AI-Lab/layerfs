@@ -148,6 +148,12 @@ pub struct Published {
     pub lost: Vec<ObjectId>,
 }
 
+/// Reads bytes of one pack at an offset.
+pub type ReadAt<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), PersistenceError> + 'a;
+/// A pack at its position, or why it cannot be had ([`PackPersistence::visit_packs`]).
+pub type VisitPack<'a> =
+    dyn FnMut(usize, Result<(usize, &mut ReadAt<'_>), PersistenceError>) -> bool + 'a;
+
 /// One attempted metadata operation's outcome.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PersistenceError {
@@ -331,6 +337,35 @@ pub trait PackPersistence: Send + Sync {
         _id: i64,
         _plan: &mut dyn PackReadPlan,
     ) -> Result<super::AcquiredPackRead, PersistenceError> {
+        Err(PersistenceError::BackendUnavailable)
+    }
+    /// [`Self::locate`] without the packs' descriptors, for a scan window,
+    /// which reads records by offset and checks no pack (layerfs-project#461).
+    fn locate_places(
+        &self,
+        ids: &[ObjectId],
+        out: &mut Vec<crate::location::ObjectLocation>,
+    ) -> Result<(), PersistenceError> {
+        let mut rows = Vec::new();
+        self.locate(ids, &mut rows)?;
+        out.extend(rows.into_iter().map(|row| row.location));
+        Ok(())
+    }
+    /// Whether [`Self::visit_packs`] is there. Where it is not, small files are
+    /// read as single objects are.
+    fn reads_ranges(&self) -> bool {
+        false
+    }
+    /// Offset reads of payload packs `ids`, in that order, for a scan window:
+    /// `visit` gets each pack's position and its length and reader, or why that
+    /// pack cannot be had (`Missing` when it is not there), and answers whether
+    /// to go on. What it reads is unauthenticated until the objects rebuilt from
+    /// it pass their id hash.
+    fn visit_packs(
+        &self,
+        _ids: &[i64],
+        _visit: &mut VisitPack<'_>,
+    ) -> Result<(), PersistenceError> {
         Err(PersistenceError::BackendUnavailable)
     }
     /// Reads the stored inode values of at most READ_OBJECT_LIMIT distinct

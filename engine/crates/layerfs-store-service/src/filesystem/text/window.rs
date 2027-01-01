@@ -66,12 +66,12 @@ impl Open {
 
 /// LF bytes in `bytes`, counted over the whole slice at once.
 pub(super) fn newlines(bytes: &[u8]) -> u64 {
-    bytes.iter().filter(|&&byte| byte == b'\n').count() as u64
+    memchr::memchr_iter(b'\n', bytes).count() as u64
 }
 
 /// The position just after the last LF in `bytes`, if any.
 pub(super) fn after_last_newline(bytes: &[u8]) -> Option<usize> {
-    bytes.iter().rposition(|&byte| byte == b'\n').map(|i| i + 1)
+    memchr::memrchr(b'\n', bytes).map(|i| i + 1)
 }
 
 /// The position after the `count`th LF in `bytes`, or `None` with the LFs it
@@ -289,12 +289,7 @@ impl std::io::Write for Feed<'_> {
 fn checked(bytes: &[u8], from: u64, size: u64, last: bool) -> (&str, bool) {
     let window = |at: usize| (from + at as u64) / WINDOW;
     let start = |w: u64| (w * WINDOW).saturating_sub(from) as usize;
-    // `contains` searches a whole slice at once; most text has no NUL.
-    let mut bad = bytes
-        .contains(&0)
-        .then(|| bytes.iter().position(|&byte| byte == 0))
-        .flatten()
-        .map(window);
+    let mut bad = memchr::memchr(0, bytes).map(window);
     let (text, valid) = match std::str::from_utf8(bytes) {
         Ok(text) => (Some(text), bytes.len()),
         Err(error) => {
@@ -440,7 +435,7 @@ pub(super) fn lines_in_from(
                 }
                 continue;
             }
-            match text[at..].find('\n') {
+            match memchr::memchr(b'\n', &bytes[at..]) {
                 Some(i) => {
                     open.take(&bytes[at..at + i + 1], prefix);
                     let end_offset = chunk_start + (at + i + 1) as u64;

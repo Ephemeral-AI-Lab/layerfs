@@ -186,7 +186,7 @@ impl Overlay {
                 return Err(OverlayError::Invalid("read-only descriptor"));
             }
         }
-        self.resume_digest(&state, changes)?;
+        let begins = self.begins_digest(&state, changes)?;
         let carried = self.carried_digests(&state, changes)?;
         let appended = self.appends(&state, changes)?;
         let mut inodes = 0_i64;
@@ -318,7 +318,7 @@ impl Overlay {
                 self.detach_orphan(&state, inode, left)?;
             }
         }
-        self.follow_digests(&state, changes, &carried)?;
+        self.follow_digests(&state, changes, begins, &carried)?;
         self.settle(&state, inodes, directory_entries)
     }
     /// Whether the job's write starts at or after the length its file had
@@ -348,6 +348,10 @@ impl Overlay {
 impl SourceRows<'_> {
     pub const fn source(&self) -> BaseSource {
         self.source
+    }
+    /// Whether the next install removes the file (`Overlay::outgoing`).
+    pub fn outgoing(&self, serial: u64) -> bool {
+        self.db.outgoing(serial)
     }
     /// Active generation for values this job will publish.
     pub const fn active(&self) -> Generation {

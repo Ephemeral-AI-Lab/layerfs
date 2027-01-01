@@ -52,28 +52,14 @@ impl Overlay {
         // A descriptor's row names the mount and the kernel request that
         // receives it.
         let (kernel, key) = (mount.owner, i64::from_be_bytes(request));
-        let file = match (created, open) {
-            (true, Some(writable)) => {
-                // Read first: a borrow in the condition would last through
-                // the other branch, which changes the same state.
-                let retained = self.open.borrow().files.retained((mount.owner, key));
-                if let Some(file) = retained {
-                    Some(file)
-                } else {
-                    self.insert_kernel_lookup(mount, serial, 1)?;
-                    Some(self.retain_file(kernel, key, serial, writable)?)
-                }
-            }
-            (true, None) => {
-                self.insert_kernel_lookup(mount, serial, 1)?;
-                None
-            }
-            (false, open) => {
-                self.add_kernel_lookup(mount, serial)?;
-                open.map(|writable| self.retain_file(kernel, key, serial, writable))
-                    .transpose()?
-            }
-        };
+        if created {
+            self.insert_kernel_lookup(mount, serial, 1, parent)?;
+        } else {
+            self.add_kernel_lookup(mount, serial, parent)?;
+        }
+        let file = open
+            .map(|writable| self.retain_file(kernel, key, serial, writable))
+            .transpose()?;
         // The one binding this job published for the entry.
         let name = changes.directory_entries.iter().find(|entry| {
             entry.parent == parent
@@ -94,16 +80,13 @@ impl Overlay {
         }
         Ok(KernelApplied { publication, file })
     }
-    /// Prepares kernel custody before `apply_checked` runs in the same
-    /// transaction: retires synthetic kernel references on a detached
-    /// (`nlink == 0`) inode ahead of `detach_orphan`, and opens a created
-    /// regular file's descriptor ahead of `follow_digests`.
+    /// Before `apply_checked` runs in the same transaction: retires synthetic
+    /// kernel references on a detached (`nlink == 0`) inode ahead of
+    /// `detach_orphan`.
     pub fn prepare_kernel_mutation(
         &self,
         mount: KernelMount,
-        request: [u8; 8],
         changes: &Changes,
-        effect: KernelEffect,
         retire_unlinked: bool,
         unlinked_handle: Option<u64>,
     ) -> OverlayResult<()> {
@@ -129,23 +112,6 @@ impl Overlay {
                 }
                 self.open.borrow_mut().parents.remove(serial);
                 self.drop_kernel_lookup(mount, serial)?;
-            }
-        }
-        if let KernelEffect::Open {
-            serial, writable, ..
-        } = effect
-        {
-            if changes.created == Some(serial) {
-                if !changes.inodes.iter().any(|inode| {
-                    inode.serial == serial
-                        && inode.nlink != 0
-                        && inode.kind == crate::InodeKind::File
-                }) {
-                    return Err(OverlayError::Invalid("kernel entry final"));
-                }
-                let key = i64::from_be_bytes(request);
-                self.insert_kernel_lookup(mount, serial, 1)?;
-                self.retain_file(mount.owner, key, serial, writable)?;
             }
         }
         Ok(())

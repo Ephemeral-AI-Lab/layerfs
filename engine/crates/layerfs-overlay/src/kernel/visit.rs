@@ -4,9 +4,12 @@
 //! cannot run inside it. A visit that cannot decide changes nothing; its
 //! request holds nothing until it visits again.
 use crate::{
-    db::integer, inode, BaseSource, Changes, InodeKind, KernelApplied, KernelDecision,
-    KernelEffect, KernelMount, KernelObservation, LocalRead, OpenFile, Overlay, OverlayError,
-    OverlayResult, SourceRows, WorkspaceState,
+    db::integer,
+    inode,
+    open::{ANY_FOLDER, ARRIVED},
+    BaseSource, Changes, InodeKind, KernelApplied, KernelDecision, KernelEffect, KernelMount,
+    KernelObservation, LocalRead, OpenFile, Overlay, OverlayError, OverlayResult, SourceRows,
+    WorkspaceState,
 };
 
 /// The kernel's own reference on the inode a kernel request names.
@@ -97,8 +100,12 @@ impl Overlay {
                 .map(|(held, _)| held)
                 .filter(|held| held.directory.mount == mount && held.directory.serial == serial)
         };
+        let mut arrives = false;
         let value = match held {
-            Held::Lookup => open.kernel_reference(mount.owner, serial).map(|_| 1),
+            Held::Lookup => open.kernel_reference(mount.owner, serial).map(|row| {
+                arrives = row.arrives();
+                1
+            }),
             Held::File(handle) => file(handle).map(|(file, _)| i64::from(file.writable)),
             Held::Handle(handle) => {
                 if file(handle).is_some() || directory(handle).is_some() {
@@ -110,6 +117,13 @@ impl Overlay {
             Held::Directory(handle) => directory(handle).map(|held| held.floor as i64),
         }
         .ok_or(OverlayError::Stale)?;
+        drop(open);
+        if arrives {
+            let mut open = self.open.borrow_mut();
+            if let Some(row) = open.kernel.rows.get_mut(&serial) {
+                row.folder = ARRIVED;
+            }
+        }
         Ok((state, value))
     }
 
@@ -134,7 +148,7 @@ impl Overlay {
             match live_leaf {
                 None => Ok(None),
                 Some(false) => Err(OverlayError::Stale),
-                Some(true) => self.add_kernel_lookup(mount, serial).map(Some),
+                Some(true) => self.add_kernel_lookup(mount, serial, ANY_FOLDER).map(Some),
             }
         })
     }
@@ -222,7 +236,7 @@ impl Overlay {
                 if inode.nlink == 0 && inode.serial != mount.root {
                     return Err(OverlayError::Missing);
                 }
-                self.add_kernel_lookup(mount, inode.serial)?;
+                self.add_kernel_lookup(mount, inode.serial, serial)?;
                 if inode.kind == InodeKind::Directory {
                     self.set_kernel_parent(mount, inode.serial, serial, name)?;
                 } else if inode.kind == InodeKind::File {
@@ -262,12 +276,12 @@ impl Overlay {
             directory_candidate,
         }
     }
-    /// The local part of one READ window, through its descriptor, or of one
-    /// READLINK window, under the kernel's lookup reference, and the base
+    /// The local part of one READ or READLINK window, through the request's
+    /// descriptor or else under the kernel's lookup reference, and the base
     /// root its inherited bytes belong to. The job only reads: it records no
     /// request, source or reader, so its request has nothing to release and
-    /// holds back no install, revoke or close. An unlinked file is read
-    /// through its descriptor from the layers and root its orphan retains.
+    /// holds back no install, revoke or close. An unlinked file is read from
+    /// the layers and root its orphan retains.
     pub fn read_kernel_visit(
         &self,
         mount: KernelMount,
@@ -282,7 +296,7 @@ impl Overlay {
         // No orphan row exists while this engine holds none.
         if self.orphan_seen.get() {
             if let Some(orphan) = self.orphan(key)? {
-                let local = self.orphan_read(key, &orphan, offset, length, handle.is_none())?;
+                let local = self.orphan_read(key, &orphan, offset, length)?;
                 return Ok((orphan.root, local));
             }
         }

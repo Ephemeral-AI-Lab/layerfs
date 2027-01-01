@@ -76,6 +76,11 @@ const NONE: Counts = [0, 0, 0, 0];
 ///   `grep.tree_1k.warm` 59 → 15, `read.small_depth3.warm` 23 → 15,
 ///   `list.dir_100.warm` 23 → 15, `glob.tree.warm` 23 → 15,
 ///   `stat.depth3.warm` 22 → 15, `stat.depth7.warm` 22 → 15 and 7 cases more.
+/// - layerfs-project#461: a grep reads its files in the order their packs hold
+///   them, one lookup for all: `grep.tree_1k.cold` 138 → 92 and
+///   `grep.one_file_dir.cold` 33 → 32 statements. It reads past the caches the
+///   last call left, so the same grep again asks the Store for its small
+///   files: `grep.tree_1k.warm` 15 → 36, `grep.one_file_dir.warm` 15 → 16.
 const SQLITE: &[Pin] = &[
     // probe stat.root: 39 statements
     pin("stat.root.cold", NONE, [0, 0, 29, 5], NONE),
@@ -108,11 +113,11 @@ const SQLITE: &[Pin] = &[
     pin("glob.tree.cold", NONE, [0, 0, 43, 5], NONE),
     pin("glob.tree.warm", NONE, [0, 0, 15, 5], NONE),
     // probe grep.one_file_dir: 49
-    pin("grep.one_file_dir.cold", NONE, [0, 0, 33, 5], NONE),
-    pin("grep.one_file_dir.warm", NONE, [0, 0, 15, 5], NONE),
+    pin("grep.one_file_dir.cold", NONE, [0, 0, 32, 5], NONE),
+    pin("grep.one_file_dir.warm", NONE, [0, 0, 16, 5], NONE),
     // probe grep.tree_1k: 131
-    pin("grep.tree_1k.cold", NONE, [0, 0, 138, 5], NONE),
-    pin("grep.tree_1k.warm", NONE, [0, 0, 15, 5], NONE),
+    pin("grep.tree_1k.cold", NONE, [0, 0, 92, 5], NONE),
+    pin("grep.tree_1k.warm", NONE, [0, 0, 36, 5], NONE),
     // #1303: `project.stats` of the whole tree (not in the probe), the
     // level walk; the ordered walk took 150 cold, 103 warm (151 hidden).
     pin("stats.tree.cold", NONE, [0, 0, 60, 12], NONE),

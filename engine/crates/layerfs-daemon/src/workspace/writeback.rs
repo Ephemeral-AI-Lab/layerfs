@@ -370,33 +370,6 @@ impl Service {
         }
         Ok(())
     }
-    /// For one Commit or resolution of a serving writeback mount: what
-    /// drops a kernel entry by its parent serial and name, so a merge's
-    /// check can release files the kernel references only through cached
-    /// names (store-service `commit/live.rs`). `None` otherwise.
-    pub(crate) fn entry_notifier(
-        &self,
-        token: WorkspaceToken,
-        writeback: bool,
-    ) -> Option<crate::store::EntryNotifier> {
-        if !writeback {
-            return None;
-        }
-        let entries = self.entries.lock().ok()?;
-        let binding = bound(&entries, token).ok()?;
-        if !binding.writeback {
-            return None;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let invalidator = binding.kernel.session()?.invalidator()?;
-            Some(Arc::new(move |parent, name: &[u8]| {
-                let _ = invalidator.entry_bytes(parent, name);
-            }))
-        }
-        #[cfg(not(target_os = "linux"))]
-        None
-    }
     /// Whether the bound Workspace is mounted with writeback, and its
     /// Workspace and mount directory while that mount serves.
     fn serving_writeback(&self, token: WorkspaceToken) -> Result<(bool, Option<Serving>), Failure> {

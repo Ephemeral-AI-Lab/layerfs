@@ -232,80 +232,61 @@ fn a_lookup_asks_no_length_that_the_inode_memo_still_knows() {
     assert_eq!(*lengths.demands.lock().unwrap(), vec![1]);
 }
 
+/// The first file alone, then 8 files, 64, and 1 MiB of files: in the order of
+/// the names and against it. A jump brings its file alone. The one after it
+/// goes on with the step the folder has shown, and with 8 files in a folder that
+/// has shown none.
 #[test]
-fn sibling_small_file_prefetch_ramps_1_8_32_128_and_resets_on_non_sequential_read() {
-    let (_store, base, cache, _lengths) = base();
-    // Supply all three windows out of order: the group still follows names.
-    for start in ["f129", "f258", "f000"] {
-        let mut facts = VisitFacts::default();
-        facts
-            .supply(&base, &[Need::Name(2, name(start))], None)
-            .unwrap();
+fn small_files_read_in_order_come_in_growing_steps_and_a_jump_comes_alone() {
+    for back in [false, true] {
+        let (_store, cache, _client, view, _) = small_files(500, 16 * 1024 * 1024);
+        // Supply the names against their order: the group still follows names.
+        for start in (0..500).step_by(25).rev() {
+            VisitFacts::default()
+                .supply(&view, &[Need::Name(2, name(&format!("p{start:04}")))], None)
+                .unwrap();
+        }
+        let demands = |files: std::ops::RangeInclusive<u64>| {
+            let before = cache.diagnostics().unwrap().payload_batches;
+            for n in files {
+                read_small_file(&view, if back { 499 - n } else { n });
+            }
+            cache.diagnostics().unwrap().payload_batches - before
+        };
+        // 1st file: fetches 1 (no speculative prefetch yet).
+        assert_eq!(demands(0..=0), 1);
+        // 2nd file in order: 8 files with its own.
+        assert_eq!(demands(1..=1), 1);
+        assert_eq!(demands(2..=8), 0, "served from the 8-file batch");
+        // The next one: 8 times as many.
+        assert_eq!(demands(9..=9), 1);
+        assert_eq!(demands(10..=72), 0, "served from the 64-file batch");
+        // And 1 MiB, 254 files.
+        assert_eq!(demands(73..=73), 1);
+        assert_eq!(demands(74..=326), 0, "served from the 1 MiB batch");
+        // A jump past the next file fetches 1 only. The one after it brings
+        // what is left of the folder: less than 1 MiB.
+        assert_eq!(demands(400..=400), 1);
+        assert_eq!(demands(401..=401), 1);
+        assert_eq!(demands(402..=499), 0);
+        assert_eq!(demands(327..=399), 0);
     }
-    let read_one = |n: u64| {
-        let mut buf = Vec::new();
-        base.plan_read(3 + n, 0, 4096)
-            .unwrap()
-            .emit(&mut buf)
-            .unwrap();
-        assert_eq!(buf, format!("file {n} of the sibling window").as_bytes());
+    // A folder of which no batch was read: after a jump 8 files, then 64.
+    let (_store, cache, _client, view, _) = small_files(500, 16 * 1024 * 1024);
+    list_small_files(&view);
+    let demands = |files: std::ops::RangeInclusive<u64>| {
+        let before = cache.diagnostics().unwrap().payload_batches;
+        files.for_each(|n| read_small_file(&view, n));
+        cache.diagnostics().unwrap().payload_batches - before
     };
-    let payload_batches = || cache.diagnostics().unwrap().payload_batches;
-    let b0 = payload_batches();
-
-    // 1st file (f000): fetches 1 (no speculative prefetch yet).
-    read_one(0);
-    assert_eq!(payload_batches() - b0, 1);
-
-    // 2nd sequential file (f001): triggers batch of 8 (f001..=f008).
-    read_one(1);
-    assert_eq!(payload_batches() - b0, 2);
-    for n in 2..=8 {
-        read_one(n);
+    for start in [0, 100, 200] {
+        assert_eq!(demands(start..=start), 1);
+        assert_eq!(demands(start + 1..=start + 1), 1);
     }
-    assert_eq!(
-        payload_batches() - b0,
-        2,
-        "f002..=f008 must be served from the 8-file batch"
-    );
-
-    // Next sequential miss (f009): ramps to 32 (f009..=f040).
-    read_one(9);
-    assert_eq!(payload_batches() - b0, 3);
-    for n in 10..=40 {
-        read_one(n);
-    }
-    assert_eq!(
-        payload_batches() - b0,
-        3,
-        "f010..=f040 must be served from the 32-file batch"
-    );
-
-    // Next sequential miss (f041): ramps to 128 (f041..=f168).
-    read_one(41);
-    assert_eq!(payload_batches() - b0, 4);
-    for n in 42..=168 {
-        read_one(n);
-    }
-    assert_eq!(
-        payload_batches() - b0,
-        4,
-        "f042..=f168 must be served from the 128-file batch"
-    );
-
-    // Non-sequential jump to f200: resets ramp to 8 and fetches 1 only.
-    read_one(200);
-    assert_eq!(payload_batches() - b0, 5);
-    // f201 (sequential after f200) prefetches 8 (f201..=f208), NOT 128!
-    read_one(201);
-    assert_eq!(payload_batches() - b0, 6);
-    for n in 202..=208 {
-        read_one(n);
-    }
-    assert_eq!(payload_batches() - b0, 6);
-    // f209 must miss (proving the jump reset ramp from 128 back to 8).
-    read_one(209);
-    assert_eq!(payload_batches() - b0, 7);
+    assert_eq!(demands(202..=208), 0);
+    assert_eq!(demands(209..=209), 1);
+    assert_eq!(demands(210..=272), 0);
+    assert_eq!(demands(273..=273), 1);
 }
 
 #[test]
@@ -756,10 +737,7 @@ fn small_files(
     let mut dir_changes = vec![];
     let mut file_roots = vec![];
     for n in 0..total_files {
-        let mut payload = vec![b'a' + (n % 26) as u8; 4096];
-        let tag = n.to_le_bytes();
-        payload[..8].copy_from_slice(&tag);
-        let root = file(&store, &payload);
+        let root = file(&store, &small_file(n));
         file_roots.push(root);
         inodes.push(InodeUpdate {
             serial: 3 + n,
@@ -821,13 +799,20 @@ fn list_small_files(view: &BaseView) {
     }
 }
 
+/// The bytes of file `n` of [`small_files`], no two files the same.
+fn small_file(n: u64) -> Vec<u8> {
+    let mut payload = vec![b'a' + (n % 26) as u8; 4096];
+    payload[..8].copy_from_slice(&n.to_le_bytes());
+    payload
+}
+
 fn read_small_file(view: &BaseView, n: u64) {
     let mut buf = Vec::new();
     view.plan_read(3 + n, 0, 8192)
         .unwrap()
         .emit(&mut buf)
         .unwrap();
-    assert_eq!(buf.len(), 4096);
+    assert!(buf == small_file(n), "p{n:04} has its own bytes");
 }
 
 /// Reads `count` files of 20 KiB, which stay as normal-segment objects.
@@ -919,7 +904,7 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
     assert_eq!(cache.diagnostics().unwrap().payload_batches, batches);
     let before_pressure = cache.diagnostics().unwrap().speculative_unused_evictions;
     let object =
-        layerfs_content::object::encode_bytes_object(&vec![0; allowance - 100 * 1024]).unwrap();
+        layerfs_content::object::encode_bytes_object(&vec![0; allowance - 120 * 1024]).unwrap();
     let pressure = ObjectId::for_bytes(&object);
     store.objects.lock().unwrap().insert(pressure, object);
     client.read_canonical(pressure).unwrap();

@@ -20,7 +20,7 @@ struct Folders {
     cache: Arc<CanonicalCache>,
 }
 
-/// Folders 2 and 3, each with `f00` to `f15` of a few bytes and `large` of 20
+/// Folders 2 and 3, each with `f00` to `f15` of a few bytes and `large` of 100
 /// KiB, serials from 4 on.
 fn folders() -> Folders {
     let store = Store::default();
@@ -55,7 +55,7 @@ fn folders() -> Folders {
             let (called, bytes) = if n < SMALL {
                 (format!("f{n:02}"), text(serial))
             } else {
-                ("large".to_owned(), vec![parent as u8; 20 * 1024])
+                ("large".to_owned(), vec![parent as u8; 100 * 1024])
             };
             inodes.push(inode(
                 serial,
@@ -112,7 +112,7 @@ impl Folders {
             if n < SMALL {
                 assert_eq!(out, text(serial));
             } else {
-                assert_eq!(out, vec![folder as u8; 20 * 1024]);
+                assert_eq!(out, vec![folder as u8; 100 * 1024]);
             }
         }
         batches() - before

@@ -395,6 +395,12 @@ fn counts(service: &Service, token: WorkspaceToken) -> Option<(u64, u64)> {
     ))
 }
 
+/// The references on files that the kernel has given back so far.
+fn forgotten(service: &Service, token: WorkspaceToken) -> Option<u64> {
+    let facts = service.observed_kernel(token).ok()??.facts();
+    Some(facts.opcodes.forget_units)
+}
+
 /// The Store parts that only a clean end drops.
 struct Parts {
     fixture: installed::Fixture,
@@ -496,6 +502,8 @@ impl Scene {
         // and the descriptors read the unlinked files.
         serves(&self.mount, "served-after-the-commit")?;
         self.counted("the orphans left the generation", |c| c.0 == 3)?;
+        let (service, token) = (self.service(), self.token);
+        let before = forgotten(&service, token).ok_or("no FUSE session to count")?;
         let mut holder = self.holder.take().unwrap();
         drop(holder.child.stdin.take());
         let read = holder.finish(WAIT);
@@ -505,10 +513,17 @@ impl Scene {
                 "the descriptors did not read their files: {read:?}"
             ));
         }
-        self.counted("the orphans are reclaimed", |c| c.0 == 0 && c.1 == 0)?;
-        // What was unlinked after the capture is the next Commit's, observed like the first.
+        // The last reference on a file is the kernel's lookup, which goes with
+        // the last descriptor.
+        eventually(WAIT, "the kernel forgets the files", move || {
+            forgotten(&service, token).is_some_and(|units| units >= before + 3)
+        })?;
+        // What was unlinked after the capture is the next Commit's, observed like
+        // the first, and the files that FORGET let go of go with the retirement
+        // of its generation, the next step of the queue.
         let next = commit(self.service(), self.token);
         self.settled(next, "next")?.committed("next")?;
+        self.counted("the orphans are reclaimed", |c| c.0 == 0 && c.1 == 0)?;
 
         let (service, token) = (self.service(), self.token);
         eventually(WAIT, "the connection is quiet", move || {

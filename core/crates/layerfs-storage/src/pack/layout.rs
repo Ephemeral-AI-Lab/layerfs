@@ -716,24 +716,25 @@ pub fn record_range(
     let area_length = group_length
         .checked_sub(area_start)
         .ok_or(StorageError::Integrity("group record area"))?;
+    // Each end lies after the one before, so the last is the largest. One pass
+    // without a way out: a group has hundreds of records, and a read needs one.
     let mut previous = 0;
-    let mut selected = (0, 0);
-    for index in 0..count {
-        let end = u32::from_le_bytes(
-            ends[4 * index..4 * index + 4]
-                .try_into()
-                .map_err(|_| StorageError::Integrity("record end"))?,
-        ) as usize;
-        if end <= previous || end > area_length {
-            return Err(StorageError::Integrity("record end ordering"));
-        }
-        if index == ordinal {
-            selected = (area_start + previous, area_start + end);
-        }
+    let mut ordered = true;
+    for end in ends.chunks_exact(4) {
+        let end = u32::from_le_bytes([end[0], end[1], end[2], end[3]]);
+        ordered &= end > previous;
         previous = end;
     }
-    if previous != area_length {
+    if !ordered || previous as usize > area_length {
+        return Err(StorageError::Integrity("record end ordering"));
+    }
+    if previous as usize != area_length {
         return Err(StorageError::Integrity("record area length"));
     }
-    Ok(selected)
+    let end = |index: usize| {
+        let end = &ends[4 * index..4 * index + 4];
+        area_start + u32::from_le_bytes([end[0], end[1], end[2], end[3]]) as usize
+    };
+    let start = ordinal.checked_sub(1).map_or(area_start, end);
+    Ok((start, end(ordinal)))
 }

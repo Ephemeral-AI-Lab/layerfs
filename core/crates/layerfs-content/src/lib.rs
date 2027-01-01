@@ -30,8 +30,8 @@ pub use error::{ContentError, ContentResult};
 pub use file::{
     apply_edits, apply_indexed_edits_view, begin_whole_file_payload, construct_bytes,
     construct_bytes_with_predecessor, construct_next_whole, construct_runs,
-    construct_runs_with_predecessor, construct_stream, encode_whole_file_payload, read_all,
-    read_all_bounded, read_range, whole_file_payload, ConstructedFile, Edit, EditRequest,
+    construct_runs_with_predecessor, construct_stream, encode_whole_file_payload, payload_front,
+    read_all, read_all_bounded, read_range, whole_file_payload, ConstructedFile, Edit, EditRequest,
     EditSequence, EditSource, Extent, ExtentCursor, FileContent, FileRun, FileRuns, FileView,
     IndexedEditRequest, IndexedEditSource, PredecessorBase, RunConstruction,
 };

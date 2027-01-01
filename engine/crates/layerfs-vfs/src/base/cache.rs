@@ -24,6 +24,8 @@ pub(crate) struct State {
     pub(crate) walks: crate::base::walk::Walks,
     /// Sequential scans of multi-leaf directories, for bounded leaf read-ahead.
     pub(crate) scans: crate::base::walk::DirScans,
+    /// The directories whose files were asked for last, for looks that go back.
+    pub(crate) folders: crate::base::walk::Folders,
 }
 impl State {
     /// `ids`, counted as one demand, when they are a batch for `root`: itself
@@ -71,6 +73,7 @@ impl CanonicalCache {
                 streams: Default::default(),
                 walks: Default::default(),
                 scans: Default::default(),
+                folders: Default::default(),
                 work: crate::ClientWork::default(),
             }),
             decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedPages::new(decoded),

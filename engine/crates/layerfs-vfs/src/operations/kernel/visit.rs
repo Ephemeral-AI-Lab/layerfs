@@ -28,7 +28,7 @@ use std::{borrow::Cow, fmt, sync::Arc};
 /// not a limit of any operation: an undecided visit continues elsewhere.
 const ROUNDS: usize = 4;
 
-/// What a kernel mutation was asked to do, before its descriptor is known.
+/// What a kernel mutation was asked to do, before the file it names is known.
 #[derive(Clone, Debug)]
 pub enum KernelInput {
     Named(Operation),
@@ -47,8 +47,9 @@ pub enum KernelInput {
     },
 }
 impl KernelInput {
-    /// The operation over the request's descriptor, when the two agree.
-    pub fn operation(&self, file: Option<OpenFile>) -> Option<Operation> {
+    /// The operation over the request's descriptor, or for a WRITE without one
+    /// over the file `serial` that the kernel references, when they agree.
+    pub fn operation(&self, serial: u64, file: Option<OpenFile>) -> Option<Operation> {
         Some(match (self, file) {
             (Self::Named(operation), None) => operation.clone(),
             (
@@ -67,6 +68,26 @@ impl KernelInput {
                 (true, Position::End) => return None,
                 (false, position) => Operation::WriteOpen {
                     file,
+                    position: *position,
+                    data: data.clone(),
+                },
+            },
+            (
+                Self::Write {
+                    position,
+                    data,
+                    cached,
+                },
+                None,
+            ) => match (cached, position) {
+                (true, Position::At(offset)) => Operation::Store {
+                    serial,
+                    offset: *offset,
+                    data: data.clone(),
+                },
+                (true, Position::End) => return None,
+                (false, position) => Operation::Write {
+                    serial,
                     position: *position,
                     data: data.clone(),
                 },
@@ -388,7 +409,7 @@ impl KernelMutationVisit {
         };
         let applied = db.mutate_kernel_visit(mount, request, serial, handle, |rows, file| {
             let source = rows.source();
-            let Some(operation) = self.request.input.operation(file) else {
+            let Some(operation) = self.request.input.operation(serial, file) else {
                 decided = Some(Ok(JobOutcome::Refused(Refusal::Invalid)));
                 return Ok(None);
             };
@@ -494,9 +515,7 @@ impl KernelMutationVisit {
                         let effect = effect(&job.operation, job.serial, open);
                         db.prepare_kernel_mutation(
                             mount,
-                            request.to_be_bytes(),
                             &changes,
-                            effect,
                             open == Some(false),
                             detached_handle,
                         )?;
@@ -530,6 +549,7 @@ impl KernelMutationVisit {
             wcc,
             detached,
             moved,
+            outgoing: db.outgoing(serial),
         }
     }
 }

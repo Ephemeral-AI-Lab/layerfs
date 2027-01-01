@@ -1,8 +1,11 @@
 //! One pooled or control read-only session and exact unknown-outcome custody.
 use crate::store::{handle::Counts, PortError, ReadAdmissionError};
-use layerfs_content::{ObjectId, VerifiedObject};
+use layerfs_content::{ObjectId, ObjectRole, VerifiedObject};
 use layerfs_history::{BranchId, BranchSnapshot, HistoryCatalog};
-use layerfs_storage::{read::CapturedLocators, Diagnostics, KeptReads, ReadCache, Storage};
+use layerfs_storage::{
+    read::{CapturedLocators, Place, Scan},
+    Diagnostics, KeptReads, ReadCache, Storage,
+};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -75,6 +78,9 @@ struct State {
     /// for as long as the session stays in the pool (see [`ReadSession::cached`]);
     /// the control reader's are those its last call left ([`ReadSession::leave`]).
     cache: Option<KeptReads>,
+    /// The window this pooled session's last demand for small files read them
+    /// through ([`ReadSession::small_files`]), about 2.5 MiB, kept as long.
+    window: Option<Box<Scan>>,
 }
 /// How long a close waits for the demand its reader is running before it
 /// ends that demand with its connection ([`StoreReader::with_stop`]).
@@ -125,6 +131,7 @@ impl ReadSession {
             state: Mutex::new(State {
                 reader: Some(reader),
                 cache: None,
+                window: None,
             }),
             counts,
             failure: OnceLock::new(),
@@ -148,7 +155,7 @@ impl ReadSession {
     ) -> Result<T, Arc<PortError>> {
         let before = Instant::now();
         let mut state = self.lock()?;
-        let State { reader, cache } = &mut *state;
+        let State { reader, cache, .. } = &mut *state;
         let waited = before.elapsed();
         layerfs_telemetry::timer::waits::add(
             layerfs_telemetry::timer::waits::Wait::ReadSession,
@@ -239,6 +246,80 @@ impl ReadSession {
                 None => handle.storage.reader()?.read_objects_each_verified(ids),
             })
         })
+    }
+    /// Where each of `ids` is, for [`Self::window`]; `None` where the Store has
+    /// no range reads.
+    pub fn places(&self, ids: &[ObjectId]) -> Result<Option<Vec<Option<Place>>>, Arc<PortError>> {
+        self.attempt(|handle, _, counts| {
+            counts.objects.fetch_add(1, Ordering::Relaxed);
+            counts
+                .object_ids
+                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+            handle.storage.places(ids).map_err(PortError::Storage)
+        })
+    }
+    /// The small whole files `ids` at `places`, in their order, as many as one
+    /// `window` holds: answers how many. Their stored records are read under this
+    /// session's lock and rebuilt without it, so a close waits for the former
+    /// only, and each goes to `take` as its own result.
+    pub fn window(
+        &self,
+        window: &mut Scan,
+        ids: &[ObjectId],
+        places: &[Option<Place>],
+        take: &mut dyn FnMut(usize, layerfs_storage::StorageResult<&[u8]>),
+    ) -> Result<usize, Arc<PortError>> {
+        let many = self.attempt(|handle, _, _| {
+            (handle.storage.load(window, ids, places)).map_err(PortError::Storage)
+        })?;
+        let mut each = |at: usize, payload: layerfs_storage::StorageResult<&[u8]>| {
+            take(at, payload);
+            true
+        };
+        window.unpack(0, many, &mut each);
+        if window.failed() {
+            if let Some(handle) = &self.lock()?.reader {
+                handle.storage.doubt_window(window);
+            }
+        }
+        Ok(many)
+    }
+    /// Small whole files for a read and those it brings with it, each object its
+    /// own result. The window they go through stays with the session, which is
+    /// lent to one demand at a time. The control reader, which is not, reads them
+    /// one by one.
+    pub fn small_files(
+        &self,
+        ids: &[ObjectId],
+    ) -> Result<Vec<layerfs_storage::StorageResult<VerifiedObject>>, Arc<PortError>> {
+        if self.index == 0 {
+            return self.objects_each_verified(ids);
+        }
+        let whole = |place: &Place| place.role == ObjectRole::WholeFile;
+        let places = self.places(ids)?;
+        let Some(places) = places.filter(|places| places.iter().flatten().all(whole)) else {
+            return self.objects_each_verified(ids);
+        };
+        let kept = self.lock()?.window.take();
+        let mut window = match kept {
+            Some(window) => window,
+            None => Box::new(Scan::new().map_err(|error| Arc::new(PortError::Storage(error)))?),
+        };
+        let mut found = Vec::with_capacity(ids.len());
+        while found.len() < ids.len() {
+            let from = found.len();
+            let (ids, places) = (&ids[from..], &places[from..]);
+            self.window(&mut window, ids, places, &mut |at, payload| {
+                found.push(payload.and_then(|payload| {
+                    VerifiedObject::scanned(ids[at], payload).map_err(Into::into)
+                }));
+            })?;
+        }
+        let mut state = self.lock()?;
+        if state.reader.is_some() {
+            state.window = Some(window);
+        }
+        Ok(found)
     }
     /// [`Self::objects`] through a caller's caches; the lock is held for
     /// this one demand only.
@@ -455,6 +536,7 @@ impl ReadSession {
             return Err(cause.clone());
         }
         state.cache = None;
+        state.window = None;
         let reader = state.reader.take();
         drop(state);
         Ok(reader.filter(|_| !stopped))
@@ -474,6 +556,7 @@ impl ReadSession {
             Err(poison) => poison.into_inner(),
         };
         state.cache = None;
+        state.window = None;
         let reader = state.reader.take();
         drop(state);
         drop(reader);

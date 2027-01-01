@@ -82,6 +82,25 @@ impl PackPersistence for StorageProvider {
             crate::backend::sqlite::objects::selection::read_scoped(tx, id, plan)
         })
     }
+    fn locate_places(
+        &self,
+        ids: &[ObjectId],
+        out: &mut Vec<layerfs_storage::location::ObjectLocation>,
+    ) -> Result<(), PersistenceError> {
+        self.session
+            .read_immutable(|tx| crate::backend::metadata_locations::places(tx, ids, out))
+    }
+    fn reads_ranges(&self) -> bool {
+        !self.session.layout.uses_units()
+    }
+    fn visit_packs(
+        &self,
+        ids: &[i64],
+        visit: &mut layerfs_storage::port::VisitPack<'_>,
+    ) -> Result<(), PersistenceError> {
+        self.session
+            .read_immutable(|tx| crate::backend::sqlite::objects::selection::visit(tx, ids, visit))
+    }
     fn inode_values(
         &self,
         ordinals: &[u32],

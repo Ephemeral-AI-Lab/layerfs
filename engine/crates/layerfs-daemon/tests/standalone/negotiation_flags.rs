@@ -13,9 +13,11 @@
 //! - The Ready receipt's `selected` set is exactly `FUSE_ASYNC_READ |
 //!   FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when the kernel offered it: the
 //!   three flags section 8.1 names as defaults of the pinned library "that
-//!   cannot be removed". Every other flag the pinned library knows is asserted
-//!   absent by name, and the twelve flags section 8.1 forbids are asserted
-//!   absent one by one. The names and bit values below are those of
+//!   cannot be removed", and `FUSE_NO_OPEN_SUPPORT`, which section 8.1 forbade
+//!   and a mount without writeback has needed since it opens no file itself.
+//!   Every other flag the pinned library knows is asserted absent by name, and
+//!   the eleven other flags section 8.1 forbids are asserted absent one by
+//!   one. The names and bit values below are those of
 //!   `src/ll/flags/init_flags.rs` at the pinned Ephemeral-AI-Lab/fuser revision
 //!   in layerfs-fuse/Cargo.toml; the daemon package has no direct dependency
 //!   on that library, so they are written here.
@@ -127,19 +129,19 @@ const NAMED: [(&str, u32); 43] = [
 /// Section 8.1, "Request window" row and the note of its last flag row:
 /// "ASYNC_READ, BIG_WRITES and MAX_PAGES are fuser defaults that cannot be
 /// removed". The first two are required of the kernel; the third is selected
-/// exactly when the kernel offers it.
-const REQUIRED: [&str; 2] = ["FUSE_ASYNC_READ", "FUSE_BIG_WRITES"];
+/// exactly when the kernel offers it. The third required one lets OPEN be
+/// answered `ENOSYS`.
+const REQUIRED: [&str; 3] = ["FUSE_ASYNC_READ", "FUSE_BIG_WRITES", "FUSE_NO_OPEN_SUPPORT"];
 const WHEN_OFFERED: &str = "FUSE_MAX_PAGES";
 /// Section 8.1: "Writeback | `FUSE_WRITEBACK_CACHE` not requested" and "Not
 /// requested, absence asserted | `AUTO_INVAL_DATA`, `ATOMIC_O_TRUNC`, open-less
 /// flags, both `KILLPRIV` flags, READDIRPLUS, PARALLEL_DIROPS, CACHE_SYMLINKS,
-/// EXPLICIT_INVAL_DATA". "Open-less flags" are the two no-open capabilities,
-/// and READDIRPLUS is its capability and its automatic mode.
-const FORBIDDEN: [&str; 12] = [
+/// EXPLICIT_INVAL_DATA". Of the "open-less flags" the one for directories is
+/// still absent, and READDIRPLUS is its capability and its automatic mode.
+const FORBIDDEN: [&str; 11] = [
     "FUSE_WRITEBACK_CACHE",
     "FUSE_AUTO_INVAL_DATA",
     "FUSE_ATOMIC_O_TRUNC",
-    "FUSE_NO_OPEN_SUPPORT",
     "FUSE_NO_OPENDIR_SUPPORT",
     "FUSE_HANDLE_KILLPRIV",
     "FUSE_HANDLE_KILLPRIV_V2",
@@ -281,7 +283,8 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
         offered & bit(WHEN_OFFERED),
         "{WHEN_OFFERED} is selected exactly when the kernel offers it"
     );
-    let expected = bit(REQUIRED[0]) | bit(REQUIRED[1]) | (offered & bit(WHEN_OFFERED));
+    let required = REQUIRED.iter().fold(0, |flags, name| flags | bit(name));
+    let expected = required | (offered & bit(WHEN_OFFERED));
     assert_eq!(
         selected,
         expected,
@@ -328,7 +331,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
         "a selected bit the pinned library does not name: {:?}",
         names(selected & !known)
     );
-    assert_eq!(absent, NAMED.len() - 3);
+    assert_eq!(absent, NAMED.len() - REQUIRED.len() - 1);
     println!(
         "FP-2 selected set: exactly {:?}; {absent} other named flags asserted absent; unnamed selected bits=0",
         names(selected)
@@ -465,7 +468,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
 /// - CACHE_SYMLINKS: two `readlink` calls of one symlink are two READLINK
 ///   frames; a cached target would have made one.
 /// - ATOMIC_O_TRUNC: `open(O_TRUNC)` of a file with bytes sends one size-0
-///   SETATTR beside its OPEN.
+///   SETATTR.
 /// - WRITEBACK_CACHE: five `write` calls of one byte each are five WRITE
 ///   frames, each before its call returned; a writeback cache would have
 ///   kept them for one later frame.
@@ -521,6 +524,7 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
         count(Opcode::Flush),
         names(ready.receipt.selected)
     );
+    assert_eq!(count(Opcode::Open), 1, "one answer for all: {receipt}");
     assert!(count(Opcode::Readdir) >= 1, "{receipt}");
     assert_eq!(
         count(Opcode::Readdirplus),

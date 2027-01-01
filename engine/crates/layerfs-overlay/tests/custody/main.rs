@@ -6,6 +6,7 @@ mod created_open;
 mod empty_overlay;
 mod error_identity;
 mod forgotten;
+mod lookup_folders;
 mod orphan_wake;
 mod orphans;
 mod page_cache;

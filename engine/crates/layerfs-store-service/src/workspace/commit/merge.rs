@@ -500,6 +500,10 @@ fn merge_clock() -> Result<(i64, u32), CommitError> {
 pub enum Stale<'a> {
     /// The inode's attributes, pages or listing.
     Inode(u64),
+    /// The pages or listing of an inode the installed root no longer has. The
+    /// kernel uses nothing else it knew of it since before the install
+    /// (`BoundWorkspace::announce_removed`).
+    Removed(u64),
     /// One name's binding in a directory.
     Entry { parent: u64, name: &'a str },
 }
@@ -545,7 +549,10 @@ impl BoundWorkspace {
         let mut work = DifferenceWork::default();
         let walked = inode_changes(reader, &before, &after, &mut work, |serial, was, now| {
             let Some(was) = was else { return Ok(()) };
-            visit(Stale::Inode(serial))?;
+            visit(match now {
+                Some(_) => Stale::Inode(serial),
+                None => Stale::Removed(serial),
+            })?;
             let listing = |value: &InodeValue| {
                 (value.kind == InodeKind::Directory).then_some(value.content_root)
             };

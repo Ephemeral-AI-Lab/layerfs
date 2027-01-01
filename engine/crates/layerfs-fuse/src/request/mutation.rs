@@ -2,7 +2,7 @@
 use super::{
     accounting::Opcode,
     failure::{failed, KernelInput},
-    reply::{open_flags, TTL},
+    reply::{attributes_ttl, open_flags, NAME_TTL, TTL},
     state::{KernelFilesystem, Shared},
     terminal,
 };
@@ -27,9 +27,11 @@ use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, sync::Arc, time::SystemTime};
 pub(super) enum MutationReply {
     /// MKNOD, MKDIR, SYMLINK and LINK; LINK names the serial it must bind.
     Entry(ReplyEntry, Option<u64>),
-    Created(ReplyCreate),
-    /// SETATTR of this serial.
-    Attr(ReplyAttr, u64),
+    /// CREATE, and whether the reply hands over a descriptor.
+    Created(ReplyCreate, bool),
+    /// SETATTR of this serial, and whether it is a new size without a
+    /// descriptor: an open with `O_TRUNC`, or `truncate`.
+    Attr(ReplyAttr, u64, bool),
     /// WRITE of this many request bytes; an `O_APPEND` write also carries
     /// the offset the kernel copied its bytes to, and a writeback mount's
     /// write-out the record an error answer enters.
@@ -65,8 +67,8 @@ impl MutationReply {
     pub fn error(self, error: Errno) {
         match self {
             Self::Entry(reply, _) => reply.error(error),
-            Self::Created(reply) => reply.error(error),
-            Self::Attr(reply, _) => reply.error(error),
+            Self::Created(reply, _) => reply.error(error),
+            Self::Attr(reply, ..) => reply.error(error),
             Self::Written(reply, _, _, writeout) => {
                 if let Some(writeout) = writeout {
                     writeout.failures.refused(writeout.serial);
@@ -92,9 +94,10 @@ impl MutationReply {
                 coherence::written(*requested)
                     .map_err(|_| io::Error::other("kernel write count"))?,
             ),
-            Self::Attr(_, serial) => Composed::Attributes(attributes(Some(*serial))?),
+            Self::Attr(_, serial, _) => Composed::Attributes(attributes(Some(*serial))?),
             Self::Entry(_, expected) => Composed::Attributes(attributes(*expected)?),
-            Self::Created(_) => {
+            Self::Created(_, false) => Composed::Opened(attributes(None)?, 0),
+            Self::Created(_, true) => {
                 let handle = value
                     .file
                     .ok_or_else(|| io::Error::other("created file has no descriptor"))?;
@@ -121,7 +124,14 @@ impl MutationReply {
             Ok(value) => self.compose(&value, shared.identity),
             Err(reason) => {
                 // Nothing was published: no ticket, only the source to release.
-                self.error(declined(reason));
+                let error = match (&self, &reason) {
+                    // A merge took the file away after the kernel looked up its
+                    // path. At `ESTALE` it does so again, and the open gets
+                    // the file that is there now.
+                    (Self::Attr(_, _, true), Declined::Refused(Refusal::Missing)) => Errno::ESTALE,
+                    _ => declined(reason),
+                };
+                self.error(error);
                 return coherence::attempted(mutation);
             }
         };
@@ -150,14 +160,17 @@ impl MutationReply {
                     }
                 }
             }
-            (Self::Attr(reply, _), Ok(Composed::Attributes(attributes))) => {
-                reply.attr(&TTL, &attributes)
+            (Self::Attr(reply, ..), Ok(Composed::Attributes(attributes))) => {
+                let outgoing = mutation.value().is_ok_and(|value| value.outgoing);
+                reply.attr(&attributes_ttl(outgoing, attributes.kind), &attributes)
             }
             (Self::Entry(reply, _), Ok(Composed::Attributes(attributes))) => {
-                reply.entry(&TTL, &attributes, generation)
+                reply.entry_with_ttls(&TTL, &NAME_TTL, &attributes, generation)
             }
-            (Self::Created(reply), Ok(Composed::Opened(attributes, handle))) => reply.created(
-                &TTL,
+            // The library has one lifetime for the name and the attributes of
+            // a file CREATE made; a name that grew old is the one that is wrong.
+            (Self::Created(reply, _), Ok(Composed::Opened(attributes, handle))) => reply.created(
+                &NAME_TTL,
                 &attributes,
                 generation,
                 FileHandle(handle),

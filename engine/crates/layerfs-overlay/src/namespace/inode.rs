@@ -296,7 +296,7 @@ impl Overlay {
                 // this serial can carry the same value. The fold of a failed
                 // capture publishes none, so the next change carries its
                 // value again and nothing is pinned to its rows
-                // (`digest_closed`).
+                // (`finish_oldest_digest`).
                 state.revision + 1,
             ],
         })?;

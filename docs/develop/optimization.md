@@ -615,7 +615,9 @@ The cheapest request is one the kernel never sends.
   survived and 4.4 s when it did not.
 - **Do not.** Lengthen a lifetime, drop permissions, or turn on kernel
   writeback for default mounts to cut requests (it is a per-mount opt-in). Do not treat lifetime expiry as correctness.
-- **Current profile.** 60 s entry and attribute lifetime, cached reads,
+- **Current profile.** 60 s attribute lifetime, a year for names (not to cut
+  requests: [why](../architecture/engine/kernel-routes/fuse.md#files-a-merge-removes)),
+  cached reads,
   writeback off unless the mount opted in, `default_permissions`, background
   depth 1
   ([`reply.rs`](../../engine/crates/layerfs-fuse/src/request/reply.rs),

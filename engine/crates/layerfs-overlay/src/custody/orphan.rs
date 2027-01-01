@@ -206,12 +206,8 @@ impl Overlay {
         orphan: &Orphan,
         offset: u64,
         length: u32,
-        lookup_only: bool,
     ) -> OverlayResult<Option<LocalRead>> {
         let upper = self.orphan_layer(serial)?;
-        if lookup_only && upper.kind == crate::InodeKind::File {
-            return Err(OverlayError::Missing);
-        }
         let mut layers = vec![upper];
         layers.extend(self.layers(serial, orphan.top, orphan.floor)?);
         if layers.len() > 3 {

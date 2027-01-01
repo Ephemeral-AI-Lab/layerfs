@@ -46,6 +46,8 @@ pub struct Calls {
 #[derive(Default)]
 struct State {
     armed: bool,
+    /// Only one call is held at a time; the others go on.
+    first: bool,
     calls: Calls,
 }
 #[derive(Default)]
@@ -68,9 +70,16 @@ impl Gate {
     pub fn arm(&self) {
         self.lock().armed = true;
     }
+    /// The next read call is held until `release`, and no other meanwhile.
+    pub fn arm_first(&self) {
+        let mut state = self.lock();
+        (state.armed, state.first) = (true, true);
+    }
     /// Lets every held call go on and holds none afterwards.
     pub fn release(&self) {
-        self.lock().armed = false;
+        let mut state = self.lock();
+        (state.armed, state.first) = (false, false);
+        drop(state);
         self.changed.notify_all();
     }
     pub fn observe(&self) -> Calls {
@@ -79,7 +88,7 @@ impl Gate {
     fn enter(&self) -> Result<Pass<'_>, PersistenceError> {
         let mut state = self.lock();
         state.calls.entered += 1;
-        if state.armed {
+        if state.armed && !(state.first && state.calls.holding != 0) {
             state.calls.holding += 1;
             let deadline = Instant::now() + HOLD;
             while state.armed {

@@ -7,6 +7,7 @@ mod chains;
 mod commit_bench;
 mod concurrent_commits;
 mod custody;
+mod damaged_pack;
 #[allow(dead_code)]
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;

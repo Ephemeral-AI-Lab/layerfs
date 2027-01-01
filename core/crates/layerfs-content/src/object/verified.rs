@@ -31,6 +31,17 @@ impl VerifiedObject {
         }
     }
 
+    /// The whole file `id` with these bytes, which a scan window has hashed to
+    /// `id` already, in one piece with what its identity covers before them.
+    pub fn scanned(id: ObjectId, payload: &[u8]) -> ContentResult<Self> {
+        let (front, _) = crate::payload_front(payload.len(), false)?;
+        let head = &front[front.len() - crate::policy::WHOLE_FILE_CANONICAL_OVERHEAD..];
+        let mut bytes = Vec::with_capacity(head.len() + payload.len());
+        bytes.extend_from_slice(head);
+        bytes.extend_from_slice(payload);
+        Ok(Self { id, bytes })
+    }
+
     /// `bytes` as the object `expected`, when they are no larger than a
     /// canonical object may be and hash to `expected`; else
     /// [`ContentError::ObjectLimitExceeded`] or

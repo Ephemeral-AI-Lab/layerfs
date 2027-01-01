@@ -17,9 +17,33 @@ use std::{
     sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
-/// Entry and attribute lifetime of every reply. It bounds how long the kernel
-/// may answer without asking; it is never what makes an answer correct.
+/// How long the kernel may keep the attributes of an inode, and that a name
+/// does not exist. It bounds how long the kernel may answer without asking; it
+/// is never what makes an answer correct.
 pub(super) const TTL: Duration = Duration::from_secs(60);
+/// How long the kernel may keep the name of a file or folder: a year, so that
+/// none is looked up again because of its age. Such a LOOKUP is sent without
+/// the folder's lock, and no notification waits for its answer: one from
+/// before a merge, taken in late, would make a name good again whose file the
+/// merge removes.
+pub(super) const NAME_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// How long the kernel may keep a name a LOOKUP answers and the attributes of
+/// an inode. Nothing refuses an open of a file that is gone, so until a merge
+/// is installed the kernel asks for each name of a file it removes at every
+/// open. A folder it removes keeps its name, which programs may be in, and the
+/// kernel asks for its attributes at every step into it.
+pub(super) const fn name_ttl(outgoing: bool, kind: FileType) -> Duration {
+    match (outgoing, kind) {
+        (false, _) | (true, FileType::Directory) => NAME_TTL,
+        (true, _) => Duration::ZERO,
+    }
+}
+pub(super) const fn attributes_ttl(outgoing: bool, kind: FileType) -> Duration {
+    match (outgoing, kind) {
+        (true, FileType::Directory) => Duration::ZERO,
+        _ => TTL,
+    }
+}
 
 pub(super) enum ReadReply {
     Entry(ReplyEntry),
@@ -143,10 +167,16 @@ impl ReadReply {
                     }
                 };
                 match reply {
-                    Self::Entry(reply) => {
-                        reply.entry(&TTL, &attributes, Generation(mount.owner_id()))
-                    }
-                    Self::Attr(reply) => reply.attr(&TTL, &attributes),
+                    Self::Entry(reply) => reply.entry_with_ttls(
+                        &attributes_ttl(value.outgoing, attributes.kind),
+                        &name_ttl(value.outgoing, attributes.kind),
+                        &attributes,
+                        Generation(mount.owner_id()),
+                    ),
+                    Self::Attr(reply) => reply.attr(
+                        &attributes_ttl(value.outgoing, attributes.kind),
+                        &attributes,
+                    ),
                     _ => unreachable!("data is served before, opens above"),
                 }
             }

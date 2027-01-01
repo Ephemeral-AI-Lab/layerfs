@@ -632,29 +632,15 @@ impl DecompressionWorkspace {
         prefix: Option<&[u8]>,
         out: &mut Vec<u8>,
     ) -> StorageResult<()> {
-        if frame.is_empty()
-            || frame.len() > profile.frame_limit()
-            || raw_length == 0
-            || raw_length > profile.raw_limit()
-            || prefix.is_some_and(|base| base.is_empty() || base.len() > profile.raw_limit())
-            || out.capacity() - out.len() < raw_length
-        {
+        if out.capacity() - out.len() < raw_length {
             return Err(StorageError::Integrity("Zstandard frame bounds"));
         }
+        check_frame(profile, frame, raw_length, prefix.map(<[u8]>::len))?;
         let context = self.context()?;
         // SAFETY: as in `decompress` and `decompress_prefix`. The destination
         // is `raw_length` spare bytes of `out`, checked above; `out` grows
         // over them only once the codec reports that it wrote all of them.
         unsafe {
-            let header = parse_frame_header(frame)?;
-            if header.frameType != ZSTD_FrameType_e::ZSTD_frame
-                || header.frameContentSize != raw_length as u64
-                || header.windowSize > (1_u64 << profile.window_log())
-                || header.dictID != 0
-                || header.checksumFlag != 1
-            {
-                return Err(StorageError::Integrity("Zstandard frame fields"));
-            }
             checked(ZSTD_DCtx_reset(
                 context,
                 ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
@@ -692,6 +678,69 @@ impl DecompressionWorkspace {
             out.set_len(out.len() + raw_length);
             Ok(())
         }
+    }
+
+    /// Decompresses one payload frame into `room[at..at + length]`, against the
+    /// base payload at `room[base..at]` when that is not empty, with the checks
+    /// of [`Self::decompress_onto`].
+    ///
+    /// The base lies right before the output, so zstd takes it as what was just
+    /// decompressed: no dictionary object is made, and no match is cut in two.
+    pub(crate) fn decompress_after(
+        &mut self,
+        profile: CodecProfile,
+        frame: &[u8],
+        room: &mut [u8],
+        base: usize,
+        at: usize,
+        length: usize,
+    ) -> StorageResult<()> {
+        if base > at || room.len().saturating_sub(at) < length {
+            return Err(StorageError::Integrity("Zstandard frame bounds"));
+        }
+        check_frame(profile, frame, length, (base < at).then_some(at - base))?;
+        let context = self.context()?;
+        // SAFETY: the context lives in `self.memory`, borrowed for the call;
+        // the output and the base are disjoint parts of `room`, and the frame
+        // another live slice. zstd writes at most `length` bytes.
+        unsafe {
+            checked(ZSTD_DCtx_reset(
+                context,
+                ZSTD_ResetDirective::ZSTD_reset_session_only,
+            ))?;
+            let pointer = room.as_mut_ptr();
+            let under = at - base;
+            // A base that begins as a trained dictionary does is still raw bytes.
+            let dictionary = room[base..at].starts_with(&[0x37, 0xa4, 0x30, 0xec]);
+            let decoded = if dictionary {
+                checked(ZSTD_DCtx_refPrefix(
+                    context,
+                    pointer.add(base).cast::<c_void>(),
+                    under,
+                ))?;
+                ZSTD_decompressDCtx(
+                    context,
+                    pointer.add(at).cast::<c_void>(),
+                    length,
+                    frame.as_ptr().cast::<c_void>(),
+                    frame.len(),
+                )
+            } else {
+                zstd_sys::ZSTD_decompress_usingDict(
+                    context,
+                    pointer.add(at).cast::<c_void>(),
+                    length,
+                    frame.as_ptr().cast::<c_void>(),
+                    frame.len(),
+                    pointer.add(base).cast::<c_void>(),
+                    under,
+                )
+            };
+            if checked(decoded)? != length {
+                return Err(StorageError::Integrity("Zstandard frame length"));
+            }
+        }
+        Ok(())
     }
 
     /// Decompresses one ordinary group body frame.
@@ -733,6 +782,35 @@ impl DecompressionWorkspace {
             Ok(raw)
         }
     }
+}
+
+/// Checks a payload frame against `profile` before it is decompressed: its
+/// bounds and its base's, and that its header says what its record does.
+fn check_frame(
+    profile: CodecProfile,
+    frame: &[u8],
+    raw_length: usize,
+    base: Option<usize>,
+) -> StorageResult<()> {
+    if frame.is_empty()
+        || frame.len() > profile.frame_limit()
+        || raw_length == 0
+        || raw_length > profile.raw_limit()
+        || base.is_some_and(|base| base == 0 || base > profile.raw_limit())
+    {
+        return Err(StorageError::Integrity("Zstandard frame bounds"));
+    }
+    // SAFETY: header parsing only reads `frame`.
+    let header = unsafe { parse_frame_header(frame)? };
+    if header.frameType != ZSTD_FrameType_e::ZSTD_frame
+        || header.frameContentSize != raw_length as u64
+        || header.windowSize > (1_u64 << profile.window_log())
+        || header.dictID != 0
+        || header.checksumFlag != 1
+    {
+        return Err(StorageError::Integrity("Zstandard frame fields"));
+    }
+    Ok(())
 }
 
 /// Validates the shared frame prefix, exact frame length and reserved bits.

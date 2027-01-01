@@ -198,4 +198,26 @@ impl OwnerClient {
             db.kernel_referenced(&serials)
         })
     }
+    /// Announces the files and folders the next install removes
+    /// (`Overlay::set_outgoing`).
+    pub fn set_outgoing(
+        &self,
+        route: Route,
+        serials: std::sync::Arc<[u64]>,
+    ) -> Result<(), OwnerError> {
+        self.observe(route, move |db| {
+            db.set_outgoing(serials);
+            Ok(())
+        })
+    }
+    /// What the kernel may know of one window of `serials`
+    /// (`Overlay::kernel_lookups`), asked by a Commit between its install
+    /// and its answer.
+    pub fn kernel_lookups(
+        &self,
+        route: Route,
+        serials: Vec<u64>,
+    ) -> Result<layerfs_overlay::KernelLookups, OwnerError> {
+        self.observe(route, move |db| db.kernel_lookups(&serials))
+    }
 }

@@ -45,7 +45,7 @@ fuse -> workspace, never back.
 
 | Negotiated value | Value | Source |
 | --- | --- | --- |
-| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Nothing else, except `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported` | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
+| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Without writeback also `FUSE_NO_OPEN_SUPPORT` (protocol 7.23), required the same way: [files open without a request](#files-open-without-a-request). Nothing else, except `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported` | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_write`, `max_readahead` | `READ_WINDOW` (128 KiB) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_background`, `congestion_threshold` | 1, 1; a writeback mount uses `WRITEBACK_BACKGROUND` (4) for both, chosen by an exploratory measurement | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Time granularity; `page_size` | 1 ns; `sysconf(PAGE_SIZE)` for the symlink-target limit | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
@@ -73,15 +73,130 @@ throughout the drain.
 
 Dropping a `KernelSession` performs no detach, abort, join or revocation;
 `Drained` is necessary for terminal unmount, not sufficient. The daemon uses
-the `Invalidator` only after a Commit
-installed a root other than the one shown, for each `Stale::Inode` or
-`Stale::Entry` that `stale_after_install` returns
-([`invalidate.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/invalidate.rs)).
+the `Invalidator` only for a Commit that installs a root other than the one
+shown: before the install for the files it removes
+([below](#files-a-merge-removes)), after it for each `Stale::Inode`,
+`Stale::Removed` or `Stale::Entry` that `stale_after_install` returns
+([`invalidate.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/invalidate.rs)),
+except inodes the kernel does not reference (see [below](#late-lookup-answers)).
 The adapter itself defers one inode invalidation after an `O_APPEND` WRITE
 whose resolved end differs from the kernel's (see
 [Writes and `O_APPEND`](#writes-and-o_append)); it runs on the page thread
 because an invalidation waits for pages a writer keeps locked until its
 request is answered, which a receive loop must never wait for.
+
+### Late LOOKUP answers
+
+The kernel makes the inode a LOOKUP answer names only when the program that
+asked runs again (`fuse_iget` after `request_wait_answer`). An inode
+invalidation before that finds no inode and does nothing, and the answer then
+brings the mode, size and time from before the install, valid for the 60 s
+attribute lifetime: a `stat` shows them, and a read is cut at the old size.
+An inode that exists already is safe: the invalidation raises its
+`attr_version`, and the kernel drops an older answer.
+
+So the daemon asks the engine which changed files the kernel references and in
+which folders it looked them up (`kernel_lookups`, one short owner job per 512
+changed inodes; a LOOKUP counts its reference in the job that decides its
+answer, so none is missed), and sends one entry notification to each of these
+folders (`Invalidator::answered`) before the inode notifications. An entry
+notification takes the folder's lock, which a program holds from its LOOKUP
+until the inode exists; the name does not matter. Each folder is waited for
+once. The Commit's answer therefore waits for the requests under way in those
+folders, as it always did for folders with a changed name. A file looked up in
+several folders (a hard link) makes it wait for every folder the kernel knows.
+
+A file the kernel used after its one LOOKUP answer makes it wait for nothing:
+a request that names the file (an OPEN, a GETATTR, a LOOKUP in a directory)
+comes from a kernel that has the inode, and that inode is from this answer.
+With two answers counted nothing is concluded, since the other one may be on
+its way. So programs that read what they look up do not hold up a Commit;
+programs that only `stat` may.
+
+### Files a merge removes
+
+A program may open a path in the moment between the install of a merge and the
+notification that takes the old name out of the kernel. The kernel still knows
+the file that had it. Where an OPEN is sent, its answer is `ESTALE` and the
+kernel looks the path up again (`do_filp_open`, `LOOKUP_REVAL`). A mount that
+is asked no OPEN refuses nothing: the program has the old file, and the first
+READ that the kernel cannot serve itself gives the program `ESTALE`.
+
+So the kernel has to ask before the install, not after it. Once a merge is known and
+before the publication lane, the Commit (`BoundWorkspace::announce_removed`)
+
+1. marks the files and folders that the merged root no longer has
+   (`Overlay::set_outgoing`, one owner job). From then on a LOOKUP answer that
+   names such a file gives its name no lifetime, so every open of the path is
+   one LOOKUP, as it is one OPEN on a mount that sends them. The mark is read
+   in the job that decides the answer (`Overlay::outgoing`): one decided before
+   the install cannot be used for another open after it;
+2. sends one entry notification for each name that these files had, and for
+   each that the merge takes from a file or folder that stays (a rename), when
+   the kernel references it. It only ends the name's lifetime (`FUSE_EXPIRE_ONLY`,
+   `Invalidator::expire`). It waits for the folder's lock, and so for every
+   answer from before the mark that first brings the name.
+
+After the install each changed name is told once more, but for the names of
+replaced files: no answer gave them a lifetime, so the next use looks them up
+and finds the new file. Telling them again would wait for each folder's lock a
+second time, and would drop the names that programs have looked up since.
+
+The file and the pages stay until the notifications after the install. A LOOKUP that is answered before it names the same file, whose pages
+are still there: the program reads them without a request. (If the names were
+dropped here, each of these programs would read the file anew from the
+daemon, and a READ that the install overtakes is `ESTALE`.) What is open
+already goes on as it would with OPEN: a descriptor from before the install is
+`ESTALE` once its pages are gone. An open with `O_TRUNC` that looked up the
+path before the install and sends its SETATTR after it is answered `ESTALE`
+too, for a size that names no descriptor only (`MutationReply::Attr`): the
+kernel looks the path up again and truncates the new file. An append has no
+second request before its first WRITE, which finds the file gone (`ENOENT`).
+
+Three limits:
+
+- A name without a lifetime is looked up again without the folder's lock, and
+  no notification waits for such an answer. One decided before the mark and
+  taken in after the notification would give the name its lifetime again, and
+  an open of the path between the install and the notification after it would
+  get the old file. So names do not grow old (`NAME_TTL`, a year; attributes
+  and missing names `TTL`, 60 s), and a Commit that fails leaves its mark. What
+  is left is a walk the kernel repeats after an `ESTALE` (`LOOKUP_REVAL`): it
+  asks for each name of the path again. The name of a file that is gone gets
+  another file then, under the lock. Only `link` can ask so for a name that
+  was good, when its other path was the stale one.
+- A name taken from a file that stays is ended but not marked: the mark is the
+  file's, and would leave its other names without a lifetime after the install.
+  A LOOKUP between the two gives the name its lifetime back, until the
+  notification after the install. One that a merge step in the lane takes is
+  told only after it.
+- A kernel before 6.2 does not know the flag and drops the file with the name.
+  Opens by the path are as good; a few more READs meet the install.
+
+A folder that goes keeps its name until after the install. Programs may have it
+as their working directory, and this Commit may still fail. Its attributes get
+no lifetime instead, and the kernel drops those it has (`Invalidator::attributes`,
+after the LOOKUP answers on their way). With `default_permissions` the kernel
+then asks for them at every step into the folder (`fuse_permission`); once it is
+gone the answer is `ESTALE` and the path is looked up again. Nothing below it
+needs a notification.
+
+To find these names the Commit compares the listings of its own root and of the
+merged one. Both are saved, and no program can change them, so the names that
+differ serve the notifications after the install as well (`Announced`,
+[`commit/announced.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/announced.rs)).
+Above 1 MiB of names, and after a merge step in the lane, the two roots are
+compared again after the install.
+
+The install clears the mark in its own job. A Commit that fails leaves it, and
+the next merge replaces it: the kernel looks these names up at every open
+until then.
+
+A merge step in the lane that removes further files and folders marks those as
+well. When the kernel references one of them the Commit gives the lane back,
+sends their notifications, and takes the lane once more at the head it merged
+with; a head that moved meanwhile refuses the Commit `LiveConflict`, naming
+them. A Commit that merges nothing announces nothing.
 
 ## Dispatch (`dispatch/`)
 
@@ -131,8 +246,8 @@ The mount's `requests` counter also includes inline replies and refusals.
 | Stale serial: a LOOKUP, GETATTR, OPEN, OPENDIR, READ, READLINK or READDIR names a serial that neither a local row nor the base has, because an install dropped it while the kernel held it (a merge rebuilt that directory or file under a fresh serial, or took the other side's removal) | `ESTALE` for that request alone; nothing is retained and the mount keeps serving. Only the engine's own `Stale` answer counts (`ports::stale`): an uncertain, retained or owner failure that carries one stays retained. A name that binds an absent inode, or a count leaving its range, is still corruption and still retained | [`terminal.rs`](../../../../engine/crates/layerfs-fuse/src/request/terminal.rs), [`mount.rs`](../../../../engine/crates/layerfs-vfs/src/ports/mount.rs), [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
 | `Refusal` | `EEXIST`, `ENOENT`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `EPERM`, `EOPNOTSUPP`, `EINVAL`, `EMLINK`, `EFBIG` | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | `Declined::NoSpace`, `Contended`, `TargetTooLong` | `ENOSPC`, `EAGAIN`, `ENAMETOOLONG` | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
-| Missing LOOKUP name | Negative entry (node 0), 60 s entry TTL; every create, link, mkdir, symlink or rename through the mount replaces it | [`reply.rs`](../../../../engine/crates/layerfs-fuse/src/request/reply.rs) |
-| FLUSH, FSYNC, FSYNCDIR and the unsupported set | `ENOSYS` | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
+| Missing LOOKUP name | Negative entry (node 0), 60 s (`TTL`); every create, link, mkdir, symlink or rename through the mount replaces it | [`reply.rs`](../../../../engine/crates/layerfs-fuse/src/request/reply.rs) |
+| FLUSH, FSYNC, FSYNCDIR and the unsupported set; OPEN of a regular file, except on a writeback mount | `ENOSYS` | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
 | Shared-mapping store | WRITE with `FUSE_WRITE_CACHE`, counted in `store_units`, at its own offset (a writeback mount: an ordinary WRITE, below) | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs) |
 | WRITE through an `O_APPEND` descriptor (the file flags of every WRITE, ABI 7.9) | Written at the file's end as the engine job finds it (`Position::End`), not at the kernel's offset; the full count is replied, then the inode's pages are invalidated if the two ends differ | [`callbacks.rs`](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs), [`mutation.rs`](../../../../engine/crates/layerfs-fuse/src/request/mutation.rs) |
 | Reply not composable from the published result | `EIO`, request retained | [`mutation.rs`](../../../../engine/crates/layerfs-fuse/src/request/mutation.rs) |
@@ -144,6 +259,26 @@ The mount's `requests` counter also includes inline replies and refusals.
 | Link count | Directory: 0 once a non-root directory is removed, else 1 (root included); others: namespace references | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Block size (`st_blksize`) | Empty regular file: 64 KiB (`EMPTY_FILE_BUFFER_BYTES`), so programs that size their buffers from it write a new file in fewer WRITEs; every other file: 4 KiB, because a program that seeks fills its whole buffer each time. It is a suggestion and says nothing about storage | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Times | One stored mtime shows as atime, mtime, ctime and crtime | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
+
+### Files open without a request
+
+The default profile. The first OPEN is answered `ENOSYS`; the kernel then opens
+every file by itself, keeps its pages across opens as `FOPEN_KEEP_CACHE` would
+(`fuse_file_open`, `fc->no_open`), and sends no OPEN, FLUSH or RELEASE any more.
+READ, WRITE, GETATTR and SETATTR name the inode; the handle they carry names
+nothing and is ignored, and CREATE answers one of the same kind. A file that
+CREATE opened before the first OPEN was answered still sends its RELEASE, which
+is answered and changes nothing.
+
+The reference that the kernel's lookups hold until FORGET says that a file is in
+use: an inode with an open file or a mapping is never forgotten. So a file whose
+last name goes stays readable and writable through what had it open, as an
+[orphan](../overlay/lifetimes.md#orphans). What the engine no longer learns is
+when a file is closed; nothing waits for it ([digests](../overlay/payload.md#digests)).
+
+A [writeback mount](#writeback-mounts) keeps OPEN and RELEASE: its drain must
+know the files that are open for writing. Directories keep OPENDIR and
+RELEASEDIR, and the [NFS route](nfs.md) its own descriptors.
 
 ### Writes and `O_APPEND`
 
@@ -196,7 +331,7 @@ READ/WRITE frames ([`accounting.rs`](../../../../engine/crates/layerfs-fuse/src/
 | Function | Syscall | Rule |
 | --- | --- | --- |
 | `create_directory` | `mkdir` 0755 | An existing directory is never adopted by it. An explicit target (`SessionConfig::adopted`) skips it: the daemon checked that directory is empty, and the session never removes it |
-| `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes the only descriptor |
+| `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes it; the `Invalidator` has the other one (a duplicate) for the one notification that the library does not send, and goes with the session |
 | `attach` | `mount` type `fuse`, source `layerfs` | The daemon is mount owner; commands enter through `allow_other` |
 | `attach_user` | `fusermount3` (setuid helper on `PATH`) | `Mounting::User` (the `fuse-user` route): no `allow_other` by default, so only the owner's identity, which the commands share, enters; with `SessionConfig::allow_other` (a host mount's `--allow-other`, below) it is added and any identity enters under `default_permissions`; type `fuse`, source `layerfs` as for `attach` |
 | `detach_lazy` | `umount2(dir, MNT_DETACH)`; `fusermount3 -uz -- dir` for `Mounting::User` | Forced teardown: detaches the mount from the namespace immediately even while external processes hold descriptors or working directories there; bounded by `HELPER_WAIT` on `Mounting::User` |

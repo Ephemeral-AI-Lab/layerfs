@@ -8,8 +8,8 @@ use crate::{CanonicalClient, WorkspaceResult};
 use layerfs_content::file::mapping::{FileState, ReadStream};
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::tree::directory::read::{
-    list_after, list_after_bytes_ahead, lookup_counted, lookup_many as names_in, root_shape,
-    root_shapes, DirectoryReadWork,
+    leaves_of, list_after, list_after_bytes_ahead, lookup_counted, lookup_many as names_in,
+    root_shape, root_shapes, DirectoryReadWork, ListingPage,
 };
 use layerfs_content::filesystem::tree::inode::{
     lookup, lookup_many, rows_after, visit_many, InodeReadWork, InodeTable,
@@ -149,6 +149,9 @@ impl BaseView {
     /// A tree walk looks names up in listing order, so their stats then come
     /// from memory instead of one Store demand per file. Bounded by the
     /// window and by the cache's own allowance; nothing is held otherwise.
+    /// A look for a name before the one looked for last takes the whole page of
+    /// that name instead ([`crate::base::walk::Folders`]): those after it are
+    /// known, and no page is walked again for each of its files.
     pub(crate) fn provide_sibling_lengths(
         &self,
         parent: u64,
@@ -165,6 +168,13 @@ impl BaseView {
             && root_shape(self.in_memory().client().as_ref(), dir_root)
                 .is_ok_and(|(level, _)| level > 0);
         let dir_key = (self.identity.0, parent);
+        let back = match !self.client.is_resident()
+            && self.client.cache_capacity() >= SIBLING_PREFETCH_MIN_CACHE
+        {
+            true => (self.client.state()?.folders).look(dir_key, name.as_bytes()),
+            false => None,
+        };
+        let multi_leaf = multi_leaf && back.is_none();
         let scan = if multi_leaf {
             self.client
                 .state()?
@@ -204,7 +214,24 @@ impl BaseView {
             1 => (SEQUENTIAL_SIBLING_FIRST, SEQUENTIAL_SIBLING_BYTES, true),
             _ => (SEQUENTIAL_SIBLING_MAX, SEQUENTIAL_SIBLING_BYTES, true),
         };
-        let page = if ahead {
+        let mut took = None;
+        let page = if let Some(seen) = &back {
+            leaves_of(
+                guessing.as_ref(),
+                dir_root,
+                name,
+                seen.more(),
+                |branch, place| seen.holds(branch, place),
+                &mut DirectoryReadWork::default(),
+            )
+            .map(|leaves| {
+                took = leaves.places;
+                ListingPage {
+                    entries: leaves.entries,
+                    continuation: None,
+                }
+            })
+        } else if ahead {
             list_after_bytes_ahead(
                 guessing.as_ref(),
                 dir_root,
@@ -223,7 +250,7 @@ impl BaseView {
                 &mut DirectoryReadWork::default(),
             )
         };
-        // All names after the resolved file are guesses. Never reissue a
+        // All names beside the resolved file are guesses. Never reissue a
         // failed window, even if it contained an inode we would warm next.
         let Ok(page) = page else {
             return only_first();
@@ -279,6 +306,9 @@ impl BaseView {
                 prefetched_until,
             );
         }
+        if let Some((branch, places)) = took {
+            (self.client.state()?.folders).took(dir_key, branch, &places);
+        }
         let mut roots = vec![first.value.content_root];
         let mut siblings = Vec::new();
         if first.value.namespace_ref_count == 1 {
@@ -296,7 +326,7 @@ impl BaseView {
                 continue;
             };
             roots.push(value.content_root);
-            if value.namespace_ref_count == 1 {
+            if value.namespace_ref_count == 1 && *serial != first.serial {
                 siblings.push(Sibling {
                     name: name.as_bytes(),
                     serial: *serial,

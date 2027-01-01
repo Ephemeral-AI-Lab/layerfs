@@ -67,6 +67,38 @@ fn a_demand_of_a_search_holds_one_folder_or_sixty_four_texts() {
     fixture.cleanup();
 }
 
+/// The first page of a search for names may end soon, and the folders read ahead
+/// for it would be for nothing. So on SQLite it reads folders together only once
+/// it has come to 256 of them with its page nearly empty.
+#[test]
+fn a_search_reads_folders_together_once_its_page_will_not_fill_soon() {
+    const FOLDERS: usize = 400;
+    let fixture = Fixture::new("sdk-search-together", |source| {
+        for n in 0..FOLDERS {
+            let folder = source.join(format!("tree/d{n:03}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(format!("leaf{n}")), format!("{n}\n")).unwrap();
+        }
+        1 + 2 * FOLDERS
+    });
+    let none = search(&fixture, "file.glob", "never", "/tree");
+    let before = fixture.work();
+    let fields = vec![
+        ("branch", SdkValue::text("main")),
+        ("pattern", SdkValue::text("leaf*")),
+        ("path", SdkValue::text("/tree")),
+        ("pageSize", SdkValue::Int(1_000)),
+    ];
+    let every = support::items(&fixture.call("file.glob", fields)).len();
+    let all = fixture.since(before);
+    println!("SDK_SEARCH_TOGETHER none={none:?} all={all:?}");
+    assert_eq!(every, FOLDERS);
+    // 255 folders alone and then up to 64 at once, or each of them alone.
+    assert_eq!((none.object_batches, all.object_batches), (275, 420));
+    assert!(none.object_ids.abs_diff(all.object_ids) <= 2);
+    fixture.cleanup();
+}
+
 /// Counts the demands that go through it.
 struct Counted<'a>(&'a Cached<'a>, Cell<usize>);
 impl AuthenticatedObjects for Counted<'_> {

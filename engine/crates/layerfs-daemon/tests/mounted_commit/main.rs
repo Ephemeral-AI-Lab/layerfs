@@ -26,6 +26,7 @@ mod install;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
+mod late_lookup;
 mod merge_mtime;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
@@ -39,12 +40,14 @@ mod mounted;
 #[allow(dead_code)]
 #[path = "../support/mutating.rs"]
 mod mutating;
+mod no_open;
 mod orphan;
 mod parallel;
 #[cfg(target_os = "linux")]
 #[path = "../../../layerfs-store-service/tests/support/reclaim_pin.rs"]
 mod reclaim_pin;
 mod recognizer;
+mod replaced_open;
 mod rewind;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

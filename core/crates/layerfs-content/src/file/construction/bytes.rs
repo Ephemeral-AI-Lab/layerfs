@@ -196,6 +196,37 @@ pub fn begin_whole_file_payload(length: usize) -> ContentResult<Vec<u8>> {
     Ok(canonical)
 }
 
+/// What the identity of a payload's object covers before the payload: the
+/// separator, the envelope and the value's own header, of a chunk or of a whole
+/// file. They end at the array's end; the second answer is where they begin.
+pub fn payload_front(length: usize, chunk: bool) -> ContentResult<([u8; 41], usize)> {
+    use crate::object::{BYTES_KIND, OBJECT_DOMAIN, OBJECT_MAGIC, VALUE_LEN_BYTES};
+    let value: &[u8] = match chunk {
+        true => crate::file::mapping::CHUNK_MAGIC,
+        false => b"LFS5SML\0\0\x01",
+    };
+    let value_len = length
+        .checked_add(value.len())
+        .ok_or(ContentError::LengthOverflow)?;
+    let field = |bytes: usize| u32::try_from(bytes).map_err(|_| ContentError::LengthOverflow);
+    let (outer, inner) = (field(value_len + VALUE_LEN_BYTES)?, field(value_len)?);
+    let mut front = [0; 41];
+    let start = front.len() - (OBJECT_DOMAIN.len() + 13 + value.len());
+    let mut at = start;
+    for part in [
+        OBJECT_DOMAIN,
+        &OBJECT_MAGIC[..],
+        &[BYTES_KIND],
+        &outer.to_be_bytes(),
+        &inner.to_be_bytes(),
+        value,
+    ] {
+        front[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    Ok((front, start))
+}
+
 /// Inspects an authenticated file root.
 pub fn inspect(
     reader: &dyn AuthenticatedObjects,

@@ -1,4 +1,4 @@
-//! An OPEN or READDIR parked in a Store read keeps its kernel and overlay ownership.
+//! A READ or READDIR parked in a Store read keeps its kernel and overlay ownership.
 //! Every hold is a real resource taken through a public API and returned by
 //! a guard on every path. Counts only; nothing is timed.
 #![cfg(target_os = "linux")]
@@ -98,8 +98,8 @@ const FILE: &str = "cold/held.bin";
 const NAMES: [&str; 3] = ["a.txt", "b.txt", "held.bin"];
 const BYTES: usize = 3000;
 
-/// `open` mode: looks the file up, then for each word it is sent opens it
-/// (`open`) or reads its head through that descriptor (`read`). `list` mode:
+/// `read` mode: opens the file, then reads its head through that descriptor
+/// for each `read` it is sent. `list` mode:
 /// opens the directory, then lists it through that descriptor for each
 /// `list`. Every answer is one line; an errno is answered, never raised.
 const CALLER: &str = r#"
@@ -108,18 +108,15 @@ mode, path = sys.argv[1], sys.argv[2]
 def say(text):
     os.write(1, (text + "\n").encode())
 fd = -1
-if mode == "open":
-    os.lstat(path)
+if mode == "read":
+    fd = os.open(path, os.O_RDONLY)
 else:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
 say("held")
 while True:
     word = sys.stdin.readline().strip()
     try:
-        if word == "open":
-            fd = os.open(path, os.O_RDONLY)
-            say("opened")
-        elif word == "read":
+        if word == "read":
             say("ok " + os.pread(fd, 4096, 0).hex())
         elif word == "list":
             say("names " + ",".join(sorted(os.listdir(fd))))
@@ -158,7 +155,7 @@ struct Caller {
     lines: Receiver<String>,
 }
 impl Caller {
-    /// Returns once the lookup (or the directory's open) has been answered.
+    /// Returns once the file or the directory is open.
     fn spawn(mode: &str, path: &Path) -> Self {
         let mut child = Process::new("python3")
             .arg("-c")
@@ -226,19 +223,19 @@ impl Drop for Caller {
 /// Which request is held inside its Store read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Held {
-    Open,
+    Read,
     Readdir,
 }
 impl Held {
     fn mode(self) -> &'static str {
         match self {
-            Self::Open => "open",
+            Self::Read => "read",
             Self::Readdir => "list",
         }
     }
     fn target(self) -> &'static str {
         match self {
-            Self::Open => FILE,
+            Self::Read => FILE,
             Self::Readdir => DIRECTORY,
         }
     }
@@ -428,7 +425,7 @@ fn unmount_beside(held: Held) {
     let mut checks = Checks::default();
     let mut staged = Staged::new(
         match held {
-            Held::Open => "fp21-open",
+            Held::Read => "fp21-read",
             Held::Readdir => "fp21-readdir",
         },
         held,
@@ -516,29 +513,11 @@ fn unmount_beside(held: Held) {
     staged.gate.release();
     let answer = staged.caller().line();
     match held {
-        Held::Open => {
-            checks.that(answer == "opened", || {
-                format!("{name}: the OPEN answered {answer:?}")
+        Held::Read => {
+            checks.that(answer == format!("ok {}", hex(&content())), || {
+                format!("{name}: the READ answered {answer:?}")
             });
-            quiet(&staged.harness, token);
-            let opened = engine_rows(&staged.harness, staged.ready.token);
-            checks.that(opened.1.file_handles > staged.idle.1.file_handles, || {
-                format!(
-                    "{name}: the deciding visit recorded no descriptor: {:?} -> {opened:?}",
-                    staged.idle
-                )
-            });
-            staged.caller().send("read");
-            let bytes = staged.caller().line();
-            checks.that(bytes == format!("ok {}", hex(&content())), || {
-                format!("{name}: the read through the opened descriptor answered {bytes:?}")
-            });
-            println!(
-                "{name}: released: open=ok file_handles {} -> {} read_exact={} bytes={BYTES}",
-                staged.idle.1.file_handles,
-                opened.1.file_handles,
-                bytes == format!("ok {}", hex(&content()))
-            );
+            println!("{name}: released: bytes={BYTES}");
         }
         Held::Readdir => {
             let expected = format!("names {}", NAMES.join(","));
@@ -570,9 +549,9 @@ fn unmount_beside(held: Held) {
         count(Opcode::Releasedir)
     );
     match held {
-        Held::Open => {
+        Held::Read => {
             assert_eq!(count(Opcode::Open), 1, "one OPEN in all: {receipt:?}");
-            assert_eq!(count(Opcode::Release), 1, "{receipt:?}");
+            assert_eq!(count(Opcode::Release), 0, "{receipt:?}");
             assert_eq!(count(Opcode::Opendir) + count(Opcode::Readdir), 0);
         }
         Held::Readdir => {
@@ -587,10 +566,10 @@ fn unmount_beside(held: Held) {
     checks.done(&name);
 }
 
-/// FP-21, OPEN inside its Store read across status observations.
+/// FP-21, READ inside its Store read across status observations.
 #[test]
-fn fp21_unmount_beside_an_open_inside_its_store_read_retires_nothing_and_the_open_then_succeeds() {
-    unmount_beside(Held::Open);
+fn fp21_unmount_beside_a_read_inside_its_store_read_retires_nothing_and_the_bytes_are_exact() {
+    unmount_beside(Held::Read);
 }
 
 /// FP-21, READDIR inside its Store read across status observations.

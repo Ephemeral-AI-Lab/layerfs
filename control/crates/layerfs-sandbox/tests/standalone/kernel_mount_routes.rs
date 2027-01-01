@@ -324,10 +324,10 @@ fn fresh_mounts_repeat_and_one_mount_sustains_uncached_work() {
         work.active == 0
     });
     let after = h.mount_work(ready.token);
-    // Per round: open, four windowed reads, two tail reads, opendir, at least
-    // one readdir and both releases.
+    // Per round: four windowed reads, two tail reads, opendir, at least one
+    // readdir and its release. A file is opened and closed without a request.
     assert!(
-        after.completed - before.completed >= (2 * ROUNDS * 10) as u64,
+        after.completed - before.completed >= (2 * ROUNDS * 9) as u64,
         "{before:?} {after:?}"
     );
     assert_eq!(after.terminal, 0);

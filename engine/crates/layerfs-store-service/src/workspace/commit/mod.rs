@@ -1,5 +1,6 @@
 //! A Workspace's Commit: capture, construction, merge, publication and
 //! settlement.
+pub(crate) mod announced;
 pub mod captured;
 pub mod digests;
 mod finish;

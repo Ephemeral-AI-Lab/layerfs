@@ -1,4 +1,5 @@
 //! One synchronous Content/Save/history producer and exact paired local install.
+use super::{announced::Announced, live::MergedChanges};
 use crate::telemetry::phase;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_history::{
@@ -50,7 +51,7 @@ pub(super) fn expected_moved(expected: NodeId, current: &BranchSnapshot) -> Comm
     })))
 }
 
-fn same_head(a: &BranchSnapshot, b: &BranchSnapshot) -> bool {
+pub(super) fn same_head(a: &BranchSnapshot, b: &BranchSnapshot) -> bool {
     a.branch.head_commit == b.branch.head_commit && a.branch.base_layer == b.branch.base_layer
 }
 
@@ -202,7 +203,7 @@ impl BoundWorkspace {
         // The `.lww` rules the merge in `merge` loaded: the in-lane step
         // reuses them while the head's rule files keep their identities.
         let mut merge_rules = None;
-        let mut replaced = None;
+        let (mut replaced, mut announced) = (None, None);
         let mut fold = None;
         let result = (|| {
             let snapshot = self.snapshot().map_err(CommitError::Workspace)?;
@@ -341,7 +342,7 @@ impl BoundWorkspace {
                 require_head(required, &current)?;
                 // What a merge changed against our candidate, for the check of
                 // rows written since the capture (`live.rs`).
-                let mut changed = Vec::new();
+                let mut changed = MergedChanges::default();
                 let mut root = if !force && !same_head(&current, &snapshot) {
                     let (root, report, rules) = phase(timing, "merge", || {
                         self.merge_candidate(&save, &snapshot, &current, candidate, via)
@@ -413,7 +414,7 @@ impl BoundWorkspace {
                 // rewrote is published unread (#1409).
                 if merge.is_some() {
                     changed = phase(timing, "merge.changed", || {
-                        super::live::changed_serials(&reader, candidate, root)
+                        super::live::merged_changes(&reader, candidate, root)
                     })?;
                 }
                 reader.leave();
@@ -451,16 +452,17 @@ impl BoundWorkspace {
                 // validated again inside the lane (layerfs-project #67).
                 let prepare = |target: &BranchSnapshot,
                                root,
-                               changes: &[u64],
+                               changes: &MergedChanges,
                                retained: &mut CommitFailure| {
                     // Refuse existing overlaps without taking the lane. The held
                     // check before installation also covers later writes (#776).
-                    if !changes.is_empty() {
+                    if !changes.serials.is_empty() {
                         let kernel = options
                             .writeback
                             .then_some((snapshot.scope, candidate, root));
-                        let overlap =
-                            phase(timing, "live.early", || self.early_overlap(changes, kernel))?;
+                        let overlap = phase(timing, "live.early", || {
+                            self.early_overlap(&changes.serials, kernel)
+                        })?;
                         if !overlap.is_empty() {
                             return Err(self.live_conflict(
                                 snapshot.scope,
@@ -472,7 +474,12 @@ impl BoundWorkspace {
                     }
                     retained.phase = CommitPhase::Validate;
                     let prepared = validate(target, root, false, "validate")?;
-                    Ok((Self::target_key(target, root), prepared))
+                    // The last step before the lane: until the install every
+                    // open of these files is one more request.
+                    let names = phase(timing, "live.removed", || {
+                        self.announce_removed(snapshot.scope, changes)
+                    })?;
+                    Ok((Self::target_key(target, root), prepared, names))
                 };
                 let target = if merge.is_some() { &current } else { &snapshot };
                 let mut early = prepare(target, root, &changed, &mut retained)?;
@@ -594,7 +601,7 @@ impl BoundWorkspace {
                         )
                     })?;
                     let step_changed = phase(timing, delta, || {
-                        super::live::changed_serials(&reader, root, stepped)
+                        super::live::merged_changes(&reader, root, stepped)
                     })?;
                     if matches!(check, Check::AfterFused) {
                         reader.leave();
@@ -618,7 +625,15 @@ impl BoundWorkspace {
                             step.written_truncated = written.truncated;
                             step.marked = written.marked;
                         }
-                        changed = super::live::union(&changed, &step_changed);
+                        changed = changed.and(&step_changed);
+                        lane = phase(timing, "live.removed.lane", || {
+                            self.announce_removed_in_lane(
+                                lane.take(),
+                                &now,
+                                (&changed, &step_changed),
+                                (candidate, stepped),
+                            )
+                        })?;
                     }
                     merge = Some(match merge.take() {
                         Some(first) => MergeReport {
@@ -690,11 +705,15 @@ impl BoundWorkspace {
             retained.phase = CommitPhase::Validate;
             let mut next = target.clone();
             next.effective_root = candidate.0;
-            retained.prepared = Some(if early.0 == Self::target_key(target, candidate) {
-                early.1
+            // What was prepared and announced before the lane was for a root
+            // that an in-lane step has replaced.
+            let (prepared, names) = if early.0 == Self::target_key(target, candidate) {
+                (early.1, early.2)
             } else {
-                validate(target, candidate, lane.is_some(), "validate.lane")?
-            });
+                let prepared = validate(target, candidate, lane.is_some(), "validate.lane")?;
+                (prepared, None)
+            };
+            retained.prepared = Some(prepared);
             // A merge installs a root other than our own. Rows written since
             // the capture were computed against the old base: mutations are
             // held from here through the install, and an active row that
@@ -705,17 +724,23 @@ impl BoundWorkspace {
                     .writeback
                     .then_some((snapshot.scope, ours, candidate));
                 let (hold, overlap, allowed) =
-                    phase(timing, "live", || self.hold_live(&changed, kernel))?;
+                    phase(timing, "live", || self.hold_live(&changed.serials, kernel))?;
                 if !overlap.is_empty() {
                     drop(hold);
                     drop(lane);
                     return Err(self.live_conflict(snapshot.scope, ours, candidate, &overlap));
                 }
-                let changed: Arc<[u64]> = changed.into();
+                let serials: Arc<[u64]> = changed.serials.into();
+                announced = names.map(|names| Announced {
+                    serials: serials.clone(),
+                    added: changed.added,
+                    removed: changed.removed,
+                    names,
+                });
                 retained.prepared = retained
                     .prepared
                     .take()
-                    .map(|ready| ready.merged(changed).kernel_checked(allowed));
+                    .map(|ready| ready.merged(serials).kernel_checked(allowed));
                 Some(hold)
             } else {
                 None
@@ -828,6 +853,10 @@ impl BoundWorkspace {
             storage.forget_reads();
         }
         if let Err(error) = result {
+            // What a merge was about to remove stays announced until the next
+            // install or merge: the kernel has names of it without a lifetime,
+            // and an answer that gave one back could be taken in after the next
+            // Commit ended it.
             retained.error = error;
             if retained.published.is_none() && !retained.unpublished() {
                 self.lost_publication.store(true, Ordering::Release);
@@ -872,6 +901,7 @@ impl BoundWorkspace {
             capture: retained.capture,
             namespace: None,
             replaced,
+            announced,
         })
     }
 

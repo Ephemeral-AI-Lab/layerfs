@@ -14,6 +14,8 @@ pub struct KernelMutationOutcome {
     /// The inode a RENAME moved. Its row is unchanged by the move, so these
     /// are the facts the deciding visit read.
     pub moved: Option<ViewStat>,
+    /// The next install removes the addressed inode (`Overlay::outgoing`).
+    pub outgoing: bool,
 }
 /// The kernel custody an applied reply creates. Every entry-bearing
 /// operation takes exactly one lookup reference on the bound inode.

@@ -8,7 +8,8 @@ pub use object_key::ObjectKey;
 pub use pack_read::persisted::PersistedPack;
 pub use persistence::{
     previous_committed, BasePlace, GroupRead, GroupReadAnswer, GroupTaker, LocatedGroups,
-    PackPersistence, PersistenceError, Publication, Published, PublishedPack, Reserve, Reserved,
+    PackPersistence, PersistenceError, Publication, Published, PublishedPack, ReadAt, Reserve,
+    Reserved, VisitPack,
 };
 pub use spill::{PackSpill, PackSpills};
 

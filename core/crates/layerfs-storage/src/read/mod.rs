@@ -5,6 +5,7 @@ mod objects;
 pub(crate) mod prefetch;
 mod provider;
 pub(crate) mod source;
+mod window;
 
 pub(crate) use length::canonical as canonical_lengths;
 pub use objects::call_failure;
@@ -16,3 +17,4 @@ pub use source::counters::Diagnostics;
 pub(crate) use source::fetch::Fetch;
 pub(crate) use source::hints::hint_failure;
 pub use source::places::SharedPlaces;
+pub use window::{Place, Scan, ScanWork, KEPT_BYTES, WINDOW_BYTES};

@@ -467,7 +467,7 @@ impl Service {
         // the rest is revalidated on the client's own schedule.
         let _ = workspace.stale_after_install(shown, installed, |found| {
             stale.insert(match found {
-                crate::store::Stale::Inode(serial) => serial,
+                crate::store::Stale::Inode(serial) | crate::store::Stale::Removed(serial) => serial,
                 crate::store::Stale::Entry { parent, .. } => parent,
             });
             if stale.len() >= REFRESHED {

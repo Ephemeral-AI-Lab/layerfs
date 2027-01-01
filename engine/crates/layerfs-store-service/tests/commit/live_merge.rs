@@ -374,11 +374,15 @@ fn an_install_over_many_directories_names_all_it_made_stale() {
         .commit_captured(&options())
         .unwrap_or_else(|failure| panic!("{failure:?}"));
     let (shown, installed) = committed.replaced.expect("a merged root");
-    let (mut inodes, mut entries) = (Vec::new(), Vec::new());
+    let (mut inodes, mut entries, mut removed) = (Vec::new(), Vec::new(), 0);
     workspace
         .stale_after_install(shown, installed, |stale| {
             match stale {
                 Stale::Inode(serial) => inodes.push(serial),
+                Stale::Removed(serial) => {
+                    removed += 1;
+                    inodes.push(serial);
+                }
                 Stale::Entry { parent, name } => {
                     assert!(inodes.contains(&parent), "{name} before its directory");
                     entries.push((parent, name.to_owned()));
@@ -389,7 +393,7 @@ fn an_install_over_many_directories_names_all_it_made_stale() {
         .unwrap();
     // Every directory and every removed file; nobody can have cached the new
     // files. In each directory the old name is gone and the new one there.
-    assert_eq!(inodes.len(), 2 * DIRECTORIES);
+    assert_eq!((inodes.len(), removed), (2 * DIRECTORIES, DIRECTORIES));
     assert!(inodes.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(entries.len(), 2 * DIRECTORIES);
     for pair in entries.chunks(2) {
@@ -401,7 +405,7 @@ fn an_install_over_many_directories_names_all_it_made_stale() {
     let failed = workspace.stale_after_install(shown, installed, |stale| {
         calls += 1;
         match stale {
-            Stale::Inode(_) => Ok(()),
+            Stale::Inode(_) | Stale::Removed(_) => Ok(()),
             Stale::Entry { .. } => Err(std::io::Error::other("closed")),
         }
     });

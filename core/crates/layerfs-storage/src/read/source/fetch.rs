@@ -954,7 +954,7 @@ pub(super) fn checked_rows(
 }
 /// Whether a located position is out of bounds: a row's and a chain
 /// member's alike (a member's length must also be at least one).
-pub(super) fn bad_position(group: usize, record: usize, canonical_length: usize) -> bool {
+pub(in crate::read) fn bad_position(group: usize, record: usize, canonical_length: usize) -> bool {
     canonical_length > crate::policy::CANONICAL_LIMIT
         || group >= crate::policy::GROUP_COUNT_LIMIT
         || record >= crate::policy::RECORD_COUNT_LIMIT

@@ -18,7 +18,9 @@ use crate::file::mapping::{self, FileState};
 use crate::object::batch::ReadBudget;
 use crate::object::{AuthenticatedObjects, ObjectId, SharedSlice};
 
-/// Immutable, already-authenticated base of one operation.
+/// Immutable, already-authenticated base of one operation. A clone shares its
+/// body.
+#[derive(Clone)]
 pub struct FileView {
     root: ObjectId,
     canonical: Arc<Vec<u8>>,
