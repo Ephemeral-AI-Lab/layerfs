@@ -314,6 +314,7 @@ def not_compiled(meta, names, fault=False):
 
 
 # Nothing here is built. A test that reads one of these files still runs.
+RUST_HELPERS = {"skills/develop-in-layerfs/examples/rust_test.py", "skills/develop-in-layerfs/examples/rust_build.py"}
 DOCUMENTS = {".git", ".github", ".claude", ".agents", "docs", "perf", "plugins", "skills", "LICENSE"}
 
 
@@ -344,7 +345,7 @@ class Change:
             # no program names, and every other file of the part bring in the part
             if parts[3] != "tests" or not users:
                 self.packages.setdefault(package, []).append(path)
-        elif parts[0] == "tools" or path in {"install.sh", "ruff.toml"}:
+        elif parts[0] == "tools" or path in RUST_HELPERS or path in {"install.sh", "ruff.toml"}:
             self.tools.append(path)
         elif words or parts[:2] == ["core", "docs"] or parts[0] in DOCUMENTS:
             if not users:
@@ -354,7 +355,7 @@ class Change:
 
     def reaches_faults(self):
         """Whether a part that has a fault switch or a test of one changed, or what runs them."""
-        runs_them = ("tools/run_tests.py", "tools/test_selection.py", "tools/test_container")
+        runs_them = (*RUST_HELPERS, "tools/run_tests.py", "tools/test_selection.py", "tools/test_container")
         return (
             any(self.takes(key) for key in FAULT_TESTS)
             or bool(self.switched & set(self.packages))

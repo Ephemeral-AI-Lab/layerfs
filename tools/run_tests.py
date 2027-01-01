@@ -71,18 +71,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_selection
 
 ROOT = test_selection.ROOT
+sys.path.insert(0, str(ROOT / "skills/develop-in-layerfs/examples"))
+import rust_test
+from rust_test import FAIL, INCOMPLETE, PASS, SAYS_NOT_RUN
+
 LIMIT = 120
 # What core/crates/layerfs-storage/tests/support/take.rs prints for a listed test.
 LEFT_OUT = re.compile(r"STEPS .*: \d+ of \d+, (\d+) left out;")
-# not `field=NOT_RUN`: that is a value which was not measured, of a test that ran
-SAYS_NOT_RUN = re.compile(
-    r"^(?:test \S+ \.\.\. )?(.*(?<![=\w\"'])(?:NOT[_ ]RUN|SKIPPED)(?![=\w\"'])(?!\s*=)(?!:\s*0\s*$).*)",
-    re.MULTILINE | re.IGNORECASE,
-)
 TAP_TEST_RE = re.compile(r"^\s*(not ok|ok) \d+ - (.+)$", re.MULTILINE)
 TAP_DIRECTIVE_RE = re.compile(r" # ((?:SKIP|TODO)\b.*)$", re.IGNORECASE)
 ONE_PASS = re.compile(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", re.MULTILINE)
-PASS, FAIL, INCOMPLETE = 0, 1, 2
 VERDICT = {PASS: "PASS", FAIL: "FAIL", INCOMPLETE: "INCOMPLETE"}
 # What a test may need that the container of tools/test_container.py does not have, by
 # what the test says. A reason that is not here makes a run INCOMPLETE, so a new kind
@@ -410,31 +408,13 @@ class Runner:
         if "LAYERFS_TEST_POSTGRES_URL" in env:
             env["LAYERFS_TEST_POSTGRES_URL"] = env["LAYERFS_TEST_POSTGRES_URL"].replace("DBNAME", f"lfs_test_{place}")
         began = time.monotonic()
-        # A file, not a pipe: a daemon that a test leaves behind keeps a pipe open, and
-        # reading it would wait for that daemon.
         with tempfile.TemporaryFile() as said:
             try:
-                run = subprocess.Popen(
-                    self.command(key),
-                    cwd=self.programs[key[:2]][0],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=said,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
+                code = rust_test.execute(self.command(key), said, LIMIT, cwd=self.programs[key[:2]][0], env=env)
             except OSError as error:  # and the other tests go on
                 with self.lock:
                     self.missing.append((key, f"could not start: {error.strerror}"))
                 return
-            try:
-                code = run.wait(timeout=LIMIT)
-            except subprocess.TimeoutExpired:
-                code = f"stopped after {LIMIT} s"
-            # and what it started and left, but for a daemon in a session of its own
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(run.pid, signal.SIGKILL)
-            run.wait()
             said.seek(0)
             out = said.read().decode(errors="replace")
         if key[0] == "node":
@@ -489,10 +469,7 @@ class Runner:
 
 
 def verdict(runner, tools, may_be_empty=False):
-    if runner.failed or tools:
-        return FAIL
-    # a run without a test is no pass
-    return INCOMPLETE if runner.missing or not runner.passed and not may_be_empty else PASS
+    return rust_test.verdict(runner.failed or tools, runner.missing, runner.passed, may_be_empty)
 
 
 def tool_tests(runner):
