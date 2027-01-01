@@ -96,7 +96,8 @@ No step is retried, rebound or re-attached on the caller's behalf.
         |
         v
  Running::finish: record removed (or kept with detached: true while descendants
-                  run); cancelled if marked and code > 128; events sent
+                  run); cancelled if marked, or its Workspace closes, and
+                  code > 128; events sent
 ```
 
 | Item | Rule | Source |
@@ -118,7 +119,7 @@ No step is retried, rebound or re-attached on the caller's behalf.
 | No record yet | A pending mark beside the record path, answered `ended`. The next `Running::start` of that id within 30 s consumes it and the command is ended at spawn; an expired or clock-skewed mark is ignored. Use unique ids. | [`exec/pending.rs`](../../../../control/crates/layerfs-sandbox/src/exec/pending.rs) |
 | Nothing left running | `ended`, no signal. | `runtime/cancel.rs` |
 | Stale record (owner gone) | Ended through its handle with zero grace, removed, logged to `log/exec.jsonl`, by the next start, cancel, unmount or remove that finds it. | `stale` |
-| Unmount or remove with records | `workspace.exec` never takes the Sandbox folder discovery lock (`discovery::guard`), so commands do not wait behind a stalled mount. Workspace unmount fences new commands and stops command groups under the short Sandbox record lock (`settle_until` marks the Workspace closed first) with a shared deadline so zero commands can outlive unmount. A Workspace no daemon serves any more (a gone or ended daemon's, a mount that was never made) is closed by one function, `record::discovery::close`: commands stopped, output removed, records last. Ending a daemon marks its Workspaces closed first and stops their commands once their mounts are cleared, since one that waits on such a mount ends only then. Sandbox removal refuses while commands run unless forced; the removal itself then marks every Workspace closed and stops what still started, before its first effect. Keep the cleanup record through settlement. | [`exec/settle.rs`](../../../../control/crates/layerfs-sandbox/src/exec/settle.rs) |
+| Unmount or remove with records | `workspace.exec` never takes the Sandbox folder discovery lock (`discovery::guard`), so commands do not wait behind a stalled mount. Workspace unmount marks the Workspace closed, then stops the command of every record, with a shared deadline and without the Sandbox record lock (`settle_until`), so a caller that stands still while it holds that lock keeps no command alive. A command that starts at the same time records its handle before it looks for the mark (`Running::spawned`): the unmount finds the handle, or the command ends itself. A Workspace no daemon serves any more (a gone or ended daemon's, a mount that was never made) is closed by one function, `record::discovery::close`: commands stopped, output removed, records last. Ending a daemon marks its Workspaces closed first and stops their commands once their mounts are cleared, since one that waits on such a mount ends only then. Sandbox removal refuses while commands run unless forced; the removal itself then marks every Workspace closed and stops what still started, before its first effect. Keep the cleanup record through settlement. | [`exec/settle.rs`](../../../../control/crates/layerfs-sandbox/src/exec/settle.rs) |
 | Worker not reached | `workspace.cancel` answers `{ outcome: "unknown" }`: nothing is known to have changed. | [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) `cancel_call`, `cancelled` |
 
 Cancel is one explicit attempt: nothing times a command out, retries or

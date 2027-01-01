@@ -264,12 +264,7 @@ fn unmount_inner(
                 unmount_guard::retain(&state, token, evidence)?;
             }
         }
-        layerfs_sandbox::exec::settle::settle_until(
-            &state.directory,
-            &state.id,
-            Some(&wsid),
-            deadline,
-        )?;
+        layerfs_sandbox::exec::settle::settle_until(&state.directory, Some(&wsid), deadline)?;
         if detached {
             unmount_guard::cleanup(&state, token, deadline)?;
         }

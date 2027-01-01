@@ -554,7 +554,7 @@ pub fn forget_orphan_held(
     let Some((json, record)) = found else {
         return Ok(false);
     };
-    stop_commands((id, directory), json)?;
+    stop_commands(directory, json)?;
     let overlay = overlay_file(directory, &host.store, record)?;
     if let Some(point) = record.path().filter(|_| !used_since(&records, record)) {
         let name = record.name().or(record.id()).unwrap_or(point);
@@ -574,7 +574,7 @@ pub fn forget_orphan_held(
 /// still holds, ends one another way (`unmount_guard::cleanup`).
 pub fn close(host: &Host, directory: &Path, json: &Path) -> Result<()> {
     let id = host.sandbox()?;
-    stop_commands((id, directory), json)?;
+    stop_commands(directory, json)?;
     let runtime = crate::lifecycle::registry::environment(host).ok();
     cleanup_commands(runtime.as_deref(), commands_id(json))?;
     let _sandbox = crate::record::lock_in(directory, id)?;
@@ -643,9 +643,9 @@ fn daemon_runs(directory: &Path, store: &str) -> Result<bool> {
     Ok(daemon_record(directory, store)?.is_some_and(|value| !process_gone(&value)))
 }
 /// Refuse concurrent cleanup of the same binding before cancelling its commands.
-fn stop_commands((sandbox, directory): (&str, &Path), json: &Path) -> Result<()> {
+fn stop_commands(directory: &Path, json: &Path) -> Result<()> {
     crate::record::unmount_guard::in_flight(json)?;
-    crate::exec::settle::cancel_all(directory, sandbox, Some(commands_id(json)))
+    crate::exec::settle::cancel_all(directory, Some(commands_id(json)))
 }
 /// The id the commands of Workspace record `json` are kept under: the name
 /// of its file, whatever `id` a damaged record holds, or none.

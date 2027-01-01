@@ -28,7 +28,7 @@ fn workspace_cleanup_cancels_only_its_own_commands() {
     let dir = folder("named");
     let held = running(&dir, "e-named", "aa", Some("web"));
     let other = running(&dir, "e-other", "bb", None);
-    layerfs_sandbox::exec::settle::cancel_all(&dir, "box", Some("aa")).unwrap();
+    layerfs_sandbox::exec::settle::cancel_all(&dir, Some("aa")).unwrap();
     assert!(held.end().unwrap());
     assert!(!other.end().unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
@@ -47,7 +47,7 @@ fn an_id_that_is_no_name_is_never_a_path() {
     WorkspaceRecord::mounted(id.to_owned(), None, of.0, of.1, 1)
         .write(&sandbox.join("workspace/damaged.json"))
         .unwrap();
-    layerfs_sandbox::exec::settle::cancel_all(&sandbox, "box", None).unwrap();
+    layerfs_sandbox::exec::settle::cancel_all(&sandbox, None).unwrap();
     assert!(layerfs_sandbox::record::exec::is_closed(&sandbox, "damaged").unwrap());
     assert!(!dir.join("outside").exists());
     std::fs::remove_dir_all(&dir).unwrap();

@@ -558,14 +558,18 @@ fn lost_force_and_lost_probe_still_require_inspection() {
     };
     let second = unmount(&home);
     let calls = sent.lock().unwrap().clone();
-    let cancelled = layerfs_sandbox::record::exec::read(&cmd)
-        .unwrap()
-        .is_none_or(|e| e.cancel.is_some());
+    let cancelled = !cmd.exists() || closed(&home);
     assert_eq!(calls, ["status", "revoke", "force", "status"]);
     assert!(second.is_ok(), "{second:?}");
     assert!(cancelled);
     assert_eq!(proof(&record).get_text("commit"), Some("unknown"));
     cleanup(&home);
+}
+
+/// Whether the commands of the Workspace were told to end.
+fn closed(home: &Path) -> bool {
+    let ws = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
+    layerfs_sandbox::record::exec::is_closed(&paths::sandbox_dir(home, "s1"), &ws).unwrap()
 }
 
 fn command(home: &Path) -> PathBuf {
@@ -760,11 +764,7 @@ fn force_reply_lost_and_token_still_ready_does_not_cancel_commands() {
     let witness = json_path(&home).exists() && !record.exists();
     no_attempt(&home);
     let now = std::fs::read(&cmd).unwrap();
-    assert!(layerfs_sandbox::record::exec::read(&cmd)
-        .unwrap()
-        .unwrap()
-        .cancel
-        .is_none());
+    assert!(!closed(&home));
     cleanup(&home);
     assert_eq!(calls, ["status", "revoke", "force", "status"]);
     assert_eq!(
@@ -795,16 +795,12 @@ fn lost_revoke_does_not_signal_until_exact_acknowledgement() {
         Some("unmount:still_mounted")
     );
     assert_eq!(*sent.lock().unwrap(), ["revoke", "revoke", "force"]);
-    assert!(layerfs_sandbox::record::exec::read(&command)
-        .unwrap()
-        .unwrap()
-        .cancel
-        .is_some());
+    assert!(closed(&home));
     cleanup(&home);
 }
 
 #[test]
-fn a_held_record_lock_reserves_time_for_detach_and_cleanup_resumes_once() {
+fn a_held_record_lock_keeps_no_command_alive_and_cleanup_resumes_once() {
     let (home, sent, mode, receipt) = mounted("settle-deadline");
     let cmd = command(&home);
     mode.lock().unwrap().complete = true;
@@ -813,6 +809,7 @@ fn a_held_record_lock_reserves_time_for_detach_and_cleanup_resumes_once() {
     let started = std::time::Instant::now();
     let answer = unmount(&home).unwrap();
     assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(closed(&home), "its commands were ended");
     assert_eq!(*sent.lock().unwrap(), ["revoke", "force"]);
     assert_eq!(answer.get_text("commit"), Some("unknown"));
     assert!(answer.get_text("cleanupError").is_some());
@@ -1152,18 +1149,14 @@ fn abandoned_v0_witness_survives_a_later_missing_probe() {
 #[test]
 fn failed_lazy_detach_allows_a_second_force_only_for_the_original_mount() {
     let (home, sent, mode, record) = mounted("lazy-detach");
-    let cmd = command(&home);
+    command(&home);
     mode.lock().unwrap().still_mounted = true;
     let error = unmount(&home).unwrap_err();
     assert_eq!(
         error.detail.get_text("phase"),
         Some("unmount:still_mounted")
     );
-    assert!(layerfs_sandbox::record::exec::read(&cmd)
-        .unwrap()
-        .unwrap()
-        .cancel
-        .is_some());
+    assert!(closed(&home));
     assert!(!record.exists() && json_path(&home).exists());
     no_attempt(&home);
     mode.lock().unwrap().retry_detach = true;

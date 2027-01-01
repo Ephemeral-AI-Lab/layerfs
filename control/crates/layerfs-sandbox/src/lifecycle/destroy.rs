@@ -306,7 +306,7 @@ fn finish(
     // No command starts from here, and none that runs outlives its Workspace.
     // A resumed attempt did this before its first effect.
     if !validated.resume {
-        crate::exec::settle::cancel_all(directory, id, None)?;
+        crate::exec::settle::cancel_all(directory, None)?;
     }
     let mut bindings = validated.bound;
     // Never feed retired paths into a drain. A replacement can own the name.
@@ -531,12 +531,9 @@ pub(crate) fn destroy_daemon(
     // are cleared: one that waits on a mount of this daemon ends only then.
     // A full disk refuses the mark but must not stop what frees it: `close`
     // marks again, and forgets no Workspace whose mark or stop failed.
-    {
-        let _sandbox = crate::record::lock_in(directory, id)?;
-        for (json, _) in &workspaces {
-            let wsid = crate::record::discovery::commands_id(json);
-            let _ = crate::record::exec::mark_closed(directory, wsid);
-        }
+    for (json, _) in &workspaces {
+        let wsid = crate::record::discovery::commands_id(json);
+        let _ = crate::record::exec::mark_closed(directory, wsid);
     }
     let clear = || {
         let process = cfg!(target_os = "macos") || crate::record::built_ins::is_host(id);

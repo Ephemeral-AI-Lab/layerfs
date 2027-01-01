@@ -759,7 +759,7 @@ fn part2_zero_commands_outlive_a_close() {
             }));
         }
         std::thread::sleep(Duration::from_millis(40));
-        cancel_all(&fx.directory, &fx.sandbox, Some(&ws_id)).unwrap();
+        cancel_all(&fx.directory, Some(&ws_id)).unwrap();
         stop.store(true, Ordering::Release);
         for w in workers {
             w.join().unwrap();
