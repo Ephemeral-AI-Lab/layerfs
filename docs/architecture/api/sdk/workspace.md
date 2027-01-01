@@ -676,8 +676,8 @@ Node    await layerfs.workspace.status(workspace, { path })
 
 | Answer | Keys |
 | --- | --- |
-| short | `changes`; when set: `changes_count`, `partial`, `branch_moved`, `state`, `op`, `reason`, `fix` |
-| long | `changes, changes_count, partial, branch_moved, state, op, reason, fix, branch, commit, base_layer, branch_head, activity, overlay, pending_merge, writeback, drain` |
+| short | `changes`; when set: `changes_count`, `partial`, `branch_moved`, `state`, `op`, `reason`, `fix`, `warning` |
+| long | `changes, changes_count, partial, branch_moved, state, op, reason, fix, warning, branch, commit, base_layer, branch_head, activity, overlay, pending_merge, writeback, drain` |
 | `changes[]` short | `path`, `change`; when set: `type` |
 | `changes[]` long | `path, change, type` |
 | `overlay[]` short | `{}` |
@@ -694,7 +694,10 @@ has that merge until a later Commit saves it ([Status](../../engine/daemon/contr
 `changes_count`, the number read, is given when more than the 20 shown were
 read or beside a `partial` list that holds any.
 `branch_moved: true` when the Branch
-gained Commits since the mount (a Commit will merge). `state` is left out
+gained Commits since the mount (a Commit will merge). Only this is asked of the
+Store, for 2 s at most when it is a PostgreSQL one. When it could not be read,
+`branch_moved` and `branch_head` are null and `warning` says why; all else is
+told as ever. `state` is left out
 when `ready`: `busy` with its `op` (`{name, phase, started_at}`: `mount` in
 `attach`, `commit` in `flush`, `publish` or `invalidate`, `unmount` in
 `close`) and `broken` with a `fix` after a failure, from the daemon's
@@ -729,8 +732,8 @@ nothing is sent first: the answer says what runs
 visible name within the selection. Binding additions, removals and replacements
 are reported by the changed name; one that was taken away and given back is no
 change. So after a folder was moved away and back nothing is listed, and a Commit made there would keep nothing but the
-new modification times of the folders. `partial` also marks a path that was not
-found. While a Commit runs, its changes are listed until they are saved. The call
+new modification times of the folders. `partial` also marks a change whose path
+is not known ([`workspace.changes`](#workspacechanges)). While a Commit runs, its changes are listed until they are saved. The call
 changes nothing, is answered while a `sandbox create` or `remove` holds the
 Sandbox, and is the read after an uncertain `exec` or `commit`.
 
@@ -792,21 +795,20 @@ none twice. What changed or was removed below a renamed folder is listed below
 its new name. What was removed with its folder is listed where that folder was,
 and only when nothing has that path now: a path that exists is never `removed`.
 So a folder that was removed and made again, or unpacked again from an archive,
-lists as `added` what is there and as `removed` what is missing; one that another
-folder was moved to the place of lists as `removed` what that one has not
-([`gone.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/gone.rs)).
+lists as `added` what is there and as `removed` what is missing.
 
-Neither the overlay nor the committed tree says where an inode is bound, so the
-daemon asks those who know a name and lists one only when the tree of now holds
-it
-([`places.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/places.rs)):
-
-| Names from | Say | Can be out of date after | So |
-| --- | --- | --- | --- |
-| The changed names | where a new or renamed file or folder is | never: they are the tree of now | they count as they are; those of other pages are gone through once at most, and only when the kernel has forgotten a new or moved folder; beyond 32,768 changed folders again for those left out |
-| The kernel's own links | the folders above a change, with no statement | a removal, or a merge that brought another Branch's rename | a changed name must bind the folder there, or else the committed tree |
-| The names recorded in the Store | where a file was bound in some saved tree, of any project: one statement for the newest, and at most two more for older ones, each of at most 2 MiB | a rename, a merge, another Branch; a compaction of the Store drops them all, and a damaged block counts as missing | the committed tree must hold each, and as many as the file's link count; a changed name may have taken it since |
-| A walk of the committed tree | every name it holds | never | only for what the others left open: about 256 folders after the first statement, as many as it takes after the last |
+The daemon tells all this from the Workspace's own rows and asks the Store
+nothing, so a Store that is away or stands still holds no answer back. Where a
+changed file or folder is was written down when it was first changed, from the
+name it was reached by
+([changed windows](../../engine/overlay/README.md)). What only the Store could
+tell is not guessed: the answer says `partial: true` instead. There are four such
+changes: a file changed by one hard link that is then removed, when none of its
+other links was ever looked up here; a folder moved to the place of a removed
+one, as to which names of the old one it has too; what is in a folder that a merge
+moved into one it made, until it is looked up there; and, on an NFS mount, a file
+or folder that the export let go of and the client reached by its old handle, when
+the name it was last seen by is gone.
 
 A changed inode that a changed name binds is listed once, by that name when it
 is in scope. Any other is reported by one visible name, under `--path` one in
@@ -814,7 +816,7 @@ the selection, also when another hard link to it lies outside. A base file
 changed and then removed is one entry, `removed`. While a Commit runs, its
 changes are listed with those made since, until they are saved. When it is saved
 during the read, the page is empty and `partial: true`, since what was read are
-changes no more; a path that was not found gives `partial: true` as well. So does
+changes no more; a change without a known path gives `partial: true` as well. So does
 a Commit whose merge conflicted: until the next one saves that merge, it is
 uncommitted and in no page. Like `status`, the call is answered while a
 `sandbox create` or `remove` holds the Sandbox and starts no machine; a worker

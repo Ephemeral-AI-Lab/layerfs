@@ -14,6 +14,9 @@ impl Overlay {
             return Err(OverlayError::Invalid("zero kernel root"));
         }
         integer(root)?;
+        if self.unfollowed.get() {
+            self.forget_places()?;
+        }
         self.atomic(|| {
             self.live()?;
             let held = self.open.borrow().mount;
@@ -33,7 +36,7 @@ impl Overlay {
                 self.open.borrow_mut().naming.put((), owner);
             }
             self.insert_kernel_lookup(mount, root, 0)?;
-            self.set_kernel_parent(mount, root, root, &[])?;
+            self.set_kernel_parent(mount, root, (root, true), &[])?;
             Ok(mount)
         })
     }

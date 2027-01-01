@@ -437,9 +437,9 @@ impl Service {
     /// the client may cache are refreshed through the mount point (see
     /// `layerfs_nfs::kernel::refresh`): a mode-preserving chmod of each, at most
     /// [`REFRESHED`], on a thread of its own after this returns, so the
-    /// Commit reply never waits on the client. Best effort: a walk that stops
-    /// at the bound, a chmod that fails or one the client never sends leaves
-    /// the rest to the client's own revalidation. False without an export.
+    /// Commit reply never waits on the client. Best effort: the bound, a chmod
+    /// that fails or one the client never sends leaves the rest to the client's
+    /// own revalidation. False without an export.
     pub(crate) fn installed_export(
         &self,
         token: WorkspaceToken,
@@ -460,22 +460,36 @@ impl Service {
         })?;
         // `LAYERFS_NFS_REFRESH=0` leaves the client to its own revalidation
         // (`actimeo`, close-to-open): the comparison without the refresh.
-        if std::env::var(REFRESH).is_ok_and(|value| value == "0") {
-            return Ok(true);
-        }
+        let refreshes =
+            std::env::var(REFRESH).map_or(
+                REFRESHED,
+                |value| {
+                    if value == "0" {
+                        0
+                    } else {
+                        REFRESHED
+                    }
+                },
+            );
         let mut stale = std::collections::BTreeSet::new();
-        // A walk that stops (at the bound, or failing) refreshes what it found;
-        // the rest is revalidated on the client's own schedule.
-        let _ = workspace.stale_after_install(shown, installed, |found| {
-            stale.insert(match found {
-                crate::store::Stale::Inode(serial) => serial,
-                crate::store::Stale::Entry { parent, .. } => parent,
-            });
-            if stale.len() >= REFRESHED {
-                return Err(std::io::Error::other("refresh bound"));
+        // What the bound leaves out is revalidated on the client's own schedule.
+        let visit = |found: &crate::store::Stale<'_>| {
+            if stale.len() < refreshes {
+                stale.insert(match found {
+                    crate::store::Stale::Inode(serial) => *serial,
+                    crate::store::Stale::Entry { parent, .. } => *parent,
+                });
             }
             Ok(())
-        });
+        };
+        // The client is right without it: no change is named then, until its name
+        // is looked up again.
+        if let Err(failure) = self.follow_install(workspace, shown, installed, visit) {
+            (self.job(workspace.route(), |client, route| {
+                client.forget_places(route)
+            }))
+            .map_err(|_| failure)?;
+        }
         let paths = server.refresh(stale);
         if !paths.is_empty() {
             let root = PathBuf::from(&exported.ready.directory);

@@ -203,6 +203,80 @@ fn ok(_: &layerfs_store_service::StoreService) -> layerfs_home::reply::outcome::
     Ok(SdkValue::Null)
 }
 
+/// Passes connections on to the server `url` names while the flag is set, and
+/// keeps every byte to itself while it is not, as a server that stands still;
+/// with the flag, the same URL through it.
+fn through(url: &str) -> (Arc<AtomicBool>, String) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let config: postgres::Config = url.parse().unwrap();
+    let postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else {
+        panic!("a TCP server");
+    };
+    let server = format!("{host}:{}", config.get_ports()[0]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = listener.local_addr().unwrap().to_string();
+    let passes = Arc::new(AtomicBool::new(true));
+    let (flag, to) = (passes.clone(), server.clone());
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (client, server) = (client.unwrap(), TcpStream::connect(&to).unwrap());
+            let ways = [(&client, &server), (&server, &client)];
+            for (mut from, mut into) in
+                ways.map(|(from, into)| (from.try_clone().unwrap(), into.try_clone().unwrap()))
+            {
+                let flag = flag.clone();
+                std::thread::spawn(move || {
+                    let mut bytes = [0; 8192];
+                    while let Ok(read @ 1..) = from.read(&mut bytes) {
+                        while !flag.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        if into.write_all(&bytes[..read]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = into.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
+    });
+    (passes, url.replacen(&server, &here, 1))
+}
+
+/// A status asks for its Branch's head on the held session. A server that
+/// falls silent ends that read in 2 s, with a session and without one; one
+/// that answers keeps the session, also past the time the read had.
+#[test]
+fn the_head_of_a_silent_server_is_not_waited_for() {
+    use layerfs_store::data::branch::{branch_named, head};
+    let Some(source) = url() else { return };
+    let _serial = serial();
+    pool::close_idle(Duration::ZERO);
+    let (database, _home, mut open) = connected(&source);
+    let branch = branch_named(&open, "app", "main").unwrap();
+    let (passes, address) = through(open.postgresql.as_ref().unwrap().url.as_ref().unwrap());
+    open.postgresql.as_mut().unwrap().url = Some(address);
+    let (sent, answers) = std::sync::mpsc::channel();
+    let ask = || {
+        let (sent, open) = (sent.clone(), open.clone());
+        std::thread::spawn(move || sent.send(head(&open, branch)));
+        answers.recv_timeout(Duration::from_secs(4))
+    };
+    let first = ask().unwrap().unwrap();
+    let held = database.pids();
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(ask().unwrap().unwrap(), first);
+    assert!(database.pids().is_subset(&held), "the session was kept");
+    passes.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        let silent = ask().expect("an answer while the server is silent");
+        assert!(silent.is_err(), "{silent:?}");
+    }
+    passes.store(true, Ordering::SeqCst);
+    assert_eq!(ask().unwrap().unwrap(), first);
+}
+
 #[test]
 fn a_late_call_at_an_old_revision_leaves_the_current_sessions() {
     let Some(source) = url() else { return };

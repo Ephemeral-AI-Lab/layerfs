@@ -500,8 +500,13 @@ fn merge_clock() -> Result<(i64, u32), CommitError> {
 pub enum Stale<'a> {
     /// The inode's attributes, pages or listing.
     Inode(u64),
-    /// One name's binding in a directory.
-    Entry { parent: u64, name: &'a str },
+    /// One name's binding in a directory, from one inode to another.
+    Entry {
+        parent: u64,
+        name: &'a str,
+        before: Option<u64>,
+        after: Option<u64>,
+    },
 }
 
 /// Why a walk of what an install changed stopped.
@@ -573,9 +578,14 @@ fn stale_names(
     listings: &mut Vec<ChangedDirectory>,
     visit: &mut impl FnMut(Stale<'_>) -> Result<(), ContentError>,
 ) -> Result<(), ContentError> {
-    listing_changes(reader, listings, |parent, name, _, _| {
+    listing_changes(reader, listings, |parent, name, before, after| {
         let name = name.as_str();
-        visit(Stale::Entry { parent, name })
+        visit(Stale::Entry {
+            parent,
+            name,
+            before,
+            after,
+        })
     })?;
     listings.clear();
     Ok(())

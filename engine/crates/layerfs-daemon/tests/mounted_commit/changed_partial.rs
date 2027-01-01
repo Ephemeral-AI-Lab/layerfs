@@ -11,8 +11,8 @@
 //! timed: the Commit stops
 //! before its publication (`support/gate/history.rs`), the fold waits while
 //! the reclaim thread is pinned on another Workspace
-//! (`layerfs-store-service/tests/support/reclaim_pin.rs`), or the read stops inside its Store read
-//! (`support/gate/store.rs`) while a Commit runs from start to refusal.
+//! (`layerfs-store-service/tests/support/reclaim_pin.rs`), or every read of the
+//! Store stands still (`support/gate/store.rs`).
 use crate::{
     history_gate::{self, Hold, Point},
     installed,
@@ -379,36 +379,34 @@ fn a_merge_that_conflicted_is_not_a_complete_empty_list() {
     rig.finish();
 }
 
+/// A list is told from the Workspace alone: one is answered while whoever reads
+/// the Store waits, for an edit, a removal and a rename of what the base holds.
 #[test]
-fn a_refused_commit_during_the_read_hides_nothing() {
-    let scene = Scene::new("changed-between", false);
+fn a_store_that_stands_still_holds_no_list_back() {
+    let scene = Scene::new("changed-store-still", false);
     scene.commit_and_settle();
-    // An edit of a base file adds no name, so the Commit reads nothing
-    // through the gated reader.
-    scene.write(FILE);
-    let whole = (vec![format!("/{FILE}")], false);
-
-    let mut during = Vec::new();
-    for (way, asked) in ways().into_iter().take(2) {
-        until("the edit is listed", || scene.listed(&asked) == whole);
-        scene.gate.arm();
-        let answer = std::thread::scope(|scope| {
-            let read = scope.spawn(|| scene.listed(&asked));
-            until("the read is in the Store", || {
-                scene.gate.observe().holding == 1
-            });
-            scene.refused_commit();
-            scene.gate.release();
-            read.join().unwrap()
-        });
-        during.push((way, answer));
+    let root = Path::new(&scene.ready.directory);
+    std::fs::create_dir(root.join("new")).unwrap();
+    for file in ["new/gone", "new/old"] {
+        scene.write(file);
     }
-    assert_eq!(
-        during,
-        [("bounded", whole.clone()), ("page", whole.clone())]
-    );
-    until("the edit is listed again", || {
-        scene.listed(&Vec::new()) == whole
-    });
+    scene.harness.try_commit(scene.ready.token).unwrap();
+    scene.write(FILE);
+    std::fs::remove_file(root.join("new/gone")).unwrap();
+    std::fs::rename(root.join("new/old"), root.join("new/name")).unwrap();
+    let below = ["/new/gone", "/new/name", "/new/old"].map(str::to_owned);
+    let whole = [&[format!("/{FILE}")][..], &below].concat();
+
+    scene.gate.arm();
+    for (way, asked) in ways() {
+        let expected = if way == "folder" {
+            below.to_vec()
+        } else {
+            whole.clone()
+        };
+        assert_eq!(scene.listed(&asked), (expected, false), "{way}");
+    }
+    assert_eq!(scene.gate.observe().holding, 0);
+    scene.gate.release();
     scene.end();
 }

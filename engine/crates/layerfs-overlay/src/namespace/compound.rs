@@ -5,8 +5,8 @@ use crate::{
     db::integer,
     inode::{check, check_name},
     types::{COMPOUND_DIRECTORY_ENTRIES, COMPOUND_INODES},
-    BaseSource, Binding, Changes, Generation, Inode, NameLayers, Overlay, OverlayError,
-    OverlayResult, Publication, StatementKind, WorkspaceState,
+    BaseSource, Binding, Changes, DirectoryEntryChange, Generation, Inode, NameLayers, Overlay,
+    OverlayError, OverlayResult, Publication, StatementKind, WorkspaceState,
 };
 
 /// Consistent local rows for one owner job over an exact owned base source.
@@ -23,6 +23,25 @@ pub struct SourceRows<'a> {
 pub(crate) struct CheckedChanges {
     keys: Vec<(i64, Option<i64>)>,
     moved_directory: Option<(i64, i64, Vec<u8>)>,
+}
+/// The inode that the base binds to a name the job changes, when it binds it: a
+/// rename takes the name from the inode it moves, and any other job lists the
+/// inode that loses the name beside the folders it changes. A job that lists
+/// none gets the folder itself, which no name in it can bind.
+fn displaced(changes: &Changes, change: &DirectoryEntryChange) -> u64 {
+    let bound = |entry: &DirectoryEntryChange| match entry.binding {
+        Binding::Bound { serial, .. } => Some(serial),
+        Binding::Removed { .. } => None,
+    };
+    let entries = &changes.directory_entries;
+    if let (None, Some(moved)) = (bound(change), entries.iter().find_map(bound)) {
+        return moved;
+    }
+    let other =
+        changes.inodes.iter().map(|inode| inode.serial).find(|at| {
+            !(entries.iter()).any(|entry| entry.parent == *at || bound(entry) == Some(*at))
+        });
+    other.unwrap_or(change.parent)
 }
 impl Overlay {
     /// Checks source custody once for the bounded point reads of one job.
@@ -195,8 +214,13 @@ impl Overlay {
             // A removed file or folder that something still holds is read from
             // its orphan's row, so a change of it is written there, named by
             // a descriptor or not.
-            let (added, layer) =
-                self.put_inode_domain(&state, inode, true, changes.created == Some(inode.serial))?;
+            let (added, layer) = self.put_inode_domain(
+                &state,
+                inode,
+                true,
+                changes.created == Some(inode.serial),
+                changes.mode_before,
+            )?;
             inodes += i64::from(added);
             layers.push((inode.serial, layer));
         }
@@ -209,9 +233,9 @@ impl Overlay {
         };
         // The files whose recorded names a binding change may move: those
         // this job changed (an unlink or a rename over one changes its link
-        // count) or binds. None without a mount that records names.
+        // count) or binds. None without a mount.
         let holders: Vec<u64> =
-            if self.open.borrow().naming.rows.is_empty() {
+            if self.open.borrow().mount.is_none() {
                 Vec::new()
             } else {
                 changes
@@ -234,22 +258,27 @@ impl Overlay {
         }));
         let mut directory_entries = 0_i64;
         for (change, (parent, target)) in changes.directory_entries.iter().zip(keys) {
-            let inherited = match change.binding {
-                Binding::Bound { inherited, .. } | Binding::Removed { inherited } => inherited,
+            let (bound, inherited) = match change.binding {
+                Binding::Bound { serial, inherited } => (Some(serial), inherited),
+                Binding::Removed { inherited } => (None, inherited),
+            };
+            let base = if inherited {
+                integer(displaced(changes, change))?
+            } else {
+                0
             };
             // Computed once: it decides the row and is the value the row records.
-            let (added, lower) = self.name_inheritance(&state, *parent, &change.name, inherited)?;
-            // A writeback mount's recorded file names follow the binding.
-            self.rebind_kernel_name(
-                *parent as u64,
-                &change.name,
-                match change.binding {
-                    Binding::Bound { serial, .. } => Some(serial),
-                    Binding::Removed { .. } => None,
-                },
-                &holders,
-            );
-            if target.is_some() || lower {
+            let (added, lower) = self.name_inheritance(&state, *parent, &change.name, base)?;
+            // The recorded names follow the binding.
+            self.rebind_kernel_name(change.parent, &change.name, bound, &holders);
+            let folder = moved_directory.as_ref().map(|(serial, ..)| *serial as u64) == bound
+                || changes.inodes.iter().any(|inode| {
+                    Some(inode.serial) == bound && inode.kind == crate::InodeKind::Directory
+                });
+            let name = (change.parent, change.name.as_slice());
+            let made = bound.is_some() && changes.created == bound;
+            self.follow_binding(&state, name, (bound, folder, made), &holders)?;
+            if target.is_some() || lower != 0 {
                 self.bind_name(&state, *parent, &change.name, *target, lower)?;
                 directory_entries += i64::from(added);
             } else {
@@ -263,7 +292,6 @@ impl Overlay {
             }
         }
         if let Some((serial, parent, name)) = moved_directory {
-            self.touched.borrow_mut().mark_moved(*serial);
             let key = *serial as u64;
             let held = self
                 .open
@@ -277,6 +305,7 @@ impl Overlay {
                     self.open.borrow_mut().parents.put(
                         key,
                         crate::open::KernelParent {
+                            known: true,
                             owner,
                             parent: *parent as u64,
                             name: name.as_slice().into(),

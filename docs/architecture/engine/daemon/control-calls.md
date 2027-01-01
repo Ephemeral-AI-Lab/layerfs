@@ -96,22 +96,17 @@ are back. A conflicted merge is in no row and in no count
 ([`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs),
 `uncommitted`).
 
-Each row is named by its path in the Workspace's tree as it is now. Folders are
-found from the changed names, the kernel's own links and the names the Store
-has on record for saved trees, each checked against the committed tree
-([`places.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/places.rs)).
-A name that is not on record, as after a compaction of the Store, is found by
-reading the folders of the committed tree until none is missing. That is exact,
-it costs about 0.2 s in a tree of 16,000 folders, and the next report pays it
-again. A path filter keeps the entries at or below its path; an inode with
-several names is listed by one of them there. A name of a removed folder is an
-entry only when nothing has its path now
-([`gone.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/gone.rs)).
+Each row is named by its path in the Workspace's tree as it is now, from names
+that were kept when a file or folder was first changed
+([`listed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/listed.rs)).
+The Store is asked nothing. A path filter keeps the entries at or below its path;
+an inode with several names is listed by one of them there. A name of a removed
+folder is an entry only when nothing has its path now.
 
 A Commit whose merge conflicted leaves the merge as the local base, in no row,
 until a later Commit publishes it: the report is `partial` until then. It is
 `partial` too when a Commit was saved while it was read, and lists nothing
-then, and when a path was not found. A report for one path is also `partial`
+then, and when a change has no known path. A report for one path is also `partial`
 when anything in the Workspace changed while it was read, because a name that
 moved meanwhile may be missing from it. Each page checks its own reads
 ([`changed.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/changed.rs)).

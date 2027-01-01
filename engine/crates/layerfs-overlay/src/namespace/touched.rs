@@ -82,16 +82,6 @@ impl Touched {
     pub fn mark_predecessor(&mut self, serial: i64) {
         self.mark(|touched| &mut touched.predecessors, serial);
     }
-    /// Marks a directory that a changed name binds elsewhere now. Nothing below
-    /// it changed; but then every directory that such a name binds and that has
-    /// a change somewhere below it is marked (`Overlay::changed_folders`).
-    pub fn mark_moved(&mut self, directory: i64) {
-        self.mark(|touched| &mut touched.parents, directory);
-    }
-    /// False once the bitmaps are used up: the marks tell nothing then.
-    pub fn exact(&self) -> bool {
-        !self.all
-    }
     pub fn mark_inode(&mut self, serial: i64) {
         self.mark(|touched| &mut touched.inodes, serial);
     }
@@ -127,7 +117,7 @@ impl Touched {
 }
 impl Overlay {
     /// Forgets every mark once both tables are empty, as they are when a
-    /// Commit's rows have been reclaimed. The caller's job deletes no row.
+    /// Commit's rows have been reclaimed, with the kept names of their inodes.
     /// The first time after a Commit, the pages SQLite keeps in memory and the
     /// places of the kept rows are given back as well: no row is left on them,
     /// and an idle Workspace would hold them until it is closed.
@@ -143,6 +133,7 @@ impl Overlay {
             |row| row.get::<_, bool>(0),
         )?;
         if rows == [false] {
+            self.execute(StatementKind::Reclaim, crate::sql::PLACES_FORGET, &[], 0)?;
             let emptied = self.state()?.installed;
             let before = self.touched.replace(Touched {
                 emptied,

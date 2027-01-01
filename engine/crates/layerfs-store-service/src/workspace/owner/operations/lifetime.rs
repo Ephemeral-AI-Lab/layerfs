@@ -70,41 +70,33 @@ impl OwnerClient {
             db.changed_names(after.as_ref().map(|(p, n)| (*p, n.as_slice())), rows)
         })
     }
-    /// One window of the changed inodes the installed base does not hold yet.
-    pub fn changed_inodes(
+    /// One window of what a Commit would take, with its paths
+    /// (`Overlay::listed_changes`).
+    pub fn listed_changes(
         &self,
         route: Route,
-        after: u64,
+        from: Option<layerfs_overlay::ChangePosition>,
         rows: usize,
-    ) -> Result<Vec<layerfs_overlay::Inode>, OwnerError> {
+    ) -> Result<layerfs_overlay::ListedChanges, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.changed_inodes(after, rows)
+            db.listed_changes(from.as_ref(), rows)
         })
     }
-    /// One window of the changed names that bind directories with a change below
-    /// them, and of those that bind `wanted` (`Overlay::changed_folders`).
-    pub fn changed_folders(
+    /// Follows names that an installed merge moved (`Overlay::rebind_places`).
+    pub fn rebind_places(
         &self,
         route: Route,
-        from: Option<layerfs_overlay::NameRow>,
-        down: bool,
-        wanted: std::sync::Arc<std::collections::BTreeSet<u64>>,
-    ) -> Result<layerfs_overlay::ChangedFolders, OwnerError> {
+        rebound: Vec<layerfs_overlay::Rebound>,
+        last: bool,
+    ) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.changed_folders(from.as_ref(), down, &wanted)
+            db.rebind_places(&rebound, last)
         })
     }
-    /// How one window of bindings stands in the current view, and where the
-    /// kernel last saw `directories` (`Overlay::standings`).
-    pub fn standings(
-        &self,
-        route: Route,
-        bindings: Vec<layerfs_overlay::KernelLink>,
-        directories: Vec<u64>,
-    ) -> Result<layerfs_overlay::Standings, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.standings(&bindings, &directories)
-        })
+    /// Forgets every name after a merge that was not followed
+    /// (`Overlay::forget_places`).
+    pub fn forget_places(&self, route: Route) -> Result<(), OwnerError> {
+        self.call(route, ServiceClass::General, None, |db| db.forget_places())
     }
     /// The serials of one window of `changed` that a changed active row
     /// overlaps (`Overlay::active_overlap`).

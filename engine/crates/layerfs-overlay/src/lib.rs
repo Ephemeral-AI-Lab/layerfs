@@ -63,11 +63,12 @@ pub use generation::captured::cursor::{
     CapturedGap, CapturedRunCursor, CapturedRunReply, CapturedRunStep, CapturedRunWork,
 };
 pub use generation::captured::digest::{CapturedDigest, DIGEST_FLOOR};
-pub use generation::changed::{ChangedFolders, ChangedName, NameRow, CHANGED_ROWS, FOLDER_ROWS};
+pub use generation::changed::{ChangedName, CHANGED_ROWS};
+pub use generation::listed::{ChangePosition, ListedChange, ListedChanges};
 pub use generation::tickets::{ReplyTickets, Settled};
 pub use kernel::names::{KernelEntries, KernelNames};
 pub use metrics::{DatabaseWork, StatementKind, StatementWork};
-pub use namespace::standing::{Standing, Standings, STANDINGS};
+pub use namespace::places::Rebound;
 pub use open::{OpenDisposals, OpenStateCounts};
 pub use payload::{bits::mask_runs, work::PayloadWork};
 pub use profile::{DatabaseProfile, ProfileConfig};

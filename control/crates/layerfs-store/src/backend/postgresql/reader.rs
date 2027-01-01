@@ -47,14 +47,14 @@ mod held {
     }
 
     /// A new session dialled with `postgresql`; `Ok(None)` when the schema
-    /// there records another binding than `record`'s. It closes `within`,
+    /// there records another binding than `record`'s. It closes at `until`
     /// when given, whatever it waits for then.
     pub fn open(
         record: &StoreRecord,
         postgresql: &PgSelection,
-        within: Option<Duration>,
+        until: Option<Instant>,
     ) -> Result<Option<PostgresHandles>> {
-        let selection = light(postgresql, within)?;
+        let selection = light(postgresql, until)?;
         // the server is reached first, as a reach check needs; a
         // record without a full identity is refused after, unless its
         // binding already differs (the cursor key pages nothing here)
@@ -92,11 +92,13 @@ mod held {
 
     /// The held session, checked locally and, once its connection has been
     /// silent as long as `PostgresStorage::usable` says (30 s by default),
-    /// with one empty query; or a new one.
+    /// with one empty query; or a new one. With `until`, either closes then,
+    /// whatever it waits for, unless the caller takes that back.
     pub fn session(
         key_path: &Path,
         record: &StoreRecord,
         postgresql: &PgSelection,
+        until: Option<Instant>,
     ) -> Result<Option<Arc<PostgresHandles>>> {
         let id = key(key_path, postgresql)?;
         let kept = HELD
@@ -108,13 +110,16 @@ mod held {
                 held.handles.clone()
             });
         if let Some(handles) = kept {
+            if let Some(at) = until {
+                handles.storage.closes_at(at);
+            }
             if handles.storage.usable() {
                 return Ok(Some(handles));
             }
             HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         }
         crate::admin::open::close::reaper()?;
-        let Some(handles) = open(record, postgresql, None)? else {
+        let Some(handles) = open(record, postgresql, until)? else {
             return Ok(None);
         };
         let handles = Arc::new(handles);
@@ -135,18 +140,18 @@ mod held {
     }
 }
 
-/// A light-checked session dialled with `postgresql`, open for `within` at
-/// most when given, whatever it waits for then.
+/// A light-checked session dialled with `postgresql`, which closes at `until`
+/// when given, whatever it waits for then.
 fn light(
     postgresql: &PgSelection,
-    within: Option<std::time::Duration>,
+    until: Option<std::time::Instant>,
 ) -> Result<layerfs_persistence::PostgresSelection> {
     let (url, schema) = (postgresql.url()?, postgresql.schema()?);
     let selection =
         crate::backend::postgresql::open::selection(url, &schema, &postgresql.setting()?);
     Ok(layerfs_persistence::PostgresSelection {
         check: layerfs_persistence::PostgresCheck::Light,
-        closes_after: within,
+        closes_at: until,
         ..selection
     })
 }
@@ -194,7 +199,7 @@ pub fn reach_in_time(
 ) -> Result<std::result::Result<bool, OtherStore>> {
     let limit = own_limit(postgresql)?;
     let asked = std::time::Instant::now();
-    let reached = match held::open(record, postgresql, Some(limit)) {
+    let reached = match held::open(record, postgresql, Some(asked + limit)) {
         Ok(Some(handles)) => holds(&handles, project).map(Ok),
         Ok(None) => Ok(Err(OtherStore)),
         Err(refusal) => Err(refusal),
@@ -223,7 +228,10 @@ fn own_limit(postgresql: &PgSelection) -> Result<std::time::Duration> {
 pub(crate) fn writes_in_time(args: &OpenArgs) -> Result<layerfs_persistence::PostgresHandles> {
     let (record, postgresql) = named(args)?;
     let identity = crate::admin::record::identity::identity_in(&record)?;
-    let selection = light(postgresql, Some(own_limit(postgresql)?))?;
+    let selection = light(
+        postgresql,
+        Some(std::time::Instant::now() + own_limit(postgresql)?),
+    )?;
     layerfs_persistence::PostgresHandles::open_writable(
         &selection,
         &identity.binding,
@@ -244,7 +252,8 @@ pub(crate) fn branch(
     postgresql: &PgSelection,
     named: (&str, &str),
 ) -> Result<(layerfs_history::BranchId, Option<layerfs_history::CommitId>)> {
-    let handles = held::session(key, record, postgresql)?.ok_or_else(|| another(record.name()))?;
+    let handles =
+        held::session(key, record, postgresql, None)?.ok_or_else(|| another(record.name()))?;
     branch_on(&handles, named)
 }
 
@@ -263,26 +272,27 @@ pub(crate) fn branch_on(
     Ok((branch.id, branch.head_commit))
 }
 
+/// How long [`head`] waits for the server, a dial included.
+const HEAD: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The newest Commit of `branch`, read in one round trip on the held
 /// session; `None` when it has none. Missing or retired Branch refuses
-/// `NoSuchBranch`.
+/// `NoSuchBranch`. A server that has not answered within [`HEAD`] is not
+/// waited for: a status tells what its Workspace holds without it.
 pub fn head(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
 ) -> Result<Option<layerfs_history::CommitId>> {
-    let record = held_of(args)?
-        .history
-        .branch(branch)
-        .map_err(failed)?
-        .ok_or_else(|| layerfs_home::reply::outcome::refused("NoSuchBranch", "Branch not found"))?;
-    Ok(record.head_commit)
-}
-
-/// The held session of the call's Store, opened if this process holds none.
-fn held_of(args: &OpenArgs) -> Result<std::sync::Arc<layerfs_persistence::PostgresHandles>> {
     let key = PathBuf::from(args.store_path.as_deref().unwrap_or(""));
     let (record, postgresql) = named(args)?;
-    held::session(&key, &record, postgresql)?.ok_or_else(|| another(record.name()))
+    let until = std::time::Instant::now() + HEAD;
+    let held = held::session(&key, &record, postgresql, Some(until))?
+        .ok_or_else(|| another(record.name()))?;
+    let found = held.history.branch(branch);
+    held.storage.stays_open(until);
+    let record = (found.map_err(failed)?)
+        .ok_or_else(|| layerfs_home::reply::outcome::refused("NoSuchBranch", "Branch not found"))?;
+    Ok(record.head_commit)
 }
 
 /// The record of the call's Store and what it dials.

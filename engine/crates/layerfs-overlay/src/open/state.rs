@@ -18,6 +18,9 @@ pub(crate) struct KernelReference {
 /// knows it, its parent and its name in that parent when it was recorded.
 #[derive(Clone)]
 pub(crate) struct KernelParent {
+    /// Whether it is known to be there. After a merge took it away, only a LOOKUP
+    /// tells where it went, if the folder that holds it now is new here too.
+    pub known: bool,
     pub owner: u64,
     pub parent: u64,
     pub name: Box<[u8]>,
@@ -91,9 +94,8 @@ pub(crate) struct OpenState {
     /// has any. Each is one reference on its file, recorded nowhere else.
     pub kernel: JournalMap<u64, KernelReference>,
     pub parents: JournalMap<u64, KernelParent>,
-    /// A writeback mount's names of the regular files it references, by
-    /// serial (`kernel/names.rs`); `naming` holds the owner of the mount
-    /// that records them.
+    /// The mount's names of the files it references, by serial
+    /// (`kernel/names.rs`); `naming` holds the owner of a writeback mount.
     pub names: crate::kernel::names::NameTable,
     pub naming: JournalMap<(), u64>,
     /// Set when such a mount's file open for writing gains a name (a rename

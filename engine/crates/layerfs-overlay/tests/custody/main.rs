@@ -12,7 +12,6 @@ mod page_cache;
 mod recent_rows;
 mod retire;
 mod size_limit;
-mod standings;
 #[path = "../support/mod.rs"]
 mod support;
 mod sweep;

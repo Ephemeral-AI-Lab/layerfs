@@ -322,14 +322,19 @@ fn a_workspace_needs_only_its_own_store() {
 fn a_status_without_its_store_answers_what_the_daemon_knows() {
     let place = Place::new("no-head");
     place.mount("b", "one", "b");
-    place.ok(&["workspace", "exec", "host:b", "echo 1 > made.txt"]);
+    let change = "echo 1 > made.txt; echo more >> name.txt";
+    place.ok(&["workspace", "exec", "host:b", change]);
     let store = place.folder.join("root/home/store/b");
     let away = store.with_file_name("b-away");
     std::fs::rename(&store, &away).unwrap();
     let status = place.ok(&["workspace", "status", "host:b", "--json", "--detail"]);
     std::fs::rename(&away, &store).unwrap();
-    assert!(status.contains("made.txt"), "{status}");
+    for path in ["made.txt", "name.txt"] {
+        assert!(status.contains(path), "{status}");
+    }
+    assert!(status.contains("\"partial\":false"), "{status}");
     assert!(status.contains("\"branch_moved\":null"), "{status}");
+    assert!(status.contains("branch_moved was not checked"), "{status}");
 }
 
 #[test]

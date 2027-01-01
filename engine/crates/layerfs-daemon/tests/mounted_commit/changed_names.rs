@@ -1,5 +1,6 @@
 //! Real kernel mounts: the changes of a Workspace are named as its tree is
-//! now, whatever the record of names, the kernel or the base alone would say.
+//! now, whether or not the kernel still knows its folders, and the Store is
+//! asked nothing for it.
 #![cfg(target_os = "linux")]
 use crate::installed;
 use crate::mounted::Harness;
@@ -72,6 +73,7 @@ impl Mounted {
             ("limit", limit.map_or(SdkValue::Null, SdkValue::Int)),
             ("after", SdkValue::opt_text(after.flatten())),
         ]);
+        let read = self.read_bytes();
         let answer = match (self.harness.service)
             .execute_control(&Request::Sdk(SdkCall {
                 method: "backend.daemon.workspace.list_changed".into(),
@@ -83,6 +85,7 @@ impl Mounted {
             Reply::Sdk(answer) => answer,
             other => panic!("{other:?}"),
         };
+        assert_eq!(self.read_bytes(), read, "the Store was read");
         let Some(SdkValue::List(entries)) = answer.get("entries") else {
             panic!("{answer:?}");
         };
@@ -99,17 +102,24 @@ impl Mounted {
         let partial = answer.get("partial") == Some(&SdkValue::Bool(true));
         (entries, partial, answer.get_text("next").map(str::to_owned))
     }
-    /// Every entry in pages of `limit` rows, in path order.
-    pub(crate) fn pages(&self, limit: i64) -> Vec<(String, String, String)> {
-        let (mut all, mut after) = (Vec::new(), None);
+    /// Every entry in pages of `limit` rows, in path order, and whether a page
+    /// says that it lacks one.
+    pub(crate) fn paged(&self, limit: i64) -> (Vec<(String, String, String)>, bool) {
+        let (mut all, mut after, mut lacks) = (Vec::new(), None, false);
         loop {
             let (entries, partial, next) = self.answer(None, Some((limit, after)));
-            assert!(!partial, "{entries:?}");
+            lacks |= partial;
             all.extend(entries);
             let Some(next) = next else { break };
             after = Some(next);
         }
         all.sort();
+        (all, lacks)
+    }
+    /// The same of a whole list.
+    pub(crate) fn pages(&self, limit: i64) -> Vec<(String, String, String)> {
+        let (all, lacks) = self.paged(limit);
+        assert!(!lacks, "{all:?}");
         all
     }
     /// The whole list is `expected`: in one read, in pages of any size, and
@@ -134,30 +144,8 @@ impl Mounted {
             }
         }
     }
-    /// Takes every recorded name out of the Store, as a compaction does.
-    pub(crate) fn empty_record(&self) {
-        self.change_record("DELETE FROM binding_hint_block");
-    }
-    /// Runs one statement on the blocks of recorded names behind the Store's
-    /// back; it must change some.
-    pub(crate) fn change_record(&self, sql: &str) {
-        let script = "import sqlite3,sys\nc=sqlite3.connect(sys.argv[1],timeout=5)\n\
-                      print(c.execute(sys.argv[2]).rowcount)\nc.commit()\n";
-        let changed = Command::new("python3")
-            .args(["-c", script])
-            .arg(&self.fixture.config.path)
-            .arg(sql)
-            .output()
-            .unwrap();
-        assert!(changed.status.success(), "{changed:?}");
-        assert_ne!(changed.stdout, b"0\n", "no name was on record");
-    }
-    /// The Store's catalog, for names that other projects record.
-    pub(crate) fn history(&self) -> &dyn layerfs_history::HistoryCatalog {
-        self.opened.store.history()
-    }
     /// The bytes that the Store's read sessions have returned so far.
-    pub(crate) fn read_bytes(&self) -> u64 {
+    fn read_bytes(&self) -> u64 {
         let sessions = self.opened.diagnostics().unwrap().readers;
         sessions.iter().map(|session| session.returned_bytes).sum()
     }
@@ -193,8 +181,8 @@ fn append(path: &Path) {
     fs::write(path, bytes).unwrap();
 }
 
-/// A changed file loses the name a walk of the base meets first: it is
-/// listed by one it still has.
+/// A changed file loses a name: it is listed by one it still has, of those
+/// that were looked up. One that never was is not made up.
 #[test]
 fn a_changed_file_is_named_by_a_name_it_still_has() {
     let mounted = Mounted::new("named-links", |source| {
@@ -206,6 +194,9 @@ fn a_changed_file_is_named_by_a_name_it_still_has() {
     });
     append(&mounted.path("near"));
     mounted.lists(&[("/near", "modified", "file")]);
+    for name in ["far/other", "far/away/name"] {
+        fs::metadata(mounted.path(name)).unwrap();
+    }
     fs::remove_file(mounted.path("near")).unwrap();
     mounted.lists(&[
         ("/far/other", "modified", "file"),
@@ -220,6 +211,47 @@ fn a_changed_file_is_named_by_a_name_it_still_has() {
     mounted.commit();
     append(&mounted.path("far/away/name"));
     mounted.lists(&[("/far/away/name", "modified", "file")]);
+    fs::hard_link(mounted.path("far/away/name"), mounted.path("unseen")).unwrap();
+    mounted.commit();
+    mounted.forget();
+    append(&mounted.path("far/away/name"));
+    fs::remove_file(mounted.path("far/away/name")).unwrap();
+    let gone = |path: &str| (path.to_owned(), "removed".to_owned(), "file".to_owned());
+    let (entries, partial, _) = mounted.answer(None, None);
+    assert_eq!(
+        (entries, partial),
+        (vec![gone("/far/away/name")], true),
+        "the changed file has a name that nobody asked for"
+    );
+    fs::metadata(mounted.path("unseen")).unwrap();
+    let (entries, partial, _) = mounted.answer(None, None);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(!partial);
+    mounted.end();
+}
+
+/// A changed file may have a name in the folder asked for that nobody looked up:
+/// the answer says that it can lack one.
+#[test]
+fn a_link_nobody_looked_up_is_not_left_out_silently() {
+    let mounted = Mounted::new("named-scope", |source| {
+        for folder in ["one", "two"] {
+            fs::create_dir(source.join(folder)).unwrap();
+        }
+        fs::write(source.join("one/file"), b"one file\n").unwrap();
+        fs::hard_link(source.join("one/file"), source.join("two/file")).unwrap();
+        4
+    });
+    append(&mounted.path("one/file"));
+    let at = |path: &str| (path.to_owned(), "modified".to_owned(), "file".to_owned());
+    let under = |folder| {
+        let (entries, partial, _) = mounted.answer(Some(folder), None);
+        (entries, partial)
+    };
+    assert_eq!(under("/one"), (vec![at("/one/file")], false));
+    assert_eq!(under("/two"), (vec![], true));
+    fs::metadata(mounted.path("two/file")).unwrap();
+    assert_eq!(under("/two"), (vec![at("/two/file")], false));
     mounted.end();
 }
 
@@ -261,8 +293,7 @@ fn changes_below_a_renamed_folder_are_named_where_they_are() {
     mounted.end();
 }
 
-/// A file in the last of more folders than the walk of old read is named, from
-/// the record and, once a compaction emptied it, from the base alone.
+/// A file in the last of many folders is named.
 #[test]
 fn a_change_is_named_in_a_tree_of_more_than_4096_folders() {
     let folders = 4_300;
@@ -286,8 +317,6 @@ fn a_change_is_named_in_a_tree_of_more_than_4096_folders() {
     let expected = expected
         .each_ref()
         .map(|(path, change)| (path.as_str(), *change, "file"));
-    mounted.lists(&expected);
-    mounted.empty_record();
     mounted.lists(&expected);
     mounted.end();
 }
@@ -413,6 +442,7 @@ fn a_renamed_tree_lists_changed_descendants() {
     fs::rename(mounted.path("old"), mounted.path("new")).unwrap();
     append(&mounted.path("new/sub/edited"));
     append(&mounted.path("linked"));
+    fs::metadata(mounted.path("new/other")).unwrap();
     for gone in ["linked", "new/sub/gone"] {
         fs::remove_file(mounted.path(gone)).unwrap();
     }
@@ -435,10 +465,9 @@ fn a_renamed_tree_lists_changed_descendants() {
 }
 
 /// Trees that were unpacked aside and moved to their place, and that the kernel
-/// has forgotten: their folders are found in one pass over the changed names for
-/// one call, however deep they are and however many pages it reads.
+/// has forgotten: one call reads the rows it lists and the folders above them.
 #[test]
-fn a_forgotten_new_tree_is_gone_through_once() {
+fn a_forgotten_new_tree_is_listed_where_it_is() {
     let mounted = Mounted::new("named-forgotten", |source| {
         fs::write(source.join("one"), b"text\n").unwrap();
         1

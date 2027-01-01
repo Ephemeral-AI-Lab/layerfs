@@ -555,11 +555,11 @@ impl Service {
             let window = self.job(route, |client, route| {
                 client.changed_names(route, after.clone(), CHANGED_ROWS)
             })?;
-            let Some((last, _)) = window.last() else {
+            let Some((last, ..)) = window.last() else {
                 break;
             };
             after = Some((last.parent, last.name.clone()));
-            for (entry, _) in window {
+            for (entry, ..) in window {
                 if let Some(serial) = entry.serial {
                     local
                         .entry(serial)

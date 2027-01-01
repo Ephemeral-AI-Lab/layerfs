@@ -204,18 +204,18 @@ fn setup_unlinked_open_file(
 }
 
 #[test]
-fn schema_is_v42_with_four_cleanup_kinds_and_bound_column() {
+fn schema_is_v43_with_four_cleanup_kinds_and_bound_column() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([1; 32]).unwrap();
-    assert_eq!(db.profile().schema_version, 42);
+    assert_eq!(db.profile().schema_version, 43);
     db.close_database().unwrap();
 
     let conn = open_ro(&db_path(&temp));
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_version, 42);
+    assert_eq!(user_version, 43);
 
     let columns: Vec<String> = conn
         .prepare("PRAGMA table_info(cleanup_task)")

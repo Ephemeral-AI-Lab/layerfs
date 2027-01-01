@@ -46,7 +46,7 @@ pub fn mounted(workspace: &MountedWorkspace, branch: &str) -> SdkValue {
 /// receipt names has the writeback cache, and whether a failed kernel
 /// request stopped a FUSE mount. Status itself reads no Store;
 /// `current_head` is the head the caller read separately (`None` when that
-/// read failed).
+/// read failed, which the answer's warning says).
 pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) -> SdkValue {
     let binding = &status.binding;
     let kernel = status.kernel.as_ref();

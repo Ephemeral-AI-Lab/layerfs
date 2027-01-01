@@ -98,8 +98,9 @@ impl Overlay {
                 &0_i64,
                 &0_i64,
                 &(state.revision + 1),
+                &i64::from(inode.mode),
             ],
-            128,
+            136,
         )?;
         Ok(())
     }

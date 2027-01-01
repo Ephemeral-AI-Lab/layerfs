@@ -16,7 +16,7 @@
 //! - a refusal is explicit. Contention is [`HistoryError::Busy`], not a
 //!   semantic conflict and not a silent retry.
 
-use super::batch::{RecentBindings, RecordedBindings};
+use super::batch::RecordedBindings;
 use crate::error::HistoryResult;
 use crate::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerId, LayerStackId, NodeId};
 use crate::records::{
@@ -863,16 +863,6 @@ pub trait HistoryCatalog: Send + Sync {
     /// one group-block lookup when the backend supports array queries (#274 WS3C).
     fn bindings_of_many(&self, children: &[u64]) -> HistoryResult<RecordedBindings> {
         super::batch::bindings_one_by_one(self, children)
-    }
-
-    /// The next part of these bindings, the newest first, for an inode set
-    /// that may only shrink from part to part.
-    fn recent_bindings(
-        &self,
-        children: &[u64],
-        read: &mut RecentBindings,
-    ) -> HistoryResult<RecordedBindings> {
-        super::batch::bindings_at_once(self, children, read)
     }
 
     /// Tree roots of `nodes` in one batched lookup per node kind when the

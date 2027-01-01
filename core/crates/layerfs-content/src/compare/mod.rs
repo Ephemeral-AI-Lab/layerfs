@@ -4,7 +4,6 @@
 
 pub mod across;
 mod ahead;
-pub mod bound;
 pub mod bytes;
 pub mod changes;
 mod climb;
@@ -16,7 +15,6 @@ pub mod tree;
 
 pub use across::{AcrossWork, DirectoryMemo, PathAcross, PathAnswer, VersionPath};
 pub use ahead::below;
-pub use bound::{checked_bindings, walked_bindings, Bindings};
 pub use bytes::{same_content, same_file_bytes, same_file_bytes_within};
 pub use changes::{BindingHints, ChangeWalk, Pair, Plan, MAXIMUM_CHANGED};
 pub use memo::{Memo, MEMO_PAGES};
