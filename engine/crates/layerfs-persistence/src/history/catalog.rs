@@ -599,12 +599,8 @@ impl HistoryCatalog for HistoryProvider {
         super::super::gc::admission::intents::release(self, op_id)
     }
 
-    fn gc_release_done(&self, op_id: &[u8; 16], evidence: &str) -> HistoryResult<bool> {
-        super::super::gc::admission::intents::release_done(self, op_id, evidence)
-    }
-
-    fn gc_mark_uncertain(&self, op_id: &[u8; 16]) -> HistoryResult<bool> {
-        super::super::gc::admission::intents::mark_uncertain(self, op_id)
+    fn gc_drop_holder(&self, expected: &GcIntent, force: bool) -> HistoryResult<bool> {
+        crate::gc::admission::intents::drop_holder(self, expected, force)
     }
 
     fn gc_liveness(&self, intents: &[GcIntent]) -> HistoryResult<Vec<layerfs_history::Liveness>> {

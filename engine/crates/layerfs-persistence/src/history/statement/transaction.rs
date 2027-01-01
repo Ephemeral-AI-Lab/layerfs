@@ -3,6 +3,7 @@ use super::{super::provider::HistoryProvider, bindings::Parameters};
 use crate::backend::postgresql::{history::binding_append, session::transaction::Mode};
 use crate::backend::seam::{Param, Record};
 use crate::backend::{Column, Engine, HistoryStatements, Mechanics};
+use crate::gc::admission::authority::SqliteRelease;
 use crate::gc::fence::{HOLDER_GONE, LABEL_LIVE};
 use layerfs_history::HistoryResult;
 use std::cell::{Cell, RefCell};
@@ -129,7 +130,7 @@ impl<'a> Transaction<'a> {
     }
 }
 impl HistoryProvider {
-    pub(crate) fn orphans(&self) -> std::sync::MutexGuard<'_, Vec<[u8; 16]>> {
+    pub(crate) fn orphans(&self) -> std::sync::MutexGuard<'_, Vec<SqliteRelease>> {
         self.orphans.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn read<T>(
@@ -188,7 +189,7 @@ impl HistoryProvider {
         }
     }
     /// One history write transaction. On SQLite it first deletes the intents
-    /// an earlier release left as orphans ([`HistoryProvider::orphans`]). They
+    /// still matching an earlier refused release ([`HistoryProvider::orphans`]). They
     /// stay listed for the next write unless it commits.
     pub(crate) fn write<T>(
         &self,
@@ -203,8 +204,8 @@ impl HistoryProvider {
                     // another write could register a listed op again, or miss
                     // one that this write failed to delete.
                     let orphans = self.orphans().clone();
-                    for op in &orphans {
-                        crate::gc::admission::intents::release_in(&tx, op)?;
+                    for orphan in &orphans {
+                        orphan.release_if_unchanged(&tx)?;
                     }
                     let value = f(&Transaction::held(b, self.holder))?;
                     self.orphans().retain(|op| !orphans.contains(op));
@@ -220,6 +221,20 @@ impl HistoryProvider {
             Engine::Postgres(session) => {
                 session.run(true, |b| f(&Transaction::held(b, self.holder)))
             }
+        }
+    }
+    /// Operator repair must check the selected row before deleting it and
+    /// must leave other rows alone. Keep SQLite's queued owner releases for
+    /// an ordinary write, even when the selected op is itself in the queue.
+    pub(crate) fn write_repair<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
+    ) -> HistoryResult<T> {
+        match &self.engine {
+            Engine::Sqlite(session) => self
+                .sqlite_write_session(session)?
+                .run(true, |b| f(&Transaction::held(b, self.holder))),
+            Engine::Postgres(_) => self.write(f),
         }
     }
     /// One history write that needs nothing from the lane: binding hints and

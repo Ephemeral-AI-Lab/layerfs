@@ -182,7 +182,7 @@ fn an_uncertain_owner_is_never_settled() {
         authority(&incarnation(10, "a")),
     );
     history.gc_register(&intent).unwrap();
-    history.gc_mark_uncertain(&intent.op_id).unwrap();
+    crate::legacy(&temp.join("store.sqlite"), &intent.op_id, "uncertain", "");
 
     let reconcile = history
         .gc_reconcile_machine("machine-3", &incarnation(20, "a"))

@@ -42,6 +42,9 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
         "gc_lock_xact_exclusive" => Ok(include_str!(
             "../../../../sql/postgresql/gc/lock_xact_exclusive.sql"
         )),
+        "gc_lock_repair" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/lock_repair.sql"
+        )),
         "gc_mount_preview" => Ok(include_str!(
             "../../../../sql/postgresql/gc/intent/mount_preview.sql"
         )),

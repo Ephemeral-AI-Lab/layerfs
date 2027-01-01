@@ -64,13 +64,29 @@ impl MountHolderView {
         }
     }
 
-    /// True when the row has neither owner nor place evidence: the only rows
-    /// `settle_legacy` may mark. A row with owner tokens but no place, or a
-    /// place but no owner, is legacy too; a row with both is not.
+    /// A private file call has no machine or Sandbox. Its boot token
+    /// identifies the private Workspace without inventing a place.
+    #[must_use]
+    pub fn private_suffix(workspace: &[u8; 32]) -> String {
+        format!("file:{}", layerfs_content::object::hex::hex(workspace))
+    }
+
+    fn private_call(&self) -> bool {
+        let (Some(workspace), Some(boot)) = (&self.workspace, &self.owner_boot) else {
+            return false;
+        };
+        let Some((_, suffix)) = boot.strip_prefix("boot:").and_then(|s| s.split_once(':')) else {
+            return false;
+        };
+        !self.uncertain && suffix == Self::private_suffix(workspace)
+    }
+
+    /// Older unplaced mounts remain protected. A private call's identity
+    /// permits operator repair, never automatic proof of abandonment.
     #[must_use]
     pub fn legacy(&self) -> bool {
         self.owner_runtime.is_none()
             || self.owner_boot.is_none()
-            || (self.sandbox.is_none() && self.machine.is_none())
+            || (self.sandbox.is_none() && self.machine.is_none() && !self.private_call())
     }
 }

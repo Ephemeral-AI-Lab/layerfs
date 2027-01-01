@@ -308,6 +308,28 @@ impl TestStore {
         client
     }
 
+    /// Load a row left by a build that still wrote both historical states.
+    pub fn legacy_holder(&self, op: &[u8; 16], state: &str) {
+        let sql = "UPDATE gc_intent SET state=$1, uncertain=($1='uncertain'),
+            owner_boot=CASE WHEN $1='done' THEN NULL ELSE owner_boot END,
+            owner_runtime=CASE WHEN $1='done' THEN NULL ELSE owner_runtime END WHERE op_id=$2";
+        if self.postgres.is_some() {
+            assert_eq!(
+                self.admin()
+                    .execute(sql, &[&state, &op.as_slice()])
+                    .unwrap(),
+                1
+            );
+        } else {
+            let db = rusqlite::Connection::open(self.dir.join("store.sqlite")).unwrap();
+            assert_eq!(
+                db.execute(sql, rusqlite::params![state, op.as_slice()])
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
     /// Rows per object id in `object_location` that appear more than once,
     /// read straight from the private test database.
     /// True once no backend of this Store (PostgreSQL) sits idle in a

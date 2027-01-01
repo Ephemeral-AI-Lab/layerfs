@@ -59,8 +59,8 @@ pub(super) use layerfs_history::records::{
 };
 pub(super) use layerfs_history::{Liveness, MAXIMUM_AUDIT_PAGE};
 
-pub(super) use super::advisory::{session_lock, session_unlock, session_unlock_op};
-pub(crate) use super::authority::{liveness, reconcile_machine, release, release_done};
+pub(super) use super::advisory::{session_lock, session_unlock};
+pub(crate) use super::authority::{drop_holder, liveness, reconcile_machine, release};
 pub(crate) use super::mount::{
     one_message, register, register_mount, register_separately, separately_refuses,
 };
@@ -70,9 +70,7 @@ pub(crate) use super::removal::{delete_stack, intents, remove_branch, remove_pat
 pub(super) use crate::backend::postgresql::session::transaction::Mode;
 
 const INSERT: &str = "gc_intent_insert";
-const RELEASE: &str = "gc_intent_release";
-pub(super) const RELEASE_DONE: &str = "gc_intent_release_done";
-const UNCERTAIN: &str = "gc_intent_uncertain";
+pub(super) const RELEASE: &str = "gc_intent_release";
 pub(super) const LIST: &str = "gc_intent_list";
 const OPS_BRANCH: &str = "gc_intent_ops_branch";
 const OPS_PROJECT: &str = "gc_intent_ops_project";
@@ -84,8 +82,6 @@ pub(super) const MACHINE_INTENTS: &str = "gc_intent_list_machine";
 
 const DONE: &str = "gc_intent_done";
 const DONE_BRANCH: &str = "gc_intent_done_branch";
-pub(super) const DONE_CAP: &str = "gc_intent_done_cap";
-pub(super) const DONE_NEWEST: &str = "gc_intent_done_newest";
 
 const EPOCH_LOCK: &str = "gc_epoch_lock";
 
@@ -330,8 +326,7 @@ impl OwnerView {
     ///   (`/proc` may be a namespace view, and another user's processes may be
     ///   unreadable). Both stay conservatively live: never adopted, still
     ///   reported as a holder with its `sandbox`, `machine` and `op`, until
-    ///   its owner releases it or an operator settles it with
-    ///   `gc_mark_uncertain` and `gc_release`.
+    ///   its owner releases it or an operator drops its exact label.
     pub(crate) fn dead(&self, intent: &GcIntent, shared_store: bool) -> bool {
         self.owner_dead(
             intent.owner_runtime.as_deref(),
@@ -558,6 +553,15 @@ pub(super) fn live_branch(
     Ok(record)
 }
 
+pub(super) fn require_live(intent: &GcIntent) -> HistoryResult<()> {
+    if intent.uncertain {
+        return Err(HistoryError::Conflict(
+            "cannot register an uncertain intent",
+        ));
+    }
+    Ok(())
+}
+
 /// One registration inside the caller's write transaction.
 ///
 /// `admit_ran` is the failure-path sweep's gate (#814 I5): it stays false
@@ -570,6 +574,7 @@ pub(crate) fn register_in(
     postgres: bool,
     admit_ran: &mut bool,
 ) -> HistoryResult<()> {
+    require_live(intent)?;
     if !postgres && super::mount::try_sqlite_mount_insert(tx, intent)? {
         return Ok(());
     }
@@ -589,12 +594,6 @@ pub(crate) fn register_in(
     if !found.is_empty() {
         return Err(classify(&found));
     }
-    let state = if intent.uncertain {
-        "uncertain"
-    } else {
-        "live"
-    };
-    let uncertain = i64::from(intent.uncertain);
     let written = tx.execute(
         INSERT,
         params![
@@ -609,8 +608,8 @@ pub(crate) fn register_in(
             intent.branch.clone(),
             intent.owner_runtime.clone(),
             intent.owner_boot.clone(),
-            state,
-            uncertain,
+            "live",
+            0_i64,
             intent.phase.clone(),
             place_evidence(intent),
             now_ms(),
@@ -618,7 +617,7 @@ pub(crate) fn register_in(
     )?;
     (written > 0)
         .then_some(())
-        .ok_or(HistoryError::Conflict("gc intent op released as done"))
+        .ok_or(HistoryError::Conflict("gc intent op is no longer live"))
 }
 
 /// The advisory keys a PostgreSQL intent names, Store key first, each with the
@@ -667,7 +666,7 @@ pub(crate) fn advisory_key(catalog: CatalogId, kind: u8, id: &[u8]) -> i64 {
     i64::from_be_bytes(head)
 }
 const EMPTY_OP: [u8; 16] = [0u8; 16];
-fn xact_lock(tx: &Transaction<'_>, key: i64, shared: bool) -> HistoryResult<()> {
+pub(super) fn xact_lock(tx: &Transaction<'_>, key: i64, shared: bool) -> HistoryResult<()> {
     let found = tx.query(
         if shared {
             LOCK_XACT_SHARED
@@ -829,17 +828,6 @@ pub(crate) fn release_in(tx: &Transaction<'_>, op_id: &[u8; 16]) -> HistoryResul
     Ok(())
 }
 
-/// Marks one live intent uncertain; `false` when no live or uncertain row
-/// has the op (none, or one already retained `done`, which stays as it is).
-fn uncertain_in(tx: &Transaction<'_>, op_id: &[u8; 16]) -> HistoryResult<bool> {
-    Ok(tx.execute(UNCERTAIN, params![now_ms(), op_id.as_slice()])? > 0)
-}
-
-/// Marks one intent uncertain; its owner should settle it later. `false`
-/// when the op has no live or uncertain row.
-pub(crate) fn mark_uncertain(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryResult<bool> {
-    provider.write(|tx| uncertain_in(tx, op_id))
-}
 /// The exclusive Store key a compaction takes before it settles a leftover
 /// op, so two compactions can never settle the same `gc_op` at once. The
 /// registration that follows takes its own key level; dropping the claim

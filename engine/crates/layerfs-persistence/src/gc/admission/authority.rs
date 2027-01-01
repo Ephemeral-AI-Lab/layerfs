@@ -8,16 +8,38 @@
 //! newer can only come from a restore, so it stays uncertain, never dead.
 use super::intents::*;
 use crate::backend::postgresql::history::release::release as released;
+use crate::backend::seam::Record;
+
+/// A refused owner release may be retried only for the row observed when
+/// queuing it. Compare raw placement, state and update time as well as ID.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SqliteRelease {
+    op: [u8; 16],
+    row: Record,
+}
+
+impl SqliteRelease {
+    fn read(tx: &Transaction<'_>, op: [u8; 16]) -> HistoryResult<Option<Self>> {
+        Ok(tx
+            .query("gc_intent_adopt_locked", params![op.to_vec()])?
+            .pop()
+            .map(|row| Self { op, row }))
+    }
+
+    pub(crate) fn release_if_unchanged(&self, tx: &Transaction<'_>) -> HistoryResult<()> {
+        if Self::read(tx, self.op)?.as_ref() == Some(self) {
+            release_in(tx, &self.op)?;
+        }
+        Ok(())
+    }
+}
 
 /// Deletes one intent, and on PostgreSQL releases the session keys it held.
 ///
 /// On PostgreSQL the keys are the ones this session took when it registered
 /// the op, kept with it, whatever the row's state or whether it still
-/// exists: an operator's release (`release_done`) runs in the operator's own
-/// session, so it retains the row as `done` but cannot unlock the keys the
-/// owner's session took at registration, and a reconcile or another session
-/// may have deleted the row. The owner's own release then still unlocks
-/// them, and leaves a `done` row as it is (the delete never touches one).
+/// exists. An operator cannot unlock another session's keys. Historical
+/// done rows remain untouched by owner release.
 /// Only an op this session registered and still holds is unlocked, once: a
 /// repeated release, or one of a row another session registered, unlocks
 /// nothing, so no key level a live mount of this session holds is dropped.
@@ -31,7 +53,7 @@ use crate::backend::postgresql::history::release::release as released;
 /// only when no live row of the op remains at the session's generation.
 ///
 /// On SQLite a release refused `Busy` ran nothing. Its row, which its owner
-/// has given up, is then an orphan this handle's next history write deletes;
+/// has given up, is deleted by the next ordinary write only if unchanged;
 /// a handle closed before one leaves the row to its owner's process end. The
 /// refusal is still the answer, and a release whose outcome is unknown is
 /// never such an orphan. A release PostgreSQL refuses keeps its row and keys.
@@ -41,7 +63,12 @@ pub(crate) fn release(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryRe
             .write(|tx| release_in(tx, op_id))
             .inspect_err(|error| {
                 if matches!(error, HistoryError::Busy) {
-                    provider.orphans().push(*op_id);
+                    // Owner release addresses the ID. Freeze its target before
+                    // returning Busy. If the row cannot be read, leave it for
+                    // normal dead-owner recovery rather than queue a bare ID.
+                    if let Ok(Some(owner)) = provider.read(|tx| SqliteRelease::read(tx, *op_id)) {
+                        provider.orphans().push(owner);
+                    }
                 }
             }),
         // The op's keys are taken, and kept or dropped, inside the
@@ -59,81 +86,65 @@ pub(crate) fn release(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryRe
     }
 }
 
-/// The retained `done` rows one scope (a mount's Branch) keeps: retaining a
-/// new one deletes the oldest beyond this many, in the same transaction, so
-/// the audit stays bounded without a schema change.
-pub const DONE_RETAINED: i64 = 100;
-
-/// Retains one released intent as the durable `done` audit row. The owner
-/// columns are cleared so the unique owner key cannot block a later mount;
-/// admission queries filter `state <> 'done'`, and `gc_intent_done` is the
-/// only read that sees the row. The scope's oldest done rows beyond
-/// [`DONE_RETAINED`] go. Returns `false` when the op has no live intent (none,
-/// or one already retained), so a concurrent or repeated repair invents none.
-///
-/// The row is stamped `max(now, the scope's newest done time + 1)`: a host
-/// whose clock is behind another's still ranks the row it retains newest, so
-/// the cap in the same transaction keeps it (the cap also never deletes the
-/// op it was given) and the keyset audit returns it after every older row.
-///
-/// The stamps of one scope follow commit order because retaining releases
-/// are serialized: SQLite's `BEGIN IMMEDIATE` writer, and on PostgreSQL the
-/// Store lane row every lane write transaction locks at its `BEGIN` (READ
-/// COMMITTED), so the newest-time read runs after any earlier release has
-/// committed and no other release commits before this one does. The owner's
-/// deleting release runs outside the lane on PostgreSQL (#768); it never
-/// writes or deletes a `done` row, so it cannot reorder the stamps. The
-/// floor is per scope, that is per Branch identity: a Branch removed and
-/// created again under the same project and Branch names starts from its own
-/// rows, not from the earlier identity's, which the name-scoped audit also
-/// reads (see `gc_intent_done_branch.sql` for the guarantee that leaves).
-/// Finding the earlier identity's rows would need a scan of every retained
-/// row, as no index covers the names, so the floor does not.
-fn retain_done_in(tx: &Transaction<'_>, op_id: &[u8; 16], evidence: &str) -> HistoryResult<bool> {
-    let newest = one(tx, DONE_NEWEST, [op_id.as_slice()], |row| {
-        cell::<Option<i64>>(row, 0)
-    })?
-    .flatten();
-    let now = now_ms();
-    let stamp = newest.map_or(now, |newest| now.max(newest.saturating_add(1)));
-    let rows = tx.query(RELEASE_DONE, params![evidence, stamp, op_id.as_slice()])?;
-    let Some(row) = rows.first() else {
-        return Ok(false);
-    };
-    let scope_kind: String = cell(row, 0)?;
-    let scope_id: Option<Vec<u8>> = cell(row, 1)?;
-    tx.query(
-        DONE_CAP,
-        params![scope_kind, scope_id, op_id.as_slice(), DONE_RETAINED],
-    )?;
-    Ok(true)
-}
-
-/// [`release`] for the operator repair: it keeps the released row as the
-/// durable audit instead of deleting it. PostgreSQL releases this session's
-/// advisory keys for the row, as the deleting release always has.
-pub(crate) fn release_done(
+/// Operator repair never runs the owner's unlock or orphan path. The SQLite
+/// writer and PostgreSQL publication lane serialize with publishing writes.
+/// Mount admission runs off that lane, so take the scope key and lock the
+/// current row before comparing it with the evidence the caller observed.
+pub(crate) fn drop_holder(
     provider: &HistoryProvider,
-    op_id: &[u8; 16],
-    evidence: &str,
+    expected: &GcIntent,
+    force: bool,
 ) -> HistoryResult<bool> {
-    match &provider.engine {
-        Engine::Sqlite(_) => provider.write(|tx| retain_done_in(tx, op_id, evidence)),
-        Engine::Postgres(session) => {
-            // a second release finds no live intent and answers `false`
-            // (`NotFound` to the caller), as SQLite does; only a row this
-            // release retained has its session keys released. It stays on
-            // the lane: its done stamp relies on releases being serialized.
-            let retained = provider.write(|tx| retain_done_in(tx, op_id, evidence))?;
-            if retained {
-                let _ = session_unlock_op(session, op_id);
-                if let Some(peer) = session.mount_session_if_open() {
-                    let _ = session_unlock_op(&peer, op_id);
-                }
-            }
-            Ok(retained)
-        }
+    let scope = match expected.scope_kind {
+        GcScopeKind::Project => 2,
+        GcScopeKind::Branch => 3,
+        GcScopeKind::Store => return Err(HistoryError::Busy),
+    };
+    if expected.kind == GcIntentKind::Compaction {
+        return Err(HistoryError::Busy);
     }
+    provider.write_repair(|tx| {
+        if let Engine::Postgres(session) = &provider.engine {
+            // A grant can precede its entry in held_ops. Check the backend's
+            // actual keys in the same turn as the exclusive lock attempt.
+            let key = advisory_key(provider.catalog_id, scope, &expected.scope_id);
+            if session.holds_op(&expected.op_id)
+                || tx.query("gc_lock_repair", params![key])?.is_empty()
+            {
+                return Err(HistoryError::Busy);
+            }
+        }
+        let rows = query(
+            tx,
+            "gc_intent_adopt_locked",
+            params![expected.op_id.to_vec()],
+        )?;
+        let Some(current) = rows.first() else {
+            return Ok(false);
+        };
+        if current != expected {
+            return Err(HistoryError::Conflict("holder changed"));
+        }
+        let dead = PlaceView::supplied().dead(current, postgres(provider), &OwnerView::now())?;
+        if !dead {
+            if !force {
+                return Err(HistoryError::Conflict("holder is not proven dead"));
+            }
+            if current.owner_runtime.is_none()
+                || current.owner_boot.is_none()
+                || (current.kind == GcIntentKind::Mount
+                    && layerfs_history::MountHolderView::of(current).legacy())
+            {
+                return Err(HistoryError::Busy);
+            }
+        }
+        // Owner release is idempotent. Repair reports a deletion only
+        // when DELETE RETURNING confirms the row we just locked.
+        if tx.execute(RELEASE, [current.op_id.as_slice()])? != 1 {
+            return Err(HistoryError::Conflict("holder was not deleted"));
+        }
+        Ok(true)
+    })
 }
 
 /// What admission would say of each of `intents` now: the owner evidence,

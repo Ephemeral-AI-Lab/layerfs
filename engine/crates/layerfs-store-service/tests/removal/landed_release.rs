@@ -108,11 +108,6 @@ impl HistoryCatalog for Locked {
         let _lock = matches!(self.at, LockAt::Release).then(|| self.lock());
         self.inner.gc_release(op_id)
     }
-
-    fn gc_mark_uncertain(&self, op_id: &[u8; 16]) -> HistoryResult<bool> {
-        let _lock = matches!(self.at, LockAt::Release).then(|| self.lock());
-        self.inner.gc_mark_uncertain(op_id)
-    }
 }
 
 fn text(value: &str) -> SdkValue {
@@ -282,7 +277,7 @@ fn a_write_refused_at_its_merges_reservation_is_busy_and_keeps_nothing() {
     fixture.cleanup();
 }
 
-/// Each publishing call, with both its release and the mark after it refused:
+/// Each publishing call, with its one release refused and no follow-up mark:
 /// the answer is the change, the change reads back, and the project's next
 /// removal meets no holder.
 #[test]
@@ -317,7 +312,7 @@ fn a_landed_change_is_answered_when_its_release_is_refused() {
         ("branch.publish", vec![("branch", text("merged"))], "Added"),
     ];
     for (n, (method, fields, kind)) in calls.into_iter().enumerate() {
-        refuse.store(2, Ordering::SeqCst);
+        refuse.store(1, Ordering::SeqCst);
         let answer = fixture
             .try_call(method, fields)
             .unwrap_or_else(|refusal| panic!("{method} landed, answered {refusal:?}"));

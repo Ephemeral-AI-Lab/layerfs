@@ -3,11 +3,8 @@
 //! or its project, on the machine whose worker holds a SQLite Store and in
 //! this process for a PostgreSQL Store. `list` and `preview` write nothing:
 //! one page of holders, each with its row `status` and the `liveness`
-//! admission would give it now; `settle` refuses a holder still `live`
-//! unless forced; `release` retains a settled row as the durable done audit
-//! and records the operator label; `settle_legacy` settles only mount rows
-//! without owner or place evidence; `audit` pages the Branch's retained rows by
-//! `(updated_ms, op)`.
+//! admission would give it now. Drop removes one exact holder under
+//! protection. Audit pages the historical rows in timestamp and op order.
 //! Every call is also in the home's `trace/calls.jsonl` call log.
 use crate::dispatch::table::{
     a, call, opt, Call,
@@ -20,7 +17,7 @@ use layerfs_store::admin::with_users::RepairRequest;
 
 /// One row of a page: a holder (`list`, `preview`), with its typed view,
 /// its row `status` (`live`, `uncertain`), the `liveness` admission would
-/// give it now and whether it is `safe` to settle; or a retained `done` row
+/// give it now and whether it is `safe` to drop with a death check; or a retained `done` row
 /// (`audit`), with its scope, phase, `evidence` and `updated_ms`. The row's
 /// id is `operation`: `op` is only ever the state companion.
 const ROW: Form = Form::of(
@@ -63,20 +60,11 @@ const ROW: Form = Form::of(
     ],
 );
 
-/// Its answer, by action: a page `{ action, items, next_cursor }`, one
-/// operation `{ action, operation, status }` (`settle`, `release`) or
-/// `{ action, settled }` (`settle_legacy`).
+/// A read-only page or one operation and its release status.
 const FORM: Form = Form::of(
     &["action"],
-    &["items", "next_cursor", "operation", "status", "settled"],
-    &[
-        "items",
-        "next_cursor",
-        "action",
-        "operation",
-        "status",
-        "settled",
-    ],
+    &["items", "next_cursor", "operation", "status"],
+    &["items", "next_cursor", "action", "operation", "status"],
 )
 .parts(&[("items", Part::Rows(&ROW))]);
 
@@ -94,7 +82,7 @@ pub(crate) const CALL: Call = call(
         opt("limit", Int),
         opt("cursor", Text).redact(),
     ],
-    "list, preview, settle, release, settle_legacy or audit a Branch's holders (operator)",
+    "list, preview, drop or audit a Branch's holders (operator)",
     run,
 )
 .form(&FORM)

@@ -205,12 +205,13 @@ impl Store {
             if place.machine.is_some() && place.sandbox.is_some() {
                 authority.sandbox_generation = place.generation.clone();
             }
-            let intent = crate::history::gc_admission::mount_intent(
+            let intent = crate::history::gc_admission::bind_intent(
                 workspace,
                 &captured,
                 Some(&project),
                 &place,
                 authority,
+                pooled,
             );
             // The bound node's markers come with the registration where the
             // provider reads them after the intent committed (PostgreSQL,
@@ -288,7 +289,7 @@ impl Store {
                 let _ = bound.owner.close(route);
                 let _ = owner.retire_namespace(route.namespace());
                 if let Some(op) = bound.gc_op {
-                    let _ = crate::history::gc_admission::release_or_mark(self.history(), &op);
+                    let _ = crate::history::gc_admission::release_owner(self.history(), &op);
                 }
                 return Err(BindError::Content {
                     error: ContentError::ProviderFailure {
@@ -301,7 +302,7 @@ impl Store {
         })();
         result.map_err(|error| {
             let error = match gc_op
-                .map(|op| crate::history::gc_admission::release_or_mark(self.history(), &op))
+                .map(|op| crate::history::gc_admission::release_owner(self.history(), &op))
             {
                 Some(Err(cause)) => BindError::Cleanup {
                     original: Box::new(error),

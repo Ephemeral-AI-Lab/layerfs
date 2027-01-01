@@ -463,25 +463,16 @@ impl InitAdmission<'_> {
             return Ok(());
         }
         match self.catalog.gc_release(&self.op_id) {
-            Ok(()) | Err(layerfs_history::HistoryError::Unsupported(_)) => Ok(()),
-            Err(error) => {
-                // The owner cannot settle its row; mark it uncertain so a
-                // later call reports `Unresolved` and its owner can adopt it.
-                let _ = self.catalog.gc_mark_uncertain(&self.op_id);
-                if error.unknown() {
-                    Err(error)
-                } else {
-                    Ok(())
-                }
-            }
+            Err(error) if error.unknown() => Err(error),
+            _ => Ok(()),
         }
     }
 }
 
 impl Drop for InitAdmission<'_> {
     fn drop(&mut self) {
-        if !self.released && self.admitted && self.catalog.gc_release(&self.op_id).is_err() {
-            let _ = self.catalog.gc_mark_uncertain(&self.op_id);
+        if !self.released && self.admitted {
+            let _ = self.catalog.gc_release(&self.op_id);
         }
     }
 }

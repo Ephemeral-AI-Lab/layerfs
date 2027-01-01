@@ -142,19 +142,28 @@ impl Case {
 }
 
 /// Every writer, with its label in every state and with none.
-fn refuses_once_the_label_is_gone(history: &HistoryProvider) {
+fn refuses_once_the_label_is_gone(history: &HistoryProvider, seed: impl Fn(&[u8; 16], &str)) {
     let mut tag = 1;
     for writer in WRITERS {
-        for state in ["none", "live", "released", "uncertain", "done"] {
+        for state in ["none", "live", "released", "uncertain", "flagged", "done"] {
             let case = Case::new(history, writer, tag);
             let op = case.label(history);
             match state {
                 "released" => history.gc_release(&op).unwrap(),
-                "uncertain" => assert!(history.gc_mark_uncertain(&op).unwrap()),
-                "done" => assert!(history.gc_release_done(&op, "operator test").unwrap()),
+                "uncertain" | "flagged" | "done" => seed(&op, state),
                 _ => {}
             }
             let before = case.state(history);
+            if state == "flagged" {
+                let label = GcIntent::shared(
+                    op,
+                    GcIntentKind::Mount,
+                    GcScopeKind::Branch,
+                    case.work.as_slice(),
+                )
+                .in_project(stack(tag).as_slice());
+                assert!(history.gc_register(&label).is_err(), "{writer:?}");
+            }
             let holder = Some(op).filter(|_| state != "none");
             let written = case.write(history)(&history.held_by(holder));
             if matches!(state, "none" | "live") {
@@ -176,7 +185,9 @@ fn sqlite_writers_refuse_once_their_label_is_gone() {
         .with_sqlite_profile(SqlitePersistenceProfile::Normal);
     let catalog = catalog(b"held-sqlite", CURSOR, 3);
     let store = SqliteHandles::create(config, StoragePolicy::frozen_default(), &catalog).unwrap();
-    refuses_once_the_label_is_gone(&store.history);
+    refuses_once_the_label_is_gone(&store.history, |op, state| {
+        crate::sqlite_legacy(&temp.join("store.sqlite"), op, state, "operator test")
+    });
 }
 
 #[test]
@@ -184,7 +195,9 @@ fn postgresql_writers_refuse_once_their_label_is_gone() {
     let Some(url) = url() else { return };
     let schema = Schema::new(url, "held_writers");
     let store = schema.create(schema.name.as_bytes(), CURSOR);
-    refuses_once_the_label_is_gone(&store.history);
+    refuses_once_the_label_is_gone(&store.history, |op, state| {
+        crate::legacy(&mut schema.admin(), op, state, "operator test")
+    });
 }
 
 /// The first and the second write of a connection take as many round trips

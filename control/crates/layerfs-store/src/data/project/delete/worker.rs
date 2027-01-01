@@ -92,7 +92,7 @@ pub fn release_project(root: &Path, frame: &DeleteReleaseFrame) -> Outcome {
     let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
-        match store_admission::release_or_mark(service.store.history(), &frame.op) {
+        match store_admission::release_owner(service.store.history(), &frame.op) {
             Ok(()) | Err(HistoryError::Unsupported(_)) => Ok(released(frame.op)),
             Err(error) => Err(lookup::history(error)),
         }

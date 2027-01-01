@@ -30,8 +30,21 @@ fn a_workspace_whose_label_is_gone_commits_nothing_and_a_sibling_does() {
             let op = labels[0].op_id;
             match state {
                 "released" => history.gc_release(&op).unwrap(),
-                "uncertain" => assert!(history.gc_mark_uncertain(&op).unwrap()),
-                _ => assert!(history.gc_release_done(&op, "operator test").unwrap()),
+                _ => store.legacy_holder(&op, state),
+            }
+            // Rebinding the same Branch must never give the old Workspace
+            // permission to publish under its replacement's label.
+            let replacement = (state == "released").then(|| service.bind(branch));
+            if replacement.is_some() {
+                let current = history.gc_intents(scope, branch.as_slice()).unwrap();
+                assert_eq!(current.len(), 1);
+                assert_ne!(current[0].op_id, op);
+                // PostgreSQL can refuse on the replacement's key before
+                // looking up the old ID. Neither outcome deletes a label.
+                assert!(matches!(
+                    history.gc_drop_holder(&labels[0], true),
+                    Ok(false) | Err(HistoryError::Busy)
+                ));
             }
             let before = store.tree(branch);
             for how in [commit, commit_forced] {
@@ -44,6 +57,10 @@ fn a_workspace_whose_label_is_gone_commits_nothing_and_a_sibling_does() {
             assert_eq!(store.tree(branch), before, "{state}");
             let dirty = Some(Node::File(state.as_bytes().to_vec()));
             assert_eq!(tree_of(&workspace).get("/dirty").cloned(), dirty);
+            if let Some(new) = replacement {
+                write(&new, "/replacement", b"fresh");
+                assert!(matches!(verdict(&commit(&new)), Verdict::Committed(_)));
+            }
         }
         let workspace = service.bind(store.fork("sibling"));
         write(&workspace, "/b", b"b\n");

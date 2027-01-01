@@ -233,7 +233,6 @@ impl<H: RealHistory + Send + Sync + 'static> HistoryCatalog for GatedCatalog<H> 
         gc_register_mount(intent: &GcIntent, stack: LayerStackId, node: NodeId) -> HistoryResult<MountMarkers>;
         gc_release(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_release_lost(op_id: &[u8; 16]) -> HistoryResult<()>;
-        gc_mark_uncertain(op_id: &[u8; 16]) -> HistoryResult<bool>;
         gc_liveness(intents: &[GcIntent]) -> HistoryResult<Vec<Liveness>>;
         gc_remove_branch(branch: BranchId, removed_ms: i64, intent: &GcIntent) -> HistoryResult<()>;
         gc_delete_stack(stack: LayerStackId, deleted_ms: i64, intent: &GcIntent) -> HistoryResult<GcDeletion>;

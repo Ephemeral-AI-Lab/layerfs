@@ -135,15 +135,13 @@ A remedy is a declared entry, never free text.
 | `project.manifest`: a missing or incomplete entry on the machine a sqlite Store is on (a Store moved there before `store move` wrote the entries) | no proof test yet; the reason names `layerfs store move <store> <machine>` to the machine the Store is already on, which rebuilds the entries from the Store file there (a Workspace mount of the project there writes its entry too) |
 | `daemon.store_session` | `sandbox remove` of that Sandbox leaves its mount holder, which the `store.mount_holders` remedy then settles |
 | `daemon.login`: the daemon may still dial its Store's earlier address or login (Ephemeral-AI-Lab/layerfs#1277) | the next mount of that Store in the Sandbox settles it: a daemon that dials the present address and login (one changed back, say) is kept, any other is replaced once it holds no Workspace; the doctor neither ends one nor closes a Workspace |
-| `store.mount_holders`: a holder on a shared Store that only this home's records say ended (Ephemeral-AI-Lab/layerfs#1297) | another copy of the home may still run its Sandbox, so nothing proves it dead; the message names the operator's `store repair-mount-holders … settle`, then `release`, without `--expect-dead` |
+| `store.mount_holders` on a shared Store where only this home records the Sandbox ended | A second copy may still run it. Check all copies and drain old writers before considering a forced drop. |
 | `store.leftovers`: a dead owner's `op` or a leftover of an ended operation | no proof test yet; the reason names `layerfs store compact <store>`, which settles the operation and deletes every leftover (the doctor does neither) |
 
 The `store.mount_holders` remedy runs `store repair-mount-holders
-<store>/<project> <branch> settle --op <op> --expect-dead`, then `release`
-with the same option. Each step uses the current admission evidence and
-refuses `Conflict` if the holder can no longer be proved dead. Its safety
-is `disruptive` because it ends the admission. `PROOFS` names the privileged
-test that runs the remedy and exercises loss of evidence between steps.
+<store>/<project> <branch> drop --op <op> --expect-dead`. It rechecks
+the current holder and refuses `Conflict` if proof of death has gone.
+The operation is disruptive. It never forces a drop.
 
 ## Invariants
 

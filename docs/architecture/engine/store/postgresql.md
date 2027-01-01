@@ -455,9 +455,8 @@ of its intent loses the reply; its own answer stands.
 **A server that cannot be reached at that moment, falls silent, or refuses or
 loses the one release, leaves the hold.** Nothing is tried again, and the Branch
 counts as mounted (`MountsActive`). A merge or publish row keeps refusing
-what it refused (`Busy`). Where another connection of the call
-still answers, a lost release marks the row uncertain instead (`Unresolved`),
-and only an operator ends that hold, as below. What ends any other hold
+what it refused (`Busy`). A failed release leaves any surviving label live.
+Older uncertain rows continue to block admission (`Unresolved`). What ends a live hold
 depends on where the owning process ran (for the CLI the host worker, which
 ends 60 s after its last call; an SDK program itself); a lost bind's hold goes
 earlier, at the same session's next file write or mount:
@@ -469,8 +468,9 @@ earlier, at the same session's next file write or mount:
   recorded there and nothing proves the owner gone.
 
 Where it stays, an operator who knows that the process has ended runs `store
-repair-mount-holders`: `preview`, `settle --op OP --force` (the holder still
-looks `live`), then `release --op OP`. The cleanup above does not cover an
+repair-mount-holders` with `preview`, then `drop --op OP --expect-dead` if
+death is proven. After independently confirming abandonment and draining
+older writers, `drop --op OP --force` still respects scope keys. Cleanup excludes
 unmount's release, that of a file call whose bind was refused after it
 registered, or a lost reply in `project.init` or `project.delete`.
 
@@ -1121,8 +1121,8 @@ left `held_ops` before the flight, so it is recorded as an orphan directly
 (`writer_reopen_release.rs`). A release whose delete was sent and whose
 outcome is unknown is not an orphan: no reopen deletes it a second time (the
 documented limit below). The row of a merge or a publish is given
-up once ([Writer reopen](#writer-reopen)); any other row stays, marked
-uncertain by `release_or_mark`.
+up once ([Writer reopen](#writer-reopen)). Other surviving labels keep
+their original state and block conflicting operations until safely cleared.
 
 `postgresql_gc_sessions` pins the counts of one warm mount register and
 release: register 1 round trip since step B (the one message; 6 before it,
@@ -1516,8 +1516,8 @@ that could release the row.
 **Known limit: an unmount's release whose reply is lost.** The release may
 have deleted the row or not; the reopen does not delete it a second time
 and takes none of its keys again (`mount_fault_*` "unknown, row kept").
-A row left there stays until the daemon exits and the owner is settled
-(`gc_mark_uncertain`, an owner reconcile, or an operator's release).
+A surviving label stays until owner release, proven-dead adoption or an
+explicit checked drop. A lost reply alone never proves the owner dead.
 
 ```text
                                   after step A    after step B

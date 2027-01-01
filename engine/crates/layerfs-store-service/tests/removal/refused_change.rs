@@ -259,7 +259,6 @@ impl HistoryCatalog for Counted {
         held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
         gc_release(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_release_lost(op_id: &[u8; 16]) -> HistoryResult<()>;
-        gc_mark_uncertain(op_id: &[u8; 16]) -> HistoryResult<bool>;
         gc_intents(kind: GcScopeKind, id: &[u8]) -> HistoryResult<Vec<GcIntent>>;
     }
     counted! {

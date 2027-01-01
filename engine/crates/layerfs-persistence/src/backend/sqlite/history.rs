@@ -195,10 +195,9 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
         )),
         "gc_intent_live" => Ok(include_str!("../../../sql/sqlite/gc/intent/live.sql")),
         "gc_intent_release" => Ok(include_str!("../../../sql/sqlite/gc/intent/release.sql")),
-        "gc_intent_release_done" => Ok(include_str!(
-            "../../../sql/sqlite/gc/intent/release_done.sql"
+        "gc_intent_adopt_locked" => Ok(include_str!(
+            "../../../sql/sqlite/gc/intent/adopt_locked.sql"
         )),
-        "gc_intent_uncertain" => Ok(include_str!("../../../sql/sqlite/gc/intent/uncertain.sql")),
         "gc_intent_release_tuple" => Ok(include_str!(
             "../../../sql/sqlite/gc/intent/release_tuple.sql"
         )),
@@ -227,10 +226,6 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
         "gc_intent_done" => Ok(include_str!("../../../sql/sqlite/gc/intent/done.sql")),
         "gc_intent_done_branch" => Ok(include_str!(
             "../../../sql/sqlite/gc/intent/done_branch.sql"
-        )),
-        "gc_intent_done_cap" => Ok(include_str!("../../../sql/sqlite/gc/intent/done_cap.sql")),
-        "gc_intent_done_newest" => Ok(include_str!(
-            "../../../sql/sqlite/gc/intent/done_newest.sql"
         )),
 
         "gc_epoch_read" => Ok(include_str!("../../../sql/sqlite/gc/epoch/read.sql")),

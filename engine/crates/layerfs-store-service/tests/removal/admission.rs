@@ -69,11 +69,17 @@ fn a_mount_intent_records_owner_evidence_and_settles_unresolved() {
     assert_eq!(stored[0].owner_runtime.as_deref(), Some(runtime.as_str()));
     assert_eq!(stored[0].owner_boot.as_deref(), Some(boot.as_str()));
 
-    // The production caller's effect when a release is refused: the row is
-    // uncertain, so admission reports `Unresolved`.
-    history
-        .gc_mark_uncertain(&intent.op_id)
-        .expect("mark uncertain");
+    // A row left by a previous build must still block publication and GC.
+    assert_eq!(
+        rusqlite::Connection::open(&fixture.host.config.path)
+            .unwrap()
+            .execute(
+                "UPDATE gc_intent SET state='uncertain', uncertain=TRUE WHERE op_id=?1",
+                [intent.op_id.as_slice()]
+            )
+            .unwrap(),
+        1
+    );
     let refused = branch_remove::remove(&fixture.service.store, &stack, "work")
         .expect_err("an uncertain owner holds");
     assert_eq!(refused.code, "Unresolved", "{refused:?}");

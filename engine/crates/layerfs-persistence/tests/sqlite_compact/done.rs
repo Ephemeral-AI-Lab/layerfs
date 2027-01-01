@@ -207,15 +207,8 @@ fn a_release_survives_the_rebuild_that_settles_its_run() {
     .with_phase(Some("bind"))
     .authorized(PlaceAuthority::default());
     handles.history.gc_register(&audit).unwrap();
-    handles.history.gc_mark_uncertain(&[0x61; 16]).unwrap();
     let evidence = "action=release;operator=alice;op=61616161616161616161616161616161";
-    assert!(
-        handles
-            .history
-            .gc_release_done(&[0x61; 16], evidence)
-            .expect("the operator release retains its row"),
-        "the live mount was released"
-    );
+    crate::legacy(&path, &[0x61; 16], "done", evidence);
 
     let receipt = handles.compact(&request(0x64)).unwrap();
     assert_eq!(

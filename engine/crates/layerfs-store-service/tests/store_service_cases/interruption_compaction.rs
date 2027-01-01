@@ -654,10 +654,10 @@ fn q19_dead_holder_eviction_and_uncertain_refusal() {
         )
         .in_project(store.stack.as_slice())
         .named(Some("adv"), Some("restart"))
-        .owned(Some(&runtime2), Some(&boot2))
-        .uncertain();
+        .owned(Some(&runtime2), Some(&boot2));
         let handles = Handles::open_writable(&store.selection, &store.binding, CURSOR).unwrap();
         history(&handles).gc_register(&uncertain).unwrap();
+        store.legacy_holder(&uncertain.op_id, "uncertain");
         handles.close();
         drop(handles);
         let error = compact_store(&store, 0x61).expect_err("uncertain holder must stay");

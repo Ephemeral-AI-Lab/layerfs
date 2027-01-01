@@ -116,17 +116,17 @@ pub struct RepairRequest {
     pub project: String,
     /// The Branch whose mount holders it repairs.
     pub branch: String,
-    /// `list`, `preview`, `settle`, `release`, `settle_legacy` or `audit`.
+    /// List, preview, drop or audit.
     pub action: String,
-    /// The holder `settle` and `release` act on, as hex.
+    /// Exact holder to drop.
     pub op: Option<String>,
-    /// `settle` only a row without owner or place evidence.
+    /// Legacy wire field, rejected on drop.
     pub legacy: bool,
-    /// `settle` a holder that still looks live.
+    /// The operator verified abandonment after draining old writers.
     pub force: bool,
-    /// Recheck that the holder is dead before settling or releasing it.
+    /// Recheck that the holder is dead before dropping it.
     pub expect_dead: bool,
-    /// The operator label a release records.
+    /// Historical audit option, rejected on drop.
     pub operator: Option<String>,
     /// The rows of one page (`list`, `preview`, `audit`).
     pub limit: Option<i64>,
@@ -137,17 +137,13 @@ pub struct RepairRequest {
 /// The call a repair cursor belongs to.
 const REPAIR: &str = "store.repair_mount_holders";
 
-/// `store.repair_mount_holders`: first-class explicit operator repair of
-/// one Branch's mount intents ([`layerfs_store::admin::maintenance::repair_mount_holders`]). `list` and
-/// `preview` page the holders, each with its row `state` and the
-/// `liveness` admission would give it now; `settle` refuses a holder still
-/// `live` unless forced; `release` retains a settled row as the durable done
-/// audit; `audit` pages the Branch's retained rows. The cursor carries the
-/// project, Branch and action. Nothing is automatic. A SQLite Store on
-/// another machine is repaired by that machine's worker (`store.repair`),
-/// sent this home's place view; a PostgreSQL Store runs here, as its calls
-/// do.
+/// List or preview holders, read historical releases, or drop one holder.
+/// A remote SQLite worker checks the request with this home's place view.
+/// PostgreSQL and local SQLite execute here.
 pub fn repair(home: &Path, request: &RepairRequest) -> Outcome {
+    if request.action == "drop" && request.operator.is_some() {
+        return Err(refused("InvalidInput", "drop does not take --operator"));
+    }
     let limit = layerfs_home::reply::cursor::limit(REPAIR, request.limit, 100)?;
     let filters = [
         ("project", SdkValue::text(&request.project)),
@@ -158,7 +154,20 @@ pub fn repair(home: &Path, request: &RepairRequest) -> Outcome {
         .map(|made| layerfs_home::reply::cursor::resume(REPAIR, made, &filters))
         .transpose()?;
     let target = crate::admin::route::resolve::target(home, &request.project)?;
-    if request.action == "settle"
+    let sent = crate::admin::maintenance::repair_mount_holders::Repair {
+        project: target.project.clone(),
+        branch: request.branch.clone(),
+        action: request.action.clone(),
+        op: crate::admin::maintenance::repair_mount_holders::op_of(request.op.as_deref())?,
+        legacy: request.legacy,
+        force: request.force,
+        expect_dead: request.expect_dead,
+        operator: request.operator.clone().unwrap_or_default(),
+        after: carried.as_ref().map(|carried| carried.place().clone()),
+        limit: limit as u32,
+    };
+    crate::admin::maintenance::repair_mount_holders::validate(&sent)?;
+    if request.action == "drop"
         && matches!(
             crate::data::project::record::settle::settle_project(
                 home,
@@ -173,18 +182,6 @@ pub fn repair(home: &Path, request: &RepairRequest) -> Outcome {
             format!("no project {}", request.project),
         ));
     }
-    let sent = crate::admin::maintenance::repair_mount_holders::Repair {
-        project: target.project.clone(),
-        branch: request.branch.clone(),
-        action: request.action.clone(),
-        op: crate::admin::maintenance::repair_mount_holders::op_of(request.op.as_deref())?,
-        legacy: request.legacy,
-        force: request.force,
-        expect_dead: request.expect_dead,
-        operator: request.operator.clone().unwrap_or_default(),
-        after: carried.as_ref().map(|carried| carried.place().clone()),
-        limit: limit as u32,
-    };
     // The host holds the Store's lease while it repairs or sends the call,
     // as `store_call` does: a Store an operation is moving is left.
     let (_lease, record) = crate::admin::open::lease::claim(home, &target.store)?;
@@ -199,24 +196,15 @@ pub fn repair(home: &Path, request: &RepairRequest) -> Outcome {
                 ("store_record".to_owned(), record.to_record().clone()),
             ];
             fields.extend(sent.to_fields());
-            // list, preview and settle judge holders with this home's places
+            // list, preview and drop judge holders with this home's places
             if let Some(view) = crate::admin::route::place_view::encoded_from_home(home) {
                 fields.push(("place_view".to_owned(), view));
             }
             worker.call("store.repair", SdkValue::Map(fields), &mut |_: SdkValue| {})
         }
     };
-    let answer = answer.map_err(|refusal| match refusal.code.as_str() {
-        "InUse" => with_fix(
-            refusal,
-            format!(
-                "layerfs store repair-mount-holders {} {} settle --op {} --force",
-                shell_word(&request.project),
-                shell_word(&request.branch),
-                request.op.as_deref().unwrap_or_default()
-            ),
-        ),
-        _ => refusal,
+    let answer = answer.map_err(|error| {
+        crate::data::unknown::named_unknown(error, "branch", &request.branch, sent.op.as_ref())
     })?;
     Ok(paged(answer, &filters))
 }

@@ -59,6 +59,7 @@ pub(crate) fn one_message(
     intent: &GcIntent,
     markers: Option<(LayerStackId, NodeId)>,
 ) -> HistoryResult<Option<MountMarkers>> {
+    require_live(intent)?;
     let session = match &provider.engine {
         Engine::Postgres(session)
             if intent.kind == GcIntentKind::Mount
@@ -91,12 +92,6 @@ pub(crate) fn one_message(
         branch: intent.branch.clone(),
         owner_runtime: intent.owner_runtime.clone(),
         owner_boot: intent.owner_boot.clone(),
-        state: if intent.uncertain {
-            "uncertain"
-        } else {
-            "live"
-        },
-        uncertain: i64::from(intent.uncertain),
         phase: intent.phase.clone(),
         evidence: place_evidence(intent),
         updated_ms: now_ms(),
@@ -196,11 +191,6 @@ pub(super) fn try_sqlite_mount_insert(
     let Some(project_id) = &intent.project_id else {
         return Ok(false);
     };
-    let state = if intent.uncertain {
-        "uncertain"
-    } else {
-        "live"
-    };
     let written = tx.execute(
         MOUNT_INSERT,
         params![
@@ -215,8 +205,8 @@ pub(super) fn try_sqlite_mount_insert(
             intent.branch.clone(),
             intent.owner_runtime.clone(),
             intent.owner_boot.clone(),
-            state,
-            i64::from(intent.uncertain),
+            "live",
+            0_i64,
             intent.phase.clone(),
             place_evidence(intent),
             now_ms(),

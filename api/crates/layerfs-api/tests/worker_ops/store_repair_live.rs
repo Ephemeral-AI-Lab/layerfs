@@ -1,8 +1,8 @@
 //! The live 6/331 sequence on a Store a Docker worker holds: six Branches are
 //! blocked by live, uncertain or legacy mount admissions while 331 Branches
 //! are already retired; the read-only typed view names the six, the operator
-//! settles and releases them on the worker, `branch.remove` ends the six, and
-//! `store.compact` reclaims the retired rows.
+//! drops four on the worker and two need legacy resolution.
+//! Then `store.compact` reclaims the retired rows.
 //!
 //! The Store is seeded on the caller's machine, before its file moves under
 //! the worker's root, with the place/lease/fence evidence each mount records.
@@ -211,7 +211,7 @@ fn seed(home: &Path) {
     .unwrap();
 }
 
-/// One repair of `branch` on the worker. A settle here is forced: these
+/// One repair of a Branch on the worker. These holders are abandoned.
 /// holders name owners nothing on this host can judge, and the operator
 /// confirmed them gone (the guard itself is `store_repair_worker`'s).
 fn repair(
@@ -227,9 +227,9 @@ fn repair(
         action: action.to_owned(),
         op: op.map(op_hex),
         legacy,
-        force: action == "settle",
+        force: action == "drop",
         expect_dead: false,
-        operator: Some("alice".to_owned()),
+        operator: None,
         limit: None,
         cursor: None,
     };
@@ -583,32 +583,58 @@ fn the_live_six_of_three_hundred_thirty_one_is_repaired_removed_and_reclaimed() 
     let refused = compact(&placed).expect_err("the six mounts hold the Store");
     assert_eq!(refused.code, "MountsActive", "{refused:?}");
 
-    // 3. The operator repairs one Branch at a time on the worker: settle is
-    // explicit, then release; each legacy row goes through `settle_legacy`.
+    // Four exact drops leave no audit. The two legacy owners still block.
     for tag in FIRST..FIRST + 4 {
         let name = format!("stuck-{}", tag - FIRST);
-        repair(&placed, &name, "settle", Some(tag), false);
+        assert_eq!(
+            repair(&placed, &name, "drop", Some(tag), false).get_text("status"),
+            Some("released")
+        );
     }
     for tag in FIRST + 4..FIRST + 6 {
         let name = format!("stuck-{}", tag - FIRST);
-        let settled = repair(&placed, &name, "settle_legacy", None, false);
-        assert_eq!(settled.get_int("settled"), Some(1), "{settled:?}");
+        let request = layerfs_store::admin::with_users::RepairRequest {
+            project: "shop/app".to_owned(),
+            branch: name.clone(),
+            action: "drop".to_owned(),
+            op: Some(op_hex(tag)),
+            force: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            layerfs_store::admin::with_users::repair(&placed.home, &request)
+                .unwrap_err()
+                .code,
+            "Busy"
+        );
+        assert_eq!(
+            branch_remove(&placed, &name).unwrap_err().code,
+            "MountsActive"
+        );
     }
-    for tag in FIRST..FIRST + 6 {
-        let name = format!("stuck-{}", tag - FIRST);
-        repair(&placed, &name, "release", Some(tag), false);
+    // Simulate the previous build finishing its two abandoned operations.
+    // Only their historical rows should survive compaction.
+    let db =
+        rusqlite::Connection::open(layerfs_home::disk::paths::store_file(&placed.root, "shop"))
+            .unwrap();
+    for tag in FIRST + 4..FIRST + 6 {
+        assert_eq!(
+            db.execute(
+                "UPDATE gc_intent SET state='done',owner_runtime=NULL,owner_boot=NULL,
+            evidence='action=release;operator=alice;op=' || lower(hex(op_id)) WHERE op_id=?1",
+                [[tag; 16].as_slice()]
+            )
+            .unwrap(),
+            1
+        );
     }
-
-    // 3b. Release retained the six rows as the durable done audit: preview
-    // and the live queries filter them, and the bounded audit read reports
-    // the operator/action/op evidence. Compaction must keep them.
+    drop(db);
     for tag in FIRST..FIRST + 6 {
         let name = format!("stuck-{}", tag - FIRST);
         let preview = repair(&placed, &name, "preview", None, false);
         assert_eq!(holders(&preview).len(), 0, "{name}: {preview:?}");
     }
-    // The audit is scoped to the Branch it names: each Branch's page holds
-    // exactly its own release row; its two previews wrote none.
+    // Only historical releases have audit records.
     for tag in FIRST..FIRST + 6 {
         let name = format!("stuck-{}", tag - FIRST);
         let audit = repair(&placed, &name, "audit", None, false);
@@ -629,18 +655,17 @@ fn the_live_six_of_three_hundred_thirty_one_is_repaired_removed_and_reclaimed() 
                     .is_some_and(|evidence| evidence.contains("action=release;operator=alice;op="))
             })
             .count();
-        assert_eq!(releases, 1, "{name}: {audit:?}");
-        assert_eq!(rows.len(), 1, "{name}: {audit:?}");
+        assert_eq!(releases, usize::from(tag >= FIRST + 4), "{name}: {audit:?}");
+        assert_eq!(rows.len(), releases);
     }
 
     // 3c. The doctor's worker-side audit is the same bounded page (limit 16)
-    // over the same retained rows, as evidence; it releases nothing. The six
-    // releases are every retained row.
+    // over the two historical releases.
     let doctor = diagnostic_audit(&placed);
     let Some(SdkValue::List(rows)) = doctor.get("items") else {
         panic!("doctor audit items: {doctor:?}");
     };
-    assert_eq!(rows.len(), 6, "{doctor:?}");
+    assert_eq!(rows.len(), 2, "{doctor:?}");
     assert_eq!(
         doctor.get("has_more"),
         Some(&SdkValue::Bool(false)),
@@ -653,7 +678,7 @@ fn the_live_six_of_three_hundred_thirty_one_is_repaired_removed_and_reclaimed() 
                 .is_some_and(|evidence| evidence.starts_with("action=release;"))
         })
         .count();
-    assert_eq!(releases, 6, "{doctor:?}");
+    assert_eq!(releases, 2, "{doctor:?}");
 
     // 4. The six now remove, and their names stay retired until compaction.
     for tag in FIRST..FIRST + 6 {
@@ -689,12 +714,9 @@ fn the_live_six_of_three_hundred_thirty_one_is_repaired_removed_and_reclaimed() 
     let read = read_file(&placed, "main", "/a.txt").expect("main still reads");
     assert_eq!(read.get_text("text"), Some("a\n"));
 
-    // 6. No holder remains, and the six done rows survived the rebuild as the
-    // durable operator audit. Preview still filters them.
+    // Historical rows survive the rebuild without becoming holders.
     let preview = repair(&placed, "main", "preview", None, false);
     assert_eq!(holders(&preview).len(), 0, "no holder remains");
-    // The audit is scoped: main has no row (its preview wrote none), and
-    // each repaired Branch keeps its own release row through the rebuild.
     let audit = repair(&placed, "main", "audit", None, false);
     let Some(SdkValue::List(rows)) = audit.get("items") else {
         panic!("audit items: {audit:?}");
@@ -713,11 +735,8 @@ fn the_live_six_of_three_hundred_thirty_one_is_repaired_removed_and_reclaimed() 
                     .is_some_and(|evidence| evidence.starts_with("action=release;"))
             })
             .count();
-        assert_eq!(
-            releases, 1,
-            "the compaction kept {name}'s release: {audit:?}"
-        );
-        assert_eq!(rows.len(), 1, "{name}: {audit:?}");
+        assert_eq!(releases, usize::from(tag >= FIRST + 4), "{name}: {audit:?}");
+        assert_eq!(rows.len(), releases);
     }
 
     placed.remove();

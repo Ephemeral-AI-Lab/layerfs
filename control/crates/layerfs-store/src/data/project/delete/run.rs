@@ -636,10 +636,8 @@ impl Effects for Local {
     }
 
     fn release(&mut self, admission: Admission) -> Result<()> {
-        service::with_service(
-            &self.open,
-            |service| match store_admission::release_or_mark(service.store.history(), &admission.op)
-            {
+        service::with_service(&self.open, |service| {
+            match store_admission::release_owner(service.store.history(), &admission.op) {
                 Ok(()) | Err(HistoryError::Unsupported(_)) => Ok(()),
                 Err(error) => Err(lookup::history_in(
                     error,
@@ -648,8 +646,8 @@ impl Effects for Local {
                     None,
                     Some(&admission.op),
                 )),
-            },
-        )
+            }
+        })
     }
 
     fn mark(
