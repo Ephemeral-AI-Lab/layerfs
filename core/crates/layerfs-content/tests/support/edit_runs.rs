@@ -1,7 +1,7 @@
 //! External stable run providers; no product fault hooks.
 use super::MemoryStore;
 use layerfs_content::{
-    AuthenticatedObjects, ContentError, ContentResult, EditSource, FileRun, ObjectId,
+    AuthenticatedObjects, ContentError, ContentResult, FileRun, IndexedEditSource, ObjectId,
 };
 use std::cell::{Cell, RefCell};
 
@@ -46,12 +46,9 @@ impl Sparse {
         source
     }
 }
-impl EditSource for Sparse {
-    fn replacement_len(&self, index: usize) -> u64 {
-        self.parts[index].iter().map(Piece::len).sum()
-    }
-    fn read_at(&self, _: usize, _: u64, _: &mut [u8]) -> ContentResult<usize> {
-        panic!("the production edit must consume the run port")
+impl IndexedEditSource for Sparse {
+    fn replacement_len(&self, index: usize) -> ContentResult<u64> {
+        Ok(self.parts[index].iter().map(Piece::len).sum())
     }
     fn read_run_at(&self, index: usize, offset: u64, output: &mut [u8]) -> ContentResult<FileRun> {
         self.calls.set(self.calls.get() + 1);

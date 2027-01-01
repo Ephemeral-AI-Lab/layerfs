@@ -206,6 +206,10 @@ pub(crate) const CHANGED_NAMES: &str = concat!(
     AND (e.parent,e.name)>(?2,?3) ORDER BY e.parent,e.name LIMIT ",
     page_limit!()
 );
+/// The JSON array index identifies the binding even when names share an inode.
+pub(crate) const CHANGED_KINDS: &str = "SELECT requested.key,i.kind
+    FROM json_each(?1) AS requested JOIN fs_inode i ON i.inode=requested.value
+    AND i.generation>?2 AND i.generation<=?3";
 /// What the rows of one name bind now, the newest first, and what the view
 /// below each of them binds.
 pub(crate) const NAME_CHANGE: &str = "SELECT inode,inherited FROM fs_entry

@@ -16,12 +16,11 @@ use super::ahead::LeavesAhead;
 use super::pages::{Pages, Tree};
 use super::replacement::Replacement;
 use super::runs::{PlanRuns, ReplacementRuns};
-use super::source::Source;
 use super::tree::{concat_optional, leaf, split};
 use crate::error::{ContentError, ContentResult};
 use crate::file::content::{begin_whole_file_object, ConstructedFile, WHOLE_VALUE_HEADER};
 use crate::file::edit::finish::{emit_empty_representation, emit_file_state};
-use crate::file::edit::input::{EditSequence, EditSource, IndexedEditSource, Plan, Segment};
+use crate::file::edit::input::{check_length, EditSequence, IndexedEditSource, Plan, Segment};
 use crate::file::edit::noop::{compare_source, NoOpVerdict};
 use crate::file::mapping::{Aligner, FileState, NodeSummary, PageCache};
 use crate::file::view::FileView;
@@ -31,16 +30,6 @@ use crate::object::{
     ObjectRole,
 };
 use crate::policy::{ConstructionCapacities, ConstructionPolicy};
-
-/// One known edit: the immutable base, the declared stream and its bytes.
-pub struct EditRequest<'a> {
-    /// Root of the immutable base.
-    pub root: ObjectId,
-    /// Validated ordered edits in current-result coordinates.
-    pub edits: &'a dyn EditSequence,
-    /// Bounded replacement byte source.
-    pub source: &'a dyn EditSource,
-}
 
 /// One indexed edit over an already-authenticated, retained base classification.
 ///
@@ -56,40 +45,8 @@ pub struct IndexedEditRequest<'a> {
     pub source: &'a dyn IndexedEditSource,
 }
 
-struct Input<'a> {
-    edits: &'a dyn EditSequence,
-    source: Source<'a>,
-}
-
-/// Applies one known edit and emits the finalized result to `consumer`.
-pub fn apply_edits(
-    policy: ConstructionPolicy,
-    capacities: &ConstructionCapacities,
-    reader: &dyn AuthenticatedObjects,
-    request: EditRequest<'_>,
-    consumer: &mut dyn FinalizedConsumer,
-    scope: TimingScope<'_>,
-) -> ContentResult<ConstructedFile> {
-    policy.validated()?;
-    scope.run(|edit| {
-        let view = FileView::open(reader, request.root, edit.child("edit.base"))?;
-        apply_view(
-            policy,
-            capacities,
-            reader,
-            &view,
-            Input {
-                edits: request.edits,
-                source: Source::Legacy(request.source),
-            },
-            consumer,
-            edit,
-        )
-    })
-}
-
-/// Applies the same canonical driver to a retained view and fallible indexed
-/// source. Policy-derived capacities and declared base length are checked before
+/// Applies one known edit to a retained view and emits the finalized result to
+/// `consumer`. Policy-derived capacities and declared base length are checked before
 /// source demands or consumer acceptance. The caller retains all providers and
 /// original failed/accepted-operation custody and fences them.
 pub fn apply_indexed_edits_view(
@@ -104,31 +61,18 @@ pub fn apply_indexed_edits_view(
     if *capacities != policy.capacities() {
         return Err(ContentError::InvalidRecord("edit policy capacities"));
     }
-    scope.run(|edit| {
-        apply_view(
-            policy,
-            capacities,
-            reader,
-            request.view,
-            Input {
-                edits: request.edits,
-                source: Source::Indexed(request.source),
-            },
-            consumer,
-            edit,
-        )
-    })
+    scope.run(|edit| apply_view(policy, capacities, reader, &request, consumer, edit))
 }
 
 fn apply_view(
     policy: ConstructionPolicy,
     capacities: &ConstructionCapacities,
     reader: &dyn AuthenticatedObjects,
-    view: &FileView,
-    request: Input<'_>,
+    request: &IndexedEditRequest<'_>,
     consumer: &mut dyn FinalizedConsumer,
     edit: &TimingScope<'_, Active>,
 ) -> ContentResult<ConstructedFile> {
+    let view = request.view;
     if view.logical_len() != request.edits.base_len() {
         return Err(ContentError::InvalidEdit {
             what: "declared base length",
@@ -217,9 +161,9 @@ fn apply_view(
             // chunked route is handed that decoded state instead of reading
             // and decoding the same object a second time.
             Some(state) => replace_chunked(
-                capacities, state, reader, &request, consumer, &mut pages, edit,
+                capacities, state, reader, request, consumer, &mut pages, edit,
             ),
-            None => stream_combined(capacities, view, &request, consumer, edit),
+            None => stream_combined(capacities, request, consumer, edit),
         },
     }
 }
@@ -236,7 +180,7 @@ fn assemble_into(
     view: &FileView,
     reader: &dyn AuthenticatedObjects,
     stream: &dyn EditSequence,
-    source: Source<'_>,
+    source: &dyn IndexedEditSource,
     pages: &mut PageCache,
     out: &mut Vec<u8>,
     scope: TimingScope<'_, layerfs_telemetry::timer::Pending>,
@@ -249,7 +193,7 @@ fn assemble_inner(
     view: &FileView,
     reader: &dyn AuthenticatedObjects,
     stream: &dyn EditSequence,
-    source: Source<'_>,
+    source: &dyn IndexedEditSource,
     pages: &mut PageCache,
     out: &mut Vec<u8>,
     scope: &TimingScope<'_, layerfs_telemetry::timer::Active>,
@@ -290,12 +234,11 @@ fn assemble_inner(
 }
 
 fn append_replacement(
-    source: Source<'_>,
+    source: &dyn IndexedEditSource,
     index: usize,
     length: u64,
     sink: &mut Vec<u8>,
 ) -> ContentResult<()> {
-    source.check_legacy_length(index, length)?;
     let mut source = ReplacementRuns::new(source, index, length)?;
     let mut buffer = [0_u8; 16 * 1024];
     loop {
@@ -326,7 +269,7 @@ fn replace_chunked(
     capacities: &ConstructionCapacities,
     state: FileState,
     reader: &dyn AuthenticatedObjects,
-    request: &Input<'_>,
+    request: &IndexedEditRequest<'_>,
     consumer: &mut dyn FinalizedConsumer,
     memo: &mut PageCache,
     edit: &TimingScope<'_, Active>,
@@ -362,9 +305,7 @@ fn replace_chunked(
         // Resolve fallible metadata before boundary work or base demands: an
         // original metadata refusal must stop the edit before any page is read
         // (the read-ahead opens pages of the base), split or output.
-        request
-            .source
-            .check_indexed_length(index, replacement_len)?;
+        check_length(request.source, index, replacement_len)?;
         ahead.reach(index, request.edits, &mut pages)?;
         let mut source = ReplacementRuns::from_length(request.source, index, replacement_len);
         let (left, tail) = edit
@@ -381,9 +322,6 @@ fn replace_chunked(
                 length: 0,
             }),
         })?;
-        // Keep the legacy source's original check and failure ordering. The
-        // indexed source already resolved its fallible metadata before splits.
-        request.source.check_legacy_length(index, replacement_len)?;
         let middle = if replacement_len == 0 {
             None
         } else {
@@ -434,12 +372,11 @@ fn replace_chunked(
 /// Streams a whole-file base and its replacements through the complete builder.
 fn stream_combined(
     capacities: &ConstructionCapacities,
-    view: &FileView,
-    request: &Input<'_>,
+    request: &IndexedEditRequest<'_>,
     consumer: &mut dyn FinalizedConsumer,
     edit: &TimingScope<'_, Active>,
 ) -> ContentResult<ConstructedFile> {
-    let mut source = PlanRuns::new(view, request.edits, request.source)?;
+    let mut source = PlanRuns::new(request.view, request.edits, request.source)?;
     let build = edit.child("content.chunk").run(|_| {
         crate::file::chunk_runs::build(
             capacities,

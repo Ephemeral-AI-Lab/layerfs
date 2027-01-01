@@ -8,4 +8,6 @@ mod hello_status;
 mod install_records;
 mod merge_values;
 mod observed_records;
+mod protocol_version_refusal;
+mod protocol_wire_contract;
 mod status_wire_frozen;

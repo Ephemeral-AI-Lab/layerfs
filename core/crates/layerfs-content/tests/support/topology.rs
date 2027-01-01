@@ -12,15 +12,15 @@ use std::rc::Rc;
 use layerfs_content::filesystem::{
     build_filesystem, build_filesystem_streamed_backed, scope_for_seed, update_filesystem,
     update_filesystem_backed, update_filesystem_streamed_backed, DirectoryUpdate, FilesystemInput,
-    FilesystemObjects, FilesystemRead, FilesystemResources, FilesystemResult, FilesystemRootId,
-    InodeScope, InodeUpdate, PathName,
+    FilesystemObjects, FilesystemResources, FilesystemResult, FilesystemRootId, InodeScope,
+    InodeUpdate, PathName,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
     AuthenticatedObjects, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
 };
 
-use super::filesystem::{name_of, synthetic, value, TreeStore};
+use super::filesystem::{name_of, synthetic, value, TreeReader, TreeStore};
 use super::reference_records::Records;
 use super::reference_rows::{prepared, Rows};
 
@@ -211,8 +211,8 @@ pub struct Tree {
 
 impl Tree {
     /// A reader over the base itself.
-    pub fn read(&self) -> FilesystemRead<'_> {
-        FilesystemRead::new(&self.store, self.root).expect("base reader")
+    pub fn read(&self) -> TreeReader<'_> {
+        TreeReader::new(&self.store, self.root).expect("base reader")
     }
     /// The stored value of one base inode.
     pub fn stored(&self, serial: u64) -> InodeValue {
@@ -399,7 +399,7 @@ pub fn build_resident(rows: &Rowset) -> (ContentResult<FilesystemResult>, TreeSt
 
 /// Every binding of one directory in `root`, in name order.
 pub fn listing(store: &TreeStore, root: FilesystemRootId, directory: u64) -> Vec<(String, u64)> {
-    let mut read = FilesystemRead::new(store, root).expect("result reader");
+    let read = TreeReader::new(store, root).expect("result reader");
     let mut entries = Vec::new();
     let mut after: Option<PathName> = None;
     loop {
@@ -427,7 +427,7 @@ pub fn listing(store: &TreeStore, root: FilesystemRootId, directory: u64) -> Vec
 
 /// The stored value of one inode in `root`, when the root still holds it.
 pub fn inode(store: &TreeStore, root: FilesystemRootId, serial: u64) -> Option<InodeValue> {
-    FilesystemRead::new(store, root)
+    TreeReader::new(store, root)
         .expect("result reader")
         .lookup_inodes(&[serial])
         .expect("inode lookup")[0]

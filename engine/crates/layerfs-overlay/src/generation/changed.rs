@@ -67,18 +67,46 @@ impl Overlay {
                 (DirectoryEntry { inherited, ..upper }, kind, had)
             },
         )?;
-        // The statement looks for the inode's row beside the name's own. The
-        // other generation may hold it.
         if sealed(&state).is_some() {
-            for (name, kind, _) in &mut names {
-                if let (Some(serial), None) = (name.serial, &kind) {
-                    let rows = self.layers(integer(serial)?, state.active.0, state.installed)?;
-                    *kind = rows.first().map(|row| row.kind);
-                }
-            }
+            self.missing_kinds(&state, &mut names)?;
         }
         Ok(names)
     }
+
+    /// Only the returned bindings need a fallback. A missing same-generation
+    /// row leaves at most one live inode row, in the other generation.
+    fn missing_kinds(
+        &self,
+        state: &WorkspaceState,
+        names: &mut [ChangedName],
+    ) -> OverlayResult<()> {
+        let mut serials = Vec::new();
+        let mut slots = Vec::new();
+        for (entry, kind, _) in names {
+            if let (Some(serial), None) = (entry.serial, &kind) {
+                if self.touched.borrow().inode(integer(serial)?) {
+                    serials.push(serial);
+                    slots.push(kind);
+                }
+            }
+        }
+        if serials.is_empty() {
+            return Ok(());
+        }
+        let requested = inode::serials_json(&serials)?;
+        let kinds = self.query(
+            StatementKind::Inode,
+            sql::CHANGED_KINDS,
+            &[&requested, &state.installed, &state.active.0],
+            requested.len() as u64 + 16,
+            |row| Ok((row.get::<_, u16>(0)?, inode::kind(row, 1)?)),
+        )?;
+        for (index, kind) in kinds {
+            *slots[usize::from(index)] = Some(kind);
+        }
+        Ok(())
+    }
+
     /// The first changed inodes after `after`, in the windows of
     /// [`Self::changed_names`], each with the mode it has in the installed base.
     pub fn changed_inodes(&self, after: u64, rows: usize) -> OverlayResult<Vec<(Inode, u16)>> {

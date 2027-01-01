@@ -1,7 +1,8 @@
 //! SDK Init closes the Store and returns exact original outcomes.
 use layerfs_content::{
     file::FileView,
-    filesystem::{FilesystemRead, FilesystemRootId, LogicalPath},
+    filesystem::{tree::entries::TreeTable, FilesystemRootId, SymlinkTarget},
+    AuthenticatedObjects,
 };
 use layerfs_history::{BranchId, HistoryCatalog, HistoryCatalogConfig, HistoryName, LayerStackId};
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
@@ -100,22 +101,20 @@ fn init_seals_complete_root_and_first_branch_without_retained_handles() {
     let storage = layerfs_storage::Storage::new(handles.storage.clone()).unwrap();
     {
         let reader = storage.reader().unwrap();
-        let mut tree =
-            FilesystemRead::new(&reader, FilesystemRootId(project.initialized.root)).unwrap();
-        let file = tree.resolve(&LogicalPath::new("file").unwrap()).unwrap();
-        assert_eq!(
-            file,
-            tree.resolve(&LogicalPath::new("alias").unwrap()).unwrap()
-        );
+        let tree = TreeTable::open(&reader, FilesystemRootId(project.initialized.root)).unwrap();
+        let resolve = |path: &str| {
+            let serial = tree.at(&reader, path).unwrap().expect(path);
+            (serial, tree.value(&reader, serial).unwrap().expect(path))
+        };
+        assert_eq!(resolve("file"), resolve("alias"));
         for (name, expected) in [
             ("file", bytes.as_slice()),
             ("alias", bytes.as_slice()),
             (".git/index", b"complete index"),
         ] {
-            let item = tree.resolve(&LogicalPath::new(name).unwrap()).unwrap();
+            let (_, item) = resolve(name);
             Timing::disabled("oracle", |timer| {
-                let view =
-                    FileView::open(&reader, item.value.content_root, timer.child("open")).unwrap();
+                let view = FileView::open(&reader, item.content_root, timer.child("open")).unwrap();
                 let mut actual = Vec::new();
                 view.read_range(&reader, 0..view.logical_len(), &mut actual, timer)
                     .unwrap();
@@ -125,12 +124,9 @@ fn init_seals_complete_root_and_first_branch_without_retained_handles() {
             .0
             .unwrap();
         }
-        assert_eq!(
-            tree.readlink(&LogicalPath::new(".git/link").unwrap())
-                .unwrap()
-                .as_bytes(),
-            b"../file"
-        );
+        let link = resolve(".git/link").1.content_root;
+        let link = reader.read_canonical(link).unwrap();
+        assert_eq!(SymlinkTarget::decode(&link).unwrap().as_bytes(), b"../file");
         println!("SDK_INIT entries=6 full_file_oracle_bytes=140014 host_sqlite={} store_bytes={} profile=Normal",project.manifest.host_sqlite,project.manifest.bytes);
     }
     drop(storage);
