@@ -20,6 +20,7 @@ pub(crate) trait View: Mechanics + HistoryStatements {
         &self,
         ceiling: i64,
         options: Options<'_>,
+        shared: Option<super::shared::SharedContext>,
         run: &mut RunContent<'_>,
     ) -> Result<(), BackendError>;
     fn content(&self) -> &dyn ObjectReads;
@@ -52,6 +53,7 @@ impl View for crate::backend::Transaction<'_> {
         &self,
         ceiling: i64,
         options: Options<'_>,
+        _shared: Option<super::shared::SharedContext>,
         run: &mut RunContent<'_>,
     ) -> Result<(), BackendError> {
         local_pipeline(self, ceiling, options, run)
@@ -80,9 +82,12 @@ impl View for crate::backend::postgresql::session::transaction::Transaction<'_> 
         &self,
         ceiling: i64,
         options: Options<'_>,
+        shared: Option<super::shared::SharedContext>,
         run: &mut RunContent<'_>,
     ) -> Result<(), BackendError> {
-        crate::backend::postgresql::diagnostic::readers::with_readers(self, ceiling, options, run)
+        crate::backend::postgresql::diagnostic::readers::with_readers(
+            self, ceiling, options, shared, run,
+        )
     }
     fn content(&self) -> &dyn ObjectReads {
         self
@@ -138,7 +143,7 @@ pub(crate) fn local_pipeline(
 }
 
 macro_rules! object_reads {
-    ($ty:ty, $located:path, $packs:path) => {
+    ($ty:ty, $located:path, $packs:path, $values:expr, $bulk_values:expr) => {
         impl ObjectReads for $ty {
             fn locate_rows(&self, ids: &[ObjectId]) -> LocationRows {
                 $located(self, ids)
@@ -151,7 +156,15 @@ macro_rules! object_reads {
             }
             fn inode_values(&self, ids: &[u32]) -> Result<Vec<InodeValueRow>, PersistenceError> {
                 let mut rows = Vec::new();
-                Mechanics::inode_values(self, ids, &mut rows)?;
+                $values(self, ids, &mut rows)?;
+                Ok(rows)
+            }
+            fn inode_values_bulk(
+                &self,
+                ids: &[u32],
+            ) -> Result<Vec<InodeValueRow>, PersistenceError> {
+                let mut rows = Vec::new();
+                $bulk_values(self, ids, &mut rows)?;
                 Ok(rows)
             }
             fn signatures(&self) -> Result<Vec<SignatureRow>, PersistenceError> {
@@ -166,12 +179,20 @@ macro_rules! object_reads {
 object_reads!(
     crate::backend::Transaction<'_>,
     crate::backend::metadata_locations::diagnostic_rows,
-    super::reader::packs_one_at_a_time
+    super::reader::packs_one_at_a_time,
+    Mechanics::inode_values,
+    Mechanics::inode_values
 );
+// PostgreSQL reuses Transaction's existing 16 MiB two-generation HeldBlocks
+// cache across diagnostic inode-value reads. Project verify uses ahead = 0
+// so it never touches unreachable blocks; whole-Store verify (after blocks())
+// uses ahead = 8192 (<= SharedValues generation size 16384) to load contiguous blocks.
 object_reads!(
     crate::backend::postgresql::session::transaction::Transaction<'_>,
     crate::backend::postgresql::metadata::locations::diagnostic_rows,
-    crate::backend::postgresql::diagnostic::content::packs
+    crate::backend::postgresql::diagnostic::content::packs,
+    |tx, ids, rows| Mechanics::inode_values_ahead(tx, ids, 0, rows),
+    |tx, ids, rows| Mechanics::inode_values_ahead(tx, ids, 8192, rows)
 );
 
 // These markers deliberately distinguish portable BLOB widths from text bytes.

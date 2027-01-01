@@ -18,6 +18,12 @@ pub(super) struct Report {
     layers: [Layer; 3],
     problems: Vec<(Observation, Option<Reach>)>,
     objects: u64,
+    objects_total: Option<u64>,
+    packs: u64,
+    packs_total: u64,
+    bytes: u64,
+    bytes_total: u64,
+    content_start: Option<std::time::Instant>,
     trees: u64,
     heads: u64,
 }
@@ -59,17 +65,62 @@ impl Report {
             Some(Update::Start(phase)) => {
                 let i = index(phase);
                 self.layers[i].started = true;
+                if i == 2 {
+                    self.content_start = None;
+                }
                 events.phase(name(i), Some(0), (i != 2).then_some(1), vec![]);
             }
             Some(Update::End(phase)) => {
                 let i = index(phase);
                 self.layers[i].completed = true;
-                let total = as_int(if i == 2 { self.objects } else { 1 });
-                events.phase(name(i), total, total, vec![]);
+                let total = as_int(if i == 2 {
+                    self.objects_total.unwrap_or(self.objects).max(self.objects)
+                } else {
+                    1
+                });
+                let done = as_int(if i == 2 { self.objects } else { 1 });
+                events.phase(name(i), done, total, vec![]);
             }
             Some(Update::Objects(objects)) => {
                 self.objects = objects;
-                events.phase("content", as_int(objects), None, vec![]);
+                events.phase(
+                    "content",
+                    as_int(objects),
+                    self.objects_total.and_then(as_int),
+                    vec![],
+                );
+            }
+            Some(Update::ContentProgress {
+                objects,
+                objects_total,
+                packs,
+                packs_total,
+                bytes,
+                bytes_total,
+            }) => {
+                self.objects = objects;
+                self.objects_total = Some(objects_total);
+                self.packs = packs;
+                self.packs_total = packs_total;
+                self.bytes = bytes;
+                self.bytes_total = bytes_total;
+                let start = *self
+                    .content_start
+                    .get_or_insert_with(std::time::Instant::now);
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                let mut extra = vec![
+                    ("packs", count(packs)),
+                    ("packs_total", count(packs_total)),
+                    ("bytes", count(bytes)),
+                    ("bytes_total", count(bytes_total)),
+                ];
+                if elapsed_ms > 0 {
+                    let packs_s = packs.saturating_mul(1000) / elapsed_ms;
+                    let bytes_s = bytes.saturating_mul(1000) / elapsed_ms;
+                    extra.push(("packs_per_sec", count(packs_s)));
+                    extra.push(("bytes_per_sec", count(bytes_s)));
+                }
+                events.phase("content", as_int(objects), as_int(objects_total), extra);
             }
             Some(Update::Trees(trees)) => self.trees = trees,
             Some(Update::Scanned { objects, trees }) => {

@@ -1,0 +1,1014 @@
+{
+  "main": "325c8815a31d51",
+  "change": "12dc3d8c56819f",
+  "env": {
+    "os": "linux-x86_64",
+    "cpu": "x86_64, 30 logical cores",
+    "store": "postgresql 17 (isolated container, 512 MB shared_buffers, loopback; +10 ms tc netem RTT pass reported separately)",
+    "cache_state": "cold (PostgreSQL container restarted before each measured arm)",
+    "protocol": "1-2 A/A noise pairs + 3 alternating AB/BA/AB unproxied pairs (median reported); separate proxied wire-count pass; separate +10 ms RTT candidate pass",
+    "warnings": [
+      "shared multi-session host caused 6-32% A/A wall-time noise",
+      "host disk/session budget prevented a 50 GB pack Store; largest measured Store is 621.1 MiB packs (665 MB canonical, 686 MB relation size), 13.3x bench_small (46.6 MiB packs)"
+    ]
+  },
+  "floors": {
+    "small": {
+      "server_md5": {
+        "packs": 1898,
+        "pack_bytes": 48858086,
+        "wall_ms": 315.17333106603473,
+        "mb_s": 147.83833901608037,
+        "pg_cpu_ms": 229.84
+      },
+      "raw_seq_binary": {
+        "format": "binary",
+        "packs": 1898,
+        "wire_bytes": 49006130,
+        "pack_bytes": 48858086,
+        "wall_ms": 79.06723394989967,
+        "wire_mb_s": 591.0904579902168,
+        "pack_mb_s": 589.3048161580072,
+        "pg_cpu_ms": 82.947
+      },
+      "raw_seq_text_hex": {
+        "format": "text_hex",
+        "packs": 1898,
+        "wire_bytes": 97907917,
+        "pack_bytes": 48858086,
+        "wall_ms": 175.50338909495622,
+        "wire_mb_s": 532.0254286668832,
+        "pack_mb_s": 265.49174923202014,
+        "pg_cpu_ms": 179.816
+      }
+    },
+    "large": {
+      "server_md5": {
+        "packs": 2789,
+        "pack_bytes": 651251702,
+        "wall_ms": 2558.726934948936,
+        "mb_s": 242.7308726187508,
+        "pg_cpu_ms": 2505.185
+      },
+      "raw_seq_binary": {
+        "format": "binary",
+        "packs": 2789,
+        "wire_bytes": 651469244,
+        "pack_bytes": 651251702,
+        "wall_ms": 880.6853459682316,
+        "wire_mb_s": 705.4613645789082,
+        "pack_mb_s": 705.2257932490462,
+        "pg_cpu_ms": 895.201
+      },
+      "raw_seq_text_hex": {
+        "format": "text_hex",
+        "packs": 2789,
+        "wire_bytes": 1302783841,
+        "pack_bytes": 651251702,
+        "wall_ms": 1969.8107490548864,
+        "wire_mb_s": 630.736475362875,
+        "pack_mb_s": 315.3003515750188,
+        "pg_cpu_ms": 1986.796
+      }
+    }
+  },
+  "cases": {
+    "store_verify_small": {
+      "stats": {
+        "packs": 1898,
+        "pack_bytes": 48858086,
+        "objects": 6970,
+        "canonical_bytes": 143524832,
+        "rel_bytes": 55173120,
+        "min_pack_id": 1,
+        "max_pack_id": 3461121
+      },
+      "time_ms": [
+        38960.1,
+        4105.3
+      ],
+      "cpu_ms": [
+        39719.5,
+        17396.5
+      ],
+      "pg_cpu_ms": [
+        19295.3,
+        2234.0
+      ],
+      "peak_memory_mb": [
+        85.6,
+        160.5
+      ],
+      "idle_memory_mb": [
+        25.6,
+        73.0
+      ],
+      "threads": [
+        7,
+        25
+      ],
+      "pg_conns": [
+        4,
+        5
+      ],
+      "disk_added_kb": [
+        0,
+        0
+      ],
+      "cand_10ms_rtt": {
+        "time_ms": 6865.9,
+        "cpu_ms": 17125.5,
+        "pg_cpu_ms": 3594.2,
+        "peak_memory_mb": 159.3,
+        "idle_memory_mb": 73.3,
+        "threads": 24,
+        "pg_conns": 5
+      },
+      "noise_aa_max_pct": {
+        "time_ms": 14.77,
+        "cpu_ms": 17.0,
+        "peak_memory_mb": 3.85
+      },
+      "pairs": [
+        [
+          {
+            "time_ms": 38960.1,
+            "cpu_ms": 39719.5,
+            "pg_cpu_ms": 19295.3,
+            "peak_memory_mb": 85.6,
+            "idle_memory_mb": 26.3,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 4148.6,
+            "cpu_ms": 18189.0,
+            "pg_cpu_ms": 2178.8,
+            "peak_memory_mb": 156.7,
+            "idle_memory_mb": 78.6,
+            "threads": 26,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 40975.3,
+            "cpu_ms": 41970.2,
+            "pg_cpu_ms": 20060.6,
+            "peak_memory_mb": 84.7,
+            "idle_memory_mb": 25.0,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 4011.9,
+            "cpu_ms": 16905.3,
+            "pg_cpu_ms": 2234.0,
+            "peak_memory_mb": 170.1,
+            "idle_memory_mb": 51.5,
+            "threads": 25,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 33897.5,
+            "cpu_ms": 35051.1,
+            "pg_cpu_ms": 17516.7,
+            "peak_memory_mb": 89.2,
+            "idle_memory_mb": 25.6,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 4105.3,
+            "cpu_ms": 17396.5,
+            "pg_cpu_ms": 2617.1,
+            "peak_memory_mb": 160.5,
+            "idle_memory_mb": 73.0,
+            "threads": 24,
+            "pg_conns": 5
+          }
+        ]
+      ],
+      "noise_pairs": [
+        [
+          {
+            "time_ms": 34784.5,
+            "cpu_ms": 35189.7,
+            "pg_cpu_ms": 16181.0,
+            "peak_memory_mb": 85.0,
+            "idle_memory_mb": 25.9,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 40810.2,
+            "cpu_ms": 42395.0,
+            "pg_cpu_ms": 21026.0,
+            "peak_memory_mb": 88.4,
+            "idle_memory_mb": 27.6,
+            "threads": 7,
+            "pg_conns": 4
+          }
+        ]
+      ],
+      "counts": {
+        "main": {
+          "round_trips": 20931,
+          "server_mb": 716.83,
+          "locate_diag": 3648,
+          "locate_est_ids": 20564,
+          "pack_single": 15149,
+          "pack_batch": 12,
+          "inode_block": 1645,
+          "schema_contract": 220,
+          "peak_active_conns": 4,
+          "connections_total": 10
+        },
+        "change": {
+          "round_trips": 323,
+          "server_mb": 63.05,
+          "locate_diag": 13,
+          "locate_est_ids": 6987,
+          "pack_single": 2,
+          "pack_batch": 20,
+          "inode_block": 29,
+          "schema_contract": 1,
+          "peak_active_conns": 5,
+          "connections_total": 11
+        }
+      }
+    },
+    "project_bld_small": {
+      "stats": {
+        "packs": 1898,
+        "pack_bytes": 48858086,
+        "objects": 6970,
+        "canonical_bytes": 143524832,
+        "rel_bytes": 55173120,
+        "min_pack_id": 1,
+        "max_pack_id": 3461121
+      },
+      "time_ms": [
+        4490.0,
+        1244.1
+      ],
+      "cpu_ms": [
+        2342.0,
+        1169.7
+      ],
+      "pg_cpu_ms": [
+        3557.0,
+        701.0
+      ],
+      "peak_memory_mb": [
+        100.7,
+        166.8
+      ],
+      "idle_memory_mb": [
+        39.0,
+        85.1
+      ],
+      "threads": [
+        7,
+        16
+      ],
+      "pg_conns": [
+        4,
+        5
+      ],
+      "disk_added_kb": [
+        0,
+        0
+      ],
+      "cand_10ms_rtt": {
+        "time_ms": 5835.5,
+        "cpu_ms": 2342.3,
+        "pg_cpu_ms": 3046.8,
+        "peak_memory_mb": 186.2,
+        "idle_memory_mb": 71.1,
+        "threads": 16,
+        "pg_conns": 5
+      },
+      "noise_aa_max_pct": {
+        "time_ms": 32.0,
+        "cpu_ms": 34.31,
+        "peak_memory_mb": 1.79
+      },
+      "pairs": [
+        [
+          {
+            "time_ms": 4631.2,
+            "cpu_ms": 2399.9,
+            "pg_cpu_ms": 3593.1,
+            "peak_memory_mb": 100.7,
+            "idle_memory_mb": 39.0,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 1272.5,
+            "cpu_ms": 1193.6,
+            "pg_cpu_ms": 763.4,
+            "peak_memory_mb": 166.8,
+            "idle_memory_mb": 86.6,
+            "threads": 16,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 4490.0,
+            "cpu_ms": 2342.0,
+            "pg_cpu_ms": 3557.0,
+            "peak_memory_mb": 100.1,
+            "idle_memory_mb": 23.1,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 1230.6,
+            "cpu_ms": 1151.4,
+            "pg_cpu_ms": 701.0,
+            "peak_memory_mb": 164.5,
+            "idle_memory_mb": 85.1,
+            "threads": 16,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 4237.7,
+            "cpu_ms": 2200.1,
+            "pg_cpu_ms": 3288.6,
+            "peak_memory_mb": 100.7,
+            "idle_memory_mb": 50.0,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 1244.1,
+            "cpu_ms": 1169.7,
+            "pg_cpu_ms": 683.0,
+            "peak_memory_mb": 184.1,
+            "idle_memory_mb": 60.1,
+            "threads": 16,
+            "pg_conns": 5
+          }
+        ]
+      ],
+      "noise_pairs": [
+        [
+          {
+            "time_ms": 6666.9,
+            "cpu_ms": 3700.5,
+            "pg_cpu_ms": 5981.7,
+            "peak_memory_mb": 101.9,
+            "idle_memory_mb": 36.4,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 4533.7,
+            "cpu_ms": 2430.8,
+            "pg_cpu_ms": 3779.5,
+            "peak_memory_mb": 100.4,
+            "idle_memory_mb": 38.4,
+            "threads": 7,
+            "pg_conns": 4
+          }
+        ],
+        [
+          {
+            "time_ms": 4725.6,
+            "cpu_ms": 2396.0,
+            "pg_cpu_ms": 3708.1,
+            "peak_memory_mb": 98.8,
+            "idle_memory_mb": 68.0,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 4655.4,
+            "cpu_ms": 2404.6,
+            "pg_cpu_ms": 3721.4,
+            "peak_memory_mb": 100.6,
+            "idle_memory_mb": 49.9,
+            "threads": 7,
+            "pg_conns": 4
+          }
+        ]
+      ],
+      "counts": {
+        "main": {
+          "round_trips": 15765,
+          "server_mb": 549.83,
+          "locate_diag": 11524,
+          "locate_est_ids": 14077,
+          "pack_single": 3389,
+          "pack_batch": 71,
+          "inode_block": 411,
+          "schema_contract": 220,
+          "peak_active_conns": 4,
+          "connections_total": 10
+        },
+        "change": {
+          "round_trips": 340,
+          "server_mb": 46.73,
+          "locate_diag": 56,
+          "locate_est_ids": 2960,
+          "pack_single": 3,
+          "pack_batch": 42,
+          "inode_block": 87,
+          "schema_contract": 1,
+          "peak_active_conns": 5,
+          "connections_total": 11
+        }
+      }
+    },
+    "project_src_small": {
+      "stats": {
+        "packs": 1898,
+        "pack_bytes": 48858086,
+        "objects": 6970,
+        "canonical_bytes": 143524832,
+        "rel_bytes": 55173120,
+        "min_pack_id": 1,
+        "max_pack_id": 3461121
+      },
+      "time_ms": [
+        2761.0,
+        848.8
+      ],
+      "cpu_ms": [
+        1230.2,
+        709.9
+      ],
+      "pg_cpu_ms": [
+        2101.8,
+        483.6
+      ],
+      "peak_memory_mb": [
+        46.7,
+        60.6
+      ],
+      "idle_memory_mb": [
+        40.9,
+        46.9
+      ],
+      "threads": [
+        7,
+        16
+      ],
+      "pg_conns": [
+        4,
+        5
+      ],
+      "disk_added_kb": [
+        0,
+        0
+      ],
+      "cand_10ms_rtt": {
+        "time_ms": 4734.9,
+        "cpu_ms": 665.9,
+        "pg_cpu_ms": 1586.8,
+        "peak_memory_mb": 63.4,
+        "idle_memory_mb": 45.1,
+        "threads": 16,
+        "pg_conns": 5
+      },
+      "noise_aa_max_pct": {
+        "time_ms": 6.05,
+        "cpu_ms": 1.49,
+        "peak_memory_mb": 3.16
+      },
+      "pairs": [
+        [
+          {
+            "time_ms": 2753.3,
+            "cpu_ms": 1230.2,
+            "pg_cpu_ms": 2086.3,
+            "peak_memory_mb": 46.8,
+            "idle_memory_mb": 42.8,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 848.8,
+            "cpu_ms": 709.9,
+            "pg_cpu_ms": 483.6,
+            "peak_memory_mb": 60.6,
+            "idle_memory_mb": 40.6,
+            "threads": 16,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 2761.0,
+            "cpu_ms": 1223.0,
+            "pg_cpu_ms": 2101.8,
+            "peak_memory_mb": 46.7,
+            "idle_memory_mb": 40.9,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 869.5,
+            "cpu_ms": 732.5,
+            "pg_cpu_ms": 470.1,
+            "peak_memory_mb": 61.5,
+            "idle_memory_mb": 61.5,
+            "threads": 16,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 2852.3,
+            "cpu_ms": 1262.9,
+            "pg_cpu_ms": 2149.4,
+            "peak_memory_mb": 46.6,
+            "idle_memory_mb": 37.3,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 793.3,
+            "cpu_ms": 644.1,
+            "pg_cpu_ms": 490.9,
+            "peak_memory_mb": 56.8,
+            "idle_memory_mb": 46.9,
+            "threads": 16,
+            "pg_conns": 5
+          }
+        ]
+      ],
+      "noise_pairs": [
+        [
+          {
+            "time_ms": 2804.3,
+            "cpu_ms": 1237.3,
+            "pg_cpu_ms": 2172.1,
+            "peak_memory_mb": 46.0,
+            "idle_memory_mb": 38.3,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 2869.0,
+            "cpu_ms": 1247.7,
+            "pg_cpu_ms": 2234.6,
+            "peak_memory_mb": 47.5,
+            "idle_memory_mb": 31.9,
+            "threads": 7,
+            "pg_conns": 4
+          }
+        ],
+        [
+          {
+            "time_ms": 2896.8,
+            "cpu_ms": 1218.7,
+            "pg_cpu_ms": 2190.5,
+            "peak_memory_mb": 45.5,
+            "idle_memory_mb": 25.1,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 2721.4,
+            "cpu_ms": 1200.5,
+            "pg_cpu_ms": 2053.7,
+            "peak_memory_mb": 46.3,
+            "idle_memory_mb": 39.8,
+            "threads": 7,
+            "pg_conns": 4
+          }
+        ]
+      ],
+      "counts": {
+        "main": {
+          "round_trips": 12624,
+          "server_mb": 49.31,
+          "locate_diag": 9459,
+          "locate_est_ids": 11167,
+          "pack_single": 2508,
+          "pack_batch": 24,
+          "inode_block": 255,
+          "schema_contract": 220,
+          "peak_active_conns": 4,
+          "connections_total": 10
+        },
+        "change": {
+          "round_trips": 375,
+          "server_mb": 4.0,
+          "locate_diag": 75,
+          "locate_est_ids": 2136,
+          "pack_single": 10,
+          "pack_batch": 52,
+          "inode_block": 76,
+          "schema_contract": 1,
+          "peak_active_conns": 5,
+          "connections_total": 11
+        }
+      }
+    },
+    "store_verify_large": {
+      "stats": {
+        "packs": 2789,
+        "pack_bytes": 651251702,
+        "objects": 39370,
+        "canonical_bytes": 665457326,
+        "rel_bytes": 685580288,
+        "min_pack_id": 1,
+        "max_pack_id": 102402
+      },
+      "time_ms": [
+        6439.1,
+        2267.8
+      ],
+      "cpu_ms": [
+        6432.8,
+        5294.8
+      ],
+      "pg_cpu_ms": [
+        6692.5,
+        3253.0
+      ],
+      "peak_memory_mb": [
+        105.1,
+        270.9
+      ],
+      "idle_memory_mb": [
+        28.4,
+        126.2
+      ],
+      "threads": [
+        7,
+        24
+      ],
+      "pg_conns": [
+        4,
+        5
+      ],
+      "disk_added_kb": [
+        0,
+        0
+      ],
+      "cand_10ms_rtt": {
+        "time_ms": 6358.9,
+        "cpu_ms": 7131.6,
+        "pg_cpu_ms": 6235.5,
+        "peak_memory_mb": 276.0,
+        "idle_memory_mb": 81.8,
+        "threads": 24,
+        "pg_conns": 5
+      },
+      "noise_aa_max_pct": {
+        "time_ms": 7.0,
+        "cpu_ms": 6.53,
+        "peak_memory_mb": 1.69
+      },
+      "pairs": [
+        [
+          {
+            "time_ms": 6044.2,
+            "cpu_ms": 6141.7,
+            "pg_cpu_ms": 6692.5,
+            "peak_memory_mb": 105.1,
+            "idle_memory_mb": 27.8,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 2267.8,
+            "cpu_ms": 5294.8,
+            "pg_cpu_ms": 3458.4,
+            "peak_memory_mb": 270.9,
+            "idle_memory_mb": 126.2,
+            "threads": 24,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 6439.1,
+            "cpu_ms": 6432.8,
+            "pg_cpu_ms": 6568.2,
+            "peak_memory_mb": 105.0,
+            "idle_memory_mb": 32.1,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 2124.8,
+            "cpu_ms": 5050.0,
+            "pg_cpu_ms": 3070.5,
+            "peak_memory_mb": 263.6,
+            "idle_memory_mb": 137.4,
+            "threads": 24,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 6660.0,
+            "cpu_ms": 6559.3,
+            "pg_cpu_ms": 7010.6,
+            "peak_memory_mb": 106.0,
+            "idle_memory_mb": 28.4,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 2619.1,
+            "cpu_ms": 5303.4,
+            "pg_cpu_ms": 3253.0,
+            "peak_memory_mb": 278.4,
+            "idle_memory_mb": 110.4,
+            "threads": 25,
+            "pg_conns": 5
+          }
+        ]
+      ],
+      "noise_pairs": [
+        [
+          {
+            "time_ms": 6187.6,
+            "cpu_ms": 6210.2,
+            "pg_cpu_ms": 6331.7,
+            "peak_memory_mb": 104.9,
+            "idle_memory_mb": 26.6,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 6137.3,
+            "cpu_ms": 6139.4,
+            "pg_cpu_ms": 6714.1,
+            "peak_memory_mb": 106.7,
+            "idle_memory_mb": 26.9,
+            "threads": 7,
+            "pg_conns": 4
+          }
+        ],
+        [
+          {
+            "time_ms": 6017.8,
+            "cpu_ms": 6045.1,
+            "pg_cpu_ms": 6587.9,
+            "peak_memory_mb": 106.4,
+            "idle_memory_mb": 27.0,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 6470.7,
+            "cpu_ms": 6467.3,
+            "pg_cpu_ms": 6643.4,
+            "peak_memory_mb": 106.4,
+            "idle_memory_mb": 27.1,
+            "threads": 7,
+            "pg_conns": 4
+          }
+        ]
+      ],
+      "counts": {
+        "main": {
+          "round_trips": 8017,
+          "server_mb": 1505.07,
+          "locate_diag": 3807,
+          "locate_est_ids": 70275,
+          "pack_single": 3552,
+          "pack_batch": 79,
+          "inode_block": 137,
+          "schema_contract": 220,
+          "peak_active_conns": 4,
+          "connections_total": 10
+        },
+        "change": {
+          "round_trips": 630,
+          "server_mb": 825.0,
+          "locate_diag": 130,
+          "locate_est_ids": 39835,
+          "pack_single": 140,
+          "pack_batch": 112,
+          "inode_block": 17,
+          "schema_contract": 1,
+          "peak_active_conns": 5,
+          "connections_total": 11
+        }
+      }
+    },
+    "project_big_large": {
+      "stats": {
+        "packs": 2789,
+        "pack_bytes": 651251702,
+        "objects": 39370,
+        "canonical_bytes": 665457326,
+        "rel_bytes": 685580288,
+        "min_pack_id": 1,
+        "max_pack_id": 102402
+      },
+      "time_ms": [
+        17613.9,
+        5706.8
+      ],
+      "cpu_ms": [
+        18557.3,
+        9037.5
+      ],
+      "pg_cpu_ms": [
+        21692.4,
+        5563.5
+      ],
+      "peak_memory_mb": [
+        123.6,
+        258.0
+      ],
+      "idle_memory_mb": [
+        74.1,
+        56.2
+      ],
+      "threads": [
+        7,
+        16
+      ],
+      "pg_conns": [
+        4,
+        5
+      ],
+      "disk_added_kb": [
+        0,
+        0
+      ],
+      "cand_10ms_rtt": {
+        "time_ms": 7785.6,
+        "cpu_ms": 5999.3,
+        "pg_cpu_ms": 4770.6,
+        "peak_memory_mb": 256.3,
+        "idle_memory_mb": 73.7,
+        "threads": 16,
+        "pg_conns": 5
+      },
+      "noise_aa_max_pct": {
+        "time_ms": 27.39,
+        "cpu_ms": 29.81,
+        "peak_memory_mb": 1.42
+      },
+      "pairs": [
+        [
+          {
+            "time_ms": 17613.9,
+            "cpu_ms": 18557.3,
+            "pg_cpu_ms": 21692.4,
+            "peak_memory_mb": 125.8,
+            "idle_memory_mb": 62.9,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 5706.8,
+            "cpu_ms": 9037.5,
+            "pg_cpu_ms": 5563.5,
+            "peak_memory_mb": 251.5,
+            "idle_memory_mb": 56.2,
+            "threads": 16,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 21546.3,
+            "cpu_ms": 23359.5,
+            "pg_cpu_ms": 26670.6,
+            "peak_memory_mb": 123.0,
+            "idle_memory_mb": 83.4,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 7073.4,
+            "cpu_ms": 10441.1,
+            "pg_cpu_ms": 7252.5,
+            "peak_memory_mb": 266.9,
+            "idle_memory_mb": 72.2,
+            "threads": 16,
+            "pg_conns": 5
+          }
+        ],
+        [
+          {
+            "time_ms": 16474.6,
+            "cpu_ms": 16940.3,
+            "pg_cpu_ms": 20321.8,
+            "peak_memory_mb": 123.6,
+            "idle_memory_mb": 74.1,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 4373.8,
+            "cpu_ms": 6485.5,
+            "pg_cpu_ms": 3894.0,
+            "peak_memory_mb": 258.0,
+            "idle_memory_mb": 51.2,
+            "threads": 16,
+            "pg_conns": 5
+          }
+        ]
+      ],
+      "noise_pairs": [
+        [
+          {
+            "time_ms": 17419.9,
+            "cpu_ms": 18930.1,
+            "pg_cpu_ms": 21091.8,
+            "peak_memory_mb": 124.8,
+            "idle_memory_mb": 60.3,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 23991.4,
+            "cpu_ms": 26443.9,
+            "pg_cpu_ms": 30056.3,
+            "peak_memory_mb": 124.7,
+            "idle_memory_mb": 45.2,
+            "threads": 7,
+            "pg_conns": 4
+          }
+        ],
+        [
+          {
+            "time_ms": 27832.5,
+            "cpu_ms": 29942.1,
+            "pg_cpu_ms": 34392.5,
+            "peak_memory_mb": 126.4,
+            "idle_memory_mb": 66.8,
+            "threads": 7,
+            "pg_conns": 4
+          },
+          {
+            "time_ms": 20296.9,
+            "cpu_ms": 21016.4,
+            "pg_cpu_ms": 25460.4,
+            "peak_memory_mb": 124.6,
+            "idle_memory_mb": 64.5,
+            "threads": 7,
+            "pg_conns": 4
+          }
+        ]
+      ],
+      "counts": {
+        "main": {
+          "round_trips": 55070,
+          "server_mb": 6622.87,
+          "locate_diag": 46676,
+          "locate_est_ids": 85829,
+          "pack_single": 6977,
+          "pack_batch": 919,
+          "inode_block": 149,
+          "schema_contract": 220,
+          "peak_active_conns": 4,
+          "connections_total": 10
+        },
+        "change": {
+          "round_trips": 607,
+          "server_mb": 1335.13,
+          "locate_diag": 103,
+          "locate_est_ids": 55128,
+          "pack_single": 111,
+          "pack_batch": 229,
+          "inode_block": 30,
+          "schema_contract": 1,
+          "peak_active_conns": 5,
+          "connections_total": 11
+        }
+      }
+    }
+  },
+  "sigint_10ms_large": {
+    "started_content": true,
+    "sigint_return_ms": 43.01,
+    "rc": 0,
+    "leftover_backends": 0,
+    "leftover_tmp_files": 0,
+    "status": "not_checked",
+    "content_layer": {
+      "layer": "content",
+      "status": "not_checked",
+      "reason": "cancelled"
+    }
+  },
+  "damaged_parity": {
+    "cases": 8,
+    "scopes_per_case": 3,
+    "total_checks": 24,
+    "exact_json_match": 21,
+    "set_order_match": 1,
+    "same_verdict_count_pack_order_top64": 2,
+    "note": "Measured on cand3 (1230f63c, before 6 type-alias/clippy-only edits and 2 error-path fixes); flipped_pack_byte/project:* matched exit code, status, scanned counts, layer verdicts, and exact problem counts (1254, 1273) while differing in which 64 capped problems surfaced first due to pack-order vs id-order traversal."
+  }
+}

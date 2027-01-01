@@ -2,7 +2,7 @@
 use super::super::{
     emit,
     pipeline::{Pipeline, Prepared, Ticket},
-    reader::{Locations, Reader},
+    reader::{Locations, Reader, PACK_BYTES},
     view::View,
     Observation, Options, Outcome, Phase, Update,
 };
@@ -52,12 +52,25 @@ pub(crate) fn run(
         .policy()
         .map_err(|_| BackendError::Integrity)?
         .construction();
-    let reader = Reader::new(view, ceiling, options).map_err(|_| BackendError::Integrity)?;
-    view.pipeline(ceiling, options, &mut |pipeline| {
-        content(view, pipeline, &reader, policy, options, observer)
+    let shared = super::super::shared::SharedContext::store();
+    let policy_full = view.policy().map_err(|_| BackendError::Integrity)?;
+    let reader = Reader::with_shared(
+        view.content(),
+        policy_full,
+        ceiling,
+        options,
+        Some(shared.clone()),
+    )
+    .map_err(|_| BackendError::Integrity)?;
+    let mut history = Some(history);
+    view.pipeline(ceiling, options, Some(shared), &mut |pipeline| {
+        content(view, pipeline, &reader, policy, options, observer)?;
+        super::auxiliary::run(view, Some(&reader), options, observer)?;
+        if let Some(scratch) = history.take() {
+            super::history::qualify(view, scratch, pipeline, &reader, options, observer)?;
+        }
+        Ok(())
     })?;
-    super::auxiliary::run(view, Some(&reader), options, observer)?;
-    super::history::qualify(history, &reader, options, observer)?;
     Ok(())
 }
 
@@ -88,6 +101,20 @@ fn content(
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     let mut inventory = super::inventory::Inventory::new(view, options)?;
+    let totals = inventory.totals();
+    let mut bytes_done = 0u64;
+    Observation::update(
+        observer,
+        Update::ContentProgress {
+            objects: 0,
+            objects_total: totals.0,
+            packs: 0,
+            packs_total: totals.1,
+            bytes: 0,
+            bytes_total: totals.2,
+        },
+        None,
+    );
     let mut pending = std::collections::VecDeque::new();
     let mut packs = Summary::default();
     let mut objects = Summary::default();
@@ -105,18 +132,38 @@ fn content(
             "processing next bounded inventory window",
         );
         options.check()?;
-        pending.push_back(pipeline.submit(window, move |reader, input, options| {
-            inspect(reader, input, &candidates, policy, options)
-        })?);
-        if pending.len() == pipeline.width() {
+        // Drain oldest windows until both byte and window budgets fit; waiting
+        // only on pending.len() deadlocks once in-flight bytes hit IN_FLIGHT_BYTES.
+        while !pending.is_empty() && !pipeline.can_fit(&window) {
             let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
             // Retire in inventory order so that progress and the capped
             // findings do not depend on which reader ran first.
-            retire(pipeline, ticket, reader, &mut packs, &mut objects, observer)?;
+            retire(
+                pipeline,
+                ticket,
+                reader,
+                &mut packs,
+                &mut objects,
+                &mut bytes_done,
+                totals,
+                observer,
+            )?;
         }
+        pending.push_back(pipeline.submit(window, move |reader, input, options| {
+            inspect(reader, input, &candidates, policy, options)
+        })?);
     }
     for ticket in pending {
-        retire(pipeline, ticket, reader, &mut packs, &mut objects, observer)?;
+        retire(
+            pipeline,
+            ticket,
+            reader,
+            &mut packs,
+            &mut objects,
+            &mut bytes_done,
+            totals,
+            observer,
+        )?;
     }
     packs.emit(
         observer,
@@ -128,16 +175,20 @@ fn content(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn retire(
-    pipeline: &Pipeline<'_>,
+    pipeline: &mut Pipeline<'_>,
     ticket: Ticket<WindowResult>,
     reader: &Reader<'_>,
     packs: &mut Summary,
     objects: &mut Summary,
+    bytes_done: &mut u64,
+    totals: (u64, u64, u64),
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     let WindowResult {
         pack_count,
+        pack_bytes,
         object_count,
         pack_problems,
         object_problems,
@@ -146,7 +197,19 @@ fn retire(
     reader.retain_locations(locations);
     packs.record(pack_count, pack_problems, observer);
     objects.record(object_count, object_problems, observer);
-    Observation::update(observer, Update::Objects(objects.checked), None);
+    *bytes_done = bytes_done.saturating_add(pack_bytes);
+    Observation::update(
+        observer,
+        Update::ContentProgress {
+            objects: objects.checked,
+            objects_total: totals.0,
+            packs: packs.checked,
+            packs_total: totals.1,
+            bytes: *bytes_done,
+            bytes_total: totals.2,
+        },
+        None,
+    );
     Ok(())
 }
 
@@ -195,6 +258,7 @@ impl Summary {
 #[derive(Default)]
 struct WindowResult {
     pack_count: u64,
+    pack_bytes: u64,
     object_count: u64,
     locations: Locations,
     pack_problems: Vec<Observation>,
@@ -218,7 +282,10 @@ fn inspect(
         }
         result.pack_count += 1;
         let checked = match pack {
-            Ok(pack) => check_pack(pack, options),
+            Ok(pack) => {
+                result.pack_bytes = result.pack_bytes.saturating_add(pack.info().length as u64);
+                check_pack(pack, options)
+            }
             Err(error) => Err(error.clone().into()),
         };
         options.check()?;
@@ -231,12 +298,25 @@ fn inspect(
         }
     }
     input.install(reader);
-    for candidate in candidates {
-        options.check()?;
-        let checked = check_object(reader, candidate, policy);
-        options.check()?;
+    let checked = check_objects(reader, candidates, policy, options)?;
+    let mut metadata_ids = Vec::new();
+    for (candidate, status) in candidates.iter().zip(checked) {
         result.object_count += 1;
-        if let Err(error) = checked {
+        if matches!(
+            u8::try_from(candidate.role)
+                .ok()
+                .and_then(|c| ObjectRole::from_code(c).ok()),
+            Some(
+                ObjectRole::FilesystemRoot
+                    | ObjectRole::InodeBranch
+                    | ObjectRole::InodeLeaf
+                    | ObjectRole::DirectoryBranch
+                    | ObjectRole::DirectoryLeaf
+            )
+        ) {
+            metadata_ids.push(candidate.id);
+        }
+        if let Err(error) = status {
             let id = candidate.id;
             result.object_problems.push(
                 Observation::new(
@@ -248,7 +328,7 @@ fn inspect(
             );
         }
     }
-    result.locations = reader.take_locations();
+    result.locations = reader.snapshot_locations(&metadata_ids);
     Ok(result)
 }
 
@@ -268,11 +348,141 @@ fn check_pack(
         .map(drop)
 }
 
-fn check_object(
+const CHILD_WAVE_REFS: usize = 2048;
+
+fn check_objects(
+    reader: &Reader<'_>,
+    candidates: &[super::inventory::Candidate],
+    policy: layerfs_content::ConstructionPolicy,
+    options: Options<'_>,
+) -> Result<Vec<StorageResult<()>>, BackendError> {
+    let candidate_ids: Vec<ObjectId> = candidates.iter().map(|c| c.id).collect();
+    reader.prefetch_delta_bases(&candidate_ids);
+    let mut outcomes: Vec<StorageResult<()>> = (0..candidates.len()).map(|_| Ok(())).collect();
+    let mut with_refs: Vec<(usize, FinalizedObject)> = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        options.check()?;
+        match admit_candidate(reader, candidate, policy) {
+            Ok(object) => {
+                if !object.references().is_empty() {
+                    with_refs.push((index, object));
+                }
+            }
+            Err(error) => outcomes[index] = Err(error),
+        }
+        options.check()?;
+    }
+    let mut wave_start = 0;
+    while wave_start < with_refs.len() {
+        options.check()?;
+        let mut wave_refs = Vec::new();
+        let mut unique = std::collections::HashSet::new();
+        let mut wave_end = wave_start;
+        while wave_end < with_refs.len() {
+            let refs = with_refs[wave_end].1.references();
+            let added = refs.iter().filter(|id| !unique.contains(*id)).count();
+            if wave_end > wave_start && unique.len() + added > CHILD_WAVE_REFS {
+                break;
+            }
+            for &child in refs {
+                if unique.insert(child) {
+                    wave_refs.push(child);
+                }
+            }
+            wave_end += 1;
+        }
+        reader.locations(&wave_refs);
+        let mut to_validate: Vec<(usize, Option<i64>)> = Vec::new();
+        for (idx, (_, object)) in with_refs[wave_start..wave_end].iter().enumerate() {
+            options.check()?;
+            let out_idx = with_refs[wave_start + idx].0;
+            let mut missing = None;
+            for child in object.references() {
+                match reader.has_one_location(*child) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        missing = Some(StorageError::MissingDependency {
+                            object: object.id(),
+                            reference: *child,
+                        });
+                        break;
+                    }
+                    Err(error) => {
+                        missing = Some(error);
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = missing {
+                outcomes[out_idx] = Err(error);
+            } else {
+                let first_pack = object
+                    .references()
+                    .iter()
+                    .filter_map(|child| reader.cached_pack_id(child))
+                    .min();
+                to_validate.push((wave_start + idx, first_pack));
+            }
+        }
+        // Group objects sharing child packs into PACK_BYTES-bounded sub-waves so
+        // child packs are fetched in batches instead of one pack per child.
+        to_validate.sort_by_key(|&(_, pack)| pack);
+        let mut pos = 0;
+        while pos < to_validate.len() {
+            options.check()?;
+            let mut sub_packs = std::collections::BTreeMap::new();
+            let mut sub_bytes = 0usize;
+            let mut sub_refs = Vec::new();
+            let mut sub_end = pos;
+            while sub_end < to_validate.len() {
+                let obj = &with_refs[to_validate[sub_end].0].1;
+                let needed = reader.child_pack_map(obj.references());
+                let mut added_bytes = 0usize;
+                for (pid, len) in &needed {
+                    if !reader.is_pack_resident(*pid) && !sub_packs.contains_key(pid) {
+                        added_bytes = added_bytes.saturating_add(*len);
+                    }
+                }
+                if sub_end > pos && sub_bytes.saturating_add(added_bytes) > PACK_BYTES {
+                    break;
+                }
+                for (pid, len) in needed {
+                    if !reader.is_pack_resident(pid) && sub_packs.insert(pid, len).is_none() {
+                        sub_bytes = sub_bytes.saturating_add(len);
+                    }
+                }
+                sub_refs.extend_from_slice(obj.references());
+                sub_end += 1;
+            }
+            sub_refs.sort_unstable();
+            sub_refs.dedup();
+            reader.child_packs(&sub_refs);
+            reader.prefetch_delta_bases(&sub_refs);
+            reader.prefetch_file_state_roots(&sub_refs);
+            for &(ref_idx, _) in &to_validate[pos..sub_end] {
+                options.check()?;
+                let (out_idx, object) = &with_refs[ref_idx];
+                let checked = Timing::disabled("diagnostic.context", |timing| {
+                    object.validate_stored_children(reader, policy, timing.child("context"))
+                })
+                .0;
+                if let Err(error) = checked {
+                    outcomes[*out_idx] = Err(error.into());
+                }
+                options.check()?;
+            }
+            pos = sub_end;
+        }
+        wave_start = wave_end;
+    }
+    Ok(outcomes)
+}
+
+fn admit_candidate(
     reader: &Reader<'_>,
     candidate: &super::inventory::Candidate,
     policy: layerfs_content::ConstructionPolicy,
-) -> StorageResult<()> {
+) -> StorageResult<FinalizedObject> {
     let id = candidate.id;
     let role = ObjectRole::from_code(
         u8::try_from(candidate.role).map_err(|_| StorageError::Integrity("object role"))?,
@@ -286,20 +496,9 @@ fn check_object(
     } else {
         InodeScope::from_object(ObjectId::for_bytes(b"diagnostic-local-grammar"))
     };
-    Timing::disabled("diagnostic.admit", |timing| -> Result<(), StorageError> {
-        let object =
-            FinalizedObject::admit(id, role, canonical, policy, scope, timing.child("admit"))?;
-        reader.locations(object.references());
-        for child in object.references() {
-            if !reader.has_one_location(*child)? {
-                return Err(StorageError::MissingDependency {
-                    object: id,
-                    reference: *child,
-                });
-            }
-        }
-        object.validate_stored_children(reader, policy, timing.child("context"))?;
-        Ok(())
+    Timing::disabled("diagnostic.admit", |timing| {
+        FinalizedObject::admit(id, role, canonical, policy, scope, timing.child("admit"))
+            .map_err(StorageError::from)
     })
     .0
 }

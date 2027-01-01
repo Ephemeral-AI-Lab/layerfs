@@ -23,32 +23,45 @@ pub(super) fn check(
     let mut failed = 0u64;
     // The expected manifest is a bounded schema-format input. Actual definition
     // text stays on the server, including maliciously oversized function bodies.
+    // Checking every expected entry in one unnest join replaces ~220 sequential
+    // round trips with one while preserving exact order and per-entry verdicts.
+    let entries: Vec<_> = EXPECTED
+        .iter()
+        .copied()
+        .filter(|&(_, table, _, _)| acquisition || !table.starts_with("init_"))
+        .collect();
+    let kinds: Vec<&str> = entries.iter().map(|e| e.0).collect();
+    let tables: Vec<&str> = entries.iter().map(|e| e.1).collect();
+    let names: Vec<&str> = entries.iter().map(|e| e.2).collect();
+    let defs: Vec<&str> = entries.iter().map(|e| e.3).collect();
+    let bound_bytes = entries
+        .iter()
+        .map(|&(k, t, n, d)| (k.len() + t.len() + n.len() + d.len() + 16) as u64)
+        .sum();
     let sql = format!(
-        "SELECT count(*)::bigint,COALESCE(bool_and(healthy<>0),false)::int::bigint,COALESCE(bool_and(btrim(regexp_replace(replace(definition,current_schema()||'.',''), '[[:space:]]+', ' ', 'g'))=$4),false)::int::bigint FROM ({}) actual WHERE kind=$1 AND relation=$2 AND name=$3",
+        "WITH expected AS (SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::text[]) WITH ORDINALITY AS e(kind,relation,name,definition,ord)), \
+         actual AS ({}) \
+         SELECT count(a.kind)::bigint,COALESCE(bool_and(a.healthy<>0),false)::int::bigint,\
+         COALESCE(bool_and(btrim(regexp_replace(replace(a.definition,current_schema()||'.',''), '[[:space:]]+', ' ', 'g'))=e.definition),false)::int::bigint \
+         FROM expected e LEFT JOIN actual a ON a.kind=e.kind AND a.relation=e.relation AND a.name=e.name \
+         GROUP BY e.ord ORDER BY e.ord",
         OBJECTS.trim().trim_end_matches(';')
     );
-    for &(kind, table, name, definition) in EXPECTED {
+    options.check()?;
+    let rows = tx.typed(&sql, &[&kinds, &tables, &names, &defs], bound_bytes)?;
+    if rows.len() != entries.len() {
+        return Err(BackendError::Integrity);
+    }
+    for (&(kind, table, name, _), row) in entries.iter().zip(rows) {
         options.check()?;
-        if !acquisition && table.starts_with("init_") {
-            continue;
-        }
-        let rows = tx.query(
-            &sql,
-            vec![kind, table, name, definition]
-                .into_iter()
-                .map(|value| Param::Text(value.to_owned()))
-                .collect(),
-        )?;
-        let row = rows.first().ok_or(BackendError::Integrity)?;
+        let count: i64 = row.try_get(0).map_err(|_| BackendError::Integrity)?;
+        let healthy: i64 = row.try_get(1).map_err(|_| BackendError::Integrity)?;
+        let matches: i64 = row.try_get(2).map_err(|_| BackendError::Integrity)?;
         checked += 1;
-        if row.get::<i64>(0)? == 1
-            && row.get::<i64>(1)? == 1
-            && row.get::<i64>(2)? != 1
-            && major != 17
-        {
+        if count == 1 && healthy == 1 && matches != 1 && major != 17 {
             incomplete = true;
             emit(observer,"store.schema.objects",Outcome::Unknown,format!("live schema object {kind} {table}/{name} definition differs from the PostgreSQL 17 schema-4 signature; server-major {major} deparse compatibility is unverified"));
-        } else if row.get::<i64>(0)? != 1 || row.get::<i64>(1)? != 1 || row.get::<i64>(2)? != 1 {
+        } else if count != 1 || healthy != 1 || matches != 1 {
             failed += 1;
             emit(observer,"store.schema.objects",Outcome::Fail,format!("live schema object {kind} {table}/{name} is absent, disabled, invalid or differs from the schema-8 contract; this is a schema/authority failure, not a content-corruption claim"));
         }

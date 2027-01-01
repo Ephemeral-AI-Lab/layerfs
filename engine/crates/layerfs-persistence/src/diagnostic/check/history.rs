@@ -166,14 +166,28 @@ fn inventory(
 }
 
 pub(super) fn qualify(
+    view: &dyn View,
     mut scratch: Scratch,
+    pipeline: &mut super::super::pipeline::Pipeline<'_>,
     reader: &Reader<'_>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     scratch.observe(options, |scratch| {
-        qualify_roots(scratch, reader, options, observer)?;
-        qualify_publications(scratch, reader, options, observer)
+        qualify_roots(view, scratch, pipeline, reader, options, observer)?;
+        qualify_publications(scratch, reader, options, observer)?;
+        if pipeline.is_remote() {
+            if let Err(error) = view.query("SELECT 1", Vec::new()) {
+                emit(
+                    observer,
+                    "store.namespace",
+                    Outcome::Unknown,
+                    format!("snapshot connection lost during namespace qualification: {error:?}"),
+                );
+                return Err(error);
+            }
+        }
+        Ok(())
     })
 }
 
@@ -216,18 +230,21 @@ fn qualify_publications(
 }
 
 fn qualify_roots(
+    view: &dyn View,
     scratch: &mut Scratch,
+    pipeline: &mut super::super::pipeline::Pipeline<'_>,
     reader: &Reader<'_>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     let (mut after, mut checked, mut failed) = (Vec::<u8>::new(), 0u64, 0u64);
     let mut incomplete = false;
+    let pool = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Scratch>::new()));
     // A compound encoded continuation avoids deduplication by root alone.
     loop {
         options.check()?;
         let contexts = {
-            let mut stmt=scratch.0.prepare("SELECT root,scope,profile FROM contexts WHERE CAST(root||scope||profile AS BLOB)>?1 ORDER BY CAST(root||scope||profile AS BLOB) LIMIT 32").map_err(sql)?;
+            let mut stmt=scratch.0.prepare_cached("SELECT root,scope,profile FROM contexts WHERE CAST(root||scope||profile AS BLOB)>?1 ORDER BY CAST(root||scope||profile AS BLOB) LIMIT 32").map_err(sql)?;
             let rows = stmt
                 .query_map([after.as_slice()], |r| {
                     Ok((
@@ -242,45 +259,122 @@ fn qualify_roots(
         if contexts.is_empty() {
             break;
         }
-        for (root, scope, profile) in contexts {
-            options.check()?;
-            after = [root.as_slice(), scope.as_slice(), profile.as_slice()].concat();
-            checked += 1;
-            Observation::update(observer, super::super::Update::Trees(checked), None);
-            scratch.clear().map_err(|_| BackendError::Capacity)?;
-            let result = (|| {
-                let context = RootContext {
-                    root: FilesystemRootId(ObjectId::from_bytes(&root)?),
-                    scope: InodeScope::from_object(ObjectId::from_bytes(&scope)?),
-                    profile: ObjectId::from_bytes(&profile)?,
-                    root_serial: None,
+        let root_ids: Vec<ObjectId> = contexts
+            .iter()
+            .filter_map(|(root, _, _)| ObjectId::from_bytes(root).ok())
+            .collect();
+        reader.locations(&root_ids);
+        reader.child_packs(&root_ids);
+        reader.prefetch_delta_bases(&root_ids);
+        if pipeline.is_remote() {
+            let mut pending = std::collections::VecDeque::new();
+            for (root, scope, profile) in contexts {
+                options.check()?;
+                after = [root.as_slice(), scope.as_slice(), profile.as_slice()].concat();
+                let pool = std::sync::Arc::clone(&pool);
+                let window = super::super::pipeline::Window {
+                    ids: ObjectId::from_bytes(&root).into_iter().collect(),
+                    packs: Vec::new(),
+                    bytes: 0,
+                    locations: None,
                 };
-                qualify_root(reader, scratch, &context, &mut QualificationWork::default())
-            })();
-            options.check()?;
-            if let Err(error) = result {
-                let outcome = super::super::observation::storage_outcome(
-                    &layerfs_storage::StorageError::Content(error.clone()),
-                );
-                if outcome == Outcome::Fail {
-                    failed += 1;
-                } else {
-                    incomplete = true;
+                while !pending.is_empty() && !pipeline.can_fit(&window) {
+                    let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
+                    let (root, scope, profile, result): (Vec<u8>, Vec<u8>, Vec<u8>, _) =
+                        pipeline.receive(ticket)?;
+                    checked += 1;
+                    Observation::update(observer, super::super::Update::Trees(checked), None);
+                    record_namespace_result(
+                        result,
+                        &root,
+                        &scope,
+                        &profile,
+                        &mut failed,
+                        &mut incomplete,
+                        observer,
+                    );
                 }
-                observer(
-                    Observation::new(
-                        "store.namespace",
-                        outcome,
-                        format!(
-                            "root {} scope {} profile {}: {error}",
-                            hex(&root),
-                            hex(&scope),
-                            hex(&profile)
-                        ),
-                    )
-                    .for_object(&root, None),
+                pending.push_back(pipeline.submit(window, move |reader, _, options| {
+                    options.check()?;
+                    let mut local = match pool.lock().ok().and_then(|mut v| v.pop()) {
+                        Some(scratch) => scratch,
+                        None => Scratch::new().map_err(|_| BackendError::Capacity)?,
+                    };
+                    local.clear().map_err(|_| BackendError::Capacity)?;
+                    let outcome = local.observe(options, |local| {
+                        let result = (|| {
+                            let context = RootContext {
+                                root: FilesystemRootId(ObjectId::from_bytes(&root)?),
+                                scope: InodeScope::from_object(ObjectId::from_bytes(&scope)?),
+                                profile: ObjectId::from_bytes(&profile)?,
+                                root_serial: None,
+                            };
+                            qualify_root(reader, local, &context, &mut QualificationWork::default())
+                        })();
+                        Ok(result)
+                    })?;
+                    if let Ok(mut v) = pool.lock() {
+                        v.push(local);
+                    }
+                    Ok((root, scope, profile, outcome))
+                })?);
+            }
+            for ticket in pending {
+                let (root, scope, profile, result): (Vec<u8>, Vec<u8>, Vec<u8>, _) =
+                    pipeline.receive(ticket)?;
+                checked += 1;
+                Observation::update(observer, super::super::Update::Trees(checked), None);
+                record_namespace_result(
+                    result,
+                    &root,
+                    &scope,
+                    &profile,
+                    &mut failed,
+                    &mut incomplete,
+                    observer,
                 );
             }
+        } else {
+            for (root, scope, profile) in contexts {
+                options.check()?;
+                after = [root.as_slice(), scope.as_slice(), profile.as_slice()].concat();
+                scratch.clear().map_err(|_| BackendError::Capacity)?;
+                let result = (|| {
+                    let context = RootContext {
+                        root: FilesystemRootId(ObjectId::from_bytes(&root)?),
+                        scope: InodeScope::from_object(ObjectId::from_bytes(&scope)?),
+                        profile: ObjectId::from_bytes(&profile)?,
+                        root_serial: None,
+                    };
+                    qualify_root(reader, scratch, &context, &mut QualificationWork::default())
+                })();
+                options.check()?;
+                checked += 1;
+                Observation::update(observer, super::super::Update::Trees(checked), None);
+                record_namespace_result(
+                    result,
+                    &root,
+                    &scope,
+                    &profile,
+                    &mut failed,
+                    &mut incomplete,
+                    observer,
+                );
+            }
+        }
+    }
+    // Confirm the coordinator snapshot connection is still alive before reporting
+    // `store.namespace.summary`: pooled peer workers can finish from snapshot caches
+    // even if the coordinator backend was terminated mid-phase.
+    if pipeline.is_remote() {
+        if let Err(error) = view.query("SELECT 1", Vec::new()) {
+            emit(
+                observer,
+                "store.namespace",
+                Outcome::Unknown,
+                format!("snapshot connection lost during namespace qualification: {error:?}"),
+            );
+            return Err(error);
         }
     }
     emit(
@@ -297,6 +391,40 @@ fn qualify_roots(
     );
     Ok(())
 }
+fn record_namespace_result(
+    result: layerfs_content::ContentResult<layerfs_content::filesystem::topology::QualifiedRoot>,
+    root: &[u8],
+    scope: &[u8],
+    profile: &[u8],
+    failed: &mut u64,
+    incomplete: &mut bool,
+    observer: &mut dyn FnMut(Observation),
+) {
+    if let Err(error) = result {
+        let outcome = super::super::observation::storage_outcome(
+            &layerfs_storage::StorageError::Content(error.clone()),
+        );
+        if outcome == Outcome::Fail {
+            *failed += 1;
+        } else {
+            *incomplete = true;
+        }
+        observer(
+            Observation::new(
+                "store.namespace",
+                outcome,
+                format!(
+                    "root {} scope {} profile {}: {error}",
+                    hex(root),
+                    hex(scope),
+                    hex(profile)
+                ),
+            )
+            .for_object(root, None),
+        );
+    }
+}
+
 fn sql(_: rusqlite::Error) -> BackendError {
     BackendError::Capacity
 }

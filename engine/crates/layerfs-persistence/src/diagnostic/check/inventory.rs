@@ -13,6 +13,9 @@ use rusqlite::params;
 pub(super) struct Inventory {
     scratch: Scratch,
     after: (i64, Vec<u8>, i64),
+    packs_total: u64,
+    objects_total: u64,
+    bytes_total: u64,
 }
 
 pub(super) struct Candidate {
@@ -24,6 +27,9 @@ pub(super) struct Candidate {
 impl Inventory {
     pub fn new(view: &dyn View, options: Options<'_>) -> Result<Self, BackendError> {
         let mut scratch = Scratch::new().map_err(|_| BackendError::Capacity)?;
+        let mut packs_total = 0u64;
+        let mut objects_total = 0u64;
+        let mut bytes_total = 0u64;
         scratch.observe(options, |scratch| {
             scratch.0.execute_batch(
                 "CREATE TABLE inventory(pack INTEGER NOT NULL,id BLOB NOT NULL,role INTEGER NOT NULL,length INTEGER NOT NULL,sequence INTEGER NOT NULL,
@@ -40,13 +46,18 @@ impl Inventory {
                     break;
                 }
                 let tx = scratch.0.transaction().map_err(sql)?;
-                let mut insert = tx.prepare(
-                    "INSERT INTO inventory VALUES (?1,x'',0,?2,0)"
-                ).map_err(sql)?;
+                let mut insert = tx
+                    .prepare_cached("INSERT INTO inventory VALUES (?1,x'',0,?2,0)")
+                    .map_err(sql)?;
                 for row in rows {
                     options.check()?;
                     after = row.get(0)?;
-                    insert.execute(params![after, row.get::<i64>(1)?]).map_err(sql)?;
+                    let len = row.get::<i64>(1)?;
+                    packs_total = packs_total.saturating_add(1);
+                    if len > 0 {
+                        bytes_total = bytes_total.saturating_add(len as u64);
+                    }
+                    insert.execute(params![after, len]).map_err(sql)?;
                 }
                 drop(insert);
                 tx.commit().map_err(sql)?;
@@ -54,10 +65,13 @@ impl Inventory {
             let mut sequence = 0_i64;
             view.object_inventory(options, &mut |rows| {
                 let tx = scratch.0.transaction().map_err(sql)?;
-                let mut insert = tx.prepare("INSERT INTO inventory VALUES (?1,?2,?3,?4,?5)").map_err(sql)?;
+                let mut insert = tx
+                    .prepare_cached("INSERT INTO inventory VALUES (?1,?2,?3,?4,?5)")
+                    .map_err(sql)?;
                 for row in rows {
                     options.check()?;
                     sequence = sequence.checked_add(1).ok_or(BackendError::Capacity)?;
+                    objects_total = objects_total.saturating_add(1);
                     insert.execute(params![row.get::<i64>(1)?, row.get::<Vec<u8>>(0)?,
                         row.get::<i64>(2)?, row.get::<i64>(3)?, sequence]).map_err(sql)?;
                 }
@@ -68,7 +82,14 @@ impl Inventory {
         Ok(Self {
             scratch,
             after: (i64::MIN, Vec::new(), 0),
+            packs_total,
+            objects_total,
+            bytes_total,
         })
+    }
+
+    pub fn totals(&self) -> (u64, u64, u64) {
+        (self.objects_total, self.packs_total, self.bytes_total)
     }
 
     pub fn next(
@@ -121,6 +142,7 @@ impl Inventory {
         if window.packs.is_empty() && objects.is_empty() {
             Ok(None)
         } else {
+            window.bytes = bytes;
             Ok(Some((window, objects)))
         }
     }
