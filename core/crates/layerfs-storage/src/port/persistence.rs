@@ -370,6 +370,16 @@ pub trait PackPersistence: Send + Sync {
     fn batched_chain_reads(&self) -> bool {
         false
     }
+    /// Whether `read_scoped_pack` skips the density whole-pack upgrade (and
+    /// whole-pack SHA-256) when `whole_for_reuse` is false, reading coalesced
+    /// group ranges via `GroupPlan::ranged` (the same planner `read_groups`
+    /// uses). Overrides `whole_pack_bytes()` to `PACK_READ_PREFIX_BYTES` on
+    /// that branch. Every decoded canonical object remains BLAKE3-verified;
+    /// `read_packs` and `read_pack_selection` stay whole-pack SHA-256
+    /// authenticated.
+    fn prefers_ranged_scoped_reads(&self) -> bool {
+        false
+    }
 
     /// The checked catalog generation for captured immutable locator sharing.
     fn captured_locator_generation(&self) -> Option<u64> {

@@ -772,12 +772,16 @@ impl Source for Fetch {
             c.pack_misses += 1;
         });
         self.note_pack_read(&[id]);
-        let mut plan = super::units::GroupPlan::new(
-            id,
-            groups,
-            whole_for_reuse,
-            self.metadata.whole_pack_bytes(),
-        );
+        let mut plan = if self.metadata.prefers_ranged_scoped_reads() && !whole_for_reuse {
+            super::units::GroupPlan::ranged(id, groups)
+        } else {
+            super::units::GroupPlan::new(
+                id,
+                groups,
+                whole_for_reuse,
+                self.metadata.whole_pack_bytes(),
+            )
+        };
         plan.lend = Some(lend);
         let reply = self.waited(PortWait::Pack, || {
             self.metadata.read_scoped_pack(id, &mut plan)

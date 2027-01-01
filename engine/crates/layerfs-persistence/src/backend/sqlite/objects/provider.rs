@@ -100,6 +100,9 @@ impl PackPersistence for StorageProvider {
         self.session
             .run(true, |tx| metadata::allocation::reserve(tx, request))
     }
+    fn prefers_ranged_scoped_reads(&self) -> bool {
+        !self.session.layout.uses_units()
+    }
     fn publication_pack_cost(
         &self,
         pack: &PublishedPack,
