@@ -304,6 +304,7 @@ pub struct StoragePolicy {
     whole_file_delta_max_depth: u8,
     chunk_delta_max_depth: u8,
     metadata_delta_max_depth: u8,
+    chunk_similarity_mode: crate::encoding::delta::chunk_index::ChunkSimilarityMode,
 }
 
 impl StoragePolicy {
@@ -316,6 +317,7 @@ impl StoragePolicy {
             whole_file_delta_max_depth: construction.whole_file_delta_max_depth(),
             chunk_delta_max_depth: construction.chunk_delta_max_depth(),
             metadata_delta_max_depth: DEFAULT_METADATA_DELTA_MAX_DEPTH,
+            chunk_similarity_mode: crate::encoding::delta::chunk_index::ChunkSimilarityMode::Off,
         }
     }
 
@@ -332,6 +334,7 @@ impl StoragePolicy {
             whole_file_delta_max_depth,
             chunk_delta_max_depth,
             metadata_delta_max_depth: DEFAULT_METADATA_DELTA_MAX_DEPTH,
+            chunk_similarity_mode: crate::encoding::delta::chunk_index::ChunkSimilarityMode::Off,
         }
     }
 
@@ -339,6 +342,22 @@ impl StoragePolicy {
     pub const fn with_metadata_depth(mut self, metadata_delta_max_depth: u8) -> Self {
         self.metadata_delta_max_depth = metadata_delta_max_depth;
         self
+    }
+
+    /// Builds a candidate with an explicit in-memory chunk similarity mode (#310).
+    pub const fn with_chunk_similarity_mode(
+        mut self,
+        mode: crate::encoding::delta::chunk_index::ChunkSimilarityMode,
+    ) -> Self {
+        self.chunk_similarity_mode = mode;
+        self
+    }
+
+    /// Configured in-memory chunk similarity mode (not persisted).
+    pub const fn chunk_similarity_mode(
+        self,
+    ) -> crate::encoding::delta::chunk_index::ChunkSimilarityMode {
+        self.chunk_similarity_mode
     }
 
     /// Rejects any profile or value this slice does not implement.

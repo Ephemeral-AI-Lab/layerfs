@@ -181,7 +181,7 @@ impl State<'_> {
                 counters: &mut self.delta,
                 profile: &mut self.profile,
             };
-            select_after_trial(
+            let mut chosen = select_after_trial(
                 &mut input,
                 object.id(),
                 object.canonical(),
@@ -190,7 +190,152 @@ impl State<'_> {
                 &mut self.compression,
                 ring_lost,
                 trial,
-            )?
+            )?;
+            // Rule (b) (#310): when a chunk would be stored FULL (depth 0),
+            // probe the in-memory independent-chunk similarity ring for a
+            // shallow base (depth <= min(MAX_SIMILARITY_DEPTH, policy)) outside
+            // the publication lane. Note: pre-publication ring insertion means
+            // an aborted Save or lost race can leave a hint until eviction;
+            // readers remain exact because selection validates the resolved base.
+            if object.role() == ObjectRole::Chunk
+                && chosen.base.is_none()
+                && capacities.chunk_delta_max_depth > 0
+                && !prefix_cannot_win(chosen.lane, chosen.record.len())
+                && self.chunk_sim_mode
+                    != crate::encoding::delta::chunk_index::ChunkSimilarityMode::Off
+            {
+                if let Some(chunk_ring) = self.chunk_index.as_mut() {
+                    let raw = raw_payload(object.canonical(), object.role())?;
+                    let chunk_sig = self.chunk_sim_mode.signature(raw);
+                    let proposed = if chunk_ring.is_empty() {
+                        None
+                    } else {
+                        chunk_ring.find(object.id(), &chunk_sig).filter(|id| {
+                            !self.packer.holds(*id) && !self.storage.source.held_has(id)
+                        })
+                    };
+                    let mut sim_won = false;
+                    if let Some(base_id) = proposed {
+                        let depth_cap = crate::encoding::delta::chunk_index::MAX_SIMILARITY_DEPTH
+                            .min(capacities.chunk_delta_max_depth);
+                        let mut sim_cap = capacities;
+                        sim_cap.chunk_delta_max_depth = depth_cap.saturating_sub(1);
+                        let sim_view = WaveSource {
+                            fetch: &self.storage.source,
+                            packer: &self.packer,
+                            signatures: &self.signatures,
+                            values: &self.values,
+                        };
+                        let loc = {
+                            let _site = self.storage.source.locate_site(LocateSite::Proposal);
+                            sim_view.location(base_id, i64::MAX)?
+                        };
+                        if let Some(base_loc) = loc.filter(|l| l.role == ObjectRole::Chunk) {
+                            chunk_ring.counters.trials += 1;
+                            let mut sim_chain =
+                                crate::encoding::delta::read::ChainCounters::default();
+                            let mut resolver = crate::encoding::delta::read::Resolver::new(
+                                &sim_view,
+                                i64::MAX,
+                                &sim_cap,
+                                crate::encoding::delta::read::BodyCaches {
+                                    packs: &mut self.packs,
+                                    pool: &mut self.pool,
+                                },
+                                &mut self.groups,
+                                &mut self.decode,
+                                &mut sim_chain,
+                            );
+                            let resolved = match resolver.resolve_dependency(base_loc.object_id) {
+                                Ok(pair) => Some(pair),
+                                Err(StorageError::Integrity(
+                                    crate::encoding::limits::PAYLOAD_DEPTH
+                                    | crate::encoding::limits::PAYLOAD_CANONICAL
+                                    | crate::encoding::limits::PAYLOAD_ENCODED,
+                                ))
+                                | Err(StorageError::ObjectMissing(_)) => {
+                                    chunk_ring.counters.depth_rejected += 1;
+                                    None
+                                }
+                                Err(err) => return Err(err),
+                            };
+                            if let Some((base_bytes, _)) = resolved {
+                                let depth = sim_chain.max_depth as u8;
+                                if depth < depth_cap {
+                                    let base_raw = raw_payload(&base_bytes, ObjectRole::Chunk)?;
+                                    let prefix = encode_prefix(
+                                        object.canonical(),
+                                        ObjectRole::Chunk,
+                                        base_id,
+                                        base_raw,
+                                        &sim_cap,
+                                        &mut self.compression,
+                                        &mut self.profile,
+                                    )?;
+                                    self.delta.trials = self.delta.trials.saturating_add(1);
+                                    let next_canonical = sim_chain
+                                        .canonical_bytes
+                                        .saturating_add(object.canonical_len() as u64);
+                                    let next_encoded = sim_chain
+                                        .encoded_bytes
+                                        .saturating_add(prefix.charged_width() as u64);
+                                    let fits_budget = next_canonical
+                                        <= capacities.chain_canonical_limit
+                                        && next_encoded <= capacities.chain_encoded_limit;
+                                    let shorter = prefix.record.len() < chosen.record.len();
+                                    let over_half = shorter
+                                        && self.chunk_sim_mode.enforces_rebased_half_rule()
+                                        && !crate::encoding::delta::select::rebased_delta_kept(
+                                            prefix.record.len(),
+                                            chosen.record.len(),
+                                        );
+                                    if !fits_budget {
+                                        chunk_ring.counters.depth_rejected += 1;
+                                        self.delta.work_exceeded =
+                                            self.delta.work_exceeded.saturating_add(1);
+                                    } else if over_half {
+                                        self.delta.rebased_full =
+                                            self.delta.rebased_full.saturating_add(1);
+                                        self.delta.full_losses =
+                                            self.delta.full_losses.saturating_add(1);
+                                    } else if shorter {
+                                        let saved =
+                                            chosen.record.len().saturating_sub(prefix.record.len())
+                                                as u64;
+                                        let new_depth = depth.saturating_add(1);
+                                        chunk_ring.counters.wins += 1;
+                                        chunk_ring.counters.saved_bytes += saved;
+                                        self.depths.record(
+                                            object.id(),
+                                            crate::encoding::delta::select::ChainCost {
+                                                depth: new_depth,
+                                                canonical: next_canonical,
+                                                encoded: next_encoded,
+                                            },
+                                        );
+                                        self.delta.note_depth(ObjectRole::Chunk, new_depth);
+                                        self.delta.prefix_selected =
+                                            self.delta.prefix_selected.saturating_add(1);
+                                        let mut won = prefix;
+                                        won.depth = new_depth;
+                                        chosen = won;
+                                        sim_won = true;
+                                    } else {
+                                        self.delta.full_losses =
+                                            self.delta.full_losses.saturating_add(1);
+                                    }
+                                } else {
+                                    chunk_ring.counters.depth_rejected += 1;
+                                }
+                            }
+                        }
+                    }
+                    if !sim_won {
+                        chunk_ring.insert(object.id(), chunk_sig);
+                    }
+                }
+            }
+            chosen
         };
         drop(site);
         // Every record with a base passes here (`save/publish/backstop.rs`). A base

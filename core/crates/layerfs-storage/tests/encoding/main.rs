@@ -1,6 +1,7 @@
 mod base_budget;
 mod candidate_ring_recency;
 mod chain_budget_scaling;
+mod chunk_similarity;
 mod codec_frames;
 mod codec_region_reuse;
 mod content_signature;

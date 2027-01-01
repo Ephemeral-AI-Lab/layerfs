@@ -307,6 +307,12 @@ impl Scanner {
         self.emit(on_chunk, counters)
     }
 }
+/// Frozen GEAR lookup value for `byte` (reused by in-memory chunk similarity signatures).
+#[inline]
+pub const fn gear_word(byte: u8) -> u64 {
+    GEAR[byte as usize]
+}
+
 pub(crate) const GEAR: [u64; 256] = [
     0x3b5d3c7d207e37dc,
     0x784d68ba91123086,

@@ -192,6 +192,10 @@ pub(super) struct State<'a> {
     pub(super) ahead: Option<std::sync::Arc<super::prepare::ahead::Shared>>,
     /// The current page's chunk trials prepared ahead (`prepare/trials.rs`).
     pub(super) trials: super::prepare::trials::Trials,
+    /// Experimental chunk content-similarity mode (#310).
+    pub(super) chunk_sim_mode: crate::encoding::delta::chunk_index::ChunkSimilarityMode,
+    /// Borrowed in-memory independent-chunk ring (allocated only when mode != Off).
+    pub(super) chunk_index: RefMut<'a, Option<crate::encoding::delta::chunk_index::ChunkIndex>>,
 }
 impl<'a> State<'a> {
     pub(super) fn new(storage: &'a Storage) -> StorageResult<Self> {
@@ -207,6 +211,22 @@ impl<'a> State<'a> {
         };
         let mut candidates = RefMut::map(held, |held| held.insert(ring));
         candidates.begin_save();
+        let chunk_sim_mode = storage.policy().chunk_similarity_mode();
+        let mut chunk_index = storage
+            .chunk_index
+            .try_borrow_mut()
+            .map_err(|_| crate::StorageError::Integrity("one save per storage handle"))?;
+        if chunk_sim_mode != crate::encoding::delta::chunk_index::ChunkSimilarityMode::Off {
+            match chunk_index.as_mut() {
+                None => {
+                    *chunk_index = Some(
+                        crate::encoding::delta::chunk_index::ChunkIndex::with_mode(chunk_sim_mode),
+                    );
+                }
+                Some(ring) if ring.mode() != chunk_sim_mode => ring.reset(chunk_sim_mode),
+                Some(_) => {}
+            }
+        }
         let Carried {
             pages: resolved,
             pool,
@@ -216,6 +236,8 @@ impl<'a> State<'a> {
             storage,
             pending: PendingBatch::new(storage.capacities()),
             candidates,
+            chunk_sim_mode,
+            chunk_index,
             signatures: RefCell::new(BTreeMap::new()),
             packer: Packer::new(),
             compression: Kept::new(&IDLE_ENCODE)?,

@@ -151,7 +151,7 @@ impl DeltaCounters {
     }
 
     /// Counts one stored payload object of `role` at chain `depth`.
-    fn note_depth(&mut self, role: ObjectRole, depth: u8) {
+    pub(crate) fn note_depth(&mut self, role: ObjectRole, depth: u8) {
         let histogram = match role {
             ObjectRole::Chunk => &mut self.chunk_depths,
             _ => &mut self.whole_file_depths,
