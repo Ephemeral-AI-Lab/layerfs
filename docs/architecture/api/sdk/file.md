@@ -1,6 +1,6 @@
 # file family
 
-> **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
+> **Status:** Current architecture guide for LayerFS 2.0.2; maintained with the source.
 
 The `file` calls: read a Branch's files at its head or at a Commit without a mount, and change a Branch one Commit per call, within the [SDK](README.md).
 
@@ -479,6 +479,25 @@ shows it only when more than one match was replaced. The file is
 scanned and its tail shifted in 128 KiB windows. Replace-all keeps
 the byte offsets it needs to shift the tail ([`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)).
 
+**Large replacements.** Since v2.0.2, pass the entire replacement as
+`new_string`. If it exceeds the [256 KiB write window](../../../../engine/crates/layerfs-overlay/src/contract/types.rs),
+the [Store writes it in pieces](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs)
+within the same Commit. There is no need to read and rewrite the whole file.
+This Node example replaces the single occurrence of `two` with 300 KiB of text.
+
+```js
+import { file } from "@layerfs/node";
+
+await file.edit("shop/api", "agent", "/docs/a.txt", {
+  caller: "docs-example",
+  old_string: "two",
+  new_string: "x".repeat(300 * 1024),
+});
+```
+
+The `v2.0.1` release predates this change. It rejects a single replacement
+larger than 256 KiB with `InvalidInput`.
+
 A refused edit can help locate the intended text. For multiple matches the
 message lists the first eight distinct starting lines (1-based), with
 `...` for more. `matches` counts non-overlapping occurrences, including
@@ -729,6 +748,10 @@ same bounded numbered preview as `file.edit` for text edits and patches.
 
 Any other field is refused `InvalidInput`, so a folder scope sees every path
 ([`file/apply.rs`](../../../../api/crates/layerfs-api/src/families/file/apply.rs)).
+
+For a [large replacement](#fileedit), keep one `op: "edit"` entry with the
+full `new_string`. Since v2.0.2, all its pieces and the other changes in the
+list share one Commit.
 
 Run (content shown as in the [2.0.0 manual](../../../versioned/2.0.0/calls.md#file-14); not run for this page):
 
