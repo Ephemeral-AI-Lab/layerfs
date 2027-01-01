@@ -1,7 +1,7 @@
 //! Test-only fault injection switches for Store panic recovery (`#214`)
 //! and the stage boundaries of `store.upgrade` (stopfix E1, [`stage`]),
 //! compiled only when the `store-fault` feature is enabled.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// One-shot panic injection points inside Store persistence paths.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +74,19 @@ pub(crate) fn hit(point: FaultPoint) {
 /// Returns whether one SQL/OS error should be injected at `point`.
 pub(crate) fn error(point: FaultPoint) -> bool {
     ERROR_ARMED[point as usize].swap(false, Ordering::AcqRel)
+}
+
+/// SQLite log probes that ran while the writer lane was held, and outside it.
+static PROBES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Counts one log probe by whether the writer lane was held as it ran.
+pub(crate) fn probed(held: bool) {
+    PROBES[usize::from(!held)].fetch_add(1, Ordering::AcqRel);
+}
+
+/// The log probes of this process so far: inside the writer lane, outside it.
+pub fn probes() -> [usize; 2] {
+    [&PROBES[0], &PROBES[1]].map(|count| count.load(Ordering::Acquire))
 }
 
 /// A stage boundary of a Store call whose stages run inside this crate

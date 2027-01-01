@@ -125,37 +125,33 @@ fn served_again(address: SocketAddr) -> Connection {
     }
 }
 
-/// Binds one Workspace.
-fn bound(operator: &mut Connection) -> WorkspaceToken {
+/// Mounts one Workspace, returning its token and mount directory if attached.
+fn mount_one(operator: &mut Connection) -> (WorkspaceToken, Option<PathBuf>) {
     match answer(
         operator,
         Request::Mount {
             workspace: WorkspaceId::from_authority([93; 32]).unwrap(),
-            branch: BranchId::from_authority([55; 16]),
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     ) {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, ready, .. } => {
+            #[cfg(target_os = "macos")]
+            let directory = ready.map(|ready| {
+                let directory = PathBuf::from(&ready.directory);
+                fs::write(directory.join("uncommitted.txt"), UNCOMMITTED).unwrap();
+                directory
+            });
+            #[cfg(not(target_os = "macos"))]
+            let directory = {
+                let _ = ready;
+                None
+            };
+            (token, directory)
+        }
         other => panic!("unexpected Mount reply: {other:?}"),
     }
-}
-
-/// Has the daemon mount the Workspace with the host's own NFS client, then
-/// writes a change that is never committed: the mount directory.
-#[cfg(target_os = "macos")]
-fn mount(operator: &mut Connection, token: WorkspaceToken) -> Option<PathBuf> {
-    match answer(operator, Request::Attach(token)) {
-        Reply::Ready(ready) => {
-            let directory = PathBuf::from(&ready.directory);
-            fs::write(directory.join("uncommitted.txt"), UNCOMMITTED).unwrap();
-            Some(directory)
-        }
-        other => panic!("unexpected Attach reply: {other:?}"),
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn mount(_operator: &mut Connection, _token: WorkspaceToken) -> Option<PathBuf> {
-    None
 }
 
 /// The mount's content after the daemon ran out of descriptors: the committed
@@ -271,8 +267,7 @@ fn accept_failed(descriptors: u64) -> bool {
     let daemon = limited(descriptors);
     let address = daemon.address.expect("listening");
     let mut operator = idle(address).expect("the first control connection is admitted");
-    let token = bound(&mut operator);
-    let mounted = mount(&mut operator, token);
+    let (token, mounted) = mount_one(&mut operator);
     let mut session = Session {
         daemon,
         operator,

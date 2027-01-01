@@ -50,13 +50,16 @@ fn commit_during<T: Send + 'static>(
     let (service, token) = (rig.harness.service.clone(), ready.token);
     let (send, answer) = mpsc::channel();
     thread::spawn(move || {
-        let _ = send.send(service.execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        })));
+        let _ = send.send(service.execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        )));
     });
     let early = answer.recv_timeout(COMMIT_RUNS).ok();
     drop(hold);

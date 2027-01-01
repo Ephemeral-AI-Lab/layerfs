@@ -46,18 +46,29 @@ class DecoderTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         source = root / "engine/crates/layerfs-daemon/src/application/observed/records.rs"
         match_body = source.read_text(encoding="utf-8").split("fn operation_code(", 1)[1].split("\n}", 1)[0]
-        # Both forms of the same commit operation deliberately share code 2.
-        commit = "Request::Commit(_) | Request::CommitAttempt(_, _) => 2,"
-        self.assertIn(commit, match_body)
-        match_body = match_body.replace(commit, "Request::Commit(_) => 2,", 1)
         pairs = re.findall(r"Request::(\w+).*?=> (\d+),", match_body)
         self.assertEqual(len(pairs), match_body.count("Request::"))
         active = {int(code): name for name, code in pairs}
         self.assertEqual(len(active), len(pairs), "active requests must use distinct codes")
-        retired = {4: "Unmount", 5: "Fork", 6: "History", 11: "ForceUnmount", 13: "Cleanup", 14: "Branches", 27: "ForceUnmount"}
+        retired = {
+            1: "Mount",
+            4: "Unmount",
+            5: "Fork",
+            6: "History",
+            9: "Attach",
+            10: "Locate",
+            11: "ForceUnmount",
+            13: "Cleanup",
+            14: "Branches",
+            16: "MountNamed",
+            17: "MountPlaced",
+            18: "MountNamedPlaced (or legacy AttachNamed)",
+            19: "AttachWith",
+            21: "AttachNamed",
+            27: "ForceUnmount",
+            31: "ReleaseUnattached",
+        }
         self.assertTrue(active.keys().isdisjoint(retired))
-        self.assertEqual(active[18], "MountNamedPlaced")
-        active[18] = "MountNamedPlaced (or legacy AttachNamed)"
         self.assertEqual(decode_observations.OPERATIONS, active | retired)
 
     def test_old_and_new_operation_records(self):
@@ -65,6 +76,7 @@ class DecoderTests(unittest.TestCase):
             (2, "Commit"),
             (4, "Unmount"),
             (5, "Fork"),
+            (10, "Locate"),
             (11, "ForceUnmount"),
             (13, "Cleanup"),
             (16, "MountNamed"),
@@ -116,9 +128,39 @@ class DecoderTests(unittest.TestCase):
         self.assertFalse(decoded[2]["complete"], "no footer means incomplete")
 
     def test_every_named_section_matches_its_source_width(self):
-        widths = {1: 15, 2: 17, 13: 61, 15: 48, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 11, 40: 40}
+        widths = {1: 15, 2: 17, 13: 61, 15: 48, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 8, 40: 40}
         for section, width in widths.items():
             self.assertEqual(len(decode_observations.SECTIONS[section][1]), width, section)
+
+    def test_open_state_names_both_widths_and_refuses_others(self):
+        # Before #469 the row had 11 values with file_reads, lookup_owners
+        # and generation_waits; since, 8. Each width keeps its own names.
+        old = [3, 2, 1, 0, 0, 4, 1, 0, 1, 2, 7]
+        new = [3, 2, 1, 4, 1, 1, 2, 7]
+        lines = [*group(5), row(5, 32, 0, old), *group(6), row(6, 32, 0, new)]
+        decoded = {g["call"]: g for g in decode_observations.decode(lines, {})}
+        common = {
+            "kernel_entries": 3,
+            "directory_parents": 2,
+            "file_handles": 1,
+            "file_custody": 4,
+            "orphan_files": 1,
+            "mounts": 1,
+            "directory_handles": 2,
+            "cookie_pages": 7,
+        }
+        self.assertEqual(
+            decoded[5]["sections"]["open_state"],
+            common | {"file_reads": 0, "lookup_owners": 0, "generation_waits": 0},
+        )
+        self.assertEqual(decoded[6]["sections"]["open_state"], common)
+        self.assertTrue(decoded[5]["complete"])
+        self.assertTrue(decoded[6]["complete"])
+        for width in (7, 9, 10, 12):
+            values = list(range(width))
+            [refused] = decode_observations.decode([*group(7), row(7, 32, 0, values)], {})
+            self.assertEqual(refused["sections"]["open_state"], {"unsupported_width": width, "values": values})
+            self.assertFalse(refused["complete"], width)
 
     def test_kernel_opcodes_decodes_old_and_current_lengths(self):
         # The 45-value layout predates lookup_missing/served_ns (#359); both

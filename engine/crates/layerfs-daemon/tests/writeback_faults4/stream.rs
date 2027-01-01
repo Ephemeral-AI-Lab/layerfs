@@ -66,13 +66,16 @@ fn the_head_moved_during_the_foldback() -> bool {
                 .unwrap();
                 fs::write(dir.join("keep/stay.txt"), format!("stay-X{written}\n")).unwrap();
                 written += 1;
-                let done = service.execute_control(&Request::Commit(CommitControl {
-                    caller: None,
-                    token,
-                    force: false,
-                    message: None,
-                    expected: None,
-                }));
+                let done = service.execute_control(&Request::Commit(
+                    CommitControl {
+                        caller: None,
+                        token,
+                        force: false,
+                        message: None,
+                        expected: None,
+                    },
+                    None,
+                ));
                 match done {
                     Ok(_) => {
                         published.fetch_add(1, Ordering::SeqCst);

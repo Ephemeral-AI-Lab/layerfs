@@ -73,12 +73,6 @@ impl Slots {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SlotClass {
-    Pool,
-    Reserved,
-}
-
 /// The recovery operation set the reserved slot serves once the daemon is
 /// ControlReady (#547 slice 3): revocation, detach, release, status, the operator read
 /// model, plus the writeback drain an unmount
@@ -92,7 +86,10 @@ pub fn recovery_request(request: &layerfs_protocol::daemon::Request) -> bool {
         | Request::RevokeForUnmount(_)
         | Request::DetachRevoked(_, _)
         | Request::Drain(_) => true,
-        Request::Sdk(call) => call.method == layerfs_protocol::daemon::OPERATION,
+        Request::Sdk(call) => matches!(
+            call.method.as_str(),
+            layerfs_protocol::daemon::OPERATION | "sandbox.doctor_workspaces"
+        ),
         _ => false,
     }
 }

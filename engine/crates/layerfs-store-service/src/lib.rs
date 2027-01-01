@@ -27,7 +27,7 @@ pub use owner::{OriginalInput, Owner, OwnerClient, OwnerConfig, OwnerError, Work
 pub use service::{OpenRefusal, Retained, StoreService, CACHE_BYTES as SDK_CACHE_BYTES, CALLS};
 pub use workspace::owner::class::ServiceClass;
 pub use workspace::owner::jobs as owner;
-pub use workspace::owner::operations::hold::{MaintenanceHold, MutationHold};
+pub use workspace::owner::operations::hold::MutationHold;
 pub use workspace::owner::roster::startup::OwnerStart;
 pub use workspace::owner::work::{JobWork, OwnerWork};
 

@@ -15,7 +15,8 @@
 //! serving none is ended; one serving Workspaces refuses the mount
 //! `Unavailable`, naming them, and `force` ends it with them; none is ended
 //! for that while this side cannot reach the server the mount names
-//! ([`reaches`], which bounds its wait).
+//! ([`reaches`], which bounds its wait). One of an older build, which does
+//! not serve this build's Mount request, is treated the same way.
 //!
 //! Then that Store's daemon is started once in the Sandbox's environment,
 //! holding at most K Workspaces. Run under the Sandbox folder's guard,
@@ -42,6 +43,20 @@ pub fn place(
     let (process, held) = look(&directory, &host.store)?;
     match process {
         None => {}
+        Some(ProcessState::Older) => {
+            // as one with another login: ended when it says it serves none,
+            // or by `force`, and never for a server this side cannot reach
+            if !force {
+                let state = held.map_or_else(|| registry::daemon_live(host, &host.store), Ok);
+                if !served(&directory, &host.store)?.is_empty()
+                    || !state.is_ok_and(|state| holds_none(&state.controls))
+                {
+                    return Err(older_daemon(&directory, &host.store));
+                }
+            }
+            reaches(host)?;
+            crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
+        }
         Some(ProcessState::Gone) => {
             crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
         }
@@ -85,6 +100,8 @@ pub fn place(
 pub enum ProcessState {
     /// Its exact process is not proven gone (including unreadable evidence).
     Live,
+    /// [`Self::Live`], and it does not serve this build's Mount request.
+    Older,
     /// Its exact process is proven gone or replaced.
     Gone,
 }
@@ -104,7 +121,11 @@ pub fn look(
     if crate::record::discovery::process_gone(&value) {
         return Ok((Some(ProcessState::Gone), None));
     }
-    Ok((Some(ProcessState::Live), registry::held(directory, store)?))
+    let process = match value.mounts_here() {
+        true => ProcessState::Live,
+        false => ProcessState::Older,
+    };
+    Ok((Some(process), registry::held(directory, store)?))
 }
 
 /// The refusal of a daemon of the call's Store that did not start: `Failed`
@@ -113,6 +134,18 @@ pub fn look(
 /// refuses, or another Store's schema. One that made no connection said so
 /// itself (`Unavailable`). Its log stays in the detail.
 fn not_served(host: &Host, refusal: SdkRefusal) -> SdkRefusal {
+    use layerfs_home::reply::outcome::{refused, with_fix};
+    use layerfs_store::admin::status::state::{outdated_fix, outdated_status, OLD_STORE};
+    if let Some(version) = outdated_status(&refusal) {
+        let old = SdkRefusal {
+            detail: refusal.detail,
+            ..refused(OLD_STORE, &version)
+        };
+        return match outdated_fix(&host.store, host.postgresql.is_some(), &version) {
+            Some(fix) => with_fix(old, fix),
+            None => old,
+        };
+    }
     if refusal.code != "Failed" {
         return refusal;
     }
@@ -126,14 +159,14 @@ fn not_served(host: &Host, refusal: SdkRefusal) -> SdkRefusal {
 }
 
 /// The reach check before the running daemon of the call's Store is ended
-/// for one that dials what this mount carries: the daemon that would start
+/// for one that serves this mount: the daemon that would start
 /// could serve nothing where the server is not reached, so the refusal is
 /// the mount's answer and nothing is ended. `daemon: true`: one still runs.
 fn reaches(host: &Host) -> Result<(), SdkRefusal> {
     crate::route::machine::send::reaches(host).map_err(|refusal| SdkRefusal {
         message: format!(
-            "{}; nothing was ended: the daemon of Store {} that runs there was started with \
-             another address, login or setting, and is left with what it holds",
+            "{}; nothing was ended: the daemon of Store {} that runs there cannot serve this \
+             mount, and is left with what it holds",
             refusal.message, host.store
         ),
         detail: layerfs_home::disk::with_field(refusal.detail, "daemon", SdkValue::Bool(true)),
@@ -255,7 +288,38 @@ fn holds_none(controls: &crate::route::daemon::channel::pool::Controls) -> bool 
 /// `detail.other_login` says which refusal it is. Neither address nor login
 /// is named.
 fn other_login(directory: &std::path::Path, store: &str, serving: &[String]) -> SdkRefusal {
-    use layerfs_home::reply::outcome::{refused, shell_word, with_fix, with_next};
+    let held = match serving {
+        [] => "a Workspace that is not recorded, or did not say what it holds".to_owned(),
+        names => names.join(", "),
+    };
+    let why = format!(
+        "was started with another address or login of the Store than this mount's \
+         (`store connect` changed them), and it holds {held}. Mount in another Sandbox or \
+         commit changes before unmounting these Workspaces and mounting again. If the old \
+         login no longer works, restore access first. Unmount loses uncommitted changes, \
+         as does replacing the daemon with `workspace mount --force`."
+    );
+    let listed = serving.iter().map(SdkValue::text).collect();
+    let refusal = kept(directory, store, (OTHER_LOGIN, &why));
+    layerfs_home::reply::outcome::with_next(refusal, "workspaces", SdkValue::List(listed))
+}
+
+/// `Unavailable`: the daemon another build started, which does not serve this
+/// build's Mount request, so none is sent, and which holds a Workspace or did
+/// not say. Its Workspaces still commit and unmount there.
+fn older_daemon(directory: &std::path::Path, store: &str) -> SdkRefusal {
+    let why = "was started by an older LayerFS version and cannot serve this mount. Commit and \
+               unmount its Workspaces first, or replace it with `workspace mount --force`, which \
+               closes them and loses their uncommitted changes. A SQLite Store of an older format \
+               still refuses the mount after that, until `layerfs store upgrade`.";
+    kept(directory, store, ("older_daemon", why))
+}
+
+/// `Unavailable`: Store `store`'s daemon recorded in Sandbox folder
+/// `directory` runs and is not ended, as `why` says (`case` in the detail).
+/// The `fix` lists what it serves.
+fn kept(directory: &std::path::Path, store: &str, (case, why): (&str, &str)) -> SdkRefusal {
+    use layerfs_home::reply::outcome::{refused, shell_word, with_fix};
     let sandbox = (directory.file_name())
         .and_then(|name| name.to_str())
         .unwrap_or_default();
@@ -263,26 +327,11 @@ fn other_login(directory: &std::path::Path, store: &str, serving: &[String]) -> 
         true => format!("this host's daemon of Store {store}"),
         false => format!("Sandbox {sandbox}'s daemon of Store {store}"),
     };
-    let held = match serving {
-        [] => "a Workspace that is not recorded, or did not say what it holds".to_owned(),
-        names => names.join(", "),
-    };
-    let refusal = refused(
-        "Unavailable",
-        format!(
-            "{daemon} was started with another address or login of the Store than this mount's \
-             (`store connect` changed them), and it holds {held}. Mount in another Sandbox or \
-             commit changes before unmounting these Workspaces and mounting again. If the old \
-             login no longer works, restore access first. Unmount loses uncommitted changes, \
-             as does replacing the daemon with `workspace mount --force`."
-        ),
-    );
-    let listed = serving.iter().map(SdkValue::text).collect();
-    let refusal = with_next(refusal, "workspaces", SdkValue::List(listed));
+    let refusal = refused("Unavailable", format!("{daemon} {why}"));
     let fix = format!("layerfs workspace list --sandbox {}", shell_word(sandbox));
     let refusal = with_fix(refusal, fix);
     let detail = layerfs_home::disk::with_field(refusal.detail, "daemon", SdkValue::Bool(true));
-    let detail = layerfs_home::disk::with_field(detail, OTHER_LOGIN, SdkValue::Bool(true));
+    let detail = layerfs_home::disk::with_field(detail, case, SdkValue::Bool(true));
     SdkRefusal { detail, ..refusal }
 }
 

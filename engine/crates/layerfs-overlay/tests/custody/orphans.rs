@@ -54,7 +54,8 @@ fn refuses_a_second_open(db: &Overlay, request: u64, inode: &Inode) {
         Err(OverlayError::Invalid("duplicate open request"))
     ));
     assert!(again.open_candidate.is_none());
-    db.kernel_forget(mount, inode.serial, 1).unwrap();
+    db.kernel_forget_owner(mount, inode.serial, 1, None)
+        .unwrap();
 }
 #[test]
 fn independent_orphan_survives_many_installs_and_failures() {
@@ -117,12 +118,29 @@ fn independent_orphan_survives_many_installs_and_failures() {
     let mount = db.retained_kernel_mount().unwrap().unwrap();
     db.close().unwrap();
     db.release_base_source(source).unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert_eq!(
+        db.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Live
+    );
     kernel_close_open_file(&db, open).unwrap();
     assert!(db.check_file(open, false).is_err());
     db.revoke_kernel_mount(mount).unwrap();
     maintain(&db);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert_eq!(
+        db.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Revoked
+    );
     db.close_database().unwrap();
 }
 #[test]
@@ -182,10 +200,21 @@ fn operation_custody_never_reuses_an_exposed_owner() {
     assert!(db.release_operation(first).is_err());
     maintain(&db);
     db.close().unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert!(db.resources().unwrap().counts.owner_rows > 0);
     db.release_operation(second).unwrap();
     maintain(&db);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert!(db.retained_kernel_mount().unwrap().is_none());
     db.close_database().unwrap();
 }
 
@@ -260,7 +289,7 @@ fn custody_and_orphan_jobs_keep_point_work_beside_unrelated_owners() {
             open = obs.open_candidate;
         });
         let open = open.unwrap();
-        db.kernel_forget(mount, serial, 1).unwrap();
+        db.kernel_forget_owner(mount, serial, 1, None).unwrap();
         let mut inode = f.inode(8199);
         inode.nlink = 0;
         let b = work(&db, || {
@@ -330,9 +359,20 @@ fn logical_close_refuses_new_captured_owners_and_keeps_existing_consumers() {
         b"sealed before close"
     );
     db.install(capture, [137; 32]).unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert!(db.resources().unwrap().counts.owner_rows > 0);
     db.release_captured_reader(reader).unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert!(db.retained_kernel_mount().unwrap().is_none());
     db.close_database().unwrap();
 }
 
@@ -593,7 +633,15 @@ fn a_closed_workspace_keeps_its_last_file_sweep_for_file_disposal() {
     assert_eq!(now.open.orphan_files, 0);
     assert!(now.counts.maintenance_targets > 0);
     assert!(now.counts.payload_cells > 0);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!((now.counts.owner_rows, now.counts.reply_tickets), (0, 0));
+    assert_eq!(
+        db.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Revoked
+    );
     db.close_database().unwrap();
 }
 
@@ -833,11 +881,11 @@ fn forget_after_first_publish_shrinks(compound: bool) {
     }
     .unwrap();
     db.reply_attempted(published).unwrap();
-    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.deferred_orphan_count(), 1);
     // The new row's layer holds nothing the shrink could hide: no step.
     assert_eq!(db.resources().unwrap().counts.shrink_rows, 0);
 
-    db.kernel_forget(mount, serial, 1).unwrap();
+    db.kernel_forget_owner(mount, serial, 1, None).unwrap();
     maintain(&db);
     let end = db.resources().unwrap();
     assert_eq!(end.open.orphan_files, 0);
@@ -905,20 +953,20 @@ fn readlink_keeps_lookup_only_orphan_deferred() {
         )
         .unwrap();
     db.reply_attempted(removed).unwrap();
-    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.deferred_orphan_count(), 1);
 
     let before = db.diagnostics();
     let (_, kernel) = db.read_kernel_visit(mount, serial, None, 0, 64).unwrap();
     let local = db.source_read(source, serial, 0, 64).unwrap();
     assert_eq!(kernel.unwrap().data, target);
     assert_eq!(local.unwrap().data, target);
-    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.deferred_orphan_count(), 1);
     let work = db.diagnostics().since(&before);
     assert!(work.statements.iter().all(|kind| kind.rows_changed == 0));
 
-    db.kernel_forget(mount, serial, 1).unwrap();
+    db.kernel_forget_owner(mount, serial, 1, None).unwrap();
     maintain(&db);
-    assert_eq!(db.deferred_orphan_counts(), (0, 1));
+    assert_eq!(db.deferred_orphan_count(), 0);
     db.release_base_source(source).unwrap();
     db.close().unwrap();
 }
@@ -951,7 +999,7 @@ fn deferred_orphan_unlink_then_open_read_and_forget_after_materialize() {
         .unwrap();
     db.reply_attempted(p).unwrap();
 
-    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.deferred_orphan_count(), 1);
     assert_eq!(
         db.resources().unwrap().counts.inode_rows,
         before_inodes,
@@ -971,7 +1019,7 @@ fn deferred_orphan_unlink_then_open_read_and_forget_after_materialize() {
     });
     assert!(open_obs.result.is_ok());
     let open = open_obs.open_candidate.unwrap();
-    assert_eq!(db.deferred_orphan_counts(), (0, 1));
+    assert_eq!(db.deferred_orphan_count(), 0);
     assert_eq!(
         db.resources().unwrap().counts.inode_rows,
         before_inodes + 1,
@@ -988,7 +1036,7 @@ fn deferred_orphan_unlink_then_open_read_and_forget_after_materialize() {
     // Close descriptor, then FORGET after materialize (queued path cleans up).
     db.kernel_close_file(mount, open.serial(), open.owner_id())
         .unwrap();
-    db.kernel_forget(mount, 10, 1).unwrap();
+    db.kernel_forget_owner(mount, 10, 1, None).unwrap();
     maintain(&db);
 
     let end = db.resources().unwrap();
@@ -1012,16 +1060,16 @@ fn deferred_orphan_fast_forget_and_unlink_rollback() {
     // 1) Clean active-only unlink + FORGET: FORGET begins zero SQLite transactions.
     kernel_lookup_file(&db, mount, 20, 128);
     unlink_with_lookup(&db, source, 20, 128);
-    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.deferred_orphan_count(), 1);
     let before_forget = db.diagnostics();
-    db.kernel_forget(mount, 20, 1).unwrap();
+    db.kernel_forget_owner(mount, 20, 1, None).unwrap();
     let forget_work = db.diagnostics().since(&before_forget);
     assert_eq!(
         forget_work.statements[StatementKind::Begin as usize].executions,
         0,
         "clean active-only deferred FORGET must not begin a SQLite transaction"
     );
-    assert_eq!(db.deferred_orphan_counts(), (0, 1));
+    assert_eq!(db.deferred_orphan_count(), 0);
     assert_eq!(db.resources().unwrap().open.orphan_files, 0);
 
     // 2) A payload failure before deferral leaves no orphan entry.
@@ -1055,10 +1103,10 @@ fn deferred_orphan_fast_forget_and_unlink_rollback() {
         },
     );
     assert!(err.is_err());
-    assert_eq!(tight.deferred_orphan_counts(), (0, 0));
+    assert_eq!(tight.deferred_orphan_count(), 0);
     assert_eq!(tight.resources().unwrap().open.orphan_files, 0);
 
-    tight.kernel_forget(tmount, 21, 1).unwrap();
+    tight.kernel_forget_owner(tmount, 21, 1, None).unwrap();
     tight.release_base_source(tsource).unwrap();
     tight.close().unwrap();
 
@@ -1079,7 +1127,7 @@ fn rejected_kernel_entry_rolls_back_a_lookup_only_detach() {
     unlink_with_lookup(&db, source, 20, 128);
     let retained = db.source_inode(source, 20).unwrap().unwrap();
     assert_eq!((retained.nlink, retained.size), (0, 128));
-    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.deferred_orphan_count(), 1);
 
     let serial = 21;
     let name = b"victim";
@@ -1141,7 +1189,7 @@ fn rejected_kernel_entry_rolls_back_a_lookup_only_detach() {
         1
     );
 
-    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.deferred_orphan_count(), 1);
     assert_eq!(db.source_inode(source, 20).unwrap(), Some(retained));
     assert_eq!(db.source_inode(source, serial).unwrap(), Some(before_inode));
     assert_eq!(db.directory_entry(1, name).unwrap(), Some(before_binding));
@@ -1150,8 +1198,8 @@ fn rejected_kernel_entry_rolls_back_a_lookup_only_detach() {
     assert_eq!(now.open.orphan_files, 1);
     assert_eq!(now.counts.reply_tickets, 0);
 
-    db.kernel_forget(mount, serial, 1).unwrap();
-    db.kernel_forget(mount, 20, 1).unwrap();
+    db.kernel_forget_owner(mount, serial, 1, None).unwrap();
+    db.kernel_forget_owner(mount, 20, 1, None).unwrap();
     maintain(&db);
     db.release_base_source(source).unwrap();
     db.close().unwrap();
@@ -1209,7 +1257,7 @@ fn deferred_orphan_nospace_on_open_materialization_keeps_orphan_deferred() {
                     break;
                 }
             }
-            assert_eq!(candidate.deferred_orphan_counts().0, 1);
+            assert_eq!(candidate.deferred_orphan_count(), 1);
             let open_obs = candidate.open_kernel_visit(mount, 9, 30, false, |rows, _| {
                 let seen = rows.inode(30)?.expect("deferred orphan still visible");
                 Ok(KernelDecision::Finished {
@@ -1219,10 +1267,10 @@ fn deferred_orphan_nospace_on_open_materialization_keeps_orphan_deferred() {
             });
             if full(open_obs.result.map(|_| ())) {
                 // Materialization failed with DiskFull and rolled back: orphan stays deferred.
-                assert_eq!(candidate.deferred_orphan_counts().0, 1);
+                assert_eq!(candidate.deferred_orphan_count(), 1);
                 assert_eq!(candidate.resources().unwrap().open.orphan_files, 1);
-                candidate.kernel_forget(mount, 30, 1).unwrap();
-                assert_eq!(candidate.deferred_orphan_counts().0, 0);
+                candidate.kernel_forget_owner(mount, 30, 1, None).unwrap();
+                assert_eq!(candidate.deferred_orphan_count(), 0);
                 candidate.release_base_source(source).unwrap();
                 candidate.close().unwrap();
                 break candidate;
@@ -1244,7 +1292,7 @@ fn deferred_orphan_getattr_from_memory_and_setattr_materializes_first() {
 
     kernel_lookup_file(&db, mount, 40, 256);
     unlink_with_lookup(&db, source, 40, 256);
-    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.deferred_orphan_count(), 1);
 
     // GETATTR through held lookup answers from memory without probing fs_inode(-1).
     let before_source_inode = db.diagnostics();
@@ -1275,7 +1323,7 @@ fn deferred_orphan_getattr_from_memory_and_setattr_materializes_first() {
         })
     });
     assert!(getattr_obs.result.is_ok());
-    assert_eq!(db.deferred_orphan_counts(), (1, 1));
+    assert_eq!(db.deferred_orphan_count(), 1);
 
     // SETATTR through held lookup materializes generation=-1 first.
     let before_inodes = db.resources().unwrap().counts.inode_rows;
@@ -1295,7 +1343,7 @@ fn deferred_orphan_getattr_from_memory_and_setattr_materializes_first() {
         .unwrap();
     db.reply_attempted(applied.publication).unwrap();
 
-    assert_eq!(db.deferred_orphan_counts(), (0, 1));
+    assert_eq!(db.deferred_orphan_count(), 0);
     assert_eq!(
         db.resources().unwrap().counts.inode_rows,
         before_inodes + 1,
@@ -1308,7 +1356,7 @@ fn deferred_orphan_getattr_from_memory_and_setattr_materializes_first() {
         "the change is not in the row the removed file is read from"
     );
 
-    db.kernel_forget(mount, 40, 1).unwrap();
+    db.kernel_forget_owner(mount, 40, 1, None).unwrap();
     maintain(&db);
     assert_eq!(db.resources().unwrap().open.orphan_files, 0);
     db.release_base_source(source).unwrap();
@@ -1332,8 +1380,8 @@ fn deferred_orphan_cap_overflow_and_mixed_forgets_match_main_counts() {
     }
 
     assert_eq!(
-        db.deferred_orphan_counts(),
-        (MAX_DEFERRED_ORPHANS, MAX_DEFERRED_ORPHANS),
+        db.deferred_orphan_count(),
+        MAX_DEFERRED_ORPHANS,
         "deferred orphans must never exceed MAX_DEFERRED_ORPHANS"
     );
     let mid = db.resources().unwrap();
@@ -1348,15 +1396,16 @@ fn deferred_orphan_cap_overflow_and_mixed_forgets_match_main_counts() {
 
     // FORGET in interleaved order across deferred and overflow entries.
     for i in (0..total).step_by(2) {
-        db.kernel_forget(mount, 1000 + i, 1).unwrap();
+        db.kernel_forget_owner(mount, 1000 + i, 1, None).unwrap();
     }
     for i in (1..total as usize).step_by(2).rev() {
-        db.kernel_forget(mount, 1000 + i as u64, 1).unwrap();
+        db.kernel_forget_owner(mount, 1000 + i as u64, 1, None)
+            .unwrap();
     }
     maintain(&db);
 
     let end = db.resources().unwrap();
-    assert_eq!(db.deferred_orphan_counts(), (0, MAX_DEFERRED_ORPHANS));
+    assert_eq!(db.deferred_orphan_count(), 0);
     assert_eq!(end.open.orphan_files, 0);
     assert_eq!(
         end.counts.inode_rows, total,
@@ -1381,7 +1430,7 @@ fn deferred_orphan_terminal_unmount_disposes_cleanly() {
         kernel_lookup_file(&db, mount, serial, 16);
         unlink_with_lookup(&db, source, serial, 16);
     }
-    assert_eq!(db.deferred_orphan_counts(), (10, 10));
+    assert_eq!(db.deferred_orphan_count(), 10);
 
     db.close().unwrap();
     db.release_base_source(source).unwrap();

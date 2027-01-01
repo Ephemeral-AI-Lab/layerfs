@@ -47,14 +47,13 @@ impl Overlay {
         if first < 3 {
             return Err(OverlayError::Invalid("directory cookie range"));
         }
-        let naming = self.open.borrow().naming.rows.get(&()) == Some(&directory.mount.owner);
         Ok(KernelCookieOffer {
             directory,
+            base: self.state()?.base_root,
             after,
             first,
             published,
             handled: Vec::new(),
-            naming,
         })
     }
     /// READDIR's publishing visit, before the reply is sent: the names the
@@ -99,7 +98,7 @@ impl Overlay {
         }
         let directory = offer.directory;
         self.atomic(|| {
-            let (_, mut floor) =
+            let (state, mut floor) =
                 self.directory_fence(directory.mount, directory.serial, directory.owner, true)?;
             if offer.first < floor {
                 return Err(OverlayError::Stale);
@@ -139,20 +138,19 @@ impl Overlay {
             // `entry_taken`.
             for entry in &offer.handled {
                 self.add_kernel_lookup(directory.mount, entry.serial)?;
-                if entry.directory {
-                    self.set_kernel_parent(
-                        directory.mount,
-                        entry.serial,
-                        directory.serial,
-                        &entry.name,
-                    )?;
-                } else if entry.regular {
-                    self.note_kernel_name(
-                        directory.mount,
-                        entry.serial,
-                        directory.serial,
-                        &entry.name,
-                    )?;
+                // Listed in an earlier job: it may have been moved since.
+                let now = self.name_change(&state, directory.serial, &entry.name)?;
+                let there = now.map_or(offer.base == state.base_root, |(now, _)| {
+                    now == Some(entry.serial)
+                });
+                let (at, name) = (directory.serial, entry.name.as_slice());
+                if !entry.directory {
+                    if there {
+                        let file = (entry.serial, entry.regular);
+                        self.note_kernel_name(directory.mount, file, at, name)?;
+                    }
+                } else if there || self.kernel_parent(directory.mount, entry.serial).is_err() {
+                    self.set_kernel_parent(directory.mount, entry.serial, (at, there), name)?;
                 }
             }
             Ok(())

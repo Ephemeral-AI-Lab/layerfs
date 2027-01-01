@@ -10,8 +10,7 @@ use layerfs_home::reply::state::{Reason, State};
 use layerfs_home::{disk::paths, secret::keys};
 use layerfs_protocol::daemon::{
     Activity, Answer, Call as ControlCall, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus,
-    MountPhase, MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus,
-    WorkspaceToken,
+    MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -60,6 +59,7 @@ fn broken_refusal() -> ControlRefusal {
 fn broken_status(activity: Activity) -> WorkspaceStatus {
     let root = ObjectId::for_bytes(b"broken-contract-root");
     let receipt = MountReceipt {
+        route: layerfs_protocol::provision::daemon_setup::KernelRoute::Fuse,
         mount: 1,
         root: 1,
         mount_id: 1,
@@ -95,27 +95,17 @@ fn broken_status(activity: Activity) -> WorkspaceStatus {
             profile: layerfs_content::filesystem::profile_id(),
         },
         activity,
-        epoch: 1,
-        epoch_saturated: false,
         published: None,
         local: None,
-        local_failure: Some(ControlRefusal {
-            code: ControlCode::Failed,
-            phase: "observe".to_owned(),
-            moved: None,
-            published: None,
-            detail: CAUSE.to_owned(),
-        }),
         broken: Some(CAUSE.to_owned()),
         kernel: Some(MountStatus {
-            phase: MountPhase::Ready,
+            mounted: true,
             ready: Some(ReadyMount {
                 token: token(),
                 directory: MOUNT.to_owned(),
                 receipt,
             }),
             detached: false,
-            work: None,
         }),
     }
 }
@@ -139,8 +129,6 @@ fn serve(stream: TcpStream, seen: &Sent) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Open,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),
@@ -148,21 +136,18 @@ fn serve(stream: TcpStream, seen: &Sent) {
                 },
             }),
             Request::Status(_) => Reply::Status(Box::new(broken_status(Activity::Uncertain))),
-            Request::Commit(_) => {
+            Request::Commit(_, None) => {
                 note("commit");
                 Reply::Refused(broken_refusal())
             }
-            Request::Attach(_) | Request::AttachNamed { .. } | Request::AttachWith { .. } => {
-                note("attach");
-                Reply::Refused(broken_refusal())
-            }
+
             Request::RevokeForUnmount(token) => {
                 note("revoke");
                 Reply::Revoked(token, 17)
             }
             Request::DetachRevoked(token, 17) => {
                 note("force");
-                Reply::Unmounted(token)
+                Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
             }
             Request::EndSession => Reply::SessionEnded,
             _ => break,
@@ -278,7 +263,6 @@ fn mounted() -> (PathBuf, Sent) {
             gid: 1000,
         },
         controls: Controls::new(dial.open().unwrap(), dial),
-        mounts: Default::default(),
     });
     SANDBOXES
         .lock()
@@ -334,14 +318,14 @@ fn broken_workspace_refuses_commit_and_allows_unmount() {
     let commit_with_fix = send::broken_fix(commit_err, "s1:agent");
     assert_broken_refusal_with_fix(&commit_with_fix, "commit");
 
-    // 3. Attach refusal maps identically to Failed + workspace:broken + fix.
-    let attach_failure = OperationFailure {
-        request: Request::Attach(token()),
+    // 3. Drain refusal maps identically to Failed + workspace:broken + fix.
+    let drain_failure = OperationFailure {
+        request: Request::Drain(token()),
         cause: OperationCause::Remote(broken_refusal()),
     };
-    let attach_refused = daemon_refusal(&attach_failure).expect("remote broken refusal");
-    let attach_with_fix = send::broken_fix(attach_refused, "s1:agent");
-    assert_broken_refusal_with_fix(&attach_with_fix, "attach");
+    let drain_refused = daemon_refusal(&drain_failure).expect("remote broken refusal");
+    let drain_with_fix = send::broken_fix(drain_refused, "s1:agent");
+    assert_broken_refusal_with_fix(&drain_with_fix, "drain");
 
     // 4. Subsequent reaches the daemon (not blocked by unmount_guard) and succeeds.
     let forced = dispatch::call(

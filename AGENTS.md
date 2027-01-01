@@ -108,13 +108,14 @@ Do not revive, extend, or restore any retired item (details and provenance in
   finished.
 - **FUSE** preserves permissions, stable identity, coherent caches and exact
   request/open/lookup ownership. Kernel writeback is opt-in (`--writeback`);
-  Commit, status and normal unmount drain dirty pages first.
+  Commit and status drain dirty pages first. Unmount drains nothing: it drops
+  uncommitted work, pages still in the kernel cache included.
 - **No artificial caps:** Use indexed/backed state, bounded windows, streaming
   and backpressure (physical/format limits and explicit admission remain). Only
   open-file and kernel-reference state is resident.
 - **Automatic bounded reclamation** runs after release, during activity and
-  idle time, and after a Commit's answer. Terminal unmount drains, closes and
-  deletes the overlay. Neither deletes global history.
+  idle time, and after a Commit's answer. Unmount skips what is queued and
+  deletes the whole overlay. Neither deletes global history.
 - **History is not a full checkpoint:** It does not snapshot processes,
   memory, sockets or stdout/stderr.
 

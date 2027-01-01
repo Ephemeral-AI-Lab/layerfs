@@ -15,10 +15,12 @@ The evidence comes from the home's call log, read with `layerfs home log
 `make` writes evidence.json, evidence.md (the block to paste into the body)
 and trailers.txt (the lines that end the git commit message). `check`
 confirms that the block is unedited, that the commit trailers name it, that
-the changed files are the ones the evidence hashed, and that the body's
-`## Agent review report` names the head commit and its findings. A pull
+the changed files are the ones the evidence hashed, that the body's
+`## Agent review report` names the head commit and its findings, and that the
+body explains the change: `## What goes wrong`, and `## Before and after` with
+a diagram and a table (pull requests opened from EXPLAINED_FROM on). A pull
 request that changes only documentation (Markdown and pictures) passes
-without a block and without a report. An
+without a block, a report or an explanation. An
 issue passes on one of three routes: an issue block tagged with its own
 number, a `Cannot run LayerFS` report, or a feature or change request (which
 waits for an Implementation approval). An issue and a pull request that is not
@@ -106,6 +108,29 @@ PLACEHOLDERS = (
     "<finding>",
     "<fixed in",
     "<what it could not check",
+)
+# The two sections that open a pull request (templates/pr-body.md). An older one
+# is not held: triage checks every open pull request again when it is edited.
+EXPLAINED_FROM = "2027-01-01T00:00:00Z"
+WRONG = "What goes wrong"
+SHOWN = "Before and after"
+HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t#]*$")
+# As FENCE, at any depth: a diagram may sit in a list item.
+INNER_FENCE = re.compile(r"^([ \t]*)(`{3,}(?=[^`]*$)|~{3,})")
+PICTURE = re.compile(r"!\[[^\]]*\]\([^)\s]|<img\s", re.IGNORECASE)
+# What a drawing has and plain output rarely does: a line, an arrow, a box or a mark.
+DRAWN = re.compile(r"-{3,}(?!\w)|={3,}(?!\w)|->|<-|=>|\||\^|\[[^\]\n]+\]|[\u2190-\u21ff\u2500-\u257f\u25a0-\u25ff]")
+# A block with a shell prompt is a terminal session, not a drawing.
+PROMPT = re.compile(r"^[ \t]*\$ ")
+DRAWING_FENCES = ("", "text", "txt", "ascii")
+DRAW = "guides/diagrams.md"
+SIDES = tuple(re.compile(rf"\b{side}\b", re.IGNORECASE) for side in ("before", "after"))
+EXPLANATION_PLACEHOLDERS = (
+    "<one to three sentences",
+    "<one diagram, at most",
+    "<command, call or case>",
+    "<what it did, with",
+    "<what it does now>",
 )
 # The template quotes this one in a code span itself.
 QUOTED_PLACEHOLDER = "<the full 40-character head commit>"
@@ -753,6 +778,160 @@ def review_problems(body, head):
     return problems
 
 
+def without_comments(line, hidden):
+    """A line outside a fence without its HTML comments, and whether one stays open.
+
+    A `<!--` in a code span opens none, nor does one after other text that the
+    line does not close: GitHub shows that one.
+    """
+    kept, at = [], 0
+    spans = CODE_SPAN.sub(lambda span: " " * len(span.group()), line)
+    while True:
+        if hidden:
+            end = line.find("-->", at)
+            if end < 0:
+                return "".join(kept), True
+            at, hidden = end + 3, False
+        start = spans.find("<!--", at)
+        opens = line.find("-->", start + 4) >= 0 or (start <= 3 and not line[:start].strip())
+        if start < 0 or not opens:
+            return "".join([*kept, line[at:]]), False
+        kept.append(line[at:start])
+        at, hidden = start + 4, True
+
+
+def fence_after(line, fence):
+    """The open fence after this line, as (indent, mark), or None outside one.
+
+    A fence closes with its own mark, bare and no deeper than 3 spaces more.
+    """
+    mark = INNER_FENCE.match(line)
+    if not mark:
+        return fence
+    indent, ticks = len(mark.group(1).expandtabs(4)), mark.group(2)
+    if fence is None:
+        return indent, ticks
+    bare = line.strip().strip(ticks[0]) == ""
+    closes = bare and ticks[0] == fence[1][0] and len(ticks) >= len(fence[1]) and indent <= fence[0] + 3
+    return None if closes else fence
+
+
+def body_section(body, title):
+    """The lines under the body's `title` heading (level 2 or 3), or None.
+
+    It ends at the next heading of its level or a higher one; a heading inside
+    a fenced code block neither starts nor ends it. HTML comments are left out.
+    """
+    lines, level, fence, hidden = None, 0, None, False
+    for line in body.replace("\r\n", "\n").split("\n"):
+        if fence is None:
+            line, hidden = without_comments(line, hidden)
+        was, fence = fence, fence_after(line, fence)
+        if was is None and fence is None:
+            heading = HEADING.match(line)
+            if heading and lines is not None and len(heading.group(1)) <= level:
+                break
+            if heading and lines is None:
+                if len(heading.group(1)) in (2, 3) and heading.group(2).strip("*: ").lower() == title.lower():
+                    lines, level = [], len(heading.group(1))
+                continue
+        if lines is not None:
+            lines.append(line)
+    return lines
+
+
+def fenced(lines):
+    """The section's fenced blocks as (language, lines), and its lines outside them."""
+    blocks, outside, fence = [], [], None
+    for line in lines:
+        was, fence = fence, fence_after(line, fence)
+        if was is None and fence is None:
+            outside.append(line)
+        elif was is None:
+            blocks.append((line.strip().lstrip("`~").strip().lower(), []))
+        elif fence is not None:
+            blocks[-1][1].append(line)
+    return blocks, outside
+
+
+def is_drawn(language, lines):
+    filled = [line for line in lines if line.strip()]
+    if language.split(" ")[0] in ("mermaid", "diff"):
+        return bool(filled)
+    if language not in DRAWING_FENCES or any(PROMPT.match(line) for line in filled):
+        return False
+    return any(DRAWN.search(line) for line in filled)
+
+
+def drawings(blocks):
+    """The blocks that hold the diagram, or none when they have one line in all."""
+    drawn = [block for block in blocks if is_drawn(*block)]
+    return drawn if sum(1 for _, lines in drawn for line in lines if line.strip()) >= 2 else []
+
+
+def draws_both(drawn):
+    """Whether the drawings show the change from before to after.
+
+    Two drawings are taken as the two sides, and a `diff` block has both. A
+    single drawing names both inside. The text around them is not read: people
+    label a drawing in too many ways to tell a label from a sentence.
+    """
+    if len(drawn) > 1 or any(language.split(" ")[0] == "diff" for language, _ in drawn):
+        return True
+    named = "\n".join(line for _, lines in drawn for line in lines)
+    return all(side.search(named) for side in SIDES)
+
+
+def before_after_rows(lines):
+    """How many filled rows the section's Before | After tables have."""
+    rows, at = 0, None
+    for line in lines:
+        if "|" not in line:
+            at = None
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if at is None:
+            words = [re.split(r"\W", cell.strip("*_` ").lower())[0] for cell in cells]
+            if "before" in words and "after" in words:
+                at = (words.index("before"), words.index("after"))
+        elif max(at) < len(cells) and all(cells[column].strip("-: ") for column in at):
+            rows += 1
+    return rows
+
+
+def explanation_problems(body):
+    """What keeps a pull request's body from explaining its change.
+
+    It finds a missing part, never a wrong one: whether the diagram is true is
+    the reviewer's to say.
+    """
+    problems = []
+    wrong, shown = body_section(body, WRONG), body_section(body, SHOWN)
+    if wrong is None:
+        problems.append(f"no `## {WRONG}` section: say who does what, and what they get")
+    elif not any(line.strip() for line in wrong):
+        problems.append(f"the `## {WRONG}` section is empty")
+    if shown is None:
+        problems.append(f"no `## {SHOWN}` section: one diagram and a Before | After table (templates/pr-body.md)")
+    else:
+        blocks, outside = fenced(shown)
+        if not PICTURE.search(CODE_SPAN.sub("", "\n".join(outside))):
+            drawn = drawings(blocks)
+            if not drawn:
+                problems.append(f"no diagram under `## {SHOWN}`: two lines are enough for a small change ({DRAW})")
+            elif not draws_both(drawn):
+                problems.append(
+                    f"the diagram under `## {SHOWN}` does not show both BEFORE and AFTER: name them in it, or draw one for each ({DRAW})"
+                )
+        if not before_after_rows(outside):
+            problems.append(f"no Before | After table with a filled row under `## {SHOWN}`")
+    text = CODE_SPAN.sub("", "\n".join((wrong or []) + (shown or [])).lower())
+    left = [placeholder for placeholder in EXPLANATION_PLACEHOLDERS if placeholder in text]
+    if left:
+        problems.append(f"the explanation still holds the template's placeholders: {', '.join(left)}")
+    return problems
+
+
 def notes_on(evidence):
     """What a reviewer should look at even when the checks pass."""
     notes = []
@@ -896,11 +1075,13 @@ def judge_issue(body, repo, number, existing):
 
 def judge(args):
     """The route, evidence and problems of the issue or pull request args name."""
+    opened = None
     if args.issue:
         body = json.loads(gh("api", f"repos/{args.repo}/issues/{args.issue}"))["body"] or ""
         return judge_issue(body, args.repo, args.issue, repo_labels(args.repo))
     if args.pr:
-        body = json.loads(gh("api", f"repos/{args.repo}/pulls/{args.pr}"))["body"] or ""
+        pull = json.loads(gh("api", f"repos/{args.repo}/pulls/{args.pr}"))
+        body, opened = pull["body"] or "", pull.get("created_at")
         head, message, changed = pr_changes(args.repo, args.pr)
     else:
         if not (args.body_file and args.git_dir and args.base and args.head):
@@ -913,6 +1094,8 @@ def judge(args):
     problems = check_evidence(body, message, changed)
     if not docs_only(changed):
         problems += review_problems(body, head)
+        if opened is None or opened >= EXPLAINED_FROM:
+            problems += explanation_problems(body)
     if args.pr:
         problems += label_problems(proposed_labels(body), repo_labels(args.repo))
     return "evidence", evidence, problems

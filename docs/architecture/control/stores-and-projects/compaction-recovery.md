@@ -35,5 +35,11 @@ reports its outcome if recording the end fails, with a warning.
 Read calls leave dead upgrade records alone. Neither ordinary writes nor
 workspace execution performs this recovery. Engine callbacks retain their
 own progress lists. The common call table and admission matrix are unchanged.
-The engine remains responsible for proving Init owners dead before removing
-working rows. A home marker or a failed status probe grants no such authority.
+The engine alone decides that an Init is dead before it removes what the Init
+left. SQLite proves the owner dead. PostgreSQL holds the Store key alone, which
+no live Init allows
+([Dead imports and compactions](../../engine/store/postgresql.md#dead-imports-and-compactions)). A home marker
+or a failed status probe grants no such authority. So the marker of a PostgreSQL
+compaction whose process is gone goes when the server answers, unless a session
+of the server still runs the recorded rebuild: a label alone, also one this
+computer left before a reboot, does not keep it, and the key decides.

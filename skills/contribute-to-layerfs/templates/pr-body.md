@@ -2,17 +2,45 @@ Tier: <P0–P3> (<the most important path>) ; risks: <risk sets, or none> ; gate
 Closes #<n>
 Proposed labels: <priority>, <type>, <topics>
 
-## Summary
+## What goes wrong
 
-<What changes for a user, in two or three sentences.>
+<One to three sentences for someone who never saw this code: who does what, and what they get, cannot do, or wait for.>
 
-<Put the block for your type here, from templates/pr-block/<type>.md.>
+## Before and after
 
-<If users can see or call something new or different: templates/pr-block/public.md too. Otherwise delete this line.>
+```text
+<One diagram, at most 80 wide: the same boxes before and after, and a mark where
+it goes wrong. Which one to draw: guides/diagrams.md>
 
-## Changes
+BEFORE
+
+AFTER
+
+```
+
+| | Before | After |
+| --- | --- | --- |
+| <command, call or case> | <what it did, with its real output> | <what it does now> |
+
+## The change
+
+<The lines of your type; delete the others.>
+
+- **Cause** (`fix`): <which code did what, and when>
+- **Fix** (`fix`): <what it does now, and which other callers were checked>
+- **Test** (`fix`): `<test name>` fails without the fix: `<the failure, one line>`
+- **Example** (`feat`): <the command and its real output, and each input it refuses>
+- **Why** (`change`): <why it is worth it for people who use it today>
+- **Way over** (`change`): <what the old form answers, and what to do>. Release note: <one line>
+- **Same behaviour** (`refactor`): <the tests that cover it; each deleted test, and what still covers it>
+- **Undo** (`setting`): <one command or one revert>
+- **Can still fail** (`setting`): <what was broken on purpose, and how the changed check caught it; or: no check changed>
+
+Files:
 
 - `<path>`: <what and why>
+
+<`perf`: templates/pr-block/perf.md. A public change: templates/pr-block/public.md. Otherwise delete this line.>
 
 ## Tests
 
@@ -31,11 +59,17 @@ Test time added: <+a s quick, +b s slow, c new test files; or none>.
 
 <Topics updated, or: no architecture impact (reason).>
 
-<Paste evidence.md here, whole and unchanged.>
-
 ## Production LOC
 
 <The Production LOC block from the commit message.>
+
+<details><summary>LayerFS evidence</summary>
+
+<Paste evidence.md here, whole and unchanged.>
+
+</details>
+
+<details><summary>Agent review report</summary>
 
 ## Agent review report
 
@@ -53,6 +87,8 @@ Test time added: <+a s quick, +b s slow, c new test files; or none>.
 - **Tier:** <the tier found from the paths, and whether the `Tier:` line agrees>
 - **Evidence the tier requires:** <each row that applies: present, or missing>
 - **Not checked:** <what it could not check, or none>
+
+</details>
 
 ## AI usage
 

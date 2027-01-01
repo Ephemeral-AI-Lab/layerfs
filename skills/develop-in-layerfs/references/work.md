@@ -128,8 +128,9 @@ exit $rc
   set from the run's own timeout; at the deadline, `workspace cancel` and
   report. Never wait on a watcher, a notification or a background job you
   do not poll: it may never fire.
-- `workspace unmount` is refused `Busy` while a command runs, and while a
-  process it started is left running. Stop everything in the same command.
+- `workspace unmount` does not ask: it stops the Workspace's commands and
+  drops uncommitted work. Commit what you keep, and let a command end first
+  when you need its result.
 - **A server smoke test** starts, checks and stops the server in one `exec`:
   `'timeout 30 node server.js & pid=$!; sleep 1; curl -fsS localhost:3000/ >/dev/null; rc=$?; kill $pid; wait; exit $rc'`.
 - **The Commit you tested** is the `commit` of `workspace mount --detail`,

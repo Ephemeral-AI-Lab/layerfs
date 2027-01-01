@@ -4,10 +4,61 @@
 //! showed; this one sends it before the caller's answer.
 use super::super::{Failure, Service};
 use crate::store::BoundWorkspace;
+use crate::store::{Stale, StaleError};
 use layerfs_content::ObjectId;
-use layerfs_protocol::daemon::WorkspaceToken;
+use layerfs_overlay::{Rebound, CHANGED_ROWS};
+use layerfs_protocol::daemon::{ControlCode, WorkspaceToken};
 
 impl Service {
+    /// Visits what an install made stale, and moves the names this Workspace
+    /// keeps of its files and folders along, a window of them in one job: a
+    /// status lists its changes by them, and none until all were moved.
+    pub(crate) fn follow_install(
+        &self,
+        workspace: &BoundWorkspace,
+        shown: ObjectId,
+        installed: ObjectId,
+        mut visit: impl FnMut(&Stale<'_>) -> std::io::Result<()>,
+    ) -> Result<(), Failure> {
+        let mut window = Vec::new();
+        let follow = |window: &mut Vec<Rebound>, last| {
+            let window = std::mem::take(window);
+            self.job(workspace.route(), |client, route| {
+                client.rebind_places(route, window, last)
+            })
+        };
+        let walked = workspace.stale_after_install(shown, installed, |stale| {
+            visit(&stale)?;
+            if let Stale::Entry {
+                parent,
+                name,
+                before,
+                after,
+            } = stale
+            {
+                let name = name.as_bytes().to_vec();
+                window.push(Rebound {
+                    parent,
+                    name,
+                    before,
+                    after,
+                });
+            }
+            if window.len() < CHANGED_ROWS {
+                return Ok(());
+            }
+            follow(&mut window, false)
+                .map_err(|failure| std::io::Error::other(format!("{failure:?}")))
+        });
+        walked.map_err(|_: StaleError| {
+            Failure::Rejected(
+                ControlCode::Unknown,
+                "kernel cache invalidation after a merged install failed",
+            )
+        })?;
+        follow(&mut window, true)
+    }
+
     /// One notification per changed inode and per rebound name the Workspace
     /// showed. A Workspace with no kernel connection has nothing cached.
     pub(crate) fn invalidate(
@@ -26,8 +77,6 @@ impl Service {
         #[cfg(target_os = "linux")]
         {
             use super::super::registry::bound;
-            use crate::store::Stale;
-            use layerfs_protocol::daemon::ControlCode;
             let invalidator = {
                 let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                 bound(&entries, token)?
@@ -38,17 +87,11 @@ impl Service {
             let Some(invalidator) = invalidator else {
                 return Ok(());
             };
-            workspace
-                .stale_after_install(shown, installed, |stale| match stale {
-                    Stale::Inode(serial) => invalidator.inode(serial),
-                    Stale::Entry { parent, name } => invalidator.entry(parent, name),
-                })
-                .map_err(|_| {
-                    Failure::Rejected(
-                        ControlCode::Unknown,
-                        "kernel cache invalidation after a merged install failed",
-                    )
-                })
+            let visit = |stale: &Stale<'_>| match stale {
+                Stale::Inode(serial) => invalidator.inode(*serial),
+                Stale::Entry { parent, name, .. } => invalidator.entry(*parent, name),
+            };
+            self.follow_install(workspace, shown, installed, visit)
         }
         #[cfg(not(target_os = "linux"))]
         {

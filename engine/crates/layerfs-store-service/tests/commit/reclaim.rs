@@ -7,6 +7,7 @@
 //! and a mutation helps only once the thread has fallen far behind.
 //! Counted from the owner's maintenance totals; nothing is timed.
 use crate::live;
+use crate::reclaim_pin::ReclaimPin;
 use crate::support;
 
 use layerfs_content::filesystem::PathName;
@@ -16,7 +17,7 @@ use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::store::{
     BindRequest, BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitPhase,
 };
-use layerfs_store_service::{MaintenanceHold, OwnerError, OwnerWork, ServiceClass};
+use layerfs_store_service::{OwnerError, OwnerWork, ServiceClass};
 use layerfs_vfs::{Operation, Outcome, Position, Time, ViewStat};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -404,15 +405,19 @@ fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest(
     workspace.close().unwrap();
     // A Workspace closed with its reclamation still queued: the file goes
     // as a whole, with no step run for it.
+    // The reclaim thread waits on another Workspace's lock meanwhile, so
+    // the queue the jobs below hand over gets no step before the close.
     let (queued, _) = committed(&fixture, 73);
+    let other = bound(&fixture, 79);
     let left = maintenance(&fixture);
+    let pin = ReclaimPin::hold(&fixture.owner.client(), other.route());
+    let drained = pin.maintenance();
     let route = queued.route();
     let client = fixture.owner.client();
-    let hold = client.hold_maintenance(route).unwrap();
     let owner = client.acquire_operation(route, 911).unwrap();
     let source = client.acquire_base_source(route, 912).unwrap();
     queued.revoke_publication();
-    drop(hold);
+    pin.release();
     assert!(client.acquire_operation(route, 913).is_err());
     assert!(client.acquire_base_source(route, 914).is_err());
     let mutation = client.call(route, ServiceClass::Mutation, None, |_| Ok(()));
@@ -421,7 +426,9 @@ fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest(
     client.release_operation(route, owner).unwrap();
     queued.reclaim().unwrap();
     queued.close().unwrap();
-    assert_eq!(maintenance(&fixture), left);
+    let expected = (left.0 + drained.0, left.1 + drained.1);
+    assert_eq!(maintenance(&fixture), expected);
+    other.close().unwrap();
     assert!(fixture
         .owner
         .client()
@@ -795,8 +802,10 @@ fn answer(
 /// A Workspace whose failed Commit still has to fold back in a full overlay.
 struct Folding {
     workspace: Arc<BoundWorkspace>,
-    /// Keeps the fold from its first step.
-    hold: MaintenanceHold,
+    /// Keeps the fold from its first step on the reclaim thread.
+    pin: ReclaimPin,
+    /// The Workspace whose lock the pin holds.
+    pinned: BoundWorkspace,
     /// Changed after the capture. Emptying one frees its pages at once.
     room: Vec<u64>,
     /// Every file with content that was accepted, whichever side of the
@@ -806,7 +815,6 @@ struct Folding {
 
 fn folding_in_a_full_overlay(fixture: &support::Fixture, id: u8) -> Folding {
     let workspace = Arc::new(bound(fixture, id));
-    let route = workspace.route();
     let mut files = Vec::new();
     mutate(&workspace, 9500, |root, apply| {
         for index in 0..200 {
@@ -821,7 +829,8 @@ fn folding_in_a_full_overlay(fixture: &support::Fixture, id: u8) -> Folding {
             files.push((format!("/{name}"), data));
         }
     });
-    let hold = fixture.owner.client().hold_maintenance(route).unwrap();
+    let pinned = bound(fixture, id + 100);
+    let pin = ReclaimPin::hold(&fixture.owner.client(), pinned.route());
     let mut room = Vec::new();
     // A definite failure: the overlay fills while the capture is built, and
     // the capture is left to fold back.
@@ -868,7 +877,8 @@ fn folding_in_a_full_overlay(fixture: &support::Fixture, id: u8) -> Folding {
     assert!(failure.locally_settled, "{failure:?}");
     Folding {
         workspace,
-        hold,
+        pin,
+        pinned,
         room,
         files,
     }
@@ -924,19 +934,26 @@ fn quota_fixture(label: &str) -> support::Fixture {
 fn a_capture_ends_when_the_fold_it_waits_for_has_failed() {
     let fixture = quota_fixture("commit-fold-full");
     let Folding {
-        workspace, hold, ..
+        workspace,
+        pin,
+        pinned,
+        ..
     } = folding_in_a_full_overlay(&fixture, 89);
     let route = workspace.route();
-    // A capture waits while the fold can still run.
+    // A capture waits while the fold can still run. The pinned Workspace's
+    // lock is held, so only this Workspace is asked.
     let waiting = commit_elsewhere(&workspace);
     assert!(waiting.recv_timeout(Duration::from_millis(300)).is_err());
     assert!(fixture
         .owner
         .client()
+        .workspace_client(route)
+        .unwrap()
         .maintenance_failure()
         .unwrap()
         .is_none());
-    drop(hold);
+    pin.release();
+    pinned.close().unwrap();
     let cause = stopped(&fixture);
     assert!(cause.is_no_space(), "{cause:?}");
     // The capture that was waiting, then one that arrives afterwards. The
@@ -945,11 +962,6 @@ fn a_capture_ends_when_the_fold_it_waits_for_has_failed() {
     // a loaded run), it is refused `InFlight` at admission, not at capture.
     refused_for_space(&answer(&workspace, &waiting));
     refused_for_space(&answer(&workspace, &commit_elsewhere(&workspace)));
-    // While an unmount holds the queue no step can run, so a capture is not
-    // left waiting for one.
-    let held = fixture.owner.client().hold_maintenance(route).unwrap();
-    refused_for_space(&answer(&workspace, &commit_elsewhere(&workspace)));
-    drop(held);
     // The fold is still unfinished and the view still holds its changes.
     let operation = workspace.operation().unwrap();
     assert!(operation
@@ -982,11 +994,13 @@ fn a_commit_goes_on_with_a_fold_that_a_full_overlay_stopped() {
     let fixture = quota_fixture("commit-fold-room");
     let Folding {
         workspace,
-        hold,
+        pin,
+        pinned,
         room,
         files,
     } = folding_in_a_full_overlay(&fixture, 90);
-    drop(hold);
+    pin.release();
+    pinned.close().unwrap();
     assert!(stopped(&fixture).is_no_space());
     for _ in 0..3 {
         let before = maintenance(&fixture).0;
@@ -1055,7 +1069,10 @@ fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
     for known_first in [false, true] {
         let fixture = quota_fixture(&format!("commit-fold-unknown-{known_first}"));
         let Folding {
-            workspace, hold, ..
+            workspace,
+            pin,
+            pinned,
+            ..
         } = folding_in_a_full_overlay(&fixture, 92);
         let route = workspace.route();
         let file = fixture
@@ -1064,7 +1081,8 @@ fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
             .join(format!("{}.sqlite", route.namespace()));
         let other = file.with_extension("other-name");
         if known_first {
-            drop(hold);
+            pin.release();
+            pinned.close().unwrap();
             assert!(stopped(&fixture).is_no_space());
             std::fs::hard_link(&file, &other).unwrap();
             fixture
@@ -1074,7 +1092,8 @@ fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
                 .expect_err("the file has a second name");
         } else {
             std::fs::hard_link(&file, &other).unwrap();
-            drop(hold);
+            pin.release();
+            pinned.close().unwrap();
         }
         let kept = broken(&fixture);
         assert!(
@@ -1184,21 +1203,39 @@ fn revocation_during_commit_keeps_queued_sweeps_stopped() {
 fn terminal_revocation_ends_a_capture_without_running_the_failed_fold() {
     let fixture = quota_fixture("revoke-fold");
     let Folding {
-        workspace, hold, ..
+        workspace,
+        pin,
+        pinned,
+        ..
     } = folding_in_a_full_overlay(&fixture, 95);
-    let before = maintenance(&fixture);
+    // While pinned, this Workspace's own totals: the pinned one's lock is held.
+    let steps = |work: OwnerWork| (work.maintenance_jobs, work.maintenance_rows);
+    let held = steps(own(&fixture, &workspace));
+    let drained = pin.maintenance();
+    let expected = (held.0 + drained.0, held.1 + drained.1);
     let route = workspace.route();
     let waiting = commit_elsewhere(&workspace);
     assert!(waiting.recv_timeout(Duration::from_millis(300)).is_err());
     workspace.revoke_publication();
     let refused = answer(&workspace, &waiting);
     assert!(refused.capture.is_none(), "{refused:?}");
-    drop((refused, hold));
+    drop(refused);
+    assert_eq!(steps(own(&fixture, &workspace)), held);
+    pin.release();
+    // The empty auxiliary Workspace contributes no maintenance of its own;
+    // with the drain Workspace's fixed totals, any step after the release
+    // would exceed the pre-revocation count.
+    assert_eq!(steps(own(&fixture, &pinned)), (0, 0));
+    pinned.close().unwrap();
+    assert_eq!(steps(own(&fixture, &workspace)), held);
+    assert_eq!(maintenance(&fixture), expected);
     workspace.close().unwrap();
+    assert_eq!(maintenance(&fixture), expected);
     drop(workspace);
+    assert_eq!(maintenance(&fixture), expected);
     let namespace = route.namespace();
     fixture.owner.client().retire_namespace(namespace).unwrap();
-    assert_eq!(maintenance(&fixture), before);
+    assert_eq!(maintenance(&fixture), expected);
     assert!(!fixture
         .host
         .directory

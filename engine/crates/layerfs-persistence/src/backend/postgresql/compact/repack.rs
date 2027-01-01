@@ -29,15 +29,9 @@ pub(crate) fn repack_scratch_packs(
     schema: &str,
     scratch: &str,
 ) -> HistoryResult<RepackStats> {
-    // Create a temporary index on scratch object_location(pack_id) so per-pack
-    // locator lookups are O(log N) instead of O(packs * objects).
-    stage(session, |tx| {
-        tx.batch(&format!(
-            "CREATE INDEX IF NOT EXISTS object_location_repack_pack_id ON {scratch}.object_location (pack_id)"
-        ))?;
-        Ok(())
-    })?;
-
+    // gc_copy is the indexed, session-local source of all scratch locators.
+    // Each pack is visited once, so updating its scratch rows cannot affect
+    // another pack's input. A restart at G always creates a fresh copy set.
     let candidates: Vec<(i64, i64, i64, Vec<u8>)> = stage(session, |tx| {
         let rows = tx.query(
             &format!(
@@ -45,10 +39,10 @@ pub(crate) fn repack_scratch_packs(
                  FROM {scratch}.pack p \
                  JOIN pg_temp.gc_partly_dead_pack d ON d.pack_id = p.pack_id \
                  WHERE p.length >= 256 \
-                   AND EXISTS (SELECT 1 FROM {scratch}.object_location l WHERE l.pack_id = p.pack_id) \
-                   AND NOT EXISTS (SELECT 1 FROM {scratch}.object_location l \
+                   AND EXISTS (SELECT 1 FROM pg_temp.gc_copy l WHERE l.pack_id = p.pack_id) \
+                   AND NOT EXISTS (SELECT 1 FROM pg_temp.gc_copy l \
                                    WHERE l.pack_id = p.pack_id AND l.ancestors IS NOT NULL AND octet_length(l.ancestors) > 0) \
-                   AND NOT EXISTS (SELECT 1 FROM {scratch}.object_location d, \
+                   AND NOT EXISTS (SELECT 1 FROM pg_temp.gc_copy d, \
                                         LATERAL {schema}.ancestor_entries(d.pack_id, d.ancestors) a \
                                    WHERE d.ancestors IS NOT NULL AND octet_length(d.ancestors) > 0 \
                                      AND a.pack_id = p.pack_id) \
@@ -64,12 +58,6 @@ pub(crate) fn repack_scratch_packs(
     })?;
 
     if candidates.is_empty() {
-        stage(session, |tx| {
-            tx.batch(&format!(
-                "DROP INDEX IF EXISTS {scratch}.object_location_repack_pack_id"
-            ))?;
-            Ok(())
-        })?;
         return Ok(RepackStats::default());
     }
 
@@ -90,12 +78,9 @@ pub(crate) fn repack_scratch_packs(
                 .ok_or(HistoryError::Integrity("repack missing pack"))?
                 .get(0)?;
             let lrows = tx.query(
-                &format!(
-                    "SELECT object_id, group_number::bigint, record_number::bigint \
-                     FROM {scratch}.object_location \
-                     WHERE pack_id = $1 \
-                     ORDER BY group_number, record_number"
-                ),
+                "SELECT object_id, group_number::bigint, record_number::bigint \
+                 FROM pg_temp.gc_copy WHERE pack_id = $1 \
+                 ORDER BY group_number, record_number",
                 vec![Param::I64(pack_id)],
             )?;
             let mut live = Vec::with_capacity(lrows.len());
@@ -234,13 +219,6 @@ pub(crate) fn repack_scratch_packs(
             stats.metadata_bytes_saved += saved;
         }
     }
-
-    stage(session, |tx| {
-        tx.batch(&format!(
-            "DROP INDEX IF EXISTS {scratch}.object_location_repack_pack_id"
-        ))?;
-        Ok(())
-    })?;
 
     Ok(stats)
 }

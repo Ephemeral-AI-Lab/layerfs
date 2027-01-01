@@ -1,3 +1,5 @@
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/control_fixture.rs"]
 mod fixture;
@@ -10,4 +12,3 @@ mod serve;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
-mod unmount_record;

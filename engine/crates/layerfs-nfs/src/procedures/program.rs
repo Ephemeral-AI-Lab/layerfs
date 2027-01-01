@@ -72,18 +72,12 @@ const PROPERTIES: u32 = 0x01 | 0x02 | 0x08 | 0x10;
 /// Preferred READDIR reply size the client is told to ask for.
 const DIRECTORY_PREFERENCE: u32 = 32 * 1024;
 
-/// The export's fixed answers.
-#[derive(Clone, Copy, Debug)]
-pub struct Policy {
-    pub read_only: bool,
-}
-
 /// Decodes the arguments of `procedure`, runs it and appends its results.
 /// `Err` is an RPC-level refusal of the call.
 #[allow(clippy::too_many_arguments)]
 pub fn call(
     kernel: &Kernel,
-    policy: Policy,
+    read_only: bool,
     procedure: u32,
     credentials: &Credentials,
     arguments: &mut Reader<'_>,
@@ -158,13 +152,7 @@ pub fn call(
                         .unix
                         .as_ref()
                         .map(|unix| (unix.uid, unix.gid, unix.groups.as_slice()));
-                    let granted = access(
-                        kernel.identity(),
-                        &stat,
-                        caller,
-                        requested,
-                        policy.read_only,
-                    );
+                    let granted = access(kernel.identity(), &stat, caller, requested, read_only);
                     out.u32(Status::Ok.code());
                     kernel.identity().post_op(out, &stat);
                     out.u32(granted);
@@ -248,7 +236,7 @@ pub fn call(
             }
             Ok(())
         }
-        2 | 7..=15 | 21 if !policy.read_only => {
+        2 | 7..=15 | 21 if !read_only => {
             mutation::call(kernel, procedure, arguments, out, tickets, verifier).map_err(garbage)
         }
         2 | 7..=15 | 21 => {

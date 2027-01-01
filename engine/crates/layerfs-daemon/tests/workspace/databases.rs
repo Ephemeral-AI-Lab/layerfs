@@ -1,12 +1,11 @@
 //! Public control lifetime and backing-file custody proofs for private overlay files.
 use crate::fixture;
 use layerfs_history::{BranchId, WorkspaceId};
-use layerfs_overlay::CleanupState;
 use layerfs_protocol::daemon::{Reply, Request, WorkspaceToken};
 
 fn token(reply: &Reply) -> WorkspaceToken {
     match reply {
-        Reply::Bound { token, .. } => *token,
+        Reply::Mounted { token, .. } => *token,
         other => panic!("{other:?}"),
     }
 }
@@ -21,7 +20,9 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
         f.service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-                branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
     };
@@ -35,17 +36,17 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
     assert!(a_file.is_file() && b_file.is_file());
     fixture::write(&f.service, a_token, 87);
     fixture::write(&f.service, b_token, 88);
-    let closed = f
-        .service
-        .execute_control(&Request::ReleaseUnattached(a_token))
-        .unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(a_token));
+    let closed = f.service.unmount(a_token).unwrap();
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(a_token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     assert!(a_file.exists(), "retained request owns the file");
-    let queued = (f.owner.client())
+    let gone = (f.owner.client())
         .observe_cleanup(None, a_token.namespace, a_token.workspace.to_bytes())
         .unwrap();
-    assert_eq!(queued, CleanupState::Queued);
+    assert!(!gone, "a retained file is not gone");
     assert!(matches!(
         f.service.execute_control(&Request::Status(a_token)),
         Err(layerfs_daemon::workspace::Failure::Rejected(
@@ -81,17 +82,9 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
     let c_token = token(&c.reply);
     assert_eq!(c_token.namespace, 3);
     assert_eq!(std::fs::read(&template).unwrap(), pristine);
-    drop(
-        f.service
-            .execute_control(&Request::ReleaseUnattached(b_token))
-            .unwrap(),
-    );
+    drop(f.service.unmount(b_token).unwrap());
     drop(b);
-    drop(
-        f.service
-            .execute_control(&Request::ReleaseUnattached(c_token))
-            .unwrap(),
-    );
+    drop(f.service.unmount(c_token).unwrap());
     drop(c);
     assert!(!b_file.exists());
     assert!(!f.host.directory.join("3.sqlite").exists());
@@ -106,17 +99,15 @@ fn a_replaced_terminal_path_is_retained_and_never_deleted_on_a_guess() {
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([117; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
     let selected = token(&bound.reply);
     let held = f.service.operation(selected).unwrap();
     let path = f.host.directory.join("1.sqlite");
-    drop(
-        f.service
-            .execute_control(&Request::ReleaseUnattached(selected))
-            .unwrap(),
-    );
+    drop(f.service.unmount(selected).unwrap());
     let original = std::fs::read(&path).unwrap();
     let retained = f.host.directory.join("retained.sqlite");
     std::fs::rename(&path, &retained).unwrap();
@@ -137,17 +128,15 @@ fn a_replaced_terminal_path_is_retained_and_never_deleted_on_a_guess() {
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([118; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
     let other_token = token(&other.reply);
     assert_eq!(other_token.namespace, 2);
     fixture::write(&f.service, other_token, 89);
-    drop(
-        f.service
-            .execute_control(&Request::ReleaseUnattached(other_token))
-            .unwrap(),
-    );
+    drop(f.service.unmount(other_token).unwrap());
     drop(other);
     assert_eq!(std::fs::read(&path).unwrap(), b"replacement custody");
     f.cleanup();

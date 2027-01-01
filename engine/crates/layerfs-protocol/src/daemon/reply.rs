@@ -11,7 +11,7 @@ use crate::{
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
-const MAGIC: &[u8] = b"LFSA\x04";
+const MAGIC: &[u8] = b"LFSA\x05";
 impl Answer {
     /// Encodes one bounded original result; publication is independent of delivery.
     pub fn encode(&self) -> Result<Vec<u8>, ControlError> {
@@ -35,26 +35,25 @@ impl Answer {
                 out.byte(8)?;
                 crate::daemon::hello::put_status(&mut out, value)?;
             }
-            Reply::Bound { token, binding } => {
-                out.byte(1)?;
+            Reply::Mounted {
+                token,
+                binding,
+                ready,
+            } => {
+                out.byte(30)?;
                 put_token(&mut out, *token)?;
                 put_binding(&mut out, binding)?;
+                out.optional(ready.as_deref(), put_ready)?;
             }
-            Reply::Folded(value) => {
-                out.byte(26)?;
-                put_outcome(&mut out, value)?;
-            }
-            Reply::MergeFolded(value) => {
-                out.byte(27)?;
-                crate::daemon::commit::put_merged(&mut out, value)?;
-            }
-            Reply::Committed(value) => {
+            Reply::Committed {
+                outcome,
+                merged,
+                folded,
+            } => {
                 out.byte(2)?;
-                put_outcome(&mut out, value)?;
-            }
-            Reply::MergeCommitted(value) => {
-                out.byte(18)?;
-                crate::daemon::commit::put_merged(&mut out, value)?;
+                put_outcome(&mut out, outcome)?;
+                out.byte(u8::from(*folded))?;
+                out.optional(merged.as_deref(), crate::daemon::commit::put_merged)?;
             }
             Reply::Sdk(value) => {
                 out.byte(20)?;
@@ -69,13 +68,8 @@ impl Answer {
                 crate::daemon::commit::put_report(&mut out, value)?;
             }
             Reply::Status(value) => {
-                // The original record keeps its tag and bytes; a mount block
-                // travels under its own tag, so no prefix of it is a valid record.
-                out.byte(if value.kernel.is_some() { 13 } else { 3 })?;
+                out.byte(3)?;
                 put_status(&mut out, value)?;
-                if let Some(mount) = &value.kernel {
-                    put_mount(&mut out, mount)?;
-                }
             }
             Reply::Drained(token) => {
                 out.byte(24)?;
@@ -91,30 +85,14 @@ impl Answer {
                 put_token(&mut out, *token)?;
                 put_knowledge(&mut out, commit)?;
             }
-            Reply::UnmountedWithCommit(token, commit) => {
-                out.byte(25)?;
-                put_token(&mut out, *token)?;
-                put_knowledge(&mut out, commit)?;
-            }
-            Reply::Unmounted(token) => {
+            Reply::Unmounted(token, commit) => {
                 out.byte(4)?;
                 put_token(&mut out, *token)?;
+                put_knowledge(&mut out, commit)?;
             }
             Reply::Refused(value) => {
                 out.byte(7)?;
                 put_refusal(&mut out, value)?;
-            }
-            Reply::Ready(value) => {
-                out.byte(10)?;
-                put_ready(&mut out, value)?;
-            }
-            Reply::Located(value) => {
-                out.byte(11)?;
-                put_status(&mut out, value)?;
-                out.byte(u8::from(value.kernel.is_some()))?;
-                if let Some(mount) = &value.kernel {
-                    put_mount(&mut out, mount)?;
-                }
             }
             Reply::ForceUnmounted(value) => {
                 out.byte(14)?;
@@ -138,43 +116,42 @@ impl Answer {
         } else {
             None
         };
-        // 5, 6 and 17 belonged to replies removed in #1696; 16 belonged to
-        // Cleanup removed in #469; never use them again.
+        // Retired: 1 (Bound), 5, 6, 10 (Ready), 11 (Located), 12 and 15
+        // (teardown), 16 (Cleanup), 17 (#1696), and Status, Committed and
+        // Unmounted forms (13, 18, 25–27) folded into 3, 2 and 4. Combined
+        // Mount reply is tag 30.
         let reply = match tag {
             9 => Reply::SessionEnded,
             8 => Reply::Hello(crate::daemon::hello::status(&mut input)?),
-            1 => Reply::Bound {
-                token: token(&mut input)?,
-                binding: binding(&mut input)?,
+            30 => {
+                let token = token(&mut input)?;
+                let binding = binding(&mut input)?;
+                let ready = input.optional(ready)?.map(Box::new);
+                if let Some(ready) = ready.as_deref() {
+                    if ready.token != token {
+                        return Err(ControlError("mounted token mismatch"));
+                    }
+                }
+                Reply::Mounted {
+                    token,
+                    binding,
+                    ready,
+                }
+            }
+            2 => Reply::Committed {
+                outcome: outcome(&mut input)?,
+                folded: boolean(&mut input)?,
+                merged: input.optional(crate::daemon::commit::merged)?.map(Box::new),
             },
-            26 => Reply::Folded(outcome(&mut input)?),
-            27 => Reply::MergeFolded(Box::new(crate::daemon::commit::merged(&mut input)?)),
-            2 => Reply::Committed(outcome(&mut input)?),
-            18 => Reply::MergeCommitted(Box::new(crate::daemon::commit::merged(&mut input)?)),
             19 => Reply::Conflict(Box::new(crate::daemon::commit::report(&mut input)?)),
             20 => Reply::Sdk(crate::sdk::value(&mut input, 0)?),
             21 => Reply::SdkRefused(crate::sdk::refusal(&mut input)?),
             3 => Reply::Status(Box::new(status(&mut input)?)),
-            13 => {
-                let mut value = status(&mut input)?;
-                value.kernel = Some(mount(&mut input)?);
-                Reply::Status(Box::new(value))
-            }
-            4 => Reply::Unmounted(token(&mut input)?),
+            4 => Reply::Unmounted(token(&mut input)?, knowledge(&mut input)?),
             29 => Reply::Revoked(token(&mut input)?, u64::from_be_bytes(input.array()?)),
             28 => Reply::UnmountPending(token(&mut input)?, knowledge(&mut input)?),
-            25 => Reply::UnmountedWithCommit(token(&mut input)?, knowledge(&mut input)?),
             24 => Reply::Drained(token(&mut input)?),
             7 => Reply::Refused(refusal(&mut input)?),
-            10 => Reply::Ready(Box::new(ready(&mut input)?)),
-            11 => {
-                let mut value = status(&mut input)?;
-                if boolean(&mut input)? {
-                    value.kernel = Some(mount(&mut input)?);
-                }
-                Reply::Located(Box::new(value))
-            }
-            // Tags 12 and 15 are retired. Never reinterpret an old teardown reply.
             14 => Reply::ForceUnmounted(Box::new(forced(&mut input)?)),
             _ => return Err(ControlError("control reply")),
         };
@@ -206,11 +183,8 @@ fn put_refusal(out: &mut Writer, value: &ControlRefusal) -> Result<(), ControlEr
         ControlCode::Unknown => 7,
     })?;
     out.blob(value.phase.as_bytes())?;
-    out.byte(u8::from(value.moved.is_some()))?;
-    if let Some(moved) = &value.moved {
-        put_moved(out, moved)?;
-    }
-    put_publication(out, &value.published)?;
+    out.optional(value.moved.as_ref(), put_moved)?;
+    out.optional(value.published.as_ref(), put_outcome)?;
     out.blob(value.detail.as_bytes())
 }
 fn refusal(input: &mut Reader<'_>) -> Result<ControlRefusal, ControlError> {
@@ -225,11 +199,7 @@ fn refusal(input: &mut Reader<'_>) -> Result<ControlRefusal, ControlError> {
         _ => return Err(ControlError("control refusal code")),
     };
     let phase = input.text(64)?;
-    let moved = if boolean(input)? {
-        Some(moved(input)?)
-    } else {
-        None
-    };
+    let moved = input.optional(moved)?;
     if (code == ControlCode::HeadMoved) != moved.is_some() {
         return Err(ControlError("control conflict fields"));
     }
@@ -237,7 +207,7 @@ fn refusal(input: &mut Reader<'_>) -> Result<ControlRefusal, ControlError> {
         code,
         phase,
         moved,
-        published: publication(input)?,
+        published: input.optional(outcome)?,
         detail: input.text(2048)?,
     })
 }
@@ -252,33 +222,17 @@ fn put_status(out: &mut Writer, value: &WorkspaceStatus) -> Result<(), ControlEr
         Activity::LocalFailure => 5,
         Activity::Attaching => 6,
     })?;
-    out.put(&value.epoch.to_be_bytes())?;
-    out.byte(u8::from(value.epoch_saturated))?;
-    put_publication(out, &value.published)?;
-    if value.local.is_some() == value.local_failure.is_some() {
-        return Err(ControlError("engine observation disposition"));
-    }
+    out.optional(value.published.as_ref(), put_outcome)?;
     out.byte(u8::from(value.local.is_some()))?;
-    match (&value.local, &value.local_failure) {
-        (Some(local), _) => {
-            out.put(&local.revision.to_be_bytes())?;
-            out.put(&local.active.to_be_bytes())?;
-            put_generation(out, local.captured)?;
-            put_generation(out, local.captured_revision)?;
-            out.put(&local.base_root)?;
-            out.put(&local.dirty_inodes.to_be_bytes())?;
-            out.put(&local.dirty_directory_entries.to_be_bytes())?;
-            out.byte(u8::from(local.closed))?;
-            out.put(&local.base_readers.to_be_bytes())?;
-        }
-        (None, Some(failure)) => put_refusal(out, failure)?,
-        (None, None) => unreachable!("checked engine observation disposition"),
+    if let Some(local) = &value.local {
+        out.put(&local.base_root)?;
+        out.put(&local.dirty_inodes.to_be_bytes())?;
+        out.put(&local.dirty_directory_entries.to_be_bytes())?;
     }
-    out.byte(u8::from(value.broken.is_some()))?;
-    if let Some(cause) = &value.broken {
-        out.blob(cause.as_bytes())?;
-    }
-    Ok(())
+    out.optional(value.broken.as_ref(), |out, cause| {
+        out.blob(cause.as_bytes())
+    })?;
+    out.optional(value.kernel.as_ref(), put_mount)
 }
 fn status(input: &mut Reader<'_>) -> Result<WorkspaceStatus, ControlError> {
     let token = token(input)?;
@@ -292,55 +246,22 @@ fn status(input: &mut Reader<'_>) -> Result<WorkspaceStatus, ControlError> {
         6 => Activity::Attaching,
         _ => return Err(ControlError("control activity")),
     };
-    let epoch = u64::from_be_bytes(input.array()?);
-    let epoch_saturated = boolean(input)?;
-    let published = publication(input)?;
-    let (local, local_failure) = if boolean(input)? {
-        (
-            Some(LocalObservation {
-                revision: i64::from_be_bytes(input.array()?),
-                active: i64::from_be_bytes(input.array()?),
-                captured: generation(input)?,
-                captured_revision: generation(input)?,
-                base_root: input.array()?,
-                dirty_inodes: u64::from_be_bytes(input.array()?),
-                dirty_directory_entries: u64::from_be_bytes(input.array()?),
-                closed: boolean(input)?,
-                base_readers: u64::from_be_bytes(input.array()?),
-            }),
-            None,
-        )
-    } else {
-        (None, Some(refusal(input)?))
-    };
-    let broken = match boolean(input)? {
-        true => Some(input.text(2048)?),
+    let published = input.optional(outcome)?;
+    let local = match boolean(input)? {
+        true => Some(LocalObservation {
+            base_root: input.array()?,
+            dirty_inodes: u64::from_be_bytes(input.array()?),
+            dirty_directory_entries: u64::from_be_bytes(input.array()?),
+        }),
         false => None,
     };
     Ok(WorkspaceStatus {
         token,
         binding,
         activity,
-        epoch,
-        epoch_saturated,
         published,
         local,
-        local_failure,
-        broken,
-        kernel: None,
+        broken: input.optional(|input| input.text(2048))?,
+        kernel: input.optional(mount)?,
     })
-}
-fn put_generation(out: &mut Writer, value: Option<i64>) -> Result<(), ControlError> {
-    out.byte(u8::from(value.is_some()))?;
-    if let Some(value) = value {
-        out.put(&value.to_be_bytes())?;
-    }
-    Ok(())
-}
-fn generation(input: &mut Reader<'_>) -> Result<Option<i64>, ControlError> {
-    if boolean(input)? {
-        Ok(Some(i64::from_be_bytes(input.array()?)))
-    } else {
-        Ok(None)
-    }
 }

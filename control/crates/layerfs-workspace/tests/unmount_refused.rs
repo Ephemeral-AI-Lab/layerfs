@@ -8,8 +8,7 @@ use layerfs_history::{
 use layerfs_home::{disk::paths, secret::keys};
 use layerfs_protocol::daemon::{
     Activity, Answer, Call as ControlCall, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus,
-    MountPhase, MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus,
-    WorkspaceToken,
+    MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -42,6 +41,7 @@ fn token() -> WorkspaceToken {
 fn status() -> WorkspaceStatus {
     let root = ObjectId::for_bytes(b"unmount refused root");
     let receipt = MountReceipt {
+        route: layerfs_protocol::provision::daemon_setup::KernelRoute::Fuse,
         mount: 1,
         root: 1,
         mount_id: 1,
@@ -77,22 +77,17 @@ fn status() -> WorkspaceStatus {
             profile: layerfs_content::filesystem::profile_id(),
         },
         activity: Activity::Idle,
-        epoch: 1,
-        epoch_saturated: false,
         published: None,
-        local: None,
-        // a Status record carries an engine observation or its refusal
-        local_failure: Some(refusal("observe")),
+        local: None, // the engine refused the observation
         broken: None,
         kernel: Some(MountStatus {
-            phase: MountPhase::Ready,
+            mounted: true,
             ready: Some(ReadyMount {
                 token: token(),
                 directory: MOUNT.to_owned(),
                 receipt,
             }),
             detached: false,
-            work: None,
         }),
     }
 }
@@ -131,8 +126,6 @@ fn serve(stream: TcpStream, code: ControlCode, phase: &'static str, seen: &Sent)
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),
@@ -151,9 +144,9 @@ fn serve(stream: TcpStream, code: ControlCode, phase: &'static str, seen: &Sent)
             }
             Request::DetachRevoked(token, 17) => {
                 note("destroy");
-                Reply::Unmounted(token)
+                Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
             }
-            Request::CommitAttempt(_, attempt) => {
+            Request::Commit(_, Some(attempt)) => {
                 assert_eq!(attempt.as_slice(), &[0xab; 16]);
                 note("commit");
                 Reply::Refused(refusal("commit:writeback"))
@@ -164,14 +157,18 @@ fn serve(stream: TcpStream, code: ControlCode, phase: &'static str, seen: &Sent)
                 ..
             } => match *request {
                 // `--detail`: the Commit's own reply beside its telemetry
-                Request::CommitAttempt(_, attempt) => {
+                Request::Commit(_, Some(attempt)) => {
                     assert_eq!(attempt.as_slice(), &[0xab; 16]);
                     note("detail");
                     Reply::Observed {
-                        reply: Box::new(Reply::Committed(CommitOutcome::UpToDate {
-                            head: None,
-                            root: ObjectId::for_bytes(b"unmount refused root"),
-                        })),
+                        reply: Box::new(Reply::Committed {
+                            outcome: CommitOutcome::UpToDate {
+                                head: None,
+                                root: ObjectId::for_bytes(b"unmount refused root"),
+                            },
+                            merged: None,
+                            folded: false,
+                        }),
                         telemetry: SdkValue::map([(
                             "timing",
                             SdkValue::map([("nodes", SdkValue::List(vec![commit_node()]))]),
@@ -301,7 +298,6 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
             gid: 1000,
         },
         controls: Controls::new(dial.open().unwrap(), dial),
-        mounts: Default::default(),
     });
     SANDBOXES
         .lock()

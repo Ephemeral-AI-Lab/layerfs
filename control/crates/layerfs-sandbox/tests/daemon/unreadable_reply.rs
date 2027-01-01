@@ -41,13 +41,16 @@ fn an_unreadable_status_is_failed_with_the_doctor_as_fix() {
 
 #[test]
 fn an_unreadable_commit_answer_leaves_its_outcome_unknown() {
-    let commit = Request::Commit(CommitControl {
-        caller: None,
-        token: token(),
-        force: false,
-        message: None,
-        expected: None,
-    });
+    let commit = Request::Commit(
+        CommitControl {
+            caller: None,
+            token: token(),
+            force: false,
+            message: None,
+            expected: None,
+        },
+        None,
+    );
     let refused = refusal(&unreadable(commit)).unwrap();
     assert_eq!(refused.code, "Unknown");
     assert_eq!(refused.detail.get_text("outcome"), Some("unknown"));
@@ -70,18 +73,30 @@ fn an_sdk_refusal_passes_through_only_for_attach_with_and_drain() {
         request,
         cause: OperationCause::Unexpected(Reply::SdkRefused(unsupported.clone())),
     };
-    let attach = Request::AttachWith {
-        token: token(),
-        writeback: true,
-        name: None,
-        target: None,
-        allow_other: false,
+    let mount_wb = Request::Mount {
+        workspace: token().workspace,
+        target: layerfs_protocol::daemon::BindTarget::Id(
+            layerfs_history::BranchId::from_authority([4; 16]),
+        ),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions {
+            writeback: true,
+            ..Default::default()
+        },
     };
-    assert_eq!(refusal(&answered(attach)), Some(unsupported.clone()));
+    let mount_plain = Request::Mount {
+        workspace: token().workspace,
+        target: layerfs_protocol::daemon::BindTarget::Id(
+            layerfs_history::BranchId::from_authority([4; 16]),
+        ),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
+    };
+    assert_eq!(refusal(&answered(mount_wb)), Some(unsupported.clone()));
     assert_eq!(
         refusal(&answered(Request::Drain(token()))),
         Some(unsupported.clone())
     );
     assert_eq!(refusal(&answered(Request::Status(token()))), None);
-    assert_eq!(refusal(&answered(Request::Attach(token()))), None);
+    assert_eq!(refusal(&answered(mount_plain)), None);
 }

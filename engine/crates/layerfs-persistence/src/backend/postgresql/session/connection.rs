@@ -215,8 +215,8 @@ impl Drop for State {
 #[derive(Clone)]
 pub(crate) struct Connector {
     pub(super) config: Config,
-    /// The selection's `closes_after`.
-    pub(super) closes_after: Option<Duration>,
+    /// The selection's `closes_at`.
+    pub(super) closes_at: Option<Instant>,
     /// Ends every connection of this connector's session, for good.
     pub(crate) stop: super::driver::Stop,
 }
@@ -249,7 +249,7 @@ impl Connector {
         }
         Ok(Self {
             config,
-            closes_after: selection.closes_after,
+            closes_at: selection.closes_at,
             stop: Default::default(),
         })
     }
@@ -802,6 +802,12 @@ impl Session {
             .lock()
             .ok()
             .is_some_and(|ops| ops.contains_key(op))
+    }
+
+    /// Every op this session holds advisory keys for.
+    pub(crate) fn held_op_ids(&self) -> Result<Vec<Vec<u8>>, BackendError> {
+        let held = self.held_ops.lock().map_err(|_| BackendError::Unknown)?;
+        Ok(held.keys().map(|op| op.to_vec()).collect())
     }
 
     /// Closes this session's admission queue and any lazy mount admission peer.

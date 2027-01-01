@@ -3,35 +3,8 @@
 <What is measured>: **<main> → <change> (<percent>)**.
 Paid with: <what got worse and by how much, or nothing measured got worse>.
 
-## Why it was slow
-
-<One sentence with a count: which step did how much of what, and why.>
-
-## Architecture
-
-<Copy the diagram of your scenario from guides/perf-scenarios.md and put your
-measured counts in. This one is the default. Add a second only when it answers
-another question.>
-
-```text
-<what runs, and how many>
-
-BEFORE
- +---------+  <count> +---------+  <count> +---------+  <count> +---------+
- | program | -------> | kernel  | -------> | daemon  | =======> | Store   |
- +---------+   calls  +---------+ requests +---------+   trips  +---------+
-
-AFTER
- +---------+  <count> +---------+  <count> +---------+  <count> +---------+
- | program | -------> | kernel  | -------> | daemon* | =======> | Store   |
- +---------+   calls  +---------+ requests +---------+   trips  +---------+
-                                                |
-                                 +-----------------------------+
-                                 | <what changed, its limit>   |
-                                 +-----------------------------+
-
-* changed   + new   - removed       ---> same machine   ===> network or disk
-```
+<The diagram goes in Before and after: copy your scenario's from
+guides/perf-scenarios.md and put your measured counts in.>
 
 | | Before | After |
 | --- | --- | --- |

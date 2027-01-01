@@ -1,10 +1,13 @@
 //! Actual Linux daemon binary, protected config and direct Store installation.
 #![cfg(target_os = "linux")]
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[path = "../support/daemon_binary.rs"]
 mod daemon_binary;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{ControlCode, DaemonPhase, HelloRequest, Reply, Request};
 use layerfs_protocol::{
@@ -60,8 +63,6 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
         limits: DaemonLimits {
             connections: 2,
             handshake_ms: 3000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 64 * 1024,
             namespaces: 8,
             pager_kib: 1024,
@@ -120,8 +121,6 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
         other => panic!("{other:?}"),
     };
     assert_eq!(observed.phase, DaemonPhase::InstallPending);
-    assert!(observed.overlay_sqlite.is_some());
-    assert!(observed.store_sqlite.is_none());
     assert_eq!(
         pending.call(Request::EndSession).unwrap(),
         Reply::SessionEnded
@@ -141,7 +140,6 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
         other => panic!("{other:?}"),
     };
     assert_eq!(ready.phase, DaemonPhase::ControlReady);
-    assert_eq!(ready.store_sqlite, installed.manifest.daemon_sqlite);
     assert!(
         matches!(control.call(Request::Hello(HelloRequest {expected_instance:Some([99;32]),wait_for_store:false})).unwrap(), Reply::Refused(v) if v.code == ControlCode::Invalid)
     );
@@ -157,7 +155,7 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
     // The real binary's Commit of an unchanged Workspace: the same root, no
     // new Commit record.
     assert!(
-        matches!(control.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token: bound.token, force: false, message: None, expected: None })).unwrap(), Reply::Committed(layerfs_history::CommitOutcome::UpToDate { head: None, root }) if root == bound.binding.effective_root)
+        matches!(control.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token: bound.token, force: false, message: None, expected: None }, None)).unwrap(), Reply::Committed { outcome: layerfs_history::CommitOutcome::UpToDate { head: None, root }, merged: None, folded: false } if root == bound.binding.effective_root)
     );
     let after = layerfs_sandbox::internal::workspace(&mut control)
         .status(bound.token)
@@ -166,8 +164,11 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
     assert_eq!(after.activity, before.activity);
     let history = support::commits(&installed.manifest, bound.binding.branch.id, 1);
     assert!(history.records.is_empty());
+    let ticket = layerfs_sandbox::internal::workspace(&mut control)
+        .revoke_for_unmount(bound.token)
+        .unwrap();
     layerfs_sandbox::internal::workspace(&mut control)
-        .release_unattached(bound.token)
+        .detach_revoked(bound.token, ticket)
         .unwrap();
     assert_eq!(
         control.call(Request::EndSession).unwrap(),
@@ -179,7 +180,7 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
         ended.send.send(b"cannot reset ended session"),
         Err(duplex::ChannelError::Quarantined)
     ));
-    println!("DAEMON_APPLICATION direct_store=true overlay_sqlite={} store_sqlite={} logical_bind=true kernel_fuse_ready=false sealed_source_absent=true session_end=true", ready.overlay_sqlite.unwrap(), ready.store_sqlite.unwrap());
+    println!("DAEMON_APPLICATION direct_store=true logical_bind=true kernel_fuse_ready=false sealed_source_absent=true session_end=true");
     // Explicit test process stop is crash scope; logical Workspace close was proved above.
     drop(child);
     f.cleanup();

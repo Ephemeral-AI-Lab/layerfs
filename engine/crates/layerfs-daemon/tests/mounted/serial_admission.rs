@@ -148,19 +148,19 @@ fn serial_writer_hold_has_a_real_inclusive_upper_observation() {
 fn busy_initial_reservation_has_no_kernel_mount_effect() {
     use layerfs_history::HistoryError;
     let rig = Rig::new("issue319-attach-busy");
-    let token = rig.harness.bind(1);
     let held = HeldWriter::acquire(&rig.fixture.config.path);
-    let attach = rig.harness.try_attach(token);
-    let busy = matches!(&attach, Err(Failure::History(error)) if matches!(error.cause(),HistoryError::Busy));
-    let status = rig.harness.status(token);
-    let unattached = status
-        .kernel
-        .as_ref()
-        .is_some_and(|value| value.phase == layerfs_protocol::daemon::MountPhase::Unattached);
+    let mounted = rig.harness.try_mount_with(1, false);
+    let busy = matches!(
+        &mounted,
+        Err(Failure::Bind(error)) if matches!(error.error, layerfs_store_service::store::BindError::History(ref h) if matches!(h.cause(), HistoryError::Busy))
+    ) || matches!(&mounted, Err(Failure::History(error)) if matches!(error.cause(), HistoryError::Busy));
     held.release();
-    drop(attach);
-    rig.harness.release(token).unwrap();
+    drop(mounted);
+    assert_eq!(
+        rig.harness.service.workspaces(),
+        Some(0),
+        "no engine/kernel mount after Busy"
+    );
     rig.finish();
-    assert!(busy, "initial reservation preserves exact Busy");
-    assert!(unattached, "no engine/kernel mount after initial Busy");
+    assert!(busy, "busy Store preserves exact Busy");
 }

@@ -189,7 +189,6 @@ apply to people and agents for every change.
 | **evidence block** | the part of an issue or pull request body that `scripts/evidence.py` writes from the tagged calls; nobody edits it |
 | **trailers** | three `LayerFS-…` lines that end the git commit message and name the evidence |
 | **final checks** | the `workspace exec` calls on the task Branch after its last change: the tests the pull request reports |
-| **type block** | the part of a pull request body that differs by type, from [templates/pr-block](templates/pr-block/) |
 | **mini benchmark** | a small script and result for one issue, in the repository's `perf/` folder ([guide](guides/mini-bench.md)) |
 | `<n>` | the issue number |
 | `<repo>` | the GitHub repository's name: `layerfs`, `dsh-layerfs`, `layerfs-project` |
@@ -278,6 +277,8 @@ A report without a change is steps 1 to 3 and 5, then
   the same check and labels what fails `needs-evidence`
   ([the triage check](contribute/issue.md#the-triage-check)).
 - The pull request has everything its type page lists under **Bring**.
+- Its body opens with what goes wrong, then before and after with a
+  [diagram](guides/diagrams.md) and a table, so a reader needs nothing else to follow it.
 - Its head commit ends in the trailers `make` printed, and its body has an
   `Agent review report` that names that head commit in full, what was tried,
   and a disposition for every finding.
@@ -293,5 +294,5 @@ A report without a change is steps 1 to 3 and 5, then
 | `contribute/` | [issue](contribute/issue.md), [pull request](contribute/pull-request.md), [evidence](contribute/evidence.md): the author's steps |
 | `maintain/` | [weekly](maintain/weekly.md): the weekly benchmark run |
 | `guides/` | [public changes](guides/public-changes.md), [test time](guides/tests.md), [mini benchmark](guides/mini-bench.md), [perf scenarios](guides/perf-scenarios.md), [trade-offs](guides/trade-offs.md), [diagrams](guides/diagrams.md): how to classify, test, measure and draw |
-| `templates/` | [pr-body.md](templates/pr-body.md), one [issue](templates/issue/) body and one [pull request block](templates/pr-block/) per type, and one for a public change |
+| `templates/` | [pr-body.md](templates/pr-body.md), one [issue](templates/issue/) body per type, and a [block](templates/pr-block/) for `perf` and for a public change |
 | `scripts/` | [evidence.py](scripts/evidence.py): `make` and `check`; `--help` lists every option |

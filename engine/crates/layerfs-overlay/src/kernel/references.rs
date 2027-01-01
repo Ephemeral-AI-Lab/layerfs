@@ -14,6 +14,9 @@ impl Overlay {
             return Err(OverlayError::Invalid("zero kernel root"));
         }
         integer(root)?;
+        if self.unfollowed.get() {
+            self.forget_places()?;
+        }
         self.atomic(|| {
             self.live()?;
             let held = self.open.borrow().mount;
@@ -33,7 +36,7 @@ impl Overlay {
                 self.open.borrow_mut().naming.put((), owner);
             }
             self.insert_kernel_lookup(mount, root, 0)?;
-            self.set_kernel_parent(mount, root, root, &[])?;
+            self.set_kernel_parent(mount, root, (root, true), &[])?;
             Ok(mount)
         })
     }
@@ -182,11 +185,9 @@ impl Overlay {
     }
     /// Exact no-reply kernel decrement. Failure retains the original caller's
     /// record; it never compensates an unavailable send/delivery outcome.
-    pub fn kernel_forget(&self, mount: KernelMount, serial: u64, count: u64) -> OverlayResult<()> {
-        self.kernel_forget_owner(mount, serial, count, None)
-    }
-    /// An abandoned recovered reference may release only the lookup owner
-    /// that supplied it. A last unlink can already have retired that owner.
+    /// An abandoned recovered reference (`lookup_owner`) may release only the
+    /// lookup owner that supplied it. A last unlink can already have retired
+    /// that owner.
     pub fn kernel_forget_owner(
         &self,
         mount: KernelMount,

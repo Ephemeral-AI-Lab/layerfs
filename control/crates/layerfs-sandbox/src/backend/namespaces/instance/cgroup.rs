@@ -18,7 +18,7 @@
 //! no-internal-process rule lets it give the leaf and its Workspace groups
 //! the memory and pids controllers it has, and a Workspace's memory and
 //! processes can be read; its own files still count all of them.
-use crate::ContainerId;
+use crate::{runtime::stop, ContainerId, Stop};
 use std::{
     fs,
     io::{self, Write},
@@ -263,10 +263,12 @@ pub(crate) fn remove_exec(directory: &Path) {
 
 /// Removes the group of Workspace `workspace`'s commands below Sandbox group
 /// `sandbox`, with the empty command groups left in it, once the Workspace
-/// is gone: no command of it starts any more. A group something still runs
-/// in stays, and ends with its Sandbox.
+/// is gone: no command of it starts any more. What is still in it is killed
+/// first: a process that waits for a caller stopped before it recorded it.
 pub(crate) fn remove_workspace(sandbox: &Path, workspace: &str) -> io::Result<()> {
-    remove_tree(&workspace_path(sandbox, workspace))
+    let path = workspace_path(sandbox, workspace);
+    stop::kill(&Stop::Cgroup { path: path.clone() })?;
+    remove_tree(&path)
 }
 
 /// One command's group as its stop handle names it (`crate::runtime::cancel`).

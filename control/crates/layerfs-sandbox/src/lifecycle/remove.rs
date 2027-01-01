@@ -249,6 +249,13 @@ pub(super) fn removed_held(
             turn,
         )
     };
+    // what stopped it is told as it is: nothing is left to do under a lock
+    let stopped = match stopped {
+        Err(refusal) if refusal.code != "NoSuchSandbox" => {
+            return Err(shown(refusal, &handle_of));
+        }
+        stopped => stopped,
+    };
     let _lock = layerfs_home::lock::home::take(home)?;
     // on `native` the Sandbox's own side removed the folder already
     let dir = record.dir(home);
@@ -321,7 +328,7 @@ pub(super) fn removed_held(
         // daemon its side found gone or stopped (`containerGone`) proves its
         // mounts dead: any other `NoSuchSandbox` (no started record, no
         // daemon keys) inspected no runtime, so no tombstone is written
-        Err(refusal) if refusal.code == "NoSuchSandbox" => {
+        Err(refusal) => {
             phase(events, "delete", None);
             let _ = crate::lifecycle::registry::forget(&record.dir(home));
             let reclaimed: Vec<String> = match refusal.detail.get("left") {
@@ -348,7 +355,6 @@ pub(super) fn removed_held(
             done(events);
             Ok(Removed::AlreadyGone { left })
         }
-        Err(refusal) => Err(shown(refusal, &handle_of)),
     }
 }
 

@@ -120,6 +120,9 @@ impl Workspace {
         {
             return Err((error.into(), prepared));
         }
+        if !prepared.merged.is_empty() {
+            overlay.installed_merge();
+        }
         // No fallible work follows known SQL success; old immutable plans own
         // their separate client/root and do not observe this pointer change.
         // A scoped preparer may carry an operation-local provider and its

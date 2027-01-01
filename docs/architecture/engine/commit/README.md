@@ -41,6 +41,14 @@ phase is a telemetry child (`uptodate.state`, `capture`, `producer`, `begin`,
 `live`, `publish`, `install`; a merge adds `merge.changed`, an in-lane
 step `merge.lane.changed`, and a fused Commit `publish.fused`).
 
+After the first Save, the Commit thread advances the same candidate through
+the remaining head checks. A definite fused miss checks once before the lane.
+The lane checks once for any intervening change. Each move gets a separate
+Save, counts from the preceding result to the untimed merge root, records
+directory bindings and checks changed serials against the stored result.
+An early validation can be reused only for the same head, base, effective
+root, scope, profile and candidate. A conflict skips publication.
+
 A Commit over its bound head is fused (#768 stage 2,
 [`fused.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/fused.rs)):
 step 3 reads no head and `Save::finish_prepared` holds the Save's last

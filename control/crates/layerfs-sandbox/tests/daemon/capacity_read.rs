@@ -154,8 +154,6 @@ fn serve(stream: TcpStream, answer: Behavior, seen: &Seen) {
                 Reply::Hello(DaemonStatus {
                     instance: DAEMON_INSTANCE,
                     phase: DaemonPhase::ControlReady,
-                    overlay_sqlite: Some("3.51.0".into()),
-                    store_sqlite: Some("3.51.0".into()),
                     store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                     build: layerfs_protocol::daemon::DaemonBuild {
                         stamp: "unknown".to_owned(),
@@ -355,7 +353,6 @@ fn the_worker_s_side_reads_the_capacity_model() {
             gid: 1000,
         },
         controls: Controls::new(dial(endpoint).open().unwrap(), dial(endpoint)),
-        mounts: Default::default(),
     };
     (layerfs_sandbox::lifecycle::registry::SANDBOXES.lock())
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -424,7 +421,6 @@ fn a_process_ends_the_sessions_of_the_sandboxes_it_reached() {
             gid: 1000,
         },
         controls: Controls::new(first, dial),
-        mounts: Default::default(),
     });
     let key = (directory.clone(), "shop".to_owned());
     SANDBOXES.lock().unwrap().insert(key.clone(), state);

@@ -63,9 +63,6 @@ pub fn setup(
         limits: DaemonLimits {
             connections: DAEMON_CONNECTIONS,
             handshake_ms: 2000,
-            // Retained for the `LFSD\x09` layout; ignored by the daemon.
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 3_600_000,
             // The daemon's shared immutable-object cache: a fixed bound, the
             // daemon's own default. 64 KiB held too few directory and inode
             // pages for lookups in a large directory to stay resident
@@ -377,7 +374,8 @@ pub fn close_held(
     }
     let Some(recorded) = crate::record::discovery::started(directory)? else {
         if crate::lifecycle::destroy::in_progress(directory)? {
-            return resumed_close(host, &id, directory, Vec::new(), Vec::new());
+            let destroyed = crate::lifecycle::destroy::resume(host, directory)?;
+            return removal_answer(&id, Some(Vec::new()), destroyed);
         }
         return Err(refused(
             "NoSuchSandbox",
@@ -419,68 +417,54 @@ pub fn close_held(
     // gone process needs no control connection; a live one must disclose its
     // Workspace bindings for a non-force close. A forced close explicitly
     // stops a live process even when its operation connection fails.
-    let stores = crate::record::discovery::daemon_stores(directory)?;
+    let mut validated = crate::lifecycle::destroy::validate(host, directory)?;
     let deadline = std::time::Instant::now() + CLOSE_STATUS_WAIT;
-    let mut mounted: Vec<(String, String)> = Vec::new();
-    let mut bound = Vec::new();
+    let mut mounted = Vec::new();
     let mut unconfirmed = Vec::new();
-    for store in &stores {
-        let Some(value) = crate::record::discovery::daemon_record(directory, store)? else {
-            continue;
+    for (store, target) in &validated.daemons {
+        let live = || {
+            let key = (directory.to_owned(), store.clone());
+            if let Some(state) = crate::lifecycle::registry::known(&key)? {
+                return Ok(state);
+            }
+            layerfs_store::data::project::record::discovery::private(directory, true)?;
+            let state = crate::record::discovery::open_recorded(
+                host,
+                store,
+                &validated.environment,
+                &target.record,
+                &target.owner,
+                Some(deadline.saturating_duration_since(std::time::Instant::now())),
+            )?;
+            lock(&crate::lifecycle::registry::SANDBOXES)?.insert(key, state.clone());
+            Ok::<_, SdkRefusal>(state)
         };
-        let gone = crate::record::discovery::process_gone(&value);
         if force {
             // Force may stop a daemon without a control answer, but it may
             // not discard that Store's binding cleanup with the connection
             // error. Records supply the intents for a dead or unreachable
             // daemon; cached live bindings add their Branch ids and any
             // daemon-only paths this process already knows.
-            let state = match gone {
-                true => None,
-                false => match crate::lifecycle::registry::daemon_live(host, store) {
-                    Ok(state) => {
-                        // Returning cached process state is not binding
-                        // disclosure. Force still stops after a refusal, but
-                        // the answer must retain the unknown daemon-only
-                        // custody just as it does when reopen itself fails.
-                        Some(state)
-                    }
-                    Err(refusal) => {
-                        unconfirmed.push((store.clone(), refusal.message));
-                        None
-                    }
-                },
-            };
-            if let Some(state) = &state {
-                crate::record::unmount_guard::check_all(state)?;
+            let state = if target.running {
+                live()
+                    .map_err(|why| unconfirmed.push((store.clone(), why.message)))
+                    .ok()
             } else {
-                crate::record::unmount_guard::check_all_in(directory)?;
-            }
-            let mut bindings = recorded_bindings(directory, store)?;
+                None
+            };
+            let bindings = validated.bound.entry(store.clone()).or_default();
             if let Some(state) = &state {
-                for cached in cached_bindings(state)? {
-                    match bindings.iter_mut().find(|known| known.path == cached.path) {
-                        Some(known) => known.bound = cached.bound,
-                        None => bindings.push(cached),
-                    }
-                }
-                if let Err(refusal) = daemon_held(state, deadline, Some(&bindings)) {
+                if let Err(refusal) = daemon_held(state, deadline, Some(bindings)) {
                     unconfirmed.push((store.clone(), refusal.message));
                 }
             }
-            mounted.extend(
-                bindings
-                    .iter()
-                    .map(|binding| (store.clone(), binding.path.clone())),
-            );
-            bound.push((store.clone(), bindings));
+            mounted.extend(bindings.iter().map(|binding| binding.path.clone()));
             continue;
         }
-        if gone {
+        if !target.running {
             continue;
         }
-        let state = crate::lifecycle::registry::daemon_live(host, store)?;
-        let (recoverable, dialable) = crate::record::unmount_guard::check_all(&state)?;
+        let state = live()?;
         // Even with no Workspace records, a cached live daemon must complete
         // a real control operation. Its registry count also closes the other
         // custody gap: a binding known only to the daemon still blocks close.
@@ -490,49 +474,16 @@ pub fn close_held(
         // intent while the SDK's ordinary 60 s admission wait runs out. One
         // shared deadline bounds every daemon's probes (#540).
         let wait = deadline.saturating_duration_since(std::time::Instant::now());
-        let presence = crate::record::discovery::refresh_except_within(&state, &recoverable, wait)?;
-        let mut paths = lock(&state.mounts)?
-            .keys()
-            .filter(|path| !recoverable.contains(path))
-            .cloned()
-            .collect::<Vec<_>>();
-        let present = presence
-            .iter()
-            .filter(|(_, state)| **state == crate::record::discovery::EntryPresence::Present)
-            .count();
-        for (path, state) in presence {
-            if state == crate::record::discovery::EntryPresence::Present
-                && !recoverable.contains(&path)
-                && !paths.contains(&path)
-            {
-                paths.push(path);
-            }
-        }
+        let mut paths = crate::record::discovery::present_within(&state, wait)?;
+        let present = paths.len();
         // These bindings have no record path to name. Their exact labels are
         // less important than retaining their custody and refusing the close.
         paths.extend((0..held.saturating_sub(present)).map(|n| format!("daemon-held-{n}")));
-        bound.push((store.clone(), bound_mounts(&state, &paths)?));
-        mounted.extend(paths.into_iter().map(|path| (store.clone(), path)));
-        // A record a later call may still dial keeps its custody, even when
-        // the daemon reports no mount row for it: a non-force close must
-        // report it instead of stopping the runtime and deleting the
-        // Sandbox (#538).
-        for path in dialable {
-            if !mounted.iter().any(|(_, known)| known == &path) {
-                mounted.push((String::new(), path));
-            }
-        }
+        mounted.extend(paths);
     }
-    // A caller that keeps Workspace records sends the paths it holds; each
-    // record decides one: a pending attempt refuses the close, a terminal
-    // one is skipped, and anything still dialable (or with no record at all)
-    // stays mounted (#538).
     for path in held {
-        if mounted.iter().any(|(_, known)| known == path) {
-            continue;
-        }
-        if crate::record::unmount_guard::held(directory, path)? {
-            mounted.push((String::new(), path.to_owned()));
+        if !mounted.contains(path) {
+            mounted.push(path.clone());
         }
     }
     if !mounted.is_empty() && !force {
@@ -544,11 +495,7 @@ pub fn close_held(
             ),
             detail: SdkValue::map([(
                 "workspaces",
-                SdkValue::List(
-                    (mounted.into_iter())
-                        .map(|(_, path)| SdkValue::Text(path))
-                        .collect(),
-                ),
+                SdkValue::List(mounted.into_iter().map(SdkValue::Text).collect()),
             )]),
         });
     }
@@ -556,21 +503,11 @@ pub fn close_held(
     // force close drains the Workspaces it is about to kill first. A forced
     // unmount may leave its release queued in the daemon it then stops, so
     // each mount intent still left is ended below once the daemon is gone.
-    for (_, path) in &mounted {
+    for path in &mounted {
         drain.drain(host, path, turn);
     }
-    if crate::record::discovery::started(directory)?.is_none() {
-        if crate::lifecycle::destroy::in_progress(directory)? {
-            return resumed_close(host, &id, directory, mounted, bound);
-        }
-        return Err(refused("NoSuchSandbox", format!("Sandbox {id} was closed")));
-    }
-    let destroyed = crate::lifecycle::destroy::destroy(
-        host,
-        directory,
-        crate::lifecycle::destroy::Runtime::Stop(STOP_S),
-        &bound,
-    )?;
+    let mut destroyed =
+        crate::lifecycle::destroy::finish_close(host, directory, validated, STOP_S)?;
     let mut left = unconfirmed
         .into_iter()
         .map(|(store, why)| {
@@ -581,89 +518,15 @@ pub fn close_held(
             ))
         })
         .collect::<Vec<_>>();
-    left.extend(destroyed.left);
-    let handed = crate::lifecycle::mount_intents::handed_destroyed(&destroyed.ending);
-    let mut answer = vec![
-        ("kind", SdkValue::text("Closed")),
-        ("sandbox", SdkValue::text(&id)),
-        (
-            "unknown",
-            SdkValue::List(
-                (mounted.into_iter())
-                    .map(|(_, path)| SdkValue::Text(path))
-                    .collect(),
-            ),
-        ),
-        ("left", SdkValue::List(left)),
-    ];
-    answer.extend(handed.map(|handed| (crate::lifecycle::mount_intents::HANDED, handed)));
-    Ok(SdkValue::Map(
-        (answer.into_iter())
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect(),
-    ))
-}
-
-/// Finishes an interrupted close through its real response shape. There are
-/// no new live bindings on this path; surviving Workspace records are read by
-/// `resume`, while `mounted` and `bound` preserve a post-drain close's answer.
-fn resumed_close(
-    host: &Host,
-    id: &str,
-    directory: &Path,
-    mounted: Vec<(String, String)>,
-    bound: Vec<(String, Vec<crate::lifecycle::mount_intents::Bound>)>,
-) -> Outcome {
-    let destroyed = crate::lifecycle::destroy::resume(host, directory, &bound)?;
-    let handed = crate::lifecycle::mount_intents::handed_destroyed(&destroyed.ending);
-    let mut answer = vec![
-        ("kind", SdkValue::text("Closed")),
-        ("sandbox", SdkValue::text(id)),
-        (
-            "unknown",
-            SdkValue::List(
-                mounted
-                    .into_iter()
-                    .map(|(_, path)| SdkValue::Text(path))
-                    .collect(),
-            ),
-        ),
-        ("left", SdkValue::List(destroyed.left)),
-    ];
-    answer.extend(handed.map(|handed| (crate::lifecycle::mount_intents::HANDED, handed)));
-    Ok(SdkValue::Map(
-        answer
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect(),
-    ))
+    left.append(&mut destroyed.left);
+    destroyed.left = left;
+    removal_answer(&id, Some(mounted), destroyed)
 }
 
 /// The `left` sentence of a close whose retired tombstone of Sandbox `id`
 /// was not written for reason `why` ([`crate::record::unretired`]).
 pub(crate) fn not_retired(id: &str, why: &str) -> SdkValue {
     SdkValue::text(crate::record::unretired(id, why))
-}
-
-/// The Branch and Workspace identity of each of `mounted` this process
-/// holds, read before a forced close drains them; a `held` path it does
-/// not hold is listed with neither, so its answer says so.
-fn bound_mounts(
-    state: &crate::lifecycle::registry::SandboxState,
-    mounted: &[String],
-) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
-    let mounts = lock(&state.mounts)?;
-    Ok((mounted.iter())
-        .map(|path| crate::lifecycle::mount_intents::Bound {
-            path: path.clone(),
-            bound: mounts.get(path).map(|mount| {
-                let bound = &mount.workspace.bound;
-                let workspace = bound.token.workspace.to_bytes();
-                let branch = crate::lifecycle::mount_intents::Branch::Id(bound.binding.branch.id);
-                (workspace, branch)
-            }),
-        })
-        .collect())
 }
 
 /// The bindings a live daemon reports, even when this Sandbox has no
@@ -728,40 +591,6 @@ fn daemon_held(
         }
     }
     Ok(total)
-}
-
-/// Every Workspace binding a Store's records carry, including an Unattached
-/// one and one whose process is already gone. This is the forced close's
-/// mount-intent cleanup when no control answer is available.
-fn recorded_bindings(
-    directory: &Path,
-    store: &str,
-) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
-    Ok(crate::record::discovery::workspaces(directory)?
-        .into_iter()
-        .filter(|(_, record)| record.store() == Some(store))
-        .map(|(file, record)| crate::lifecycle::mount_intents::Bound::from_record(&file, &record))
-        .collect())
-}
-
-/// The live bindings this process already holds, with their Branch ids.
-fn cached_bindings(
-    state: &crate::lifecycle::registry::SandboxState,
-) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
-    let mounts = lock(&state.mounts)?;
-    Ok(mounts
-        .iter()
-        .map(|(path, mount)| {
-            let bound = &mount.workspace.bound;
-            crate::lifecycle::mount_intents::Bound {
-                path: path.clone(),
-                bound: Some((
-                    bound.token.workspace.to_bytes(),
-                    crate::lifecycle::mount_intents::Branch::Id(bound.binding.branch.id),
-                )),
-            }
-        })
-        .collect())
 }
 
 /// Forgets Sandbox `id`, recorded in `directory` (its daemon record
@@ -855,8 +684,8 @@ fn reclaim_held(host: &Host, container: &str, stopped: bool, directory: &Path) -
     let id = host.sandbox()?;
     let Some(value) = crate::record::discovery::started(directory)? else {
         if crate::lifecycle::destroy::in_progress(directory)? {
-            let destroyed = crate::lifecycle::destroy::resume(host, directory, &[])?;
-            return reclaimed(id, destroyed);
+            let destroyed = crate::lifecycle::destroy::resume(host, directory)?;
+            return removal_answer(id, None, destroyed);
         }
         return Err(refused(
             "NoSuchSandbox",
@@ -873,17 +702,30 @@ fn reclaim_held(host: &Host, container: &str, stopped: bool, directory: &Path) -
         host,
         directory,
         crate::lifecycle::destroy::Runtime::Gone { stopped },
-        &[],
     )?;
-    reclaimed(id, destroyed)
+    removal_answer(id, None, destroyed)
 }
 
-fn reclaimed(id: &str, destroyed: crate::lifecycle::destroy::Destroyed) -> Outcome {
-    let mut answer = vec![
-        ("kind", SdkValue::text("Reclaimed")),
-        ("id", SdkValue::text(id)),
-        ("left", SdkValue::List(destroyed.left)),
-    ];
+fn removal_answer(
+    id: &str,
+    mounted: Option<Vec<String>>,
+    destroyed: crate::lifecycle::destroy::Destroyed,
+) -> Outcome {
+    let mut answer = match mounted {
+        Some(paths) => vec![
+            ("kind", SdkValue::text("Closed")),
+            ("sandbox", SdkValue::text(id)),
+            (
+                "unknown",
+                SdkValue::List(paths.into_iter().map(SdkValue::Text).collect()),
+            ),
+        ],
+        None => vec![
+            ("kind", SdkValue::text("Reclaimed")),
+            ("id", SdkValue::text(id)),
+        ],
+    };
+    answer.push(("left", SdkValue::List(destroyed.left)));
     if let Some(ending) = crate::lifecycle::mount_intents::handed_destroyed(&destroyed.ending) {
         answer.push((crate::lifecycle::mount_intents::HANDED, ending));
     }

@@ -2,28 +2,32 @@
 use crate::{
     daemon::history::{boolean, put_token, token},
     daemon::WorkspaceToken,
+    provision::daemon_setup::KernelRoute,
+    provision::daemon_setup::{put_route, route},
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
 /// Longest mount directory a Ready or status record carries.
 pub const MOUNT_DIRECTORY_LIMIT: usize = 1024;
-/// Mount half of one bound Workspace, separate from control activity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum MountPhase {
-    /// Bound, with no kernel mount owned by this incarnation.
-    Unattached = 1,
-    /// One Attach is admitted; its outcome is not yet known.
-    Attaching = 2,
-    /// Mounted, handshake complete and every receive loop serving.
-    Ready = 3,
-    /// A terminal unmount owns this mount. Only MountStatus.detached
-    /// establishes that the kernel or host client has let go.
-    Unmounting = 7,
+/// Attachment options carried by the single [`Request::Mount`](super::Request::Mount) request.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MountOptions {
+    /// Negotiate the kernel writeback cache (`FUSE_WRITEBACK_CACHE`);
+    /// refused `Unsupported` on NFS or when the kernel does not offer it.
+    pub writeback: bool,
+    /// Mount home folder name (#846) instead of the namespace number.
+    pub name: Option<String>,
+    /// Explicit existing empty mount directory (host mode `--path`).
+    pub target: Option<String>,
+    /// Mount with `allow_other` on `fuse-user` (#1207).
+    pub allow_other: bool,
 }
 /// Kernel connection identity and the profile actually negotiated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MountReceipt {
+    /// The kernel route that made this mount. Only a FUSE route has a
+    /// connection; an NFS receipt carries zero connection facts.
+    pub route: KernelRoute,
     /// Engine mount incarnation, unique within its never-reused namespace.
     pub mount: u64,
     /// Engine root serial presented as kernel inode 1.
@@ -67,10 +71,10 @@ impl MountReceipt {
         self.selected & WRITEBACK_CACHE != 0
     }
     /// The kernel side of this mount can hold a write a program has finished:
-    /// the writeback cache, or an NFS client (whose receipt has no FUSE ABI).
+    /// the writeback cache, or an NFS client.
     /// [`Request::Drain`](super::Request::Drain) brings such writes in.
-    pub const fn holds_writes(&self) -> bool {
-        self.writeback() || self.abi_major == 0
+    pub fn holds_writes(&self) -> bool {
+        self.writeback() || self.route == KernelRoute::Nfs
     }
 }
 /// Original Ready acknowledgement: where the Workspace is mounted and how.
@@ -83,47 +87,20 @@ pub struct ReadyMount {
     /// Kernel identity and negotiation facts.
     pub receipt: MountReceipt,
 }
-/// Maintained mount request and loop counters; no scan and no syscall.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct MountWork {
-    /// Receive loops configured for this connection.
-    pub loops_configured: u16,
-    /// Loops that entered service.
-    pub loops_entered: u16,
-    /// Loops that have exited.
-    pub loops_exited: u16,
-    /// Loops known joined.
-    pub loops_joined: u16,
-    /// Requests executing on this mount's plain workers.
-    pub active: u32,
-    /// Requests retained with an original failure or panic.
-    pub retained: u32,
-    /// Requests that reached a disposition.
-    pub completed: u64,
-    /// Kernel frames served on this mount's receive workers.
-    pub served: u64,
-    /// Kernel frames answered inline with no engine or Store work.
-    pub inline: u64,
-    /// Kernel frames refused by declared policy.
-    pub refused: u64,
-    /// Kernel frames answered with a terminal error after receive stopped.
-    pub terminal: u64,
-    /// Bounded lookup-decrement ownership units, distinct from frames.
-    pub forget_units: u64,
-}
 /// Bounded mount block of a status observation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MountStatus {
-    /// Mount lifecycle phase recorded by the control owner.
-    pub phase: MountPhase,
+    /// A ready FUSE session is held or an attached NFS export has not
+    /// begun shutdown. FUSE takes its session before attempting detach.
+    /// Only `detached` confirms the result.
+    pub mounted: bool,
     /// Original Ready receipt while a connection is owned.
     pub ready: Option<ReadyMount>,
     /// Kernel detach is known for the owned connection.
     pub detached: bool,
-    /// Maintained counters while a connection is owned.
-    pub work: Option<MountWork>,
 }
 fn put_receipt(out: &mut Writer, value: &MountReceipt) -> Result<(), ControlError> {
+    put_route(out, value.route)?;
     out.put(&value.mount.to_be_bytes())?;
     out.put(&value.root.to_be_bytes())?;
     out.put(&value.mount_id.to_be_bytes())?;
@@ -147,6 +124,7 @@ fn put_receipt(out: &mut Writer, value: &MountReceipt) -> Result<(), ControlErro
 }
 fn receipt(input: &mut Reader<'_>) -> Result<MountReceipt, ControlError> {
     Ok(MountReceipt {
+        route: route(input)?,
         mount: u64::from_be_bytes(input.array()?),
         root: u64::from_be_bytes(input.array()?),
         mount_id: u64::from_be_bytes(input.array()?),
@@ -188,88 +166,15 @@ pub(crate) fn ready(input: &mut Reader<'_>) -> Result<ReadyMount, ControlError> 
     }
     Ok(value)
 }
-pub(crate) fn put_work(out: &mut Writer, value: &MountWork) -> Result<(), ControlError> {
-    for field in [
-        value.loops_configured,
-        value.loops_entered,
-        value.loops_exited,
-        value.loops_joined,
-    ] {
-        out.put(&field.to_be_bytes())?;
-    }
-    for field in [value.active, value.retained] {
-        out.put(&field.to_be_bytes())?;
-    }
-    for field in [
-        value.completed,
-        value.served,
-        value.inline,
-        value.refused,
-        value.terminal,
-        value.forget_units,
-    ] {
-        out.put(&field.to_be_bytes())?;
-    }
-    Ok(())
-}
-pub(crate) fn work(input: &mut Reader<'_>) -> Result<MountWork, ControlError> {
-    Ok(MountWork {
-        loops_configured: u16::from_be_bytes(input.array()?),
-        loops_entered: u16::from_be_bytes(input.array()?),
-        loops_exited: u16::from_be_bytes(input.array()?),
-        loops_joined: u16::from_be_bytes(input.array()?),
-        active: u32::from_be_bytes(input.array()?),
-        retained: u32::from_be_bytes(input.array()?),
-        completed: u64::from_be_bytes(input.array()?),
-        served: u64::from_be_bytes(input.array()?),
-        inline: u64::from_be_bytes(input.array()?),
-        refused: u64::from_be_bytes(input.array()?),
-        terminal: u64::from_be_bytes(input.array()?),
-        forget_units: u64::from_be_bytes(input.array()?),
-    })
-}
-fn put_optional_work(out: &mut Writer, value: &Option<MountWork>) -> Result<(), ControlError> {
-    out.byte(u8::from(value.is_some()))?;
-    match value {
-        Some(value) => put_work(out, value),
-        None => Ok(()),
-    }
-}
-fn optional_work(input: &mut Reader<'_>) -> Result<Option<MountWork>, ControlError> {
-    if boolean(input)? {
-        Ok(Some(work(input)?))
-    } else {
-        Ok(None)
-    }
-}
 pub(crate) fn put_mount(out: &mut Writer, value: &MountStatus) -> Result<(), ControlError> {
-    out.byte(value.phase as u8)?;
-    out.byte(u8::from(value.ready.is_some()))?;
-    if let Some(ready) = &value.ready {
-        put_ready(out, ready)?;
-    }
-    out.byte(u8::from(value.detached))?;
-    put_optional_work(out, &value.work)
+    out.byte(u8::from(value.mounted))?;
+    out.optional(value.ready.as_ref(), put_ready)?;
+    out.byte(u8::from(value.detached))
 }
 pub(crate) fn mount(input: &mut Reader<'_>) -> Result<MountStatus, ControlError> {
-    let phase = match input.byte()? {
-        1 => MountPhase::Unattached,
-        2 => MountPhase::Attaching,
-        3 => MountPhase::Ready,
-        // Phase tags 4 and 6 are retired.
-        // Older daemons sent 5 after detach and 7 before it.
-        5 | 7 => MountPhase::Unmounting,
-        _ => return Err(ControlError("mount phase")),
-    };
-    let ready = if boolean(input)? {
-        Some(ready(input)?)
-    } else {
-        None
-    };
     Ok(MountStatus {
-        phase,
-        ready,
+        mounted: boolean(input)?,
+        ready: input.optional(ready)?,
         detached: boolean(input)?,
-        work: optional_work(input)?,
     })
 }

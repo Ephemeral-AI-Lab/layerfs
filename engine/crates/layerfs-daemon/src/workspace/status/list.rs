@@ -3,7 +3,7 @@
 //! Workspaces alone, it reads the project first and takes only its Workspaces.
 use super::super::{registry::Entry, Service};
 use crate::operator::{self, WorkspaceView};
-use layerfs_protocol::daemon::{Activity, MountPhase, Reply};
+use layerfs_protocol::daemon::{Activity, Reply};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
 
 pub(super) fn activity(value: Activity) -> &'static str {
@@ -89,14 +89,14 @@ impl Service {
                     workspace: layerfs_store_service::lookup::hex(&workspace.identity().to_bytes()),
                     namespace: route.namespace(),
                     activity: activity(state),
-                    mounted: kernel.phase == MountPhase::Ready,
+                    mounted: kernel.mounted,
                     broken,
                     directory: kernel
                         .ready
                         .filter(|_| !kernel.detached)
                         .map(|r| r.directory),
                     revision: observed.map(|s| s.revision),
-                    dirty: observed.map(|s| (s.dirty_inodes, s.dirty_directory_entries)),
+                    dirty: observed.map(|s| s.uncommitted()),
                     pending_merge: pending
                         || observed
                             .is_some_and(|s| s.base_root != *binding.effective_root.as_bytes()),

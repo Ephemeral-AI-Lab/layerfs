@@ -21,13 +21,6 @@ use std::{
     time::Duration,
 };
 
-/// Receive loops per connection: one per receive slot. A loop runs its
-/// request itself, its owner job and Store reads included, so a request
-/// waiting on a Store read holds its loop and a second loop lets another
-/// request proceed meanwhile. Their owner jobs still take the one Workspace
-/// lock in turn.
-pub const RECEIVE_LOOPS: usize = crate::RECEIVE_SLOTS;
-
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     /// A new directory created by this attach; an existing path is refused.
@@ -120,9 +113,6 @@ impl KernelSession {
     pub fn directory(&self) -> &Path {
         &self.directory
     }
-    pub const fn mounting(&self) -> Mounting {
-        self.mounting
-    }
     /// True only for this connection. A different mount or a failed scan is
     /// never evidence that the original path can be detached or removed.
     pub fn is_ours_mounted(&self) -> io::Result<bool> {
@@ -192,11 +182,11 @@ impl KernelSession {
     }
     /// The forced abort/stop facts; only forced teardown reads them, after
     /// it ran.
-    pub(super) fn forced(&self) -> Option<Forced> {
-        Some(Forced {
+    pub(super) fn forced(&self) -> Forced {
+        Forced {
             abort: self.aborted.get().copied(),
             terminal_replies: self.fence.terminal_replies(),
-        })
+        }
     }
 }
 /// Maintained observations of one connection, independent of who owns it.
@@ -227,7 +217,7 @@ impl SessionObserver {
             loops,
             serving: !detached
                 && loops.is_some_and(|loops| {
-                    loops.phase == SessionPhase::Serving && loops.entered == RECEIVE_LOOPS
+                    loops.phase == SessionPhase::Serving && loops.entered == crate::RECEIVE_SLOTS
                 }),
             detached,
             work: self.queue.work(),
@@ -296,25 +286,23 @@ impl std::error::Error for AttachFailure {
 /// `/proc/self/mountinfo` still lists this product's mount at `directory`.
 pub struct StillMounted {
     pub session: KernelSession,
-    pub mounting: Mounting,
-    pub directory: PathBuf,
     pub detach_error: Option<Errno>,
-    pub forced: Option<Forced>,
+    pub forced: Forced,
 }
 impl StillMounted {
     /// Manual shell command for an operator to clear the stubborn mount.
     pub fn manual_hint(&self) -> String {
-        match self.mounting {
-            Mounting::Direct => format!("umount -l {}", self.directory.display()),
-            Mounting::User => format!("fusermount3 -uz {}", self.directory.display()),
+        match self.session.mounting {
+            Mounting::Direct => format!("umount -l {}", self.session.directory.display()),
+            Mounting::User => format!("fusermount3 -uz {}", self.session.directory.display()),
         }
     }
 }
 impl fmt::Debug for StillMounted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StillMounted")
-            .field("mounting", &self.mounting)
-            .field("directory", &self.directory)
+            .field("mounting", &self.session.mounting)
+            .field("directory", &self.session.directory)
             .field("detach_error", &self.detach_error)
             .field("forced", &self.forced)
             .finish_non_exhaustive()
@@ -326,20 +314,20 @@ impl fmt::Display for StillMounted {
             Some(Errno::ESTALE) => write!(
                 f,
                 "cannot verify original mount identity or detach at {}; check the mount table",
-                self.directory.display()
+                self.session.directory.display()
             ),
             Some(errno) => write!(
                 f,
                 "mount point {} is still mounted after forced abort and lazy detach ({errno}); \
                  detach manually with `{}`",
-                self.directory.display(),
+                self.session.directory.display(),
                 self.manual_hint()
             ),
             None => write!(
                 f,
                 "mount point {} is still mounted after forced abort and lazy detach; \
                  detach manually with `{}`",
-                self.directory.display(),
+                self.session.directory.display(),
                 self.manual_hint()
             ),
         }
@@ -392,8 +380,8 @@ pub struct Drained {
     /// The one removal attempt of the now unmounted directory; `Ok` with
     /// no attempt for an adopted directory, which is kept.
     pub removed: io::Result<()>,
-    /// Present when forced abort/stop ran on this connection.
-    pub forced: Option<Forced>,
+    /// The forced abort/stop that ran on this connection.
+    pub forced: Forced,
     /// Requests of this mount that ended on a failed base demand: the count
     /// with the first and the most recent original cause.
     pub failed_demands: FailedDemands,

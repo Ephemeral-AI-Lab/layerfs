@@ -1,7 +1,7 @@
 //! Public full-identity operation_record, atomicity, lifetime and scoped SQL observations.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{explain_indexed_operation_record, Temp};
 
 fn key(kind: u32, number: u64) -> IndexedOperationRecordKey {
     let mut key = [0; 32];
@@ -151,9 +151,7 @@ fn a_window_from_the_start_keeps_zero_identity_and_finds_new_lower_keys() {
             .first(),
         Some(&zero.key)
     );
-    let plans = db
-        .explain_indexed_operation_record(scope, zero, zero.key)
-        .unwrap();
+    let plans = explain_indexed_operation_record(scope, zero, zero.key);
     assert!(plans
         .iter()
         .any(|p| p.starts_with("all-keys: SEARCH commit_record USING PRIMARY KEY")));
@@ -344,7 +342,9 @@ fn state_exceeding_eight_mib_reclaims_in_windows_without_reusing_a_released_owne
         Some(vec![3; 7])
     );
     db.close().unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert!(db.resources().unwrap().counts.owner_rows > 0);
     assert!(db
         .indexed_operation_record_get(second, key(1, 0))
         .unwrap()
@@ -355,8 +355,17 @@ fn state_exceeding_eight_mib_reclaims_in_windows_without_reusing_a_released_owne
     ));
     db.release_operation(second.owner).unwrap();
     maintain(&db, 50);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
-    let counts = db.resources().unwrap().counts;
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert!(db.retained_kernel_mount().unwrap().is_none());
+    let counts = resources.counts;
     assert_eq!(
         (counts.operation_record_rows, counts.operation_record_bytes),
         (0, 0)

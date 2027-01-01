@@ -110,13 +110,6 @@ pub fn forget_gone(home: &Path, store: &str) -> Result<(), layerfs_protocol::sdk
         if daemon.is_some() {
             crate::lifecycle::serve::reclaim_daemon(&host, store)?;
         }
-        let _lock = super::lock(home, HOST_ENVIRONMENT)?;
-        let Some(record) = SandboxRecord::read(home, HOST_ENVIRONMENT)? else {
-            return Ok(());
-        };
-        if record.daemon_of(store).is_none() {
-            return Ok(());
-        }
         // its run folder `daemon/<store>/` in the environment's: a mount
         // left under it refuses the whole forgetting, before any effect
         let environment = super::discovery::started(&directory)?;
@@ -129,9 +122,15 @@ pub fn forget_gone(home: &Path, store: &str) -> Result<(), layerfs_protocol::sdk
         // the Workspace records a daemon that never recorded left
         for (json, workspace) in super::discovery::workspaces(&directory)? {
             if workspace.store() == Some(store) {
-                super::discovery::forget_records(&json)?;
+                super::discovery::close(&host, &directory, &json)?;
             }
         }
+        // each close above took this lock
+        let _lock = super::lock(home, HOST_ENVIRONMENT)?;
+        let record = SandboxRecord::read(home, HOST_ENVIRONMENT)?;
+        let Some(record) = record.filter(|record| record.daemon_of(store).is_some()) else {
+            return Ok(());
+        };
         record.without_daemon(store).write(home)?;
         let folders = [Some(super::discovery::daemon_dir(&directory, store)), run];
         for folder in folders.into_iter().flatten() {

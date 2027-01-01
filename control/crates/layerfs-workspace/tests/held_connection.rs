@@ -56,6 +56,7 @@ fn ready(token: WorkspaceToken) -> ReadyMount {
         token,
         directory: format!("/workspaces/{}", token.namespace),
         receipt: MountReceipt {
+            route: layerfs_protocol::provision::daemon_setup::KernelRoute::Fuse,
             mount: 1,
             root: 1,
             mount_id: 1,
@@ -92,24 +93,23 @@ fn serve(stream: TcpStream) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                 build: DaemonBuild::parse(&format!("unknown {}", "ab".repeat(32))).unwrap(),
             }),
-            Request::MountNamedPlaced {
-                workspace, branch, ..
-            } => Reply::Bound {
-                token: WorkspaceToken {
+            Request::Mount {
+                workspace,
+                target: layerfs_protocol::daemon::BindTarget::Named { branch, .. },
+                ..
+            } => {
+                let token = WorkspaceToken {
                     workspace,
                     namespace: NAMESPACE.fetch_add(1, Ordering::SeqCst),
-                },
-                binding: bound(&branch),
-            },
-            // A mount with a name and no explicit target sends `AttachNamed`; a
-            // stand-in that does not answer it closes the connection.
-            Request::AttachNamed { token, .. } | Request::AttachWith { token, .. } => {
-                Reply::Ready(Box::new(ready(token)))
+                };
+                Reply::Mounted {
+                    token,
+                    binding: bound(&branch),
+                    ready: Some(Box::new(ready(token))),
+                }
             }
             Request::EndSession => Reply::SessionEnded,
             _ => break,
@@ -261,7 +261,6 @@ fn held(home: &Path, endpoint: SocketAddr) -> std::path::PathBuf {
                 gid: 1000,
             },
             controls: Controls::new(dial.open().unwrap(), dial),
-            mounts: Default::default(),
         }),
     );
     let environment = layerfs_sandbox::backend::process::Sandbox::reopen_environment(

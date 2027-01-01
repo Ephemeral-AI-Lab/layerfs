@@ -24,9 +24,9 @@ pub(crate) struct Move<'a> {
 /// retained parent index instead: one row per kernel-known directory, written
 /// by the transactions that looked it up, created it or moved it, with the
 /// name it had there, and read here in the publishing job. It is engine
-/// state, not a caller's claim. An install never rewrites those rows, and a
-/// merged install can move a directory the kernel still holds as a cwd or an
-/// open descriptor without any LOOKUP refreshing its row. So every link of
+/// state, not a caller's claim. A merged install can move a directory
+/// the kernel still holds as a cwd or an open descriptor without any LOOKUP,
+/// and its row is corrected only right after the install. So every link of
 /// the chain is checked against the current view in this job: its parent
 /// must still bind its name to it. Directories have exactly one binding, so
 /// a chain whose every link holds is the destination's whole current
@@ -184,6 +184,7 @@ pub(crate) fn rename(
         cell: None,
         write: None,
         claims: None,
+        mode_before: None,
         predecessor,
     })))
 }

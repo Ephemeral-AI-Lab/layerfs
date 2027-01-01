@@ -14,12 +14,11 @@ backend, platform or dependency.
 
 ## Bring
 
-Beside what [every change brings](../SKILL.md#pick-the-type):
+Beside what [every change brings](../SKILL.md#pick-the-type) and the `feat` line of the [body](../templates/pr-body.md):
 
 | What | Detail |
 | --- | --- |
 | tests for normal use, a refusal, and a failure halfway | what is left behind after the failure is part of the test; keep to the [test time](../guides/tests.md) |
-| an example with real output | [type block](../templates/pr-block/feat.md) |
 | one architecture [diagram](../guides/diagrams.md) | where the new part sits |
 | in the `layerfs` repository, a patch entry in `HISTORY.md` | one concise line under `New feature log` recording the feature and where it lives |
 | what a [public change](../guides/public-changes.md) brings | when it adds a command, call, option, field or error code; the docs are part of it |

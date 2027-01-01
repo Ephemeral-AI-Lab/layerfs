@@ -372,6 +372,11 @@ fn a_daemon_another_process_started_is_used_and_not_ended() {
             let pid = i32::try_from(first.pid).unwrap();
             let signal = nix::sys::signal::Signal::SIGKILL;
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).unwrap();
+            // it dies after the signal: until then a mount finds it alive
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let pause = Duration::from_millis(1);
+            layerfs_os::process::wait_while(deadline, pause, || !first.gone());
+            assert!(first.gone(), "{case}");
         }
         fixture.elsewhere(connects, true);
         let theirs = fixture.daemon();

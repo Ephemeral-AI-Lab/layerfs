@@ -152,7 +152,7 @@ fn postgresql_a_walk_that_reads_ahead_answers_as_one_that_does_not() {
 /// reads together.
 fn wide(mut store: Store) {
     let source = store.dir.join("source");
-    for folder in ["one/f0", "wide/f0", "wide/f1", "wide/f2", "wide/f3"] {
+    for folder in ["wide/e0", "wide/f1", "wide/f2", "wide/f3"] {
         let folder = source.join(folder);
         fs::create_dir_all(&folder).unwrap();
         for n in 0..300 {
@@ -168,24 +168,28 @@ fn wide(mut store: Store) {
     }
     opened.stop();
 
-    // A search that ends in the first folder, with others behind it or not.
+    // A search that ends in the first folder reads nothing for those behind
+    // it: it costs what it costs with them left out. Both read the same
+    // folder of the same Store. Another folder is no measure: how many reads
+    // one takes depends on how its files' times were packed.
     for (method, pattern) in [("file.glob", "*"), ("file.grep", "x")] {
-        let trips = |folder: &str| {
+        let cost = |left_out: &str| {
             let opened = store.open("first");
             let before = opened.work();
             let fields = vec![
                 ("branch", t("main")),
-                path(folder),
+                path("/wide"),
                 ("pattern", t(pattern)),
                 ("pageSize", SdkValue::Int(1)),
+                ("exclude", t(left_out)),
             ];
             opened.call(method, fields).unwrap();
-            let trips = rt::total(&rt::since(&opened.work(), &before)).round_trips;
+            let work = rt::total(&rt::since(&opened.work(), &before));
             opened.stop();
-            trips
+            (work.round_trips, work.statements, work.returned_bytes)
         };
-        let (alone, first) = (trips("/one"), trips("/wide"));
-        println!("SEARCH_AHEAD {method} alone={alone} first={first}");
+        let (alone, first) = (cost("f?"), cost("none"));
+        println!("SEARCH_AHEAD {method} alone={alone:?} first={first:?}");
         assert_eq!(first, alone, "{method}");
     }
 

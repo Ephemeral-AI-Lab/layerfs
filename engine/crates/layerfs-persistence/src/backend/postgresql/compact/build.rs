@@ -14,9 +14,9 @@
 //! leave hints that a strict reader refuses (`chain_hint_stale`).
 
 use super::op::quote_ident;
-use super::op::scalar;
 use super::op::scalar_session;
 use super::op::stage;
+use super::op::Marked;
 use super::types::Built;
 use super::types::DeadTotals;
 use crate::backend::postgresql::diagnostic::contract::check_table_objects;
@@ -24,30 +24,9 @@ use crate::backend::postgresql::session::connection::Session;
 use crate::backend::postgresql::session::transaction::Transaction;
 use crate::backend::seam::Param;
 use crate::gc::compact::CompactRequest;
-use crate::history::GcTuple;
-use crate::MarkResult;
 use layerfs_history::error::HistoryError;
 use layerfs_history::error::HistoryResult;
 use std::sync::Arc;
-
-/// The stored and metadata bytes of the packs the mark retained.
-fn retained_pack_totals(session: &Arc<Session>, schema: &str) -> HistoryResult<(i64, i64)> {
-    stage(session, |tx| {
-        let rows = tx.query(
-            &format!(
-                "SELECT COALESCE(SUM(p.length)::bigint,0),\
-                        COALESCE((SUM(p.length) FILTER (WHERE p.domain=0))::bigint,0) \
-                 FROM {schema}.pack p \
-                 WHERE EXISTS (SELECT 1 FROM pg_temp.gc_live_pack v WHERE v.pack_id=p.pack_id)"
-            ),
-            Vec::new(),
-        )?;
-        let row = rows
-            .first()
-            .ok_or(HistoryError::Integrity("compaction retained totals"))?;
-        Ok((row.get(0)?, row.get(1)?))
-    })
-}
 
 /// The copy set: every `object_location` row of a visited object, in a session
 /// temporary table indexed on `pack_id`.
@@ -188,18 +167,16 @@ pub(crate) fn create_scratch(
 /// `Integrity` before anything is swapped. NULL lists (unrecorded) have no
 /// entries to check.
 fn verify_ancestors(session: &Arc<Session>, schema: &str, scratch: &str) -> HistoryResult<()> {
-    let unresolved = stage(session, |tx| {
-        scalar(
-            tx,
-            &format!(
-                "SELECT count(*) FROM {scratch}.object_location o \
-                 CROSS JOIN LATERAL {schema}.ancestor_entries(o.pack_id,o.ancestors) e \
-                 WHERE e.pack_id IS NULL OR NOT EXISTS (SELECT 1 FROM {scratch}.pack p WHERE p.pack_id=e.pack_id \
-                  AND e.group_number < (get_byte(p.directory,12)|(get_byte(p.directory,13)<<8)|(get_byte(p.directory,14)<<16)|(get_byte(p.directory,15)<<24)))"
-            ),
-            Vec::new(),
-        )
-    })?;
+    let unresolved = scalar_session(
+        session,
+        &format!(
+            "SELECT count(*) FROM {scratch}.object_location o \
+             CROSS JOIN LATERAL {schema}.ancestor_entries(o.pack_id,o.ancestors) e \
+             WHERE e.pack_id IS NULL OR NOT EXISTS (SELECT 1 FROM {scratch}.pack p WHERE p.pack_id=e.pack_id \
+              AND e.group_number < (get_byte(p.directory,12)|(get_byte(p.directory,13)<<8)|(get_byte(p.directory,14)<<16)|(get_byte(p.directory,15)<<24)))"
+        ),
+        Vec::new(),
+    )?;
     if unresolved != 0 {
         return Err(HistoryError::Integrity("compaction ancestor lists"));
     }
@@ -254,20 +231,21 @@ fn peak_sample(session: &Arc<Session>, scratch: &str, wal_start: &str) -> Histor
 }
 
 /// Phase A: copy retained rows in pack-id batches, each its own transaction.
-/// A batch first deletes its own range, so the copy is idempotent. The
-/// location rows come from the copy set, so a batch reads its own rows through
-/// an index instead of scanning the Store's table and the visited set.
+/// The ranges are disjoint and the scratch schema is new. Recovery at G
+/// drops the entire unfinished build before marking again, so there is no
+/// earlier batch to overwrite. Each range reads the indexed copy set once.
 pub(crate) fn build(
     session: &Arc<Session>,
     schema: &str,
     scratch: &str,
-    mark: &MarkResult,
-    tuple: &GcTuple,
+    marked: &Marked,
+    logical: i64,
     request: &CompactRequest,
 ) -> HistoryResult<Built> {
     if request.stopped() {
         return Err(HistoryError::Stopped);
     }
+    let Marked { mark, tuple, .. } = marked;
     create_scratch(session, schema, scratch)?;
     // The byte batches of the live packs, cut by the server: their counts
     // must add up to the packs the mark retained.
@@ -285,8 +263,8 @@ pub(crate) fn build(
     })?;
     let visited = mark.objects().len() as i64;
     let (copy_rows, canonical, copy_bytes) = copy_set(session, schema)?;
-    // One location row per visited object, or the source holds a duplicate or
-    // lacks a locator; the scratch table's own distinct count follows the copy.
+    // Each visited object needs one locator. The unique index rejects
+    // duplicates and verify_scratch checks the finished tables under lock.
     if copy_rows != visited {
         return Err(HistoryError::Integrity("compaction copy set"));
     }
@@ -297,36 +275,23 @@ pub(crate) fn build(
             return Err(HistoryError::Stopped);
         }
         let (pack_rows, objects) = stage(session, |tx| {
-            // §8 step 3: a batch first deletes its own range. The scratch
-            // `object_location` has no `pack_id` index (the Store's has none,
-            // and the scratch table becomes the Store's), so this is one scan
-            // of the rows copied so far.
-            tx.batch(&format!(
-                "DELETE FROM {scratch}.pack WHERE pack_id BETWEEN {lo} AND {hi};\
-                 DELETE FROM {scratch}.object_location WHERE pack_id BETWEEN {lo} AND {hi};"
-            ))?;
-            // Each insert reports its own row count: this batch's range holds
-            // exactly the live packs and the copy set's rows of that range.
-            let pack_rows = scalar(
-                tx,
+            let rows = tx.query(
                 &format!(
-                    "WITH copied AS (INSERT INTO {scratch}.pack SELECT p.* FROM {schema}.pack p \
+                    "WITH packs AS (INSERT INTO {scratch}.pack SELECT p.* FROM {schema}.pack p \
                       WHERE p.pack_id BETWEEN $1 AND $2 \
                         AND EXISTS (SELECT 1 FROM pg_temp.gc_live_pack v WHERE v.pack_id=p.pack_id) \
-                      RETURNING 1) SELECT count(*) FROM copied"
-                ),
-                vec![Param::I64(lo), Param::I64(hi)],
-            )?;
-            let objects = scalar(
-                tx,
-                &format!(
-                    "WITH copied AS (INSERT INTO {scratch}.object_location \
+                      RETURNING 1), \
+                     objects AS (INSERT INTO {scratch}.object_location \
                       SELECT c.* FROM pg_temp.gc_copy c WHERE c.pack_id BETWEEN $1 AND $2 \
-                      RETURNING 1) SELECT count(*) FROM copied"
+                      RETURNING 1) \
+                     SELECT (SELECT count(*) FROM packs), (SELECT count(*) FROM objects)"
                 ),
                 vec![Param::I64(lo), Param::I64(hi)],
             )?;
-            Ok((pack_rows, objects))
+            let row = rows
+                .first()
+                .ok_or(HistoryError::Integrity("compaction batch count"))?;
+            Ok((row.get::<i64>(0)?, row.get::<i64>(1)?))
         })?;
         if pack_rows != expected_packs {
             return Err(HistoryError::Integrity("compaction batch count"));
@@ -370,31 +335,13 @@ pub(crate) fn build(
     }
     peak_temp =
         peak_temp.max(peak_sample(session, scratch, &wal_start)?.saturating_add(copy_bytes));
-    let (objects, distinct, pack_rows) = stage(session, |tx| {
-        let rows = tx.query(
-            &format!(
-                "SELECT count(*),count(DISTINCT object_id),(SELECT count(*) FROM {scratch}.pack) \
-                 FROM {scratch}.object_location"
-            ),
-            Vec::new(),
-        )?;
-        let row = rows
-            .first()
-            .ok_or(HistoryError::Integrity("compaction object count"))?;
-        Ok((row.get::<i64>(0)?, row.get::<i64>(1)?, row.get::<i64>(2)?))
-    })?;
-    if distinct != mark.objects().len() as i64
-        || objects != distinct
-        || pack_rows != mark.objects().retained_packs().len() as i64
-    {
-        return Err(HistoryError::Integrity("compaction object count"));
-    }
-    let (stored, metadata) = retained_pack_totals(session, schema)?;
+    // Repacking only updates rows. Count the finished tables once, under
+    // the locks that carry them through the swap (verify_scratch).
     let dead = DeadTotals {
         canonical: tuple.canonical - canonical,
-        stored: tuple.stored - (stored - repacked.bytes_saved),
-        metadata: tuple.metadata - (metadata - repacked.metadata_bytes_saved),
-        logical: 0,
+        stored: tuple.stored - (marked.live - repacked.bytes_saved),
+        metadata: tuple.metadata - (marked.live_metadata - repacked.metadata_bytes_saved),
+        logical,
     };
     Ok(Built {
         scratch: scratch.to_owned(),

@@ -1,7 +1,5 @@
-//! #538: a terminal call over a crashed attempt or a reachable daemon
-//! restart ends in the detached terminal, never in the forceable prior it
-//! replaced; a lost answer before the teardown restores that prior.
-//!
+//! Exercise recovery through the daemon's exact generation, including
+//! a lost answer, caller death and replacement during the status probe.
 //! Nothing runs: a stand-in daemon answers Hello and Status, records what it
 //! was sent, and drops the connection on a DetachRevoked when the scenario
 //! asks for a lost answer.
@@ -16,13 +14,12 @@ use layerfs_history::{
 use layerfs_home::{disk::paths, secret::keys};
 use layerfs_protocol::daemon::{
     Activity, Answer, Call as ControlCall, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus,
-    MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, Reply, Request, WorkspaceStatus,
-    WorkspaceToken,
+    MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::lifecycle::registry::{SandboxState, SANDBOXES};
-use layerfs_sandbox::record::unmount_guard::{begin_at, forceable, retryable};
+use layerfs_sandbox::record::unmount_guard;
 use layerfs_sandbox::record::WorkspaceRecord;
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::{Call, Host, Message};
@@ -48,6 +45,8 @@ type Sent = Arc<Mutex<Vec<&'static str>>>;
 /// DetachRevoked.
 #[derive(Clone, Default)]
 struct Mode {
+    gate: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    closing: bool,
     on_status: Option<Arc<dyn Fn() + Send + Sync>>,
     complete: bool,
     clean_close: bool,
@@ -83,6 +82,7 @@ fn token() -> WorkspaceToken {
 
 fn receipt() -> MountReceipt {
     MountReceipt {
+        route: layerfs_protocol::provision::daemon_setup::KernelRoute::Fuse,
         mount: 1,
         root: 1,
         mount_id: 1,
@@ -122,12 +122,8 @@ fn status(kernel: Option<MountStatus>) -> WorkspaceStatus {
             profile: layerfs_content::filesystem::profile_id(),
         },
         activity: Activity::Idle,
-        epoch: 1,
-        epoch_saturated: false,
         published: None,
-        local: None,
-        // a Status record carries an engine observation or its refusal
-        local_failure: Some(refused(ControlCode::Failed, "observe")),
+        local: None, // the engine refused the observation
         broken: None,
         kernel,
     }
@@ -144,23 +140,21 @@ fn broken_status() -> WorkspaceStatus {
 
 fn ready() -> MountStatus {
     MountStatus {
-        phase: MountPhase::Ready,
+        mounted: true,
         ready: Some(ReadyMount {
             token: token(),
             directory: MOUNT.to_owned(),
             receipt: receipt(),
         }),
         detached: false,
-        work: None,
     }
 }
 
 fn unattached() -> MountStatus {
     MountStatus {
-        phase: MountPhase::Unattached,
+        mounted: false,
         ready: None,
         detached: false,
-        work: None,
     }
 }
 
@@ -168,13 +162,9 @@ fn unattached() -> MountStatus {
 /// retains that request and refuses every later one.
 fn stopped() -> MountStatus {
     MountStatus {
-        phase: MountPhase::Ready,
+        mounted: true,
         ready: ready().ready,
         detached: false,
-        work: Some(MountWork {
-            retained: 1,
-            ..Default::default()
-        }),
     }
 }
 
@@ -221,8 +211,6 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                 } else {
                     DaemonPhase::ControlReady
                 },
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Open,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),
@@ -234,11 +222,18 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                     note("status");
                 }
                 let state = mode.lock().unwrap().clone();
+                if let Some(gate) = state.gate {
+                    gate("status");
+                }
                 if let Some(on_status) = state.on_status {
                     on_status();
                 }
                 if state.missing {
                     Reply::Refused(refused(ControlCode::Missing, "status:probe"))
+                } else if state.closing {
+                    let mut busy = status(Some(ready()));
+                    busy.activity = Activity::Closing;
+                    Reply::Status(Box::new(busy))
                 } else if state.pending_release {
                     let mut pending = status(Some(unattached()));
                     pending.broken = Some(layerfs_protocol::daemon::RELEASE_PENDING.to_owned());
@@ -281,6 +276,9 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                 assert_eq!(target, token());
                 note("revoke");
                 let state = mode.lock().unwrap().clone();
+                if let Some(gate) = state.gate {
+                    gate("revoke");
+                }
                 if state.lose_revoke {
                     return;
                 }
@@ -298,9 +296,12 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
             Request::DetachRevoked(_, 17) => {
                 note("force");
                 let state = mode.lock().unwrap().clone();
+                if let Some(gate) = state.gate {
+                    gate("force");
+                }
                 if state.clean_close {
                     mode.lock().unwrap().missing = true;
-                    Reply::Unmounted(token())
+                    Reply::Unmounted(token(), layerfs_protocol::daemon::CommitKnowledge::Absent)
                 } else if state.complete {
                     mode.lock().unwrap().missing = true;
                     Reply::UnmountPending(
@@ -432,13 +433,19 @@ fn mounted_with_capacity(
     )
     .write(&directory.join("workspace").join(format!("{id}.json")))
     .unwrap();
+    install(&home, endpoint, workspaces);
+    let record = record_path(&home);
+    (home, sent, mode, record)
+}
+
+fn install(home: &Path, endpoint: std::net::SocketAddr, workspaces: u32) {
     let dial = Dial {
         endpoint,
         secret: CLIENT_PRIVATE,
         peer: duplex::public_key(&DAEMON_PRIVATE).unwrap(),
         instance: DAEMON_INSTANCE,
     };
-    let directory = layerfs_sandbox::record::discovery::sandbox_dir(&host(&home)).unwrap();
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(&host(home)).unwrap();
     let state = Arc::new(SandboxState {
         id: "s1".to_owned(),
         store: "shop".to_owned(),
@@ -452,83 +459,74 @@ fn mounted_with_capacity(
             gid: 1000,
         },
         controls: Controls::new(dial.open().unwrap(), dial),
-        mounts: Default::default(),
     });
     SANDBOXES
         .lock()
         .unwrap()
         .insert((directory, "shop".to_owned()), state);
-    let record = record_path(&home);
-    (home, sent, mode, record)
+}
+
+#[test]
+fn legacy_settled_receipt_is_not_replayed() {
+    let (home, sent, _, file) = mounted("review-settled-v1");
+    let json = json_path(&home);
+    let binding = layerfs_home::disk::read_record(&json).unwrap().unwrap();
+    let id = binding.get_text("id").unwrap().to_owned();
+    records::save(
+        &file.with_extension("unmount"),
+        SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("state", SdkValue::text("Unmounted")),
+            ("path", SdkValue::text(MOUNT)),
+            ("binding", binding),
+            ("controlCleanup", SdkValue::Bool(false)),
+            (
+                "answer",
+                SdkValue::map([("kind", SdkValue::text("Unmounted"))]),
+            ),
+        ]),
+    )
+    .unwrap();
+    std::fs::remove_file(json).unwrap();
+    let outcome = dispatch::call(host(&home), Call::Unmount { path: Some(id) });
+    assert!(sent.lock().unwrap().is_empty());
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    unmount_guard::prune(&state).unwrap();
+    no_attempt(&home);
+    cleanup(&home);
+    assert!(
+        matches!(&outcome, Err(error) if error.code == "NotMounted"),
+        "{outcome:?}"
+    );
 }
 
 fn record_path(home: &Path) -> PathBuf {
     let directory = paths::sandbox_dir(home, "s1");
     let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
-    directory.join("workspace").join(format!("{id}.unmount"))
+    directory.join("workspace").join(format!("{id}.release"))
 }
 
 fn json_path(home: &Path) -> PathBuf {
     record_path(home).with_extension("json")
 }
 
-/// A record a force may replace: the daemon answered `Retained` at `Detach`
-/// with its export still held.
-fn prior() -> SdkValue {
-    SdkValue::map([
-        ("v", SdkValue::Int(1)),
-        ("state", SdkValue::text("Retained")),
-        ("startedMs", SdkValue::Int(7)),
-        ("path", SdkValue::text(MOUNT)),
-        ("forced", SdkValue::Bool(false)),
-        ("stage", SdkValue::text("Detach")),
-        ("code", SdkValue::text("Failed")),
-        ("message", SdkValue::text("detach not established")),
-        (
-            "detail",
-            SdkValue::map([
-                ("stage", SdkValue::text("Detach")),
-                ("detached", SdkValue::Bool(false)),
-            ]),
-        ),
-    ])
+fn no_attempt(home: &Path) {
+    let json = json_path(home);
+    assert!(!json.with_extension("unmount").exists());
+    assert!(!json.with_extension("unmount-lock").exists());
 }
 
-fn seed_prior(home: &Path) -> PathBuf {
-    let record = record_path(home);
-    records::save(&record, prior()).unwrap();
-    record
-}
-
-/// The crash: the attempt published its `Unmounting` record and the process
-/// ended before `finish`; the lease is released with the `Attempt`.
-fn seed_crash(home: &Path) -> PathBuf {
-    let record = record_path(home);
-    let attempt = begin_at(record.clone(), MOUNT, true).unwrap();
+fn proof(file: &Path) -> SdkValue {
+    let value = layerfs_home::disk::read_record(file).unwrap().unwrap();
+    assert!(value.get("state").is_none() && value.get("answer").is_none());
     assert_eq!(
-        records::load(&record).unwrap().get_text("state"),
-        Some("Unmounting")
+        value.get_text("instance"),
+        Some(layerfs_protocol::sdk::hex(&DAEMON_INSTANCE).as_str())
     );
-    drop(attempt);
     assert_eq!(
-        records::load(&record).unwrap().get_text("state"),
-        Some("Unmounting")
+        value.get("binding").unwrap().get_text("id"),
+        Some(layerfs_protocol::sdk::hex(&token().workspace.to_bytes()).as_str())
     );
-    record
-}
-
-fn terminal(record: &Path) -> SdkValue {
-    let value = records::load(record).unwrap();
-    assert_eq!(value.get_text("state"), Some("Unmounted"), "{value:?}");
-    assert_eq!(
-        value
-            .get("detail")
-            .map(|detail| detail.get_bool("detached")),
-        Some(true),
-        "{value:?}"
-    );
-    assert!(!forceable(&value), "{value:?}");
-    assert!(!retryable(&value), "{value:?}");
     value
 }
 
@@ -551,8 +549,8 @@ fn lost_force_and_lost_probe_still_require_inspection() {
         ..Default::default()
     };
     assert!(unmount(&home).is_err());
-    let witness = records::load(&record).unwrap();
-    assert_eq!(witness.get_text("state"), Some("Unmounting"));
+    assert!(!record.exists() && json_path(&home).exists());
+    no_attempt(&home);
     *mode.lock().unwrap() = Mode {
         recovery: true,
         missing: true,
@@ -560,14 +558,18 @@ fn lost_force_and_lost_probe_still_require_inspection() {
     };
     let second = unmount(&home);
     let calls = sent.lock().unwrap().clone();
-    let cancelled = layerfs_sandbox::record::exec::read(&cmd)
-        .unwrap()
-        .is_none_or(|e| e.cancel.is_some());
-    assert_eq!(calls, ["revoke", "force", "status"]);
+    let cancelled = !cmd.exists() || closed(&home);
+    assert_eq!(calls, ["status", "revoke", "force", "status"]);
     assert!(second.is_ok(), "{second:?}");
     assert!(cancelled);
-    terminal(&record);
+    assert_eq!(proof(&record).get_text("commit"), Some("unknown"));
     cleanup(&home);
+}
+
+/// Whether the commands of the Workspace were told to end.
+fn closed(home: &Path) -> bool {
+    let ws = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
+    layerfs_sandbox::record::exec::is_closed(&paths::sandbox_dir(home, "s1"), &ws).unwrap()
 }
 
 fn command(home: &Path) -> PathBuf {
@@ -610,7 +612,7 @@ fn force_reaches_recovery_with_every_local_lease_busy() {
     mode.lock().unwrap().refuse_revoke = true;
     let refusal = unmount(&home).unwrap_err();
     assert_eq!(refusal.detail.get_text("phase"), Some("force:admission"));
-    assert_eq!(*sent.lock().unwrap(), ["revoke"]);
+    assert_eq!(*sent.lock().unwrap(), ["status", "revoke"]);
     assert_eq!(std::fs::read(command).unwrap(), prior);
     assert!(!record.exists());
     assert!(json_path(&home).exists());
@@ -625,66 +627,17 @@ fn cleanup(home: &Path) {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A crash after the daemon completed the force (the machine died before
-/// `finish`): the next call's refresh returns `Missing`, and the machine
-/// writes the detached terminal instead of restoring the forceable prior.
-/// It never sends another revocation or detach.
 #[test]
-fn crashed_after_success_restores_terminal_not_prior() {
-    let (home, sent, mode, record) = mounted("success");
-    let command = command(&home);
-    seed_crash(&home);
+fn caller_death_after_detach_recovers_without_resending() {
+    let (home, sent, mode, record) = mounted("mid-complete");
+    let cmd = command(&home);
     mode.lock().unwrap().missing = true;
-    let answer = unmount(&home);
-    assert!(answer.is_ok(), "{answer:?}");
-    let kept = terminal(&record);
-    assert!(
-        !command.exists(),
-        "command records are reclaimed on restart"
-    );
-    assert_ne!(kept.get_text("stage"), Some("Detach"), "{kept:?}");
-    assert!(!json_path(&home).exists(), "the .json witness is removed");
-    assert_eq!(
-        *sent.lock().unwrap(),
-        Vec::<&str>::new(),
-        "no terminal request is sent"
-    );
-    cleanup(&home);
-}
-
-/// A forced attempt that left the seeded `Unmounting` record behind: the
-/// daemon completed the force and dropped the connection (`Receive` ->
-/// `Unavailable`), so the next refresh is `Missing` and the terminal is
-/// written. A still-present mount cannot prove the original force stopped.
-#[test]
-fn crash_mid_force_daemon_completed_writes_terminal() {
-    // Completed: the daemon is gone from the record's point of view.
-    let (home, _, mode, record) = mounted("mid-complete");
-    seed_crash(&home);
-    mode.lock().unwrap().missing = true;
-    mode.lock().unwrap().process_then_drop = true;
-    let answer = unmount(&home);
-    assert!(answer.is_ok(), "{answer:?}");
-    terminal(&record);
-    assert!(!json_path(&home).exists(), "the .json witness is removed");
-    cleanup(&home);
-
-    // A dropped request and one still awaiting dispatch are indistinguishable.
-    let (home, sent, mode, record) = mounted("mid-restore");
-    seed_prior(&home);
-    mode.lock().unwrap().drop = true;
-    let answer = unmount(&home);
-    let refusal = answer.expect_err("the lost answer is reported");
-    assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
-    let kept = records::load(&record).unwrap();
-    assert_eq!(kept.get_text("state"), Some("Unmounting"));
-    assert!(!forceable(&kept));
-    assert_eq!(unmount(&home).unwrap_err().code, "Unknown");
-    assert_eq!(*sent.lock().unwrap(), ["revoke", "force"]);
-    mode.lock().unwrap().missing = true;
-    unmount(&home).unwrap();
-    terminal(&record);
-    assert_eq!(*sent.lock().unwrap(), ["revoke", "force"]);
+    let answer = unmount(&home).unwrap();
+    assert_eq!(answer.get_text("commit"), Some("unknown"));
+    assert!(!cmd.exists() && !json_path(&home).exists());
+    assert_eq!(proof(&record).get_text("commit"), Some("unknown"));
+    no_attempt(&home);
+    assert!(sent.lock().unwrap().is_empty());
     cleanup(&home);
 }
 
@@ -694,9 +647,9 @@ fn owner_failure_after_departure_reports_failure_and_clears_mount() {
     mode.lock().unwrap().retire_failure = true;
     let failure = unmount(&home).expect_err("owner failure must reach the caller");
     assert_eq!(failure.detail.get_text("phase"), Some("force:detached"));
-    terminal(&record);
+    assert_eq!(proof(&record).get_text("commit"), Some("unknown"));
     assert!(!json_path(&home).exists());
-    assert!(unmount(&home).is_ok());
+    assert_eq!(unmount(&home).unwrap_err().code, "NotMounted");
     assert_eq!(
         *sent.lock().unwrap(),
         ["revoke", "force"],
@@ -736,17 +689,13 @@ fn a_stopped_mount_is_broken_failed_with_the_discarding_force_fix() {
         Some("ready")
     );
 
-    // An NFS export (`abi_major == 0`) keeps serving when `work.retained > 0`:
+    // An NFS export (the `Nfs` route) keeps serving after attachment:
     // it is never read as a stopped mount, and `LocalFailure` keeps its fix.
     let mut nfs_ready = ready();
     if let Some(ready) = nfs_ready.ready.as_mut() {
-        ready.receipt.abi_major = 0;
+        ready.receipt.route = layerfs_protocol::provision::daemon_setup::KernelRoute::Nfs;
         ready.receipt.abi_minor = 0;
     }
-    nfs_ready.work = Some(MountWork {
-        retained: 1,
-        ..Default::default()
-    });
     let nfs_idle = values::status(&status(Some(nfs_ready.clone())), None);
     assert_eq!(nfs_idle.get("broken"), Some(&SdkValue::Bool(false)));
     assert_eq!(
@@ -765,11 +714,10 @@ fn a_stopped_mount_is_broken_failed_with_the_discarding_force_fix() {
     // The same read over the daemon's wire answer.
     let (home, _, mode, _) = mounted("stopped");
     let over = || {
-        serve::status_with(
-            &host(&home),
-            (Some(MOUNT), serve::Listing::default()),
-            &mut |_, _| None,
-        )
+        let dir = paths::sandbox_dir(&home, "s1");
+        let record = layerfs_sandbox::record::discovery::workspace_at(&dir, MOUNT);
+        let record = record.unwrap().expect("its record");
+        serve::status(&host(&home), &record, serve::Listing::default())
     };
     mode.lock().unwrap().stopped = true;
     broken(&answers::status(&over().unwrap(), "s1:agent"));
@@ -802,7 +750,7 @@ fn force_expires_before_sending_when_the_sandbox_turn_is_held() {
 }
 
 #[test]
-fn force_reply_lost_and_token_still_ready_requires_a_witness() {
+fn force_reply_lost_and_token_still_ready_does_not_cancel_commands() {
     let (home, sent, mode, record) = mounted("ready-unconfirmed");
     let cmd = command(&home);
     let original = std::fs::read(&cmd).unwrap();
@@ -813,15 +761,12 @@ fn force_reply_lost_and_token_still_ready_requires_a_witness() {
     };
     let result = unmount(&home).unwrap_err();
     let calls = sent.lock().unwrap().clone();
-    let witness = record.exists();
+    let witness = json_path(&home).exists() && !record.exists();
+    no_attempt(&home);
     let now = std::fs::read(&cmd).unwrap();
-    assert!(layerfs_sandbox::record::exec::read(&cmd)
-        .unwrap()
-        .unwrap()
-        .cancel
-        .is_none());
+    assert!(!closed(&home));
     cleanup(&home);
-    assert_eq!(calls, ["revoke", "force", "status"]);
+    assert_eq!(calls, ["status", "revoke", "force", "status"]);
     assert_eq!(
         original, now,
         "a lost reply alone cannot confirm a detach attempt"
@@ -836,7 +781,8 @@ fn lost_revoke_does_not_signal_until_exact_acknowledgement() {
     let before = std::fs::read(&command).unwrap();
     mode.lock().unwrap().lose_revoke = true;
     assert!(unmount(&home).is_err());
-    assert!(records::load(&record).unwrap().get_bool("revoking"));
+    assert!(!record.exists() && json_path(&home).exists());
+    no_attempt(&home);
     assert_eq!(*sent.lock().unwrap(), ["revoke"]);
     assert_eq!(std::fs::read(&command).unwrap(), before);
     *mode.lock().unwrap() = Mode {
@@ -849,16 +795,12 @@ fn lost_revoke_does_not_signal_until_exact_acknowledgement() {
         Some("unmount:still_mounted")
     );
     assert_eq!(*sent.lock().unwrap(), ["revoke", "revoke", "force"]);
-    assert!(layerfs_sandbox::record::exec::read(&command)
-        .unwrap()
-        .unwrap()
-        .cancel
-        .is_some());
+    assert!(closed(&home));
     cleanup(&home);
 }
 
 #[test]
-fn a_held_record_lock_reserves_time_for_detach_and_cleanup_resumes_once() {
+fn a_held_record_lock_keeps_no_command_alive_and_cleanup_resumes_once() {
     let (home, sent, mode, receipt) = mounted("settle-deadline");
     let cmd = command(&home);
     mode.lock().unwrap().complete = true;
@@ -867,13 +809,11 @@ fn a_held_record_lock_reserves_time_for_detach_and_cleanup_resumes_once() {
     let started = std::time::Instant::now();
     let answer = unmount(&home).unwrap();
     assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(closed(&home), "its commands were ended");
     assert_eq!(*sent.lock().unwrap(), ["revoke", "force"]);
     assert_eq!(answer.get_text("commit"), Some("unknown"));
     assert!(answer.get_text("cleanupError").is_some());
-    assert!(records::load(&receipt)
-        .unwrap()
-        .get_text("controlCleanup")
-        .is_some());
+    assert_eq!(proof(&receipt).get_text("cleanup"), Some("Held"));
     assert!(cmd.exists() && json_path(&home).exists());
     drop(held);
     let recovered = unmount(&home).unwrap();
@@ -916,7 +856,6 @@ fn an_exact_id_repeat_returns_the_saved_receipt_if_json_vanishes_during_status()
 
 #[test]
 fn an_exact_id_repeat_keeps_the_retirement_slot_during_status() {
-    use layerfs_sandbox::record::unmount_guard;
     let (home, _, mode, file) = mounted_with_capacity("leased-receipt", 1);
     let by_id = || {
         dispatch::call(
@@ -945,7 +884,7 @@ fn an_exact_id_repeat_keeps_the_retirement_slot_during_status() {
 
 #[test]
 fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven() {
-    use layerfs_sandbox::record::{unmount_guard, WorkspaceScope};
+    use layerfs_sandbox::record::WorkspaceScope;
     let (home, sent, mode, file) = mounted("repeat-id");
     let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
     let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
@@ -990,11 +929,7 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
     assert!(file.exists());
     assert_eq!(by_id().unwrap(), first);
     assert!(live.exists());
-    unmount_guard::check_in(&state.directory, MOUNT).unwrap();
     unmount_guard::check(&state, MOUNT).unwrap();
-    assert!(unmount_guard::find_in(&state.directory, MOUNT)
-        .unwrap()
-        .is_none());
     mode.lock().unwrap().full = true;
     unmount_guard::prune(&state).unwrap();
     assert!(file.exists());
@@ -1005,13 +940,6 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
     unmount_guard::prune(&state).unwrap();
     assert!(!file.exists());
     // A delayed missing reply must not recreate the pruned generation's lock.
-    unmount_guard::terminalize_missing(
-        &state,
-        MOUNT,
-        token(),
-        std::time::Instant::now() + Duration::from_secs(1),
-    )
-    .unwrap();
     assert!(!file.with_extension("unmount-lock").exists());
     assert_eq!(by_id().unwrap_err().code, "NotMounted");
     assert!(live.exists());
@@ -1020,38 +948,36 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
 }
 
 #[test]
-fn concurrent_unmount_joins_the_exact_owner_without_dispatch() {
-    use layerfs_sandbox::record::unmount_guard;
-    let (home, sent, _, _) = mounted("join");
+fn concurrent_unmount_never_dispatches_over_the_binding_owner() {
+    let (home, sent, _, _) = mounted("busy-binding");
     let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
-    let worker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(80));
-        let answer = SdkValue::map([
-            ("kind", SdkValue::text("Unmounted")),
-            ("commit", SdkValue::text("unknown")),
-            ("cleanup", SdkValue::text("Held")),
-        ]);
-        unmount_guard::finish(&owner, MOUNT, &Ok(answer), false).unwrap();
-    });
-    let response = unmount(&home).unwrap();
-    worker.join().unwrap();
-    assert_eq!(response.get_text("commit"), Some("unknown"));
-    assert!(response.get_bool("cleanupPending"));
+    let owner = unmount_guard::begin(&state, token()).unwrap();
+    assert_eq!(unmount(&home).unwrap_err().code, "Busy");
+    assert_eq!(
+        unmount_guard::check(&state, MOUNT).unwrap_err().code,
+        "Busy"
+    );
+    assert_eq!(
+        layerfs_sandbox::lifecycle::serve::close(
+            &host(&home),
+            true,
+            &[],
+            &layerfs_workspace::machine::drain::Drain
+        )
+        .unwrap_err()
+        .code,
+        "Busy"
+    );
+    no_attempt(&home);
     assert!(sent.lock().unwrap().is_empty());
+    drop(owner);
+    unmount_guard::check(&state, MOUNT).unwrap();
     cleanup(&home);
 }
 
 #[test]
-fn crash_after_detach_witness_requires_an_exact_staged_status() {
-    use layerfs_sandbox::record::unmount_guard;
+fn an_abandoned_ticket_can_be_fenced_by_the_exact_daemon() {
     let (home, sent, mode, _) = mounted("staged");
-    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let mut abandoned = unmount_guard::begin(&state, token(), MOUNT).unwrap();
-    unmount_guard::detaching(&mut abandoned).unwrap();
-    drop(abandoned);
-    assert_eq!(unmount(&home).unwrap_err().code, "Unknown");
-    assert!(sent.lock().unwrap().is_empty());
     *mode.lock().unwrap() = Mode {
         staged: true,
         complete: true,
@@ -1109,17 +1035,14 @@ fn resume_refusal(label: &str, retained_export: bool) {
 
 #[test]
 fn crash_after_receipt_before_unlink_can_resume_a_refused_release() {
-    use layerfs_sandbox::record::unmount_guard;
     let (home, sent, mode, _) = mounted("before-unlink");
     let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
     let answer = SdkValue::map([
         ("kind", SdkValue::text("Unmounted")),
-        ("commit", SdkValue::text("unknown")),
         ("cleanup", SdkValue::text("Held")),
+        ("commit", SdkValue::text("unknown")),
     ]);
-    unmount_guard::finish(&owner, MOUNT, &Ok(answer.clone()), false).unwrap();
-    drop(owner);
+    unmount_guard::retain(&state, token(), &answer).unwrap();
     assert!(json_path(&home).exists());
     mode.lock().unwrap().pending_release = true;
     let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
@@ -1133,157 +1056,66 @@ fn crash_after_receipt_before_unlink_can_resume_a_refused_release() {
 }
 
 #[test]
-fn crash_after_json_unlink_leaves_a_reclaimable_receipt() {
-    use layerfs_sandbox::record::unmount_guard;
-    let (home, sent, _, file) = mounted("after-unlink");
-    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
-    let answer = SdkValue::map([
-        ("kind", SdkValue::text("Unmounted")),
-        ("commit", SdkValue::text("unknown")),
-    ]);
-    unmount_guard::finish(&owner, MOUNT, &Ok(answer.clone()), false).unwrap();
-    unmount_guard::cleanup(
-        &state,
-        token(),
-        std::time::Instant::now() + Duration::from_secs(1),
-    )
-    .unwrap();
-    // Simulate the crash by dropping the owner without calling settled().
-    drop(owner);
-    assert!(!json_path(&home).exists());
-    let receipt = records::load(&file).unwrap();
-    assert_eq!(receipt.get("controlCleanup"), Some(&SdkValue::Bool(false)));
-    assert_eq!(unmount_guard::repeat(&receipt).unwrap(), answer);
-    unmount_guard::prune(&state).unwrap();
-    assert!(!file.exists());
-    assert!(!file.with_extension("unmount-lock").exists());
-    assert!(sent.lock().unwrap().is_empty());
-    cleanup(&home);
-}
-
-#[test]
-fn stale_probe_cannot_resume_a_deleted_attempt() {
-    stale_probe("lost-deleted", true, false, Change::Delete);
-}
-
-#[test]
-fn stale_probe_cannot_resume_a_replaced_attempt() {
-    stale_probe("lost-replaced", true, false, Change::Replace);
-}
-
-#[test]
-fn stale_probe_cannot_revoke_over_a_replaced_attempt() {
-    stale_probe("staged-replaced", false, false, Change::Replace);
-}
-
-#[test]
-fn stale_probe_cannot_resume_a_deleted_terminal_receipt() {
-    stale_probe("terminal-deleted", true, true, Change::Delete);
-}
-
-#[test]
-fn stale_probe_cannot_resume_after_daemon_replacement() {
-    stale_probe("daemon-replaced", true, true, Change::Daemon);
-}
-
-#[test]
-fn stale_probe_cannot_resume_after_token_replacement() {
-    stale_probe("token-replaced", true, true, Change::Token);
-}
-
-#[test]
-fn stale_probe_joins_a_competing_lease_within_the_original_budget() {
-    stale_probe("lease-taken", true, true, Change::Lease);
-}
-
-#[derive(Clone, Copy)]
-enum Change {
-    Delete,
-    Replace,
-    Daemon,
-    Token,
-    Lease,
-}
-
-fn stale_probe(label: &str, pending_release: bool, completed: bool, change: Change) {
-    use layerfs_sandbox::record::{discovery, unmount_guard};
-    let (home, sent, mode, file) = mounted(label);
-    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let mut owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
-    unmount_guard::detaching(&mut owner).unwrap();
-    if completed {
-        let answer = SdkValue::map([
-            ("kind", SdkValue::text("Unmounted")),
-            ("cleanup", SdkValue::text("Held")),
-        ]);
-        unmount_guard::finish(&owner, MOUNT, &Ok(answer), false).unwrap();
+fn stale_status_cannot_authorize_a_different_binding() {
+    use layerfs_sandbox::record::discovery;
+    for (label, change) in [("daemon", 0), ("token", 1), ("unlink", 2), ("rewrite", 3)] {
+        for pending_release in [false, true] {
+            let (home, sent, mode, file) = mounted(&format!("stale-{label}-{pending_release}"));
+            let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+            let cmd = command(&home);
+            let before = std::fs::read(&cmd).unwrap();
+            let json = json_path(&home);
+            *mode.lock().unwrap() = Mode {
+                pending_release,
+                staged: !pending_release,
+                recovery: true,
+                on_status: Some(Arc::new(move || {
+                    let _turn = discovery::guard(&state.directory).unwrap();
+                    match change {
+                        0 => keys::save_daemon_keys(
+                            &discovery::daemon_dir(&state.directory, "shop"),
+                            &SdkValue::map([("instance", SdkValue::Bytes(vec![9; 32]))]),
+                        )
+                        .unwrap(),
+                        1 => {
+                            let id = layerfs_protocol::sdk::hex(&[9; 32]);
+                            let new = json.with_file_name(format!("{id}.json"));
+                            std::fs::remove_file(&json).unwrap();
+                            WorkspaceRecord::mounted(
+                                id,
+                                None,
+                                ("api", "shop"),
+                                ("agent", MOUNT),
+                                8,
+                            )
+                            .write(&new)
+                            .unwrap();
+                        }
+                        2 => std::fs::remove_file(&json).unwrap(),
+                        _ => WorkspaceRecord::read(&json)
+                            .unwrap()
+                            .unwrap()
+                            .write(&json)
+                            .unwrap(),
+                    }
+                })),
+                ..Default::default()
+            };
+            assert!(unmount(&home).is_err());
+            assert_eq!(*sent.lock().unwrap(), ["status"]);
+            assert_eq!(std::fs::read(cmd).unwrap(), before);
+            assert!(!file.exists());
+            no_attempt(&home);
+            cleanup(&home);
+        }
     }
-    drop(owner);
-    let cmd = command(&home);
-    let before = std::fs::read(&cmd).unwrap();
-    // The daemon has sampled Status. Change the witness under the turn
-    // before returning that snapshot, without a sleep or scheduler race.
-    let record = file.clone();
-    let lease = Arc::new(Mutex::new(None));
-    let competing = lease.clone();
-    *mode.lock().unwrap() = Mode {
-        pending_release,
-        staged: !pending_release,
-        recovery: true,
-        on_status: Some(Arc::new(move || {
-            let _turn = discovery::guard(&state.directory).unwrap();
-            match change {
-                Change::Delete => std::fs::remove_file(&record).unwrap(),
-                Change::Replace => drop(unmount_guard::begin(&state, token(), MOUNT).unwrap()),
-                Change::Lease => {
-                    *competing.lock().unwrap() =
-                        Some(unmount_guard::begin(&state, token(), MOUNT).unwrap());
-                }
-                Change::Daemon => keys::save_daemon_keys(
-                    &discovery::daemon_dir(&state.directory, "shop"),
-                    &SdkValue::map([("instance", SdkValue::Bytes(vec![9; 32]))]),
-                )
-                .unwrap(),
-                Change::Token => {
-                    let id = layerfs_protocol::sdk::hex(&[9; 32]);
-                    let json = record.with_file_name(format!("{id}.json"));
-                    std::fs::remove_file(record.with_extension("json")).unwrap();
-                    WorkspaceRecord::mounted(id, None, ("api", "shop"), ("agent", MOUNT), 8)
-                        .write(&json)
-                        .unwrap();
-                }
-            }
-        })),
-        ..Default::default()
-    };
-    let start = std::time::Instant::now();
-    let result = unmount(&home);
-    assert!(start.elapsed() < Duration::from_secs(10));
-    assert_eq!(*sent.lock().unwrap(), ["status"], "{result:?}");
-    assert_eq!(std::fs::read(cmd).unwrap(), before);
-    assert_eq!(file.exists(), !matches!(change, Change::Delete));
-    if matches!(change, Change::Lease | Change::Replace) {
-        assert!(records::load(&file).unwrap().get_bool("revoking"));
-    }
-    if matches!(change, Change::Lease) {
-        assert!(lease.lock().unwrap().take().is_some());
-        assert_eq!(result.unwrap_err().code, "Unknown");
-    }
-    if matches!(change, Change::Token) {
-        let id = layerfs_protocol::sdk::hex(&[9; 32]);
-        assert!(file.with_file_name(format!("{id}.json")).exists());
-    } else {
-        assert!(json_path(&home).exists());
-    }
-    cleanup(&home);
 }
 
 #[test]
 fn abandoned_v0_witness_survives_a_later_missing_probe() {
     let (home, sent, mode, record) = mounted("legacy-elapsed");
     records::save(
-        &record,
+        &record.with_extension("unmount"),
         SdkValue::map([
             ("state", SdkValue::text("Unmounting")),
             ("startedMs", SdkValue::Int(7)),
@@ -1309,29 +1141,25 @@ fn abandoned_v0_witness_survives_a_later_missing_probe() {
     assert_eq!(answer.get_text("commit"), Some("unknown"));
     assert_eq!(*sent.lock().unwrap(), ["status"]);
     assert!(!json_path(&home).exists());
-    terminal(&record);
+    assert_eq!(proof(&record).get_text("commit"), Some("unknown"));
+    no_attempt(&home);
     cleanup(&home);
 }
 
 #[test]
 fn failed_lazy_detach_allows_a_second_force_only_for_the_original_mount() {
     let (home, sent, mode, record) = mounted("lazy-detach");
-    let cmd = command(&home);
+    command(&home);
     mode.lock().unwrap().still_mounted = true;
     let error = unmount(&home).unwrap_err();
     assert_eq!(
         error.detail.get_text("phase"),
         Some("unmount:still_mounted")
     );
-    assert!(layerfs_sandbox::record::exec::read(&cmd)
-        .unwrap()
-        .unwrap()
-        .cancel
-        .is_some());
-    assert!(record.exists() && json_path(&home).exists());
-    assert!(layerfs_sandbox::record::unmount_guard::admits(
-        &records::load(&record).unwrap()
-    ));
+    assert!(closed(&home));
+    assert!(!record.exists() && json_path(&home).exists());
+    no_attempt(&home);
+    mode.lock().unwrap().retry_detach = true;
     mode.lock().unwrap().complete = true;
     unmount(&home).unwrap();
     assert_eq!(
@@ -1344,7 +1172,6 @@ fn failed_lazy_detach_allows_a_second_force_only_for_the_original_mount() {
 
 #[test]
 fn a_finished_unmount_is_neither_saved_nor_replayed() {
-    use layerfs_sandbox::record::unmount_guard;
     let (home, sent, mode, record) = mounted("repeat-after-clean-finish");
     mode.lock().unwrap().clean_close = true;
     let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
@@ -1400,12 +1227,9 @@ fn a_lost_reply_after_detach_keeps_unknown_commit_evidence_without_detach_replay
     let lost = by_id().expect_err("a lost reply never claims a known success");
     assert_eq!(lost.code, "Unavailable", "{lost:?}");
     assert_eq!(lost.detail.get_text("outcome"), Some("unknown"));
-    let kept = records::load(&record).expect("uncertain outcome keeps its witness");
-    assert_eq!(kept.get_text("state"), Some("Unmounted"));
-    assert!(
-        !forceable(&kept),
-        "detach proven done is never forced again"
-    );
+    let kept = proof(&record);
+    assert_eq!(kept.get_text("commit"), Some("unknown"));
+    no_attempt(&home);
     let calls = sent.lock().unwrap().clone();
 
     // A repeat never resends detach and never claims a known Commit.
@@ -1425,21 +1249,10 @@ fn a_lost_reply_after_detach_keeps_unknown_commit_evidence_without_detach_replay
         "a repeat of an unknown-Commit receipt sends nothing to the daemon"
     );
     cleanup(&home);
-
-    // Daemon never detached (connection dropped before the effect): witness
-    // stays uncertain and a repeat reports Unknown, never a replayed Ok.
-    let (home, sent, mode, record) = mounted("lost-before-detach-repeat");
-    mode.lock().unwrap().drop = true;
-    assert_eq!(unmount(&home).unwrap_err().code, "Unavailable");
-    assert!(!forceable(&records::load(&record).unwrap()));
-    assert_eq!(unmount(&home).unwrap_err().code, "Unknown");
-    assert_eq!(*sent.lock().unwrap(), ["revoke", "force"]);
-    cleanup(&home);
 }
 
 #[test]
 fn interrupted_store_cleanup_keeps_its_receipt_until_store_cleanup_finishes() {
-    use layerfs_sandbox::record::unmount_guard;
     let (home, _sent, mode, record) = mounted("interrupted-store-cleanup");
     mode.lock().unwrap().complete = true;
     let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
@@ -1533,163 +1346,177 @@ fn a_delayed_repeat_after_remount_never_touches_the_replacement() {
 }
 
 #[test]
-fn owner_finishing_during_status_is_not_mounted_without_a_second_detach() {
-    use layerfs_sandbox::record::unmount_guard;
-    let (home, sent, mode, file) = mounted("finish-during-status");
+fn unmount_child() {
+    let Some(home) = std::env::var_os("LFS_UNMOUNT_CHILD_HOME") else {
+        return;
+    };
+    let home = PathBuf::from(home);
+    install(
+        &home,
+        std::env::var("LFS_UNMOUNT_ENDPOINT")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        4,
+    );
+    panic!("caller passed the kill gate: {:?}", unmount(&home));
+}
+
+#[test]
+fn killing_a_caller_releases_admission_without_replaying_detach() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    for point in ["status", "revoke", "force"] {
+        let (home, sent, mode, _) = mounted(&format!("kill-{point}"));
+        let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (go, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        mode.lock().unwrap().gate = Some(Arc::new(move |call| {
+            if call == point {
+                tx.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+        }));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "unmount_child"])
+            .env("LFS_UNMOUNT_CHILD_HOME", &home)
+            .env(
+                "LFS_UNMOUNT_ENDPOINT",
+                state.controls.dial().endpoint.to_string(),
+            )
+            .spawn()
+            .unwrap();
+        let reached = rx.recv_timeout(Duration::from_secs(8));
+        let competitor = unmount(&home);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        reached.unwrap();
+        assert_eq!(competitor.unwrap_err().code, "Busy");
+        assert!(json_path(&home).is_file());
+        no_attempt(&home);
+        *mode.lock().unwrap() = Mode {
+            staged: point == "revoke",
+            pending_release: point == "force",
+            clean_close: true,
+            ..Default::default()
+        };
+        go.send(()).unwrap();
+        unmount(&home).unwrap();
+        let calls = sent.lock().unwrap().clone();
+        match point {
+            "status" => assert_eq!(calls, ["revoke", "force"]),
+            "revoke" => assert_eq!(calls, ["revoke", "revoke", "force"]),
+            _ => assert_eq!(calls, ["revoke", "force", "release"]),
+        }
+        no_attempt(&home);
+        assert!(!json_path(&home).exists());
+        cleanup(&home);
+    }
+}
+
+#[test]
+fn malformed_or_unrelated_evidence_cannot_authorize_cleanup() {
+    let (home, sent, _, file) = mounted("malformed");
+    let json = json_path(&home);
     let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
-    let answer = SdkValue::map([("kind", SdkValue::text("Unmounted"))]);
-    unmount_guard::finish(&owner, MOUNT, &Ok(answer), false).unwrap();
+    for contents in [b"{bad".as_slice(), br#"{"v":99}"#] {
+        std::fs::write(&file, contents).unwrap();
+        assert!(unmount(&home).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), contents);
+        assert!(json.exists());
+    }
+    std::fs::remove_file(&file).unwrap();
+    unmount_guard::retain(&state, token(), &unmount_guard::uncertain()).unwrap();
+    let old = std::fs::read(&file).unwrap();
+    let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
+    WorkspaceRecord::mounted(id, None, ("api", "shop"), ("agent", MOUNT), 999)
+        .write(&json)
+        .unwrap();
+    assert_eq!(unmount(&home).unwrap_err().code, "StaleSandbox");
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), old);
+    assert!(json.exists());
+    cleanup(&home);
+}
+
+#[test]
+fn a_lost_detach_in_progress_never_dispatches_another_ticket() {
+    let (home, sent, mode, _) = mounted("lost-detach-running");
+    mode.lock().unwrap().drop = true;
+    assert_eq!(unmount(&home).unwrap_err().code, "Unavailable");
     *mode.lock().unwrap() = Mode {
-        recovery: true,
-        missing: true,
-        on_status: Some(Arc::new(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            unmount_guard::cleanup(&state, token(), deadline).unwrap();
-            unmount_guard::forget_finished(&state, token()).unwrap();
-        })),
+        closing: true,
         ..Default::default()
     };
-    assert_eq!(unmount(&home).unwrap_err().code, "NotMounted");
-    assert_eq!(*sent.lock().unwrap(), ["status"]);
-    assert!(!file.exists() && !json_path(&home).exists());
-    drop(owner);
+    assert_eq!(unmount(&home).unwrap_err().code, "Unknown");
+    assert_eq!(*sent.lock().unwrap(), ["revoke", "force"]);
+    assert!(json_path(&home).exists());
+    no_attempt(&home);
     cleanup(&home);
 }
 
 #[test]
-fn join_after_finished_owner_reports_not_mounted_without_dispatch() {
-    use layerfs_sandbox::record::unmount_guard;
-    let (home, sent, _mode, _record) = mounted("join-finished-owner");
-    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
-    let worker_state = state.clone();
-    let worker = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(80));
-        let answer = SdkValue::map([("kind", SdkValue::text("Unmounted"))]);
-        unmount_guard::finish(&owner, MOUNT, &Ok(answer), false).unwrap();
-        unmount_guard::cleanup(
-            &worker_state,
-            token(),
-            std::time::Instant::now() + Duration::from_secs(2),
-        )
-        .unwrap();
-        unmount_guard::forget_finished(&worker_state, token()).unwrap();
-    });
-    match unmount(&home) {
-        Ok(pending) => assert!(pending.get_bool("cleanupPending"), "{pending:?}"),
-        Err(error) => assert_eq!(error.code, "NotMounted"),
-    }
-    worker.join().unwrap();
-    let after = unmount(&home).expect_err("a finished and forgotten unmount answers NotMounted");
-    assert_eq!(after.code, "NotMounted");
-    assert!(
-        sent.lock().unwrap().is_empty(),
-        "a joined repeat never dispatches"
-    );
-    cleanup(&home);
-}
-
-#[test]
-fn queued_or_unobserved_forced_cleanup_is_kept_until_gone() {
-    use layerfs_sandbox::record::unmount_guard;
-    let (home, _sent, _mode, record) = mounted("forced-cleanup-not-finished");
-    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    for (cleanup, kept) in [
-        ("Held", true),
-        ("Queued", true),
-        ("Unobserved", true),
-        ("Gone", false),
-    ] {
-        records::save(
-            &record,
-            SdkValue::map([
-                ("v", SdkValue::Int(1)),
-                ("state", SdkValue::text("Unmounted")),
-                ("path", SdkValue::text(MOUNT)),
-                ("controlCleanup", SdkValue::Bool(false)),
-                (
-                    "answer",
-                    SdkValue::map([
-                        ("kind", SdkValue::text("ForceUnmounted")),
-                        ("cleanup", SdkValue::text(cleanup)),
-                        ("commit", SdkValue::text("abc123")),
-                    ]),
-                ),
-            ]),
-        )
-        .unwrap();
-        unmount_guard::forget_finished(&state, token()).unwrap();
-        assert_eq!(record.exists(), kept, "cleanup={cleanup} receipt retention");
-    }
-
-    // Positive control: an ordinary clean close has no `cleanup` field.
+fn pending_release_survives_upgrade_and_a_busy_store() {
+    let (home, sent, mode, proof_path) = mounted("legacy-held");
+    let old = proof_path.with_extension("unmount");
+    let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
+    let answer = SdkValue::map([
+        ("kind", SdkValue::text("Unmounted")),
+        ("cleanup", SdkValue::text("Held")),
+        ("commit", SdkValue::text("unknown")),
+    ]);
     records::save(
-        &record,
+        &old,
         SdkValue::map([
             ("v", SdkValue::Int(1)),
             ("state", SdkValue::text("Unmounted")),
             ("path", SdkValue::text(MOUNT)),
-            ("controlCleanup", SdkValue::Bool(false)),
             (
-                "answer",
-                SdkValue::map([("kind", SdkValue::text("Unmounted"))]),
+                "instance",
+                SdkValue::text(layerfs_protocol::sdk::hex(&DAEMON_INSTANCE)),
             ),
+            ("answer", answer.clone()),
+            ("controlCleanup", SdkValue::Bool(true)),
         ]),
     )
     .unwrap();
-    unmount_guard::forget_finished(&state, token()).unwrap();
-    assert!(!record.exists(), "ordinary finished unmount is forgotten");
+    mode.lock().unwrap().pending_release = true;
+    assert_eq!(unmount(&home).unwrap(), answer);
+    no_attempt(&home);
+    assert_eq!(proof(&proof_path).get_text("cleanup"), Some("Held"));
+    mode.lock().unwrap().full = true;
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    unmount_guard::prune(&state).unwrap();
+    assert!(proof_path.exists());
+    assert_eq!(
+        dispatch::call(host(&home), Call::Unmount { path: Some(id) }).unwrap(),
+        answer
+    );
+    assert_eq!(*sent.lock().unwrap(), ["release"]);
     cleanup(&home);
 }
 
 #[test]
-fn forget_finished_propagates_receipt_read_errors() {
-    use layerfs_sandbox::record::unmount_guard;
-    let (home, _sent, _mode, record) = mounted("forget-finished-read-error");
-    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-
-    // Corrupt non-Answer bytes (mode 0600 so private() passes and decode fails).
-    std::fs::write(&record, b"{not a daemon Answer").unwrap();
-    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
-    unmount_guard::forget_finished(&state, token())
-        .expect_err("an undecodable receipt must return Err, not Ok(())");
-    assert!(record.exists(), "an unread receipt is never deleted");
-
-    // Unsupported receipt version refused by observed().
-    records::save(
-        &record,
-        SdkValue::map([
-            ("v", SdkValue::Int(99)),
-            ("state", SdkValue::text("Unmounted")),
-            ("path", SdkValue::text(MOUNT)),
-            ("controlCleanup", SdkValue::Bool(false)),
-        ]),
-    )
-    .unwrap();
-    unmount_guard::forget_finished(&state, token())
-        .expect_err("an unsupported receipt version must return Err");
-    assert!(
-        record.exists(),
-        "an unsupported receipt version is never deleted"
-    );
-
-    // Positive control: a readable finished receipt is forgotten.
-    records::save(
-        &record,
-        SdkValue::map([
-            ("v", SdkValue::Int(1)),
-            ("state", SdkValue::text("Unmounted")),
-            ("path", SdkValue::text(MOUNT)),
-            ("controlCleanup", SdkValue::Bool(false)),
-            (
-                "answer",
-                SdkValue::map([("kind", SdkValue::text("Unmounted"))]),
-            ),
-        ]),
-    )
-    .unwrap();
-    unmount_guard::forget_finished(&state, token()).unwrap();
-    assert!(!record.exists(), "readable finished receipt is forgotten");
-    cleanup(&home);
+fn pruning_requires_the_exact_daemon_to_confirm_cleanup() {
+    for cleanup_state in ["Held", "Queued", "Unobserved", "Gone"] {
+        let (home, _, mode, file) = mounted(cleanup_state);
+        let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+        let evidence = SdkValue::map([
+            ("cleanup", SdkValue::text(cleanup_state)),
+            ("commit", SdkValue::text("unknown")),
+        ]);
+        unmount_guard::retain(&state, token(), &evidence).unwrap();
+        std::fs::remove_file(json_path(&home)).unwrap();
+        unmount_guard::prune(&state).unwrap();
+        assert!(file.exists());
+        mode.lock().unwrap().missing = true;
+        unmount_guard::prune(&state).unwrap();
+        assert!(!file.exists());
+        no_attempt(&home);
+        cleanup(&home);
+    }
 }

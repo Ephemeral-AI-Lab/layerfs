@@ -1,52 +1,77 @@
-//! Terminal receipts are readable only by exact Workspace id. Retired
-//! generations do not participate in live name or path resolution.
+//! Unresolved Store release and Commit evidence. Only an exact id can
+//! address a retired binding. It never participates in name resolution.
 use super::{
-    discovery, failed, lease, observed, refused, unmounts, SandboxState, WorkspaceRecord, VERSION,
+    busy, discovery, entity, failed, files, hex, legacy, refused, EntityLock, SandboxState,
+    WorkspaceRecord,
 };
-use layerfs_home::disk::{read_record, with_field};
+use layerfs_home::disk::read_record;
 use layerfs_home::reply::outcome::Outcome;
-use layerfs_protocol::daemon::WorkspaceToken;
-use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
-use std::path::Path;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-pub(super) fn complete(state: &SandboxState, json: &Path, id: &str) -> Result<()> {
-    let Some(binding) = read_record(json)? else {
-        return Ok(());
-    };
-    if binding.get_text("id") != Some(id) || binding.get_text("store") != Some(state.store.as_str())
-    {
-        return Err(refused("StaleSandbox", "cleanup identity changed"));
-    }
-    let file = json.with_extension("unmount");
-    let value = observed(&file)?.ok_or_else(|| refused("Unknown", "missing unmount receipt"))?;
-    let instance = hex(&state.controls.dial().instance);
-    let value = with_field(value, "instance", SdkValue::Text(instance));
-    let value = with_field(value, "controlCleanup", SdkValue::Bool(false));
-    layerfs_store::data::project::record::discovery::save(
-        &file,
-        with_field(value, "binding", binding),
-    )
+fn proof_path(json: &Path) -> Result<PathBuf> {
+    let path = json.with_extension("release");
+    Ok(if path.try_exists().map_err(failed)? {
+        path
+    } else {
+        json.with_extension("unmount")
+    })
 }
 
-pub(super) fn resume(state: &SandboxState, token: WorkspaceToken, wait: Duration) -> Result<()> {
-    state
-        .controls
-        .dial()
-        .recovery(wait, |control| {
-            crate::internal::workspace(control).resume_release(token)
-        })?
-        .map_err(crate::route::daemon::refusal::failure)?;
-    Ok(())
+pub(super) fn load(json: &Path) -> Result<Option<SdkValue>> {
+    let path = proof_path(json)?;
+    if path.extension().is_some_and(|e| e == "release") {
+        let proof = read_record(&path)?
+            .ok_or_else(|| refused("Unknown", "release evidence disappeared"))?;
+        if proof.get_int("v") != Some(1)
+            || proof.get("binding").is_none()
+            || proof.get_text("instance").is_none()
+            || proof.get("commit").is_none()
+            || !matches!(
+                proof.get("cleanup"),
+                Some(SdkValue::Null) | Some(SdkValue::Text(_))
+            )
+            || proof.get("state").is_some()
+            || proof.get("answer").is_some()
+        {
+            return Err(refused("Unknown", "incomplete release evidence"));
+        }
+        return Ok(Some(proof));
+    }
+    legacy(&path)
+}
+
+pub fn released(value: &SdkValue) -> bool {
+    value.get("state").is_none() && value.get("binding").is_some()
+        || value.get_text("state") == Some("Unmounted")
 }
 
 fn held(value: &SdkValue) -> bool {
-    value
-        .get("answer")
-        .and_then(|answer| answer.get_text("cleanup"))
-        == Some("Held")
+    !matches!(
+        value.get("answer").unwrap_or(value).get_text("cleanup"),
+        None | Some("Gone")
+    )
+}
+
+pub fn answer(value: &SdkValue) -> SdkValue {
+    if let Some(answer @ SdkValue::Map(_)) = value.get("answer") {
+        return answer.clone();
+    }
+    let commit = value
+        .get("commit")
+        .cloned()
+        .unwrap_or_else(|| SdkValue::text("unknown"));
+    match value.get_text("cleanup") {
+        Some(status) => SdkValue::map([
+            ("kind", SdkValue::text("Unmounted")),
+            ("cleanup", SdkValue::text(status)),
+            ("commit", commit),
+        ]),
+        None => SdkValue::map([("kind", SdkValue::text("Unmounted")), ("commit", commit)]),
+    }
 }
 
 fn owns(state: &SandboxState, value: &SdkValue) -> bool {
@@ -55,47 +80,46 @@ fn owns(state: &SandboxState, value: &SdkValue) -> bool {
         && discovery::recorded_instance(&state.directory, &state.store) == Some(instance)
 }
 
-/// A new explicit call by id can resume a refused Store release. Never
-/// select a generation by path, or replay an unknown operation.
 pub fn repeat_completed(
     host: &crate::route::machine::Host,
     binding: &WorkspaceRecord,
-    receipt: &SdkValue,
+    proof: &SdkValue,
 ) -> Outcome {
-    let answer = super::repeat(receipt)?;
-    if !held(receipt) {
-        return Ok(answer);
+    let result = answer(proof);
+    if !held(proof) {
+        return Ok(result);
     }
     let Ok(state) = crate::lifecycle::registry::recovery(host) else {
-        return Ok(answer);
+        return Ok(result);
     };
-    if !owns(&state, receipt) {
-        return Ok(answer);
-    }
     let token = discovery::token_of(binding)?;
-    let file = super::record(&state, token);
-    let Some(_lease) = lease(&file, true)? else {
-        return Ok(answer);
+    let Some(turn) = discovery::guard_soon(&state.directory, Duration::from_secs(1))? else {
+        return Ok(result);
     };
+    let json = discovery::workspace_file(&state, token);
+    let file = proof_path(&json)?;
+    let Some(owner) = entity::try_existing(&file, true)? else {
+        return Ok(result);
+    };
+    drop(turn);
     let wait = Duration::from_secs(2);
-    if matches!(discovery::recovery_status(&state, token, wait), Ok(Some(status))
-        if status.broken.as_deref() == Some(layerfs_protocol::daemon::RELEASE_PENDING))
-        && observed(&file)?.as_ref() == Some(receipt)
-        && owns(&state, receipt)
+    if owns(&state, proof)
+        && load(&json)?.as_ref() == Some(proof)
+        && matches!(discovery::recovery_status(&state, token, wait), Ok(Some(status))
+            if status.broken.as_deref() == Some(layerfs_protocol::daemon::RELEASE_PENDING))
+        && owner.is_current(&file)?
+        && owns(&state, proof)
+        && load(&json)?.as_ref() == Some(proof)
     {
-        resume(&state, token, wait)?;
+        state
+            .controls
+            .dial()
+            .recovery(wait, |control| {
+                crate::internal::workspace(control).resume_release(token)
+            })?
+            .map_err(crate::route::daemon::refusal::failure)?;
     }
-    Ok(answer)
-}
-
-fn authority(value: &SdkValue, id: &str) -> Option<WorkspaceRecord> {
-    let record = WorkspaceRecord::from_value(value.get("binding")?);
-    (value.get_text("state") == Some("Unmounted")
-        && record.id() == Some(id)
-        && record.path() == value.get_text("path")
-        && record.qualified().is_some()
-        && record.namespace().is_some())
-    .then_some(record)
+    Ok(result)
 }
 
 /// Use the same identity for local and worker-side folder scope checks.
@@ -103,91 +127,88 @@ pub fn subject(directory: &Path, handle: &str) -> Result<Option<WorkspaceRecord>
     if !layerfs_home::names::is_workspace_id(handle) {
         return discovery::workspace_at(directory, handle);
     }
-    let json = directory.join("workspace").join(format!("{handle}.json"));
+    let json = discovery::record_file(directory, handle);
     if let Some(record) = WorkspaceRecord::read(&json)? {
         return Ok((record.id() == Some(handle)).then_some(record));
     }
     Ok(completed(directory, handle)?.map(|(record, _)| record))
 }
 
-/// The private id is validated before constructing any path. A receipt
-/// with unfinished Control cleanup still has live JSON and must resume it.
 pub fn completed(directory: &Path, id: &str) -> Result<Option<(WorkspaceRecord, SdkValue)>> {
+    // Older callers could die between unlinking the binding and collecting
+    // a fully settled receipt. It belongs to pruning, never to replay.
+    Ok(retired_binding(directory, id)?.filter(|(_, proof)| !settled(proof) || unresolved(proof)))
+}
+
+fn unresolved(proof: &SdkValue) -> bool {
+    held(proof) || answer(proof).get_text("commit") == Some("unknown")
+}
+
+fn retired_binding(directory: &Path, id: &str) -> Result<Option<(WorkspaceRecord, SdkValue)>> {
     if !layerfs_home::names::is_workspace_id(id) {
         return Ok(None);
     }
-    let json = directory.join("workspace").join(format!("{id}.json"));
+    let json = discovery::record_file(directory, id);
     if json.try_exists().map_err(failed)? {
         return Ok(None);
     }
-    let Some(value) = observed(&json.with_extension("unmount"))? else {
+    let Some(proof) = load(&json)? else {
         return Ok(None);
     };
-    Ok(authority(&value, id).map(|record| (record, value)))
+    let Some(value) = proof.get("binding") else {
+        return Ok(None);
+    };
+    let binding = WorkspaceRecord::from_value(value);
+    Ok((released(&proof)
+        && binding.id() == Some(id)
+        && binding.qualified().is_some()
+        && binding.namespace().is_some()
+        && binding.path().is_some()
+        && proof
+            .get_text("path")
+            .is_none_or(|p| Some(p) == binding.path()))
+    .then_some((binding, proof)))
 }
 
-/// Join the owner without holding a discovery turn. A timeout, lost
-/// owner or restored record cannot authorize a second dispatch.
-pub fn join(state: &SandboxState, token: WorkspaceToken, deadline: Instant) -> Outcome {
-    loop {
-        match super::find_token(state, token) {
-            Ok(Some(value)) => return super::repeat(&value),
-            Err(error) if error.code == "Busy" => {}
-            Err(error) => return Err(error),
-            Ok(None) => return Err(super::missing_receipt(state, Some(token))),
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(refused("Unknown", "unmount still in progress"));
-        }
-        std::thread::sleep(left.min(Duration::from_millis(10)));
-    }
-}
-
-/// Recycle only completed receipts. A separate bounded probe budget
-/// covers the whole pass, even when several workers have not yet exited.
-/// Unproved custody stays charged against the Store's retirement limit.
-pub fn prune(state: &SandboxState) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(150);
-    let mut outstanding = 0;
-    for file in unmounts(&state.directory)? {
-        if file.with_extension("json").try_exists().map_err(failed)? {
+fn retired(directory: &Path, store: &str) -> Result<Vec<(PathBuf, WorkspaceRecord, SdkValue)>> {
+    let mut found = Vec::new();
+    for file in files(directory)? {
+        if !matches!(
+            file.extension().and_then(|e| e.to_str()),
+            Some("release" | "unmount")
+        ) {
             continue;
         }
         let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
             continue;
         };
-        // A repeat can own the lease during Status. Still charge this Store's
-        // receipt, but never probe or unlink it without exclusive ownership.
-        let owner = lease(&file, true)?;
-        let Some(value) = observed(&file)? else {
-            continue;
-        };
-        if value.get_int("v") != Some(VERSION) {
-            continue;
+        if let Some((binding, proof)) = retired_binding(directory, id)? {
+            if binding.store() == Some(store) && proof_path(&file)? == file {
+                found.push((file, binding, proof));
+            }
         }
-        let Some(binding) = authority(&value, id) else {
-            continue;
-        };
-        if binding.store() != Some(state.store.as_str()) {
-            continue;
-        }
+    }
+    Ok(found)
+}
+
+pub fn prune(state: &SandboxState) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut outstanding = 0;
+    for (file, binding, proof) in retired(&state.directory, &state.store)? {
+        let owner = entity::try_existing(&file, true)?;
         let safe = || {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || !owns(state, &value) {
-                return false;
-            }
-            discovery::token_of(&binding)
-                .is_ok_and(|token| discovery::missing_for_recovery(state, token, left) == Ok(true))
+            !left.is_zero()
+                && owns(state, &proof)
+                && discovery::token_of(&binding).is_ok_and(|token| {
+                    discovery::missing_for_recovery(state, token, left) == Ok(true)
+                })
         };
-        if owner.is_none()
-            || value.get("controlCleanup") != Some(&SdkValue::Bool(false))
-            || (held(&value) && !safe())
-        {
+        if owner.is_none() || !settled(&proof) || (unresolved(&proof) && !safe()) {
             outstanding += 1;
             continue;
         }
-        super::remove_files(&file)?;
+        remove(&file)?;
     }
     if outstanding >= state.workspaces {
         return Err(refused("Capacity", "Workspace cleanup is still pending"));
@@ -195,65 +216,57 @@ pub fn prune(state: &SandboxState) -> Result<()> {
     Ok(())
 }
 
-/// Detached Workspaces never contribute a mount point to a dead daemon's
-/// kernel cleanup. Their only remaining claim is an exact Store intent.
-/// The lease covers the proof of death and the handoff of that intent.
+fn settled(value: &SdkValue) -> bool {
+    value.get("state").is_none() || value.get("controlCleanup") == Some(&SdkValue::Bool(false))
+}
+
+fn remove(file: &Path) -> Result<()> {
+    std::fs::remove_file(file).map_err(failed)?;
+    if file.extension().is_some_and(|e| e == "unmount") {
+        super::forget_legacy(file)?;
+    }
+    Ok(())
+}
+
 pub(crate) struct Retired {
-    file: std::path::PathBuf,
-    _lease: super::Lease,
-    pub(crate) intent: crate::lifecycle::mount_intents::Bound,
+    file: PathBuf,
+    _owner: EntityLock,
+    pub(crate) intent: Option<crate::lifecycle::mount_intents::Bound>,
 }
 
 impl Retired {
-    /// Only after the recorded daemon has stopped and its owner was deleted.
     pub(crate) fn collect(self) -> Result<()> {
-        super::remove_files(&self.file)
+        remove(&self.file)
     }
 }
 
-/// The caller holds the discovery turn. An idle host daemon and a crashed
-/// daemon have the same proof requirement. A missing key or another
-/// incarnation is never evidence that this particular owner has exited.
 pub(crate) fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> {
     use crate::lifecycle::mount_intents::{recorded_bound, Bound};
     let Some(instance) = discovery::recorded_instance(directory, store) else {
         return Ok(Vec::new());
     };
     let instance = hex(&instance);
-    let mut retired = Vec::new();
-    for file in unmounts(directory)? {
-        let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some((binding, value)) = completed(directory, id)? else {
-            continue;
-        };
-        if binding.store() != Some(store)
-            || value.get_text("instance") != Some(instance.as_str())
-            || value.get("controlCleanup") != Some(&SdkValue::Bool(false))
-            || !held(&value)
-        {
+    let mut selected = Vec::new();
+    for (file, binding, proof) in retired(directory, store)? {
+        if proof.get_text("instance") != Some(&instance) || !settled(&proof) {
             continue;
         }
-        let guard = lease(&file, true)?
-            .ok_or_else(|| refused("Busy", "Workspace cleanup still running"))?;
-        if observed(&file)?.as_ref() != Some(&value) {
-            return Err(refused("Busy", "Workspace receipt changed during cleanup"));
-        }
+        let owner = entity::try_existing(&file, true)?.ok_or_else(busy)?;
         let Some(bound) = recorded_bound(&binding) else {
             continue;
         };
-        let Some(path) = binding.path() else { continue };
-        retired.push(Retired {
+        selected.push(Retired {
             file,
-            _lease: guard,
-            intent: Bound {
-                path: path.to_owned(),
+            _owner: owner,
+            // A stopped daemon can no longer publish an unknown Commit.
+            // Only pending Store cleanup warrants dispatching an intent.
+            intent: held(&proof).then(|| Bound {
+                path: binding.path().unwrap().to_owned(),
                 bound: Some(bound),
-            },
+            }),
         });
     }
-    Ok(retired)
+    Ok(selected)
 }
 
 #[cfg(test)]
@@ -289,7 +302,7 @@ mod tests {
             layerfs_store::data::project::record::discovery::save(
                 &path,
                 SdkValue::map([
-                    ("v", SdkValue::Int(VERSION)),
+                    ("v", SdkValue::Int(1)),
                     ("state", SdkValue::text("Unmounted")),
                     ("path", SdkValue::text("/shared")),
                     ("binding", binding),
@@ -317,10 +330,36 @@ mod tests {
         let mut selected = retired_by(&root, "shop").unwrap();
         assert_eq!(selected.len(), 1);
         let selected = selected.pop().unwrap();
-        assert_eq!(selected.intent.bound.as_ref().unwrap().0, [3; 32]);
+        assert_eq!(
+            selected.intent.as_ref().unwrap().bound.as_ref().unwrap().0,
+            [3; 32]
+        );
         assert!(own.exists(), "selection alone is not proof of daemon death");
         selected.collect().unwrap();
         assert!(!own.exists() && pending.exists() && other.exists());
+        let unknown = write(6, [1; 32], false);
+        let binding = layerfs_store::data::project::record::discovery::load(&unknown)
+            .unwrap()
+            .get("binding")
+            .unwrap()
+            .clone();
+        std::fs::remove_file(&unknown).unwrap();
+        let file = unknown.with_extension("release");
+        let proof = SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("binding", binding),
+            ("instance", SdkValue::text(hex(&[1; 32]))),
+            ("commit", SdkValue::text("unknown")),
+            ("cleanup", SdkValue::Null),
+        ]);
+        layerfs_home::disk::write_record(&file, &proof).unwrap();
+        let mut retired = retired_by(&root, "shop").unwrap();
+        assert_eq!(retired.len(), 1);
+        let item = retired.pop().unwrap();
+        assert!(item.intent.is_none());
+        assert!(file.exists());
+        item.collect().unwrap();
+        assert!(!file.exists() && pending.exists() && other.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

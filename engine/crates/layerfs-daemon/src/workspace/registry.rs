@@ -30,6 +30,16 @@ enum Cleanup {
     Pending(Finish),
 }
 
+/// Only one ticket can authorize detach. A known refusal preserves the
+/// original Commit knowledge for a new ticket, never for a replay.
+#[derive(Default)]
+pub(crate) enum Detach {
+    #[default]
+    Inactive,
+    Staged(CommitKnowledge),
+    Retryable(CommitKnowledge),
+}
+
 /// A revoked binding retains its existing capacity slot until final close.
 /// Only the admitted Commit can inherit teardown, never a later caller.
 #[derive(Default)]
@@ -38,10 +48,7 @@ pub(crate) struct Retirement {
     /// Public revocation always has a nonzero ticket, even after detach
     /// consumes the staged knowledge. Internal closes can finish inline.
     pub(crate) ticket: u64,
-    pub(crate) staged: Option<CommitKnowledge>,
-    /// A revoked FUSE session or NFS export still owns the mount after
-    /// `unmount:still_mounted`. Only a later ticket may detach it again.
-    pub(crate) retry: Option<CommitKnowledge>,
+    pub(crate) detach: Detach,
     pub(crate) detached: Option<Box<layerfs_protocol::daemon::Reply>>,
     pub(crate) failure: Option<String>,
 }
@@ -80,35 +87,33 @@ pub(crate) const BROKEN: &str = "workspace:broken";
 /// The refusal of an ordinary operation on a broken Workspace: its detail is
 /// the cause alone, which the caller's answer quotes.
 pub(crate) fn broken(cause: String) -> Failure {
-    Failure::Kernel(Box::new(super::receipts::KernelFailure {
-        code: ControlCode::Failed,
-        phase: BROKEN,
-        detail: cause,
-        evidence: None,
-    }))
+    Failure::kernel(ControlCode::Failed, BROKEN, cause)
 }
 impl Binding {
     /// Checked with the registry lock held through the movement of the
     /// kernel owner and revoke(), which consumes the staged ticket.
     pub(crate) fn check_detach(&self, ticket: u64) -> Result<CommitKnowledge, Failure> {
-        let staged = self
-            .retirement
-            .as_ref()
-            .filter(|r| r.ticket == ticket)
-            .and_then(|r| r.staged.as_ref())
-            .ok_or(Failure::Rejected(
+        match self.retirement.as_ref() {
+            Some(Retirement {
+                ticket: current,
+                detach: Detach::Staged(commit),
+                ..
+            }) if ticket == *current => Ok(self.latest(commit)),
+            _ => Err(Failure::Rejected(
                 ControlCode::Invalid,
                 "stale detach ticket",
-            ))?;
-        // The original Commit can report publication while custody is
-        // retained or between exchanges. Only this generation's own
-        // outcome can resolve Unknown, never a later Branch head.
-        Ok(match (staged, &self.published) {
+            )),
+        }
+    }
+
+    /// Only the originally admitted Commit can resolve Unknown between exchanges.
+    pub(crate) fn latest(&self, commit: &CommitKnowledge) -> CommitKnowledge {
+        match (commit, &self.published) {
             (CommitKnowledge::Unknown, Some(done)) => {
                 CommitKnowledge::Published(Box::new(done.clone()))
             }
-            _ => staged.clone(),
-        })
+            _ => commit.clone(),
+        }
     }
 
     pub(crate) fn revoke(&mut self) -> &mut Retirement {
@@ -124,7 +129,7 @@ impl Binding {
             },
             ..Retirement::default()
         });
-        retired.staged = None;
+        retired.detach = Detach::Inactive;
         retired
     }
 
@@ -145,10 +150,10 @@ impl Binding {
             {
                 return Some(layerfs_protocol::daemon::RELEASE_PENDING.into());
             }
-            if retired.retry.is_some() && self.kernel.mounted() {
+            if matches!(retired.detach, Detach::Retryable(_)) && self.kernel.mounted() {
                 return Some(layerfs_protocol::daemon::DETACH_RETRYABLE.into());
             }
-            if retired.staged.is_some() {
+            if matches!(retired.detach, Detach::Staged(_)) {
                 return Some(layerfs_protocol::daemon::REVOKED_BEFORE_DETACH.into());
             }
             return Some(
