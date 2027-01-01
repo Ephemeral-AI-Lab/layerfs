@@ -93,7 +93,8 @@ inputs, an optional Commit last. A shell option is the name with `-` for `_`.
                                             (fork's from defaults to <ns>.main)
                 workspace.mount         --> only "main", as <ns>.main; never
                                             with force
-                workspace.exec          --> cd '.<folder>' && <command>
+                workspace.exec          --> cwd inside folder (folder when
+                                            left off); command unchanged
                 workspace commit/unmount/status/changes/cancel
                                         --> unchanged
                 anything else (branch.remove, workspace.list,
@@ -118,8 +119,9 @@ A reference that is a 66-character lowercase hex id stays as given (a Commit
 or Layer id); any other value is a Branch name composed as `<ns>.<name>`, and
 a name that cannot be composed, or a scope without `branch`, is
 `out of scope: branch`. A scope guards call arguments, not processes:
-`workspace.exec` under a scope is a `cd` prefix, and the command can reach
-anywhere in the mounted tree.
+`workspace.exec` under a scope sets its starting `cwd` (refusing one outside
+the folder as `out of scope: path`), and the command can still reach anywhere
+in the mounted tree.
 
 ### The call log
 

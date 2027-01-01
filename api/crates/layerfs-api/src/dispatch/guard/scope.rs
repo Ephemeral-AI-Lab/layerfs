@@ -70,7 +70,7 @@ pub enum Rule {
     /// Sandbox (records layout 4: a Sandbox is bound to no project), never
     /// with `force`, which closes Workspaces of others.
     WorkspaceMount,
-    /// A command, started in the scope's folder of its Workspace.
+    /// A command, started in the scope's folder of its Workspace or a `cwd` inside it.
     WorkspaceExec,
     /// Any other call on a Workspace of the project and, with a namespace,
     /// on a Branch of it.
@@ -350,10 +350,13 @@ impl Scope {
                 set(&mut args, "branch", self.compose("main")?);
             }
             Rule::WorkspaceExec => {
-                // the command starts in the scope's folder of the Workspace
-                let command = args.get_text("command").unwrap_or("").to_owned();
-                let folder = format!(".{}", self.folder).replace('\'', "'\\''");
-                set(&mut args, "command", format!("cd '{folder}' && {command}"));
+                // the command starts in the scope's folder, or a `cwd` inside it
+                if args.get("cwd").is_none_or(|value| *value == SdkValue::Null) {
+                    set(&mut args, "cwd", self.folder.clone());
+                }
+                if !self.inside(args.get_text("cwd").unwrap_or("")) {
+                    return Err(out("path"));
+                }
                 args = self.bind(args);
             }
             Rule::Workspace => args = self.bind(args),

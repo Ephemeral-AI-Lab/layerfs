@@ -51,8 +51,9 @@ Sandbox holds at most 16 Workspaces
 ([`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs)).
 Under a folder scope, `mount` takes only `main`, mounted as the Branch
 `<namespace>.main`, and no `force` (`out of scope: force`): it would close
-Workspaces outside the scope; `exec` starts the command in the scope's folder (a
-prefix, not confinement); `list` and `doctor` are outside every scope and are
+Workspaces outside the scope; `exec` starts the command in the scope's folder
+or a `cwd` inside it (an initial `cwd`, not confinement; a `cwd` outside it is
+`out of scope: path`); `list` and `doctor` are outside every scope and are
 refused `out of scope: workspace.list` or `out of scope: workspace.doctor`; and
 every other call needs a Workspace of the scope's project, mounted on a Branch
 `<namespace>.<name>` when the scope has a Branch namespace, else it is refused
