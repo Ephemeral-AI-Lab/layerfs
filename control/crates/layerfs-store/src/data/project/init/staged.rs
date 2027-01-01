@@ -135,9 +135,73 @@ fn apply(dir: &Path, part: &[u8]) -> Result<u64> {
     Ok(count)
 }
 
+/// Active regular file handle kept across consecutive `Record::Write` pieces
+/// targeting the same path during a single ordered export (#405).
+pub struct OpenExportFile {
+    path: Vec<u8>,
+    file: fs::File,
+    offset: u64,
+}
+
 /// Writes one `record` of an export under `dir`, strictly: an entry that is
 /// already there is `Conflict`, a full disk `Capacity`.
 pub fn write_exported(dir: &Path, record: Record<'_>) -> Result<()> {
+    one(dir, record, true)
+}
+
+/// [`write_exported`], reusing `open` across consecutive in-order pieces of
+/// the same file so multi-piece files avoid repeated `place`/`open`/`fstat`/`close`.
+pub fn write_exported_cached(
+    dir: &Path,
+    record: Record<'_>,
+    open: &mut Option<OpenExportFile>,
+) -> Result<()> {
+    if let Record::Write {
+        path,
+        offset,
+        bytes,
+    } = record
+    {
+        // Only continue an already-created file for positive offsets; offset 0
+        // must always go through create_new(true) so a duplicate create returns Conflict.
+        if offset > 0
+            && open
+                .as_ref()
+                .is_some_and(|active| active.path.as_slice() == path && active.offset == offset)
+        {
+            let mut active = open.take().expect("checked open file");
+            active
+                .file
+                .write_all(bytes)
+                .map_err(|e| io_refusal(&dir.join(OsStr::from_bytes(path)), e))?;
+            active.offset = active
+                .offset
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| failed("exported file length overflow"))?;
+            *open = Some(active);
+            return Ok(());
+        }
+        *open = None;
+        if offset == 0 {
+            let at = place(dir, path, false, true).map_err(|e| refused("Failed", e))?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&at)
+                .map_err(|e| io_refusal(&at, e))?;
+            file.write_all(bytes).map_err(|e| io_refusal(&at, e))?;
+            *open = Some(OpenExportFile {
+                path: path.to_vec(),
+                file,
+                offset: bytes.len() as u64,
+            });
+            return Ok(());
+        }
+        return one(dir, record, true);
+    }
+    *open = None;
     one(dir, record, true)
 }
 

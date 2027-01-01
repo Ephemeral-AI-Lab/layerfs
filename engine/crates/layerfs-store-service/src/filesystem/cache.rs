@@ -122,6 +122,62 @@ impl<'a> Cached<'a> {
         Ok(())
     }
 
+    /// Reads the lengths of `ids` in one per-object demand without consulting
+    /// or retaining them in the bounded `MEMO` map, for streaming callers whose
+    /// total file count is unbounded (such as `project.export`). Callers must
+    /// keep their own deferred-error record and must not mix this with `lengths_each`.
+    pub fn lengths_each_wave(
+        &self,
+        ids: &[ObjectId],
+    ) -> Result<Vec<Result<u64, Arc<PortError>>>, SdkRefusal> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let each = self
+            .with(|cache| self.ports.lengths_each_with(cache, ids))
+            .map_err(args::failed)?;
+        if each.len() != ids.len() {
+            return Err(args::failed("file length cardinality"));
+        }
+        if each.iter().any(Result::is_err) {
+            self.spoiled.set(true);
+        }
+        Ok(each)
+    }
+
+    /// Reads `ids` in one per-object demand without consulting or retaining
+    /// errors in the bounded `MEMO` map, for streaming callers that keep only
+    /// one bounded wave in memory (such as `project.export`). Callers must keep
+    /// their own deferred-error record and must not mix this with `read_canonical_each`.
+    pub fn objects_each_wave(
+        &self,
+        ids: &[ObjectId],
+    ) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read = self
+            .with(|cache| self.ports.objects_each_with(cache, ids))
+            .map_err(|error| error.object_demand())?;
+        if read.len() != ids.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: ids.len(),
+                returned: read.len(),
+            });
+        }
+        let mut out = Vec::with_capacity(read.len());
+        for item in read {
+            match item {
+                Ok(bytes) => out.push(Ok(bytes)),
+                Err(error) => {
+                    self.spoiled.set(true);
+                    out.push(Err(error.object_demand()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Releases the held roots, then reads the `ids` not held, not failed,
     /// in one per-object demand and holds each one read while the held bytes
     /// stay within [`ROOT_BYTES`]; an object's own failure is recorded as
@@ -475,5 +531,170 @@ impl AuthenticatedObjects for Cached<'_> {
         }
         self.with(|cache| self.ports.objects_with(cache, ids, bytes))
             .map_err(|error| error.object_demand())
+    }
+}
+
+/// Read-only `AuthenticatedObjects` view pairing a caller-owned bounded wave
+/// map (such as `project.export`'s 4 MiB prefetch buffer) with a fallback reader.
+/// Lives in `cache.rs` so the crate keeps one owner for object-reader adapters.
+pub struct WaveReader<'a> {
+    objects: &'a HashMap<ObjectId, Vec<u8>>,
+    failed: &'a HashMap<ObjectId, ContentError>,
+    fallback: &'a dyn AuthenticatedObjects,
+}
+
+impl<'a> WaveReader<'a> {
+    pub fn new(
+        objects: &'a HashMap<ObjectId, Vec<u8>>,
+        failed: &'a HashMap<ObjectId, ContentError>,
+        fallback: &'a dyn AuthenticatedObjects,
+    ) -> Self {
+        Self {
+            objects,
+            failed,
+            fallback,
+        }
+    }
+}
+
+impl AuthenticatedObjects for WaveReader<'_> {
+    fn decoded_pages(
+        &self,
+    ) -> Option<&layerfs_content::filesystem::tree::pages::decoded::DecodedPages> {
+        self.fallback.decoded_pages()
+    }
+
+    fn reads_each_at_once(&self) -> bool {
+        self.fallback.reads_each_at_once()
+    }
+
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        let mut known = Vec::with_capacity(ids.len());
+        for id in ids {
+            if self.failed.contains_key(id) {
+                return Ok(None);
+            }
+            known.push(self.objects.get(id).map(Vec::len));
+        }
+        layerfs_content::object::lengths_known_or_asked(ids, known, |misses| {
+            self.fallback.canonical_lengths(misses)
+        })
+    }
+
+    fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+        let mut out: Vec<Option<ContentResult<Vec<u8>>>> = Vec::with_capacity(ids.len());
+        let mut misses = Vec::new();
+        let mut miss_slots = Vec::new();
+        for (idx, id) in ids.iter().enumerate() {
+            if let Some(err) = self.failed.get(id) {
+                out.push(Some(Err(err.clone())));
+            } else if let Some(body) = self.objects.get(id) {
+                out.push(Some(Ok(body.clone())));
+            } else {
+                out.push(None);
+                misses.push(*id);
+                miss_slots.push(idx);
+            }
+        }
+        if !misses.is_empty() {
+            let fetched = self.fallback.read_canonical_each(&misses)?;
+            if fetched.len() != misses.len() {
+                return Err(ContentError::BatchCardinality {
+                    requested: misses.len(),
+                    returned: fetched.len(),
+                });
+            }
+            for (slot, result) in miss_slots.into_iter().zip(fetched) {
+                out[slot] = Some(result);
+            }
+        }
+        out.into_iter()
+            .map(|entry| entry.ok_or(ContentError::MissingObject))
+            .collect()
+    }
+
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+        let mut misses = Vec::new();
+        let mut miss_slots = Vec::new();
+        let mut hit_bytes = 0_usize;
+        for (idx, id) in ids.iter().enumerate() {
+            if let Some(err) = self.failed.get(id) {
+                return Err(err.clone());
+            }
+            if let Some(body) = self.objects.get(id) {
+                hit_bytes = hit_bytes
+                    .checked_add(body.len())
+                    .ok_or(ContentError::LengthOverflow)?;
+                if hit_bytes > bytes {
+                    return Err(ContentError::ObjectLimitExceeded {
+                        limit: bytes,
+                        actual: hit_bytes,
+                    });
+                }
+                out.push(Some(body.clone()));
+            } else {
+                out.push(None);
+                misses.push(*id);
+                miss_slots.push(idx);
+            }
+        }
+        if !misses.is_empty() {
+            let fetched = self.fallback.read_canonical_batch_within(
+                &misses,
+                bytes.saturating_sub(hit_bytes),
+                scope,
+            )?;
+            if fetched.len() != misses.len() {
+                return Err(ContentError::BatchCardinality {
+                    requested: misses.len(),
+                    returned: fetched.len(),
+                });
+            }
+            for (slot, body) in miss_slots.into_iter().zip(fetched) {
+                out[slot] = Some(body);
+            }
+        }
+        out.into_iter()
+            .map(|entry| entry.ok_or(ContentError::MissingObject))
+            .collect()
+    }
+
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
+        let mut misses = Vec::new();
+        let mut miss_slots = Vec::new();
+        for (idx, id) in ids.iter().enumerate() {
+            if let Some(err) = self.failed.get(id) {
+                return Err(err.clone());
+            }
+            if let Some(body) = self.objects.get(id) {
+                out.push(Some(body.clone()));
+            } else {
+                out.push(None);
+                misses.push(*id);
+                miss_slots.push(idx);
+            }
+        }
+        if !misses.is_empty() {
+            let fetched = self.fallback.read_canonical_batch(&misses)?;
+            if fetched.len() != misses.len() {
+                return Err(ContentError::BatchCardinality {
+                    requested: misses.len(),
+                    returned: fetched.len(),
+                });
+            }
+            for (slot, body) in miss_slots.into_iter().zip(fetched) {
+                out[slot] = Some(body);
+            }
+        }
+        out.into_iter()
+            .map(|entry| entry.ok_or(ContentError::MissingObject))
+            .collect()
     }
 }

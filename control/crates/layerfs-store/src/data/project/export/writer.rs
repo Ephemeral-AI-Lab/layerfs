@@ -38,6 +38,7 @@ pub(super) struct LocalWriter {
     entry: Option<Vec<u8>>,
     last_emit: Instant,
     emitted_final_counts: bool,
+    open_file: Option<staged::OpenExportFile>,
 }
 
 impl LocalWriter {
@@ -62,6 +63,7 @@ impl LocalWriter {
             entry,
             last_emit: Instant::now(),
             emitted_final_counts: false,
+            open_file: None,
         };
         writer.emit_phase(context, "prepare", SdkValue::Null);
         writer.emit_export(context);
@@ -102,7 +104,7 @@ impl LocalWriter {
     pub(super) fn write_part(&mut self, context: &mut Events<'_>, part: &[u8]) -> Result<()> {
         let mut reader = Reader::new(part);
         while let Some(record) = reader.next_record()? {
-            staged::write_exported(self.guard.path(), record)?;
+            staged::write_exported_cached(self.guard.path(), record, &mut self.open_file)?;
             match record {
                 Record::Directory { .. } => {
                     self.directories += 1;
@@ -159,6 +161,7 @@ impl LocalWriter {
         }
         // the last event's total is exact: the bytes written
         self.total = Some(self.bytes);
+        self.open_file = None;
         let finalize = self.phase_event("finalize", SdkValue::Int(self.bytes as i64));
         match self.entry.take() {
             Some(name) => self.guard.publish_entry(&name, dest)?,

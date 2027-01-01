@@ -132,7 +132,16 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
             let _lease = lease;
             let open = OpenArgs::of_record(&home, &target.store, &record)?;
             let open = open.with_project(&target.project);
-            export_in_process(context, &open, owner, &target.project, pin, &destination)?
+            let read_only = matches!(store_ref, StoreRef::Postgres { .. });
+            export_in_process(
+                context,
+                &open,
+                read_only,
+                owner,
+                &target.project,
+                pin,
+                &destination,
+            )?
         }
     };
     Ok(build_result(summary))
@@ -166,6 +175,7 @@ fn validate_branch_arg(branch: &str) -> Result<()> {
 fn export_in_process(
     context: &mut Events<'_>,
     open_args: &OpenArgs,
+    read_only_pg: bool,
     owner: StagingOwner<'_>,
     project: &str,
     pin: Pin<'_>,
@@ -174,7 +184,7 @@ fn export_in_process(
     if context.stopped() {
         return Err(stopped(Some("prepare"), false, None));
     }
-    crate::admin::open::service::with_service(open_args, |service| {
+    let mut body = |service: &layerfs_store_service::StoreService| {
         let mut pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.path, pin.build)?;
         if context.stopped() {
             return Err(stopped(Some("prepare"), false, None));
@@ -193,7 +203,25 @@ fn export_in_process(
             root: pinned.root,
             counts,
         })
-    })
+    };
+    if read_only_pg {
+        // Trigger FirstRead::Context so open_reader prepares call_texts(schema)
+        // in the schema-check round trip with one read-only PG connection.
+        let branch = if pin.at.is_none() { pin.branch } else { MAIN };
+        let first_args = map_of(vec![
+            ("project", SdkValue::text(project)),
+            ("branch", SdkValue::text(branch)),
+        ]);
+        let service = crate::admin::open::service::open_postgres_read(
+            open_args,
+            Some(("file.read", &first_args)),
+        )?;
+        let result = body(&service);
+        drop(service);
+        result
+    } else {
+        crate::admin::open::service::with_service(open_args, |service| body(service))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -41,12 +41,16 @@ const PIECE_LIMIT: usize = 256 << 10;
 /// Smallest room left in a part worth filling before flushing (`64 KiB`).
 const MIN_ROOM: usize = 64 << 10;
 
+use super::prefetch::{Wave, FRONTIER_DIRS, FRONTIER_ENTRIES};
+use std::collections::HashMap;
+
 /// Directory entries read per B-tree page wave.
-const DIRECTORY_WINDOW: usize = 64;
-const DIRECTORY_BYTES: usize = 8192;
+const DIRECTORY_WINDOW: usize = 256;
+const DIRECTORY_BYTES: usize = 65_536;
 
 pub(super) struct PinnedSnapshot {
     reader: std::sync::Arc<StorePorts>,
+    small_file_threshold: u64,
     pub(super) label: String,
     pub(super) node: String,
     pub(super) root: String,
@@ -189,6 +193,7 @@ pub(super) fn pin_snapshot(
     };
     Ok(PinnedSnapshot {
         reader,
+        small_file_threshold: service.store.policy().small_file_threshold_bytes(),
         label,
         node: node_text(node),
         root: hex(root.as_bytes()),
@@ -259,6 +264,7 @@ pub(super) struct Counts {
 }
 
 struct DirFrame {
+    serial: u64,
     end: usize,
     value: InodeValue,
     prior: Option<InodeValue>,
@@ -267,8 +273,18 @@ struct DirFrame {
     exhausted: bool,
 }
 
+struct PreloadedDir {
+    after: Option<PathName>,
+    exhausted: bool,
+    children: Vec<Child>,
+    /// Wave generation that already prefetched this directory (prevents 2x thrash
+    /// when a single directory exceeds WAVE_MAX_BYTES or skips an oversized file).
+    wave_gen: Option<u64>,
+}
+
 struct Child {
     name: PathName,
+    serial: u64,
     value: Option<InodeValue>,
     prior: Option<InodeValue>,
 }
@@ -345,6 +361,7 @@ pub(super) fn stream_snapshot(
 ) -> Result<Counts> {
     let cached = Cached::new(&pinned.reader)?;
     let memo = Memo::new(&cached);
+    let mut wave = Wave::new(&cached, pinned.small_file_threshold);
     let file = pinned.file.take();
     let start = &pinned.start;
     let mut part = Vec::with_capacity(PART_LIMIT.min(256 << 10));
@@ -361,6 +378,7 @@ pub(super) fn stream_snapshot(
             pinned,
             &cached,
             &memo,
+            &wave,
             leaf,
             &mut counts,
             &mut part,
@@ -377,6 +395,7 @@ pub(super) fn stream_snapshot(
     }
     let base = path.len();
     let mut stack = vec![DirFrame {
+        serial: 0,
         end: base,
         value: start.value,
         prior: start
@@ -386,46 +405,105 @@ pub(super) fn stream_snapshot(
         pending: Vec::new().into_iter(),
         exhausted: false,
     }];
+    let mut preloaded: HashMap<u64, PreloadedDir> = HashMap::new();
 
     while let Some(frame) = stack.last_mut() {
         if frame.pending.len() == 0 && !frame.exhausted {
-            let page = list_after(
-                &memo,
-                DirectoryRoot(frame.value.content_root),
-                frame.after.as_ref(),
-                DIRECTORY_WINDOW,
-                DIRECTORY_BYTES,
-                &mut DirectoryReadWork::default(),
-            )
-            .map_err(lookup::content)?;
-            frame.exhausted = page.continuation.is_none();
-            let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
-            let values = pinned
-                .tree
-                .values(&memo, &serials)
-                .map_err(lookup::content)?;
-            let prior = match (&pinned.comparison, frame.prior) {
-                (Some(comparison), Some(directory)) => {
-                    comparison.children(&memo, directory, frame.value, &page, serials)?
+            path.truncate(frame.end);
+            if let Some(loaded) = preloaded.remove(&frame.serial) {
+                frame.after = loaded.after;
+                frame.exhausted = loaded.exhausted;
+                if loaded.wave_gen != Some(wave.generation()) {
+                    let visible = visible_values(&pinned.visibility, &path, base, &loaded.children);
+                    if visible.len() > 1 && !wave.covers_entries(&visible) {
+                        wave.clear();
+                        wave.prefetch_entries(&visible)?;
+                    }
                 }
-                _ => Vec::new(),
-            };
-            frame.after = page.continuation;
-            let prior = prior.into_iter().chain(std::iter::repeat(None));
-            frame.pending = page
-                .entries
-                .into_iter()
-                .zip(values)
-                .zip(prior)
-                .map(|(((name, _), value), prior)| Child { name, value, prior })
-                .collect::<Vec<_>>()
-                .into_iter();
+                frame.pending = loaded.children.into_iter();
+            } else {
+                if preloaded.is_empty() {
+                    wave.clear();
+                }
+                let page = {
+                    let reader = wave.reader(&memo);
+                    list_after(
+                        &reader,
+                        DirectoryRoot(frame.value.content_root),
+                        frame.after.as_ref(),
+                        DIRECTORY_WINDOW,
+                        DIRECTORY_BYTES,
+                        &mut DirectoryReadWork::default(),
+                    )
+                    .map_err(lookup::content)?
+                };
+                frame.exhausted = page.continuation.is_none();
+                let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
+                let values = pinned
+                    .tree
+                    .values(&memo, &serials)
+                    .map_err(lookup::content)?;
+                let prior = match (&pinned.comparison, frame.prior) {
+                    (Some(comparison), Some(directory)) => {
+                        comparison.children(&memo, directory, frame.value, &page, serials)?
+                    }
+                    _ => Vec::new(),
+                };
+                frame.after = page.continuation;
+                let prior = prior.into_iter().chain(std::iter::repeat(None));
+                let children: Vec<Child> = page
+                    .entries
+                    .into_iter()
+                    .zip(values)
+                    .zip(prior)
+                    .map(|(((name, serial), value), prior)| Child {
+                        name,
+                        serial,
+                        value,
+                        prior,
+                    })
+                    .collect();
+                let visible = visible_values(&pinned.visibility, &path, base, &children);
+                if !visible.is_empty() {
+                    wave.prefetch_entries(&visible)?;
+                }
+                frame.pending = children.into_iter();
+            }
         }
         path.truncate(frame.end);
-        let Some(Child { name, value, prior }) = frame.pending.next() else {
-            let finished = stack.pop().expect("active directory frame");
-            emit_meta(
+        // When `preloaded` is drained and the next sibling is a directory,
+        // batch-load a bounded frontier of upcoming sibling directories together
+        // to collapse round trips.
+        if pinned.comparison.is_none()
+            && preloaded.is_empty()
+            && frame
+                .pending
+                .as_slice()
+                .first()
+                .and_then(|c| c.value)
+                .is_some_and(|v| v.kind == InodeKind::Directory)
+        {
+            preload_frontier(
+                pinned,
                 &memo,
+                &mut wave,
+                &mut preloaded,
+                &path,
+                base,
+                frame.pending.as_slice(),
+            )?;
+        }
+        let Some(Child {
+            name,
+            serial,
+            value,
+            prior,
+        }) = frame.pending.next()
+        else {
+            let finished = stack.pop().expect("active directory frame");
+            let reader = wave.reader(&memo);
+            emit_meta(
+                &reader,
                 &path[base..],
                 &finished.value,
                 None,
@@ -454,6 +532,7 @@ pub(super) fn stream_snapshot(
             counts.directories += 1;
             push_record(Record::Directory { path: rel }, &mut part, on_part)?;
             stack.push(DirFrame {
+                serial,
                 end: path.len(),
                 value,
                 prior: prior.filter(|entry| entry.kind == InodeKind::Directory),
@@ -473,6 +552,7 @@ pub(super) fn stream_snapshot(
             pinned,
             &cached,
             &memo,
+            &wave,
             leaf,
             &mut counts,
             &mut part,
@@ -481,6 +561,143 @@ pub(super) fn stream_snapshot(
     }
     flush_part(&mut part, on_part)?;
     Ok(counts)
+}
+
+fn visible_values(
+    visibility: &Visibility,
+    parent: &[u8],
+    base: usize,
+    children: &[Child],
+) -> Vec<InodeValue> {
+    let mut full = Vec::with_capacity(parent.len() + 32);
+    let mut out = Vec::with_capacity(children.len());
+    for child in children {
+        let Some(value) = child.value else {
+            continue;
+        };
+        full.clear();
+        full.extend_from_slice(parent);
+        if full.len() > base {
+            full.push(b'/');
+        }
+        full.extend_from_slice(child.name.as_bytes());
+        if visibility.hidden_relative(&full).is_none() {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// Preloads the first directory page and bounded object wave of upcoming
+/// sibling directories in `upcoming`, collapsing per-directory `tree.values`,
+/// length lookups, metadata reads, and small-file reads into shared demands.
+fn preload_frontier(
+    pinned: &PinnedSnapshot,
+    memo: &dyn AuthenticatedObjects,
+    wave: &mut Wave<'_>,
+    preloaded: &mut HashMap<u64, PreloadedDir>,
+    parent: &[u8],
+    base: usize,
+    upcoming: &[Child],
+) -> Result<()> {
+    let mut listings = Vec::new();
+    let mut serials = Vec::new();
+    let mut dir_path = Vec::with_capacity(parent.len() + 64);
+    let mut work = DirectoryReadWork::default();
+    let reader = wave.reader(memo);
+    for child in upcoming {
+        if listings.len() >= FRONTIER_DIRS || serials.len() >= FRONTIER_ENTRIES {
+            break;
+        }
+        let Some(value) = child.value else {
+            break;
+        };
+        if value.kind != InodeKind::Directory {
+            break;
+        }
+        dir_path.clear();
+        dir_path.extend_from_slice(parent);
+        if dir_path.len() > base {
+            dir_path.push(b'/');
+        }
+        dir_path.extend_from_slice(child.name.as_bytes());
+        if pinned.visibility.hidden_relative(&dir_path).is_some() {
+            continue;
+        }
+        let page = list_after(
+            &reader,
+            DirectoryRoot(value.content_root),
+            None,
+            DIRECTORY_WINDOW,
+            DIRECTORY_BYTES,
+            &mut work,
+        )
+        .map_err(lookup::content)?;
+        if !listings.is_empty() && serials.len() + page.entries.len() > FRONTIER_ENTRIES {
+            break;
+        }
+        let start = serials.len();
+        for (_, serial) in &page.entries {
+            serials.push(*serial);
+        }
+        listings.push((child.serial, dir_path.clone(), page, start));
+    }
+    if listings.is_empty() {
+        return Ok(());
+    }
+    let values = if serials.is_empty() {
+        Vec::new()
+    } else {
+        pinned
+            .tree
+            .values(memo, &serials)
+            .map_err(lookup::content)?
+    };
+    let mut all_visible = Vec::with_capacity(values.len());
+    let mut dirs = Vec::with_capacity(listings.len());
+    for (dir_serial, dpath, page, start) in listings {
+        let len = page.entries.len();
+        let slice = &values[start..start + len];
+        let exhausted = page.continuation.is_none();
+        let after = page.continuation;
+        let children: Vec<Child> = page
+            .entries
+            .into_iter()
+            .zip(slice.iter().copied())
+            .map(|((name, serial), value)| Child {
+                name,
+                serial,
+                value,
+                prior: None,
+            })
+            .collect();
+        let vis = visible_values(&pinned.visibility, &dpath, base, &children);
+        let vstart = all_visible.len();
+        all_visible.extend_from_slice(&vis);
+        dirs.push((dir_serial, after, exhausted, children, vstart, vis.len()));
+    }
+    let mut gen = None;
+    if !all_visible.is_empty() {
+        wave.clear();
+        wave.prefetch_entries(&all_visible)?;
+        gen = Some(wave.generation());
+    }
+    for (idx, (dir_serial, after, exhausted, children, vstart, vlen)) in
+        dirs.into_iter().enumerate()
+    {
+        let wave_gen =
+            gen.filter(|_| idx == 0 || wave.covers_entries(&all_visible[vstart..vstart + vlen]));
+        preloaded.insert(
+            dir_serial,
+            PreloadedDir {
+                after,
+                exhausted,
+                children,
+                wave_gen,
+            },
+        );
+    }
+    Ok(())
 }
 
 /// One file or symlink to write, with the comparison's entry at its path.
@@ -492,10 +709,12 @@ struct Leaf<'a> {
 }
 
 /// Writes one file or symlink and its metadata, and counts it.
+#[allow(clippy::too_many_arguments)]
 fn emit_leaf(
     pinned: &PinnedSnapshot,
     cached: &dyn AuthenticatedObjects,
     memo: &dyn AuthenticatedObjects,
+    wave: &Wave<'_>,
     leaf: Leaf<'_>,
     counts: &mut Counts,
     part: &mut Vec<u8>,
@@ -511,8 +730,8 @@ fn emit_leaf(
         InodeKind::Directory => return Err(lookup::failed("a folder is not a leaf")),
         InodeKind::Symlink => {
             counts.symlinks += 1;
-            let canonical = memo
-                .read_canonical(value.content_root)
+            let canonical = wave
+                .read_one(memo, value.content_root)
                 .map_err(lookup::content)?;
             let target = SymlinkTarget::decode(&canonical).map_err(lookup::content)?;
             push_record(
@@ -528,17 +747,25 @@ fn emit_leaf(
             counts.files += 1;
             let view = match file {
                 Some(view) => view,
-                None => open_file(cached, value)?,
+                None => {
+                    let canonical = wave
+                        .read_one(cached, value.content_root)
+                        .map_err(lookup::content)?;
+                    FileView::from_canonical(value.content_root, canonical)
+                        .map_err(lookup::content)?
+                }
             };
-            counts.bytes += emit_file(cached, rel, view, part, on_part)?;
+            let reader = wave.reader(cached);
+            counts.bytes += emit_file(&reader, rel, view, part, on_part)?;
         }
     }
+    let reader = wave.reader(memo);
     let time = pinned
         .comparison
         .as_ref()
-        .map(|comparison| comparison.file_time(memo, value, prior))
+        .map(|comparison| comparison.file_time(&reader, value, prior))
         .transpose()?;
-    emit_meta(memo, rel, value, time, part, on_part)
+    emit_meta(&reader, rel, value, time, part, on_part)
 }
 
 fn portable(reader: &dyn AuthenticatedObjects, value: &InodeValue) -> Result<PortableMetadata> {
