@@ -22,7 +22,7 @@ mod mounted;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
 
-use layerfs_daemon::install::{outcome::StoreSettings, receive_install};
+use layerfs_daemon::bootstrap::open_store_observed;
 use layerfs_daemon::store::CommitError;
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_home::disk::{paths, private_dir, write_entity, write_record};
@@ -31,12 +31,15 @@ use layerfs_inspect::doctor::verdict::{Rollup, Status, Verdict};
 use layerfs_inspect::node::kind::{Id, Kind};
 use layerfs_inspect::node::Node;
 use layerfs_overlay::OverlayError;
+use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
 use layerfs_protocol::daemon::{
     Activity, Answer, Call, CommitControl, DaemonPhase, DaemonStatus, Reply, Request, StoreSession,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::SdkValue;
+use layerfs_storage::ReservationBlocks;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -217,13 +220,19 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
     support::shared_control();
     let kernel = support::Fixture::new("doctor-747", None);
     let target = PathBuf::from(&kernel.project.manifest.locator);
-    let (mut client, worker) = support::pair(move |connection| {
-        receive_install(connection, &target, StoreSettings::default())
-    });
-    layerfs_project::store::install(&kernel.project, &mut client).unwrap();
-    let installed = worker.join().unwrap();
-    let branch = BranchId::from_bytes(installed.manifest.branch).unwrap();
-    let harness = mounted::Harness::new(installed.opened.store.clone(), &kernel.directory, branch);
+    std::fs::copy(&kernel.project.store.path, &target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let opened = open_store_observed(
+        PersistenceConfig::sqlite(&target).with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        &kernel.project.manifest.binding,
+        kernel.project.manifest.cursor_key,
+        16,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let branch = BranchId::from_bytes(kernel.project.manifest.branch).unwrap();
+    let harness = mounted::Harness::new(opened.store.clone(), &kernel.directory, branch);
     let ready = harness.mount(TAG);
     let token = ready.token;
     // a change through the kernel mount, so the Commit has a capture
@@ -292,7 +301,7 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
     assert!(matches!(done.reply, Reply::ForceUnmounted(closed)
         if closed.token == token && closed.commit == layerfs_protocol::daemon::CommitKnowledge::Unknown));
     harness.stop_retained();
-    drop(installed);
+    drop(opened);
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&kernel.directory);
 }

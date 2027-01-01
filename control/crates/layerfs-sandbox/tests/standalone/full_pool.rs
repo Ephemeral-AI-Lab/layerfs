@@ -81,6 +81,11 @@ impl Daemon {
     fn launch(label: &str, slots: u16, route: KernelRoute) -> Self {
         let fixture = support::Fixture::new(label, None);
         fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let store_path = PathBuf::from(&fixture.project.manifest.locator);
+        fs::copy(&fixture.project.store.path, &store_path).unwrap();
+        fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut manifest = fixture.project.manifest.clone();
+        manifest.daemon_sqlite = Some("3.50.4".to_owned());
         let within = |name: &str| fixture.directory.join(name).to_str().unwrap().to_owned();
         let setup = DaemonSetup {
             listen: "127.0.0.1:0".into(),
@@ -100,8 +105,8 @@ impl Daemon {
                 serial_low_water: 0,
             },
             store: DaemonStore::Sqlite {
-                locator: fixture.project.manifest.locator.clone(),
-                install: None,
+                locator: manifest.locator.clone(),
+                install: Some(manifest),
             },
             idle_exit: None,
         };
@@ -141,13 +146,12 @@ impl Daemon {
             .unwrap();
         let stream = TcpStream::connect_timeout(&endpoint, Duration::from_secs(5)).unwrap();
         let peer = duplex::public_key(&support::SERVER_PRIVATE).unwrap();
-        let mut channel =
+        let channel =
             duplex::initiate(support::socket(stream), &support::CLIENT_PRIVATE, peer).unwrap();
-        layerfs_sandbox::internal::install(&fixture.project, &mut channel).unwrap();
         let mut control = Control::new(channel);
         let ready = control.call(Request::Hello(HelloRequest {
             expected_instance: None,
-            wait_for_store: true,
+            wait_for_store: false,
         }));
         let Reply::Hello(status) = ready.unwrap() else {
             panic!("no Hello answer");

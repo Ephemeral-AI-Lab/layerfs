@@ -103,7 +103,8 @@ fn private_directory(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// Starts the actual executable and returns it once it reports its listener.
+/// Starts the actual executable with an installed Store and returns it once it
+/// reports its listener.
 fn start(label: &str, handshake_ms: u32) -> Daemon {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -117,6 +118,16 @@ fn start(label: &str, handshake_ms: u32) -> Daemon {
     let mounts = directory.join("mounts");
     private_directory(&mounts);
     let identity = fs::metadata(&directory).unwrap();
+    let store_path = directory.join("store.sqlite");
+    let fixture = host::Fixture::new(
+        &format!("slots-{label}"),
+        Some(store_path.to_str().unwrap()),
+    );
+    fs::copy(&fixture.project.store.path, &store_path).unwrap();
+    let mut manifest = fixture.project.manifest.clone();
+    manifest.daemon_sqlite = Some("3.50.4".to_owned());
+    fixture.cleanup();
+    fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
     let setup = DaemonSetup {
         listen: "127.0.0.1:0".into(),
         private_key: SERVER_PRIVATE,
@@ -135,11 +146,9 @@ fn start(label: &str, handshake_ms: u32) -> Daemon {
             pager_kib: 1024,
             serial_low_water: 256,
         },
-        // No installed Store: the daemon serves startup control only, which
-        // is enough to prove admission custody and needs no Store service.
         store: DaemonStore::Sqlite {
-            locator: directory.join("store.sqlite").display().to_string(),
-            install: None,
+            locator: manifest.locator.clone(),
+            install: Some(manifest),
         },
         idle_exit: None,
     };
@@ -241,9 +250,8 @@ fn hello(address: SocketAddr) -> Connection {
         .reply
     {
         Reply::Hello(status) => {
-            assert_eq!(status.phase, DaemonPhase::InstallPending);
-            // No Store is installed yet, so no Store session exists (D11).
-            assert_eq!(status.store_session, StoreSession::NotOpen);
+            assert_eq!(status.phase, DaemonPhase::ControlReady);
+            assert_eq!(status.store_session, StoreSession::Open);
         }
         other => panic!("unexpected Hello reply: {other:?}"),
     }
@@ -333,7 +341,7 @@ fn undecodable_records_do_not_consume_control_slots() {
     wait_for_log(&daemon.stderr, "ConnectionFailure {", ROUNDS);
 }
 
-/// With all 32 ordinary slots and the installer slot held, the next caller gets one 24-byte
+/// With all 32 ordinary slots and the reserved slot held, the next caller gets one 24-byte
 /// `LAYERFS-CAPACITY` notice instead of a bare EOF.
 #[test]
 fn no_vacant_slot_writes_the_capacity_notice() {
@@ -342,7 +350,7 @@ fn no_vacant_slot_writes_the_capacity_notice() {
     for _ in 0..CONNECTIONS {
         holders.push(hello(daemon.address));
     }
-    let _installer = connect(daemon.address);
+    let _reserved = connect(daemon.address);
     let mut probe = TcpStream::connect_timeout(&daemon.address, Duration::from_secs(2)).unwrap();
     probe
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -362,14 +370,14 @@ fn no_vacant_slot_writes_the_capacity_notice() {
         .expect("the body is not a capacity notice");
     assert_eq!(
         notice.reason,
-        layerfs_protocol::duplex::admission::AdmissionReason::starting()
+        layerfs_protocol::duplex::admission::AdmissionReason::no_pool_slot()
     );
     assert_eq!(notice.retained, 0);
     assert_eq!(notice.pool_vacant, 0);
     assert_eq!(notice.reserved_vacant, 0);
 
-    // Even before ControlReady, an authenticated peer that never presents
-    // a manifest must give up the reserved slot before the 10 s I/O timeout.
+    // An authenticated peer on the reserved slot that never sends a request
+    // must give up the slot before the 10 s I/O timeout (the 5 s fence).
     drop(probe);
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -378,7 +386,7 @@ fn no_vacant_slot_writes_the_capacity_notice() {
             Err(ChannelError::Admission(_)) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(100));
             }
-            other => panic!("reserved startup slot was not reclaimed: {:?}", other.err()),
+            other => panic!("reserved slot was not reclaimed: {:?}", other.err()),
         }
     }
 }

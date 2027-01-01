@@ -46,6 +46,11 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
     support::shared_control();
     let f = support::Fixture::new("application", None);
     fs::set_permissions(&f.directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let store_path = std::path::PathBuf::from(&f.project.manifest.locator);
+    fs::copy(&f.project.store.path, &store_path).unwrap();
+    fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut manifest = f.project.manifest.clone();
+    manifest.daemon_sqlite = Some("3.50.4".to_owned());
     let setup = DaemonSetup {
         listen: "127.0.0.1:0".into(),
         private_key: support::SERVER_PRIVATE,
@@ -69,8 +74,8 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
             serial_low_water: 0,
         },
         store: DaemonStore::Sqlite {
-            locator: f.project.manifest.locator.clone(),
-            install: None,
+            locator: manifest.locator.clone(),
+            install: Some(manifest.clone()),
         },
         idle_exit: None,
     };
@@ -109,8 +114,8 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
         .trim()
         .parse()
         .unwrap();
-    let mut pending = Control::new(connect(address));
-    let observed = match pending
+    let mut control = Control::new(connect(address));
+    let observed = match control
         .call(Request::Hello(HelloRequest {
             expected_instance: None,
             wait_for_store: false,
@@ -120,19 +125,11 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
         Reply::Hello(v) => v,
         other => panic!("{other:?}"),
     };
-    assert_eq!(observed.phase, DaemonPhase::InstallPending);
-    assert_eq!(
-        pending.call(Request::EndSession).unwrap(),
-        Reply::SessionEnded
-    );
-    let mut channel = connect(address);
-    let installed = layerfs_sandbox::internal::install(&f.project, &mut channel).unwrap();
-    assert!(installed.manifest.daemon_sqlite.is_some());
-    let mut control = Control::new(channel);
+    assert_eq!(observed.phase, DaemonPhase::ControlReady);
     let ready = match control
         .call(Request::Hello(HelloRequest {
             expected_instance: Some(observed.instance),
-            wait_for_store: true,
+            wait_for_store: false,
         }))
         .unwrap()
     {
@@ -162,7 +159,7 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
         .unwrap();
     assert_eq!(after.binding, before.binding);
     assert_eq!(after.activity, before.activity);
-    let history = support::commits(&installed.manifest, bound.binding.branch.id, 1);
+    let history = support::commits(&manifest, bound.binding.branch.id, 1);
     assert!(history.records.is_empty());
     let ticket = layerfs_sandbox::internal::workspace(&mut control)
         .revoke_for_unmount(bound.token)

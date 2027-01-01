@@ -62,11 +62,20 @@ pub(crate) fn directory(label: &str) -> PathBuf {
     private_directory(&directory);
     directory
 }
-/// A setup with no installed Store: the daemon serves startup control only.
-pub(crate) fn setup(directory: &Path) -> DaemonSetup {
+/// A setup with an installed Store, so the daemon reaches ControlReady.
+pub(crate) fn ready_setup(directory: &Path, label: &str) -> DaemonSetup {
     let mounts = directory.join("mounts");
     private_directory(&mounts);
     let identity = fs::metadata(directory).unwrap();
+    let store = directory.join("store");
+    private_directory(&store);
+    let store = store.join("store.sqlite");
+    let fixture = host::Fixture::new(&format!("lifetime-{label}"), store.to_str());
+    fs::copy(&fixture.project.store.path, &store).unwrap();
+    let mut manifest = fixture.project.manifest.clone();
+    manifest.daemon_sqlite = Some("3.50.4".to_owned());
+    fixture.cleanup();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
     DaemonSetup {
         listen: "127.0.0.1:0".into(),
         private_key: SERVER_PRIVATE,
@@ -88,29 +97,11 @@ pub(crate) fn setup(directory: &Path) -> DaemonSetup {
             serial_low_water: 256,
         },
         store: DaemonStore::Sqlite {
-            locator: directory.join("store/store.sqlite").display().to_string(),
-            install: None,
+            locator: manifest.locator.clone(),
+            install: Some(manifest),
         },
         idle_exit: None,
     }
-}
-/// [`setup`] with an installed Store, so the daemon reaches ControlReady.
-pub(crate) fn ready_setup(directory: &Path, label: &str) -> DaemonSetup {
-    let mut setup = setup(directory);
-    let store = directory.join("store");
-    private_directory(&store);
-    let store = store.join("store.sqlite");
-    let fixture = host::Fixture::new(&format!("lifetime-{label}"), store.to_str());
-    fs::copy(&fixture.project.store.path, &store).unwrap();
-    let mut manifest = fixture.project.manifest.clone();
-    manifest.daemon_sqlite = Some("3.50.4".to_owned());
-    fixture.cleanup();
-    fs::set_permissions(&store, fs::Permissions::from_mode(0o600)).unwrap();
-    setup.store = DaemonStore::Sqlite {
-        locator: manifest.locator.clone(),
-        install: Some(manifest),
-    };
-    setup
 }
 /// [`ready_setup`] with the idle ending after `after_ms` and the guard file
 /// it returns.
@@ -325,7 +316,7 @@ pub(crate) fn ended(launched: &mut Launched, limit: Duration) -> Option<std::pro
 #[test]
 fn new_session_puts_the_daemon_in_a_session_of_its_own() {
     let directory = directory("session");
-    let setup = setup(&directory);
+    let setup = ready_setup(&directory, "session");
     let launched = launch(directory, &setup, &["--new-session"], false, true);
     let pid = nix::unistd::Pid::from_raw(launched.child.id() as i32);
     assert_eq!(nix::unistd::getsid(Some(pid)).unwrap(), pid);
@@ -334,7 +325,7 @@ fn new_session_puts_the_daemon_in_a_session_of_its_own() {
 #[test]
 fn without_the_flag_the_daemon_stays_in_its_launcher_s_session() {
     let directory = directory("no-session");
-    let setup = setup(&directory);
+    let setup = ready_setup(&directory, "no-session");
     let launched = launch(directory, &setup, &[], false, true);
     let pid = nix::unistd::Pid::from_raw(launched.child.id() as i32);
     assert_eq!(
@@ -348,7 +339,7 @@ fn without_the_flag_the_daemon_stays_in_its_launcher_s_session() {
 #[test]
 fn a_group_leader_asked_for_a_new_session_does_not_start() {
     let directory = directory("leader");
-    let setup = setup(&directory);
+    let setup = ready_setup(&directory, "leader");
     let mut launched = launch(directory, &setup, &["--new-session"], true, false);
     let status = ended(&mut launched, Duration::from_secs(10)).expect("daemon ended");
     assert!(!status.success());
@@ -362,7 +353,7 @@ fn a_group_leader_asked_for_a_new_session_does_not_start() {
 #[test]
 fn an_unknown_trailing_argument_is_refused() {
     let directory = directory("unknown");
-    let setup = setup(&directory);
+    let setup = ready_setup(&directory, "unknown");
     let mut launched = launch(directory, &setup, &["--other"], false, false);
     let status = ended(&mut launched, Duration::from_secs(10)).expect("daemon ended");
     assert!(!status.success());

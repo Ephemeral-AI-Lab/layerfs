@@ -74,11 +74,10 @@ use std::{
 
 /// A host-process runtime over `<fixture>/runtime`, its environment `one`
 /// (folders only, mounting in `<fixture>/home`), the paths of its daemon of
-/// Store `s` and a well-formed start of that daemon on the fixture's
-/// Store, installing `install` (none: the Store is opened as it is).
+/// Store `s` and a well-formed start of that daemon on the fixture's Store.
 fn native_create(
     fixture: &ProjectFixture,
-    install: Option<layerfs_protocol::provision::manifest::StoreManifest>,
+    manifest: layerfs_protocol::provision::manifest::StoreManifest,
 ) -> (
     SandboxApi,
     layerfs_sandbox::Sandbox,
@@ -123,13 +122,9 @@ fn native_create(
         mounts: mount_home.display().to_string(),
         command_uid: identity.uid,
         command_gid: identity.gid,
-        // an install names the Store where its manifest locates it
         store: DaemonStore::Sqlite {
-            locator: match &install {
-                Some(manifest) => manifest.locator.clone(),
-                None => fixture.project.store.path.display().to_string(),
-            },
-            install,
+            locator: manifest.locator.clone(),
+            install: Some(manifest),
         },
         limits: DaemonLimits {
             connections: 2,
@@ -144,7 +139,7 @@ fn native_create(
     let request = ProviderCreate {
         setup,
         directory: paths.directory.clone(),
-        store_file: None,
+        store_file: Some(fixture.project.store.path.clone()),
         controller_private: [31; 32],
         daemon_peer: duplex::public_key(&[32; 32]).unwrap(),
         launch: LaunchRequest {
@@ -163,7 +158,9 @@ fn native_create(
 #[test]
 fn native_resource_paths_are_validated_before_launch() {
     let fixture = ProjectFixture::new();
-    let (api, env, paths, request) = native_create(&fixture, None);
+    let mut manifest = fixture.project.manifest.clone();
+    manifest.daemon_sqlite = Some("3.51.0".into());
+    let (api, env, paths, request) = native_create(&fixture, manifest);
     let root = fixture.directory.join("runtime");
     for field in ["overlay", "mounts", "store", "listen"] {
         let mut invalid = request.clone();
@@ -173,10 +170,15 @@ fn native_resource_paths_are_validated_before_launch() {
             }
             "mounts" => invalid.setup.mounts = root.join("other/workspaces").display().to_string(),
             "store" => {
+                let inside = paths.directory.join("store.sqlite");
+                let mut bad = fixture.project.manifest.clone();
+                bad.locator = inside.display().to_string();
+                bad.daemon_sqlite = Some("3.51.0".into());
+                invalid.store_file = Some(inside);
                 invalid.setup.store = DaemonStore::Sqlite {
-                    locator: paths.directory.join("store.sqlite").display().to_string(),
-                    install: None,
-                }
+                    locator: bad.locator.clone(),
+                    install: Some(bad),
+                };
             }
             _ => invalid.setup.listen = "0.0.0.0:30421".into(),
         }
@@ -200,7 +202,7 @@ fn a_mismatched_existing_project_refuses_before_any_launch() {
     let fixture = ProjectFixture::new();
     let mut manifest = fixture.project.manifest.clone();
     manifest.root[0] ^= 1;
-    let (api, env, paths, request) = native_create(&fixture, Some(manifest));
+    let (api, env, paths, request) = native_create(&fixture, manifest);
     let selected = (&fixture.project.store, &fixture.project.manifest);
     let failure = api
         .start_daemon(&env, request, Some(selected))
@@ -224,7 +226,7 @@ fn the_matching_existing_project_passes_to_the_launch() {
     let fixture = ProjectFixture::new();
     let mut manifest = fixture.project.manifest.clone();
     manifest.daemon_sqlite = Some("3.51.0".into());
-    let (api, env, _paths, request) = native_create(&fixture, Some(manifest));
+    let (api, env, _paths, request) = native_create(&fixture, manifest);
     let selected = (&fixture.project.store, &fixture.project.manifest);
     let mut failure = api
         .start_daemon(&env, request, Some(selected))
