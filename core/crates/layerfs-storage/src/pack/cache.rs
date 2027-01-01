@@ -1,4 +1,5 @@
 //! Operation-owned immutable bodies with selective byte/count-bounded eviction.
+use crate::pack::layout::{GroupView, PackHeader};
 use crate::{policy, StorageError, StorageResult};
 use std::{
     cell::Cell,
@@ -7,20 +8,60 @@ use std::{
 };
 
 #[derive(Debug)]
+enum Body {
+    Whole(Arc<Vec<u8>>),
+    Unit(Box<(PackHeader, GroupView, Vec<u8>)>),
+}
+impl Body {
+    fn len(&self) -> usize {
+        match self {
+            Self::Whole(body) => body.len(),
+            Self::Unit(unit) => unit.2.len(),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct Entry {
-    body: Arc<Vec<u8>>,
+    body: Body,
+    // On a whole body only admit_groups installs Some, after validating the
+    // entire immutable directory. A raw insert must still check every entry.
     info: Option<crate::location::PackInfo>,
-    unit: Option<(
-        crate::pack::layout::PackHeader,
-        crate::pack::layout::GroupView,
-    )>,
     touched: Cell<u64>,
 }
 impl Entry {
     /// One group of a chunk pack, retained by itself.
     fn is_chunk_group(&self) -> bool {
-        self.unit
-            .is_some_and(|(header, _)| header.lane == crate::pack::layout::PackLane::Chunk)
+        matches!(&self.body, Body::Unit(unit) if unit.0.lane == crate::pack::layout::PackLane::Chunk)
+    }
+    fn group(
+        &self,
+        number: usize,
+        source: Option<&dyn crate::location::Source>,
+    ) -> StorageResult<crate::encoding::GroupSlice<'_>> {
+        let (header, view, bytes) = match &self.body {
+            Body::Unit(unit) => (unit.0, unit.1, unit.2.as_slice()),
+            Body::Whole(body) => {
+                let header = crate::pack::layout::parse_header(body)?;
+                let view = if self.info.is_some() {
+                    crate::pack::layout::directory_entry(body, header, number, None)?
+                } else {
+                    if let Some(source) = source {
+                        source.note_pack_directory_validation(1, header.group_count);
+                    }
+                    crate::pack::layout::group_view(body, header, number)?
+                };
+                let bytes = body
+                    .get(view.start..view.end)
+                    .ok_or(StorageError::Integrity("group body range"))?;
+                (header, view, bytes)
+            }
+        };
+        Ok(crate::encoding::GroupSlice {
+            header,
+            view,
+            bytes,
+        })
     }
 }
 /// Actual body-cache work over one owning reader/save lifetime.
@@ -99,7 +140,10 @@ impl PackCache {
         let next = self.clock.get().saturating_add(1);
         self.clock.set(next);
         entry.touched.set(next);
-        Some(&entry.body)
+        match &entry.body {
+            Body::Whole(body) => Some(body),
+            Body::Unit(_) => None,
+        }
     }
     /// Current owned body bytes, separately from metadata and decode buffers.
     pub fn retained_bytes(&self) -> usize {
@@ -133,9 +177,10 @@ impl PackCache {
     }
     /// Transfers one body out, preserving exact retained-byte accounting.
     pub fn remove(&mut self, id: &i64) -> Option<Arc<Vec<u8>>> {
-        let entry = self.entries.remove(&(*id, None))?;
-        self.retained -= entry.body.len();
-        Some(entry.body)
+        match self.remove_entry((*id, None))? {
+            Body::Whole(body) => Some(body),
+            Body::Unit(_) => None,
+        }
     }
     /// Evicts unrelated bodies before acquiring a bounded physical cohort.
     /// Requested hits cannot be displaced by that cohort's misses. Duplicate
@@ -143,6 +188,7 @@ impl PackCache {
     pub fn reserve(&mut self, wanted: &[(i64, usize)]) -> StorageResult<()> {
         let mut ids = BTreeSet::new();
         let mut missing = 0usize;
+        let mut misses = 0;
         for &(id, length) in wanted {
             if id <= 0 || length == 0 || length > policy::SINGLETON_PACK_LIMIT || !ids.insert(id) {
                 return Err(StorageError::Integrity("pack cache demand"));
@@ -152,6 +198,7 @@ impl PackCache {
                     return Err(StorageError::Integrity("cached pack length"));
                 }
             } else {
+                misses += 1;
                 missing = missing
                     .checked_add(length)
                     .ok_or(StorageError::Integrity("pack cache bytes"))?;
@@ -176,12 +223,7 @@ impl PackCache {
             }
         }
         while self.retained.saturating_add(missing) > limit
-            || self.entries.len()
-                + wanted
-                    .iter()
-                    .filter(|(id, _)| !self.contains_key(id))
-                    .count()
-                > policy::READ_OBJECT_LIMIT
+            || self.entries.len() + misses > policy::READ_OBJECT_LIMIT
         {
             self.evict(&ids)?;
         }
@@ -200,6 +242,14 @@ impl PackCache {
             }
             return Ok(());
         }
+        self.keep((id, None), Body::Whole(body), None)
+    }
+    fn keep(
+        &mut self,
+        key: (i64, Option<usize>),
+        body: Body,
+        info: Option<crate::location::PackInfo>,
+    ) -> StorageResult<()> {
         let oversized = body.len() > policy::DEPENDENCY_PACK_CACHE_BYTES;
         while !self.entries.is_empty()
             && (oversized
@@ -213,17 +263,16 @@ impl PackCache {
         self.retained += body.len();
         self.work.peak_bytes = self.work.peak_bytes.max(self.retained);
         self.entries.insert(
-            (id, None),
+            key,
             Entry {
                 body,
-                info: None,
-                unit: None,
+                info,
                 touched: Cell::new(next),
             },
         );
         Ok(())
     }
-    fn remove_entry(&mut self, key: (i64, Option<usize>)) -> Option<Arc<Vec<u8>>> {
+    fn remove_entry(&mut self, key: (i64, Option<usize>)) -> Option<Body> {
         let entry = self.entries.remove(&key)?;
         self.retained -= entry.body.len();
         Some(entry.body)
@@ -249,26 +298,7 @@ impl PackCache {
         let next = self.clock.get().saturating_add(1);
         self.clock.set(next);
         entry.touched.set(next);
-        if let Some((header, view)) = entry.unit {
-            Ok(Some(crate::encoding::GroupSlice {
-                header,
-                view,
-                bytes: entry.body.as_slice(),
-            }))
-        } else {
-            let header = crate::pack::layout::parse_header(&entry.body)?;
-            source.note_pack_directory_validation(1, header.group_count);
-            let view = crate::pack::layout::group_view(&entry.body, header, number)?;
-            let bytes = entry
-                .body
-                .get(view.start..view.end)
-                .ok_or(StorageError::Integrity("group body range"))?;
-            Ok(Some(crate::encoding::GroupSlice {
-                header,
-                view,
-                bytes,
-            }))
-        }
+        entry.group(number, Some(source)).map(Some)
     }
     /// A held group's bytes for a guess only (#758, `read/hints.rs`
     /// `chain_ahead`): no descriptor check, no recency, no counter, so the
@@ -283,20 +313,7 @@ impl PackCache {
             .entries
             .get(&(id, None))
             .or_else(|| self.entries.get(&(id, Some(number))))?;
-        if let Some((header, view)) = entry.unit {
-            return Some(crate::encoding::GroupSlice {
-                header,
-                view,
-                bytes: entry.body.as_slice(),
-            });
-        }
-        let header = crate::pack::layout::parse_header(&entry.body).ok()?;
-        let view = crate::pack::layout::group_view(&entry.body, header, number).ok()?;
-        Some(crate::encoding::GroupSlice {
-            header,
-            view,
-            bytes: entry.body.get(view.start..view.end)?,
-        })
+        entry.group(number, None).ok()
     }
     /// The entry that holds `id`'s group `number` (its whole body or that
     /// group's unit) and its retained bytes, without touching recency.
@@ -305,7 +322,28 @@ impl PackCache {
             .into_iter()
             .find_map(|key| self.entries.get(&key).map(|entry| (key, entry.body.len())))
     }
-    // A whole body's immutable directory is shared only within this cohort.
+    /// Select a single group, checking the descriptor and directory once on a hit.
+    pub(crate) fn select_group(
+        &mut self,
+        source: &dyn crate::location::Source,
+        id: i64,
+        number: usize,
+    ) -> StorageResult<(crate::encoding::GroupSlice<'_>, bool, usize)> {
+        let hit = id > 0 && self.held(id, number).is_some();
+        let (fetched, bytes) = if hit {
+            (false, 0)
+        } else {
+            self.acquire_groups(source, id, &[number])?
+        };
+        let selected = self
+            .group(source, id, number)?
+            .ok_or(StorageError::Integrity("encoded group cache"))?;
+        if hit {
+            source.note_pack_cache_hit();
+        }
+        Ok((selected, fetched, bytes))
+    }
+    // Only raw whole bodies still need a directory walk on a hit.
     // Descriptor eligibility and recency still apply separately to every hit.
     fn whole_cohort(
         &self,
@@ -316,7 +354,10 @@ impl PackCache {
         let Some(entry) = self.entries.get(&(id, None)) else {
             return Ok(false);
         };
-        let header = crate::pack::layout::parse_header(&entry.body)?;
+        let Body::Whole(body) = &entry.body else {
+            return Err(StorageError::Integrity("whole pack admission"));
+        };
+        let header = crate::pack::layout::parse_header(body)?;
         for &group in wanted {
             if let Some(info) = entry.info {
                 source.validate_cached_pack(info)?;
@@ -328,8 +369,10 @@ impl PackCache {
                 return Err(StorageError::Integrity("group ordinal"));
             }
         }
-        source.note_pack_directory_validation(wanted.len(), header.group_count);
-        crate::pack::layout::validate_group_demand(&entry.body, header, wanted)?;
+        if entry.info.is_none() {
+            source.note_pack_directory_validation(wanted.len(), header.group_count);
+            crate::pack::layout::validate_group_demand(body, header, wanted)?;
+        }
         Ok(true)
     }
     /// Acquires one deduplicated physical pack's missing groups into the same
@@ -431,46 +474,43 @@ impl PackCache {
                     .map(|(_, entry)| entry.body.len())
                     .sum::<usize>()
                     >= bytes.div_ceil(2);
-                let sparse = match (info, wanted.first()) {
-                    (Some(info), Some(&number))
-                        if self.sparse_whole_files
-                            && !dense
-                            && header.lane == crate::pack::layout::PackLane::WholeFile
-                            && header.group_count > 1
-                            && wanted.len() == 1 =>
-                    {
-                        let views = crate::pack::layout::directory_group_views(&body, header)?;
-                        Some((info, number, views))
-                    }
-                    _ => {
-                        crate::pack::layout::validate_group_demand(&body, header, wanted)?;
-                        None
-                    }
-                };
+                let sparse = info.filter(|_| {
+                    self.sparse_whole_files
+                        && !dense
+                        && header.lane == crate::pack::layout::PackLane::WholeFile
+                        && header.group_count > 1
+                        && wanted.len() == 1
+                });
+                // For sparse retention, check the directory and retained units
+                // before the requested ordinal, as with a materialized directory.
+                let empty = BTreeSet::new();
+                let check = if sparse.is_some() { &empty } else { wanted };
+                crate::pack::layout::validate_group_demand(&body, header, check)?;
+                let view_at = |n| crate::pack::layout::directory_entry(&body, header, n, None);
                 let retained = self.entries.range((id, Some(0))..=(id, Some(usize::MAX)));
                 let mut keys = Vec::new();
                 for (key, entry) in retained {
-                    let (cached_header, view) = entry
-                        .unit
-                        .ok_or(StorageError::Integrity("cached group view"))?;
-                    if body.get(view.start..view.end) != Some(entry.body.as_slice()) {
+                    let Body::Unit(unit) = &entry.body else {
+                        return Err(StorageError::Integrity("cached group view"));
+                    };
+                    let (cached_header, view, retained_body) = unit.as_ref();
+                    if body.get(view.start..view.end) != Some(retained_body.as_slice()) {
                         return Err(StorageError::Integrity("immutable cached group changed"));
                     }
-                    let retained_view = sparse
-                        .as_ref()
-                        .and_then(|(_, _, views)| key.1.and_then(|number| views.get(number)));
-                    if cached_header != header || retained_view != Some(&view) {
+                    let matches = match (sparse, key.1) {
+                        (Some(_), Some(n)) if *cached_header == header => view_at(n)? == *view,
+                        _ => false,
+                    };
+                    if !matches {
                         keys.push(*key);
                     }
                 }
                 for key in keys {
                     self.remove_entry(key);
                 }
-                if let Some((info, number, views)) = sparse {
+                if let (Some(info), Some(&number)) = (sparse, wanted.first()) {
                     if !self.entries.contains_key(&(id, Some(number))) {
-                        let view = *views
-                            .get(number)
-                            .ok_or(StorageError::Integrity("group ordinal"))?;
+                        let view = view_at(number)?;
                         let group = body
                             .get(view.start..view.end)
                             .ok_or(StorageError::Integrity("retained whole-file group"))?;
@@ -482,7 +522,11 @@ impl PackCache {
                     );
                     return Ok((true, bytes));
                 }
-                self.reserve(&[(id, bytes)])?;
+                // Preserve the existing-body length check. On a miss there are
+                // no same-pack units left and insertion enforces both limits.
+                if self.contains_key(&id) {
+                    self.reserve(&[(id, bytes)])?;
+                }
                 self.insert(id, body)?;
                 self.entries
                     .get_mut(&(id, None))
@@ -496,11 +540,12 @@ impl PackCache {
                     .ok_or(StorageError::Integrity("empty selected reply"))?
                     .info;
                 self.check_descriptor(info)?;
-                let got: BTreeSet<_> = units.iter().map(|unit| unit.number).collect();
+                let mut expected: BTreeSet<_> = missing.iter().copied().collect();
                 if info.pack_id != id
-                    || got.len() != units.len()
-                    || got != missing.iter().copied().collect()
-                    || units.iter().any(|unit| unit.info != info)
+                    || expected.len() != units.len()
+                    || units
+                        .iter()
+                        .any(|unit| unit.info != info || !expected.remove(&unit.number))
                 {
                     return Err(StorageError::Integrity("selected group reply"));
                 }
@@ -532,30 +577,14 @@ impl PackCache {
         view: crate::pack::layout::GroupView,
         body: Vec<u8>,
     ) -> StorageResult<()> {
-        let length = body.len();
-        if length > policy::DEPENDENCY_PACK_CACHE_BYTES {
+        if body.len() > policy::DEPENDENCY_PACK_CACHE_BYTES {
             return Err(StorageError::Integrity("selected cache bound"));
         }
-        while !self.entries.is_empty()
-            && (self.retained.saturating_add(length) > policy::DEPENDENCY_PACK_CACHE_BYTES
-                || self.entries.len() >= policy::READ_OBJECT_LIMIT)
-        {
-            self.evict(&BTreeSet::new())?;
-        }
-        let next = self.clock.get().saturating_add(1);
-        self.clock.set(next);
-        self.retained += length;
-        self.work.peak_bytes = self.work.peak_bytes.max(self.retained);
-        self.entries.insert(
+        self.keep(
             (info.pack_id, Some(number)),
-            Entry {
-                body: Arc::new(body),
-                info: Some(info),
-                unit: Some((header, view)),
-                touched: Cell::new(next),
-            },
-        );
-        Ok(())
+            Body::Unit(Box::new((header, view, body))),
+            Some(info),
+        )
     }
     /// Makes room for pack `id`'s whole body of `length` bytes before it is
     /// read, as [`Self::reserve`] else does when it is kept, and returns the
@@ -563,7 +592,10 @@ impl PackCache {
     fn vacate(&mut self, id: i64, length: usize) -> Option<Vec<u8>> {
         // One group of the pack may be all that is kept, or an oversized pack
         // alone: their admission decides who leaves.
-        if self.sparse_whole_files || length > policy::PACK_LIMIT {
+        if self.sparse_whole_files
+            || length > policy::PACK_LIMIT
+            || self.retained + length <= policy::DEPENDENCY_PACK_CACHE_BYTES
+        {
             return None;
         }
         // The whole body replaces the pack's own units.
@@ -576,7 +608,10 @@ impl PackCache {
             // holds (#393) stays theirs, and no slice out of this cache lives
             // while it is borrowed mutably. Memory much longer than `length`
             // would be kept without being counted.
-            let left = Arc::into_inner(self.evict(&own).ok()?);
+            let left = match self.evict(&own).ok()? {
+                Body::Whole(body) => Arc::into_inner(body),
+                Body::Unit(unit) => Some(unit.2),
+            };
             memory = left
                 .filter(|left| (length..=length + length / 4).contains(&left.capacity()))
                 .or(memory);
@@ -596,7 +631,7 @@ impl PackCache {
         Ok(())
     }
     /// Removes the body read longest ago, outside `protected`, and returns it.
-    fn evict(&mut self, protected: &BTreeSet<i64>) -> StorageResult<Arc<Vec<u8>>> {
+    fn evict(&mut self, protected: &BTreeSet<i64>) -> StorageResult<Body> {
         let id = self
             .entries
             .iter()

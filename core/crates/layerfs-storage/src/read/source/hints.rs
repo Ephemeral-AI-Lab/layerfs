@@ -274,7 +274,7 @@ impl Fetch {
             return Ok(());
         }
         let groups = crate::encoding::GroupCache::new();
-        let ahead = self.chain_ahead(&[base], &[(*child, base)], packs, &groups, workspace);
+        let ahead = self.chain_ahead(&[base], &[(child, base)], packs, &groups, workspace);
         if ahead.is_empty() {
             return Ok(());
         }
@@ -398,12 +398,12 @@ impl Fetch {
     pub(crate) fn chain_ahead(
         &self,
         level: &[ObjectId],
-        edges: &[(ObjectLocation, ObjectId)],
+        edges: &[(&ObjectLocation, ObjectId)],
         packs: &PackCache,
         groups: &crate::encoding::GroupCache,
         workspace: &mut crate::encoding::codec::DecompressionWorkspace,
     ) -> Vec<ObjectId> {
-        if !self.trust_hints.get() {
+        if !self.trust_hints.get() || self.hints.borrow().is_empty() {
             return Vec::new();
         }
         let cached = |id: &ObjectId| {
@@ -478,7 +478,7 @@ impl Fetch {
         for root in roots.iter().filter(|root| self.has_hint(root.object_id)) {
             let (own, count) = (&mut decoded, &mut decodes);
             if let Some(base) = cached_base(packs, groups, own, workspace, count, root) {
-                edges.push((*root, base));
+                edges.push((root, base));
             }
         }
         self.note(|c| c.prefetch_group_decodes += decodes);
@@ -486,39 +486,12 @@ impl Fetch {
         ids.extend(self.chain_ahead(&ids, &edges, packs, groups, workspace));
         ids
     }
-    /// [`Fetch::whole_packs`] for a per-object demand (#818 H5): the same
-    /// packs in one classified call of whole reads; a refused one is kept
-    /// refused ([`Self::per_object`]) and one already refused is not asked.
-    pub(crate) fn whole_packs_each(&self, ids: &[i64], packs: &mut PackCache) -> StorageResult<()> {
-        let limit = self.metadata.whole_pack_bytes();
-        if limit <= crate::port::PACK_READ_PREFIX_BYTES {
-            return Ok(());
-        }
-        let mut cohort = Vec::new();
-        let mut wanted = Vec::new();
-        let mut bytes = 0usize;
-        {
-            let descriptors = self.descriptors.borrow();
-            for id in ids.iter().copied().collect::<BTreeSet<_>>() {
-                let Some(info) = descriptors.get(&id) else {
-                    continue;
-                };
-                if info.length > limit.min(crate::policy::PACK_LIMIT)
-                    || bytes + info.length > DEPENDENCY_PACK_CACHE_BYTES
-                {
-                    continue;
-                }
-                bytes += info.length;
-                cohort.push((id, info.length));
-                if !packs.contains_key(&id) {
-                    wanted.push(*info);
-                }
-            }
-        }
-        if wanted.len() < 2 {
-            return Ok(());
-        }
-        packs.reserve(&cohort)?;
+    /// A per-object demand needs a separate result for every requested pack.
+    pub(super) fn whole_packs_each(
+        &self,
+        wanted: Vec<PackInfo>,
+        packs: &mut PackCache,
+    ) -> StorageResult<()> {
         let mut reads = Vec::with_capacity(wanted.len());
         for info in wanted {
             match self.published_body(info.pack_id)? {

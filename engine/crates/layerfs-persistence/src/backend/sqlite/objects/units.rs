@@ -4,7 +4,6 @@ use crate::backend::sqlite::session::rows;
 use crate::backend::sqlite::session::transaction::Transaction;
 use crate::backend::{error::BackendError, metadata_locations::typed_info};
 use layerfs_storage::{location::PackInfo, pack::layout, port::*};
-use std::time::Instant;
 pub(super) struct Unit {
     pub(super) id: i64,
     pub(super) start: usize,
@@ -161,23 +160,7 @@ pub(super) fn read(
             }
             let to = unit.end.min(end);
             let output = &mut bytes[at - offset..to - offset];
-            {
-                let mut work = tx.work.borrow_mut();
-                work.blob_read_calls += 1;
-                work.blob_requested_bytes += output.len() as u64;
-            }
-            let start = Instant::now();
-            let read = blob
-                .read_at_exact(output, at - unit.start)
-                .map_err(rows::error);
-            {
-                let mut work = tx.work.borrow_mut();
-                work.blob_read_ns += start.elapsed().as_nanos() as u64;
-                if read.is_ok() {
-                    work.blob_read_bytes += output.len() as u64;
-                }
-            }
-            read?;
+            super::read::read_at(tx, &blob, at - unit.start, output)?;
             at = to;
             if at == end {
                 break;
@@ -188,13 +171,5 @@ pub(super) fn read(
         }
         Ok(())
     })();
-    tx.work.borrow_mut().blob_close_calls += 1;
-    let close: Result<(), PersistenceError> = blob.close().map_err(rows::error).map_err(Into::into);
-    match (result, close) {
-        (Err(PersistenceError::Uncertain), _) | (_, Err(PersistenceError::Uncertain)) => {
-            Err(PersistenceError::Uncertain)
-        }
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    super::read::closed(tx, blob, result)
 }

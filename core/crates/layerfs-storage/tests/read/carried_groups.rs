@@ -444,6 +444,17 @@ fn a_demand_over_its_budget_is_refused_as_before() {
     let expected = refused(plain);
     assert!(expected.0.contains("read_canonical_bytes"), "{expected:?}");
     assert_eq!(refused(carrying(&memory)), expected);
+    let storage = Storage::new(Arc::new(carrying(&memory))).unwrap();
+    let repeated = [rows[0].object_id; 4];
+    let bytes = rows[0].canonical_length * repeated.len();
+    assert!(matches!(
+        storage.read_kept(&mut KeptReads::new(), &repeated, bytes - 1),
+        Err(StorageError::CapacityExceeded { actual, .. }) if actual == bytes as u64
+    ));
+    let got = storage
+        .read_kept(&mut KeptReads::new(), &repeated, bytes)
+        .unwrap();
+    assert_eq!(got.len(), repeated.len());
 }
 
 #[test]

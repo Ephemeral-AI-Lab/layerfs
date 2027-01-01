@@ -94,4 +94,25 @@ fn physical_scheduling_preserves_repeated_ids_and_demand_order() {
             .unwrap(),
         wanted.map(|i| objects[i].canonical().to_vec()).to_vec()
     );
+    let read = |ids: &[_], each: bool| {
+        let reader = store.reader().unwrap();
+        let before = store.diagnostics();
+        if each {
+            let out = reader.read_objects_each(ids).unwrap();
+            assert_eq!(out.len(), ids.len());
+            for row in out {
+                assert_eq!(row.unwrap(), objects[0].canonical());
+            }
+        } else {
+            let out = reader.read_objects(ids).unwrap();
+            assert_eq!(out.len(), ids.len());
+            assert!(out.iter().all(|row| row == objects[0].canonical()));
+        }
+        store.diagnostics().pack_hits - before.pack_hits
+    };
+    for each in [false, true] {
+        let once = read(&[objects[0].id()], each);
+        assert!(once > 0);
+        assert_eq!(read(&[objects[0].id(); 256], each), once);
+    }
 }

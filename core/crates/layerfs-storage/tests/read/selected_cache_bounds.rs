@@ -213,20 +213,31 @@ fn whole_cohort_shares_full_directory_walks_and_preserves_descriptor_checks() {
         cache.acquire_groups(&source, 1, &wanted).unwrap(),
         (true, source.body.len())
     );
-    assert_eq!(source.directory_passes.get(), 2);
-    assert_eq!(source.unshared_walks.get(), 16);
+    assert_eq!(source.directory_passes.get(), 1);
+    assert_eq!(source.unshared_walks.get(), 8);
     assert_eq!(source.validations.get(), 8);
     assert_eq!(
         cache.acquire_groups(&source, 1, &wanted).unwrap(),
         (false, 0)
     );
-    assert_eq!(source.directory_passes.get(), 3);
-    assert_eq!(source.unshared_walks.get(), 24);
+    assert_eq!(source.directory_passes.get(), 1);
+    assert_eq!(source.unshared_walks.get(), 8);
     assert_eq!(source.validations.get(), 16);
     assert_eq!(source.calls.get(), 1);
     assert_eq!(cache.retained_bytes(), source.body.len());
+    for &number in &wanted {
+        let selected = cache.group(&source, 1, number).unwrap().unwrap();
+        let expected = layout::group_view(&source.body, selected.header, number).unwrap();
+        assert_eq!(selected.view, expected);
+    }
+    assert_eq!(source.directory_passes.get(), 1);
+    assert_eq!(source.validations.get(), 24);
     assert!(cache.acquire_groups(&source, 1, &[0, 8]).is_err());
     assert!(cache.acquire_groups(&source, 1, &[8]).is_err());
+    let mut replaced = cache.remove(&1).unwrap().as_ref().clone();
+    replaced[layout::HEADER_LEN + 7 * layout::DIRECTORY_ENTRY_LEN] ^= 0x80;
+    cache.insert(1, replaced).unwrap();
+    assert!(cache.group(&source, 1, 0).is_err());
 }
 
 #[test]
