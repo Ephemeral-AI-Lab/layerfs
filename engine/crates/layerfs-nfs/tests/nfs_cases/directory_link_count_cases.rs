@@ -2,9 +2,7 @@
 //! (`Identity::nlink`, and the `nlink` word `fattr3` writes) reports 1 for
 //! every live directory (the root included), 0 for a removed non-root
 //! directory that is still referenced, and a regular file's or symlink's
-//! exact namespace reference count. A separate test binary: the projected
-//! value carries no child-directory count any more. The protocol-level cases
-//! are in `export/directory_link_count_cases.rs`.
+//! exact namespace reference count. The protocol-level cases are in `export/directory_link_count_cases.rs`.
 use layerfs_content::{
     filesystem::tree::attribute::PortableMetadata, object::inode_leaf::InodeKind,
 };

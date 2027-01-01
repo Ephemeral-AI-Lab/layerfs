@@ -1,14 +1,11 @@
 //! Independent acceptance tests for W2-469-PR5 (#469 Step 10).
-#[path = "../support/mod.rs"]
-mod support;
-
-use layerfs_overlay::*;
-use rusqlite::{Connection, OpenFlags};
-use std::{path::Path, sync::Arc};
-use support::fixture::{
+use crate::support::fixture::{
     claims, committed, kernel_close_open_file, kernel_open_file, noise, part, pattern, rows, File,
     Temp,
 };
+use layerfs_overlay::*;
+use rusqlite::{Connection, OpenFlags};
+use std::{path::Path, sync::Arc};
 
 const KIND_SWEEP: i64 = 4;
 const ORPHAN_DOMAIN: i64 = -1;

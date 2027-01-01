@@ -221,8 +221,8 @@ inode facts.
 | `same_file_bytes` | equal bytes whatever the roots: shared extents are skipped, unshared bytes compared in 256 KiB windows up to the first difference; a file edited away and back has its old bytes under another root | [`bytes.rs`](../../../../core/crates/layerfs-content/src/compare/bytes.rs) |
 | `same_file_bytes_within`, `same_content` | the same within `limit` bytes; larger files with different roots answer `false` | same |
 | `as_text`, `lines` | UTF-8 with no NUL, else binary; split on every `\n` | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
-| `line_diff`, `match_lines` | longest common subsequence with removals before additions on ties | same |
-| `match_lines_with_exactness` | the same line mapping with a flag indicating whether all two-sided gaps fit the shared table budget | same |
+| `line_diff` | longest common subsequence with removals before additions on ties | same |
+| `match_lines_with_exactness` | the line mapping of the same subsequence, with a flag indicating whether all two-sided gaps fit the shared table budget | same |
 | `Memo` | wraps a reader for one comparison; an `ObjectLru` of 256 objects, so the least recently used go first and never one the current demand uses; upper pages stay because every lookup uses them | [`memo.rs`](../../../../core/crates/layerfs-content/src/compare/memo.rs) |
 
 A diff whose `(m + 1)(n + 1)` table exceeds 2^20 cells keeps the common
@@ -284,7 +284,7 @@ Each command gets a wall timeout of at most 120 s.
 | [`full_resume.rs`](../../../../core/crates/layerfs-content/tests/compare/full_resume.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare full_resume` | any | A resumed full walk lists the same pairs as an uninterrupted one; reads before the first pair do not grow with the cursor |
 | [`memo.rs`](../../../../core/crates/layerfs-content/tests/compare/memo.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare memo` | any | Past 256 objects, shared upper pages are still read once; a budgeted read counts the hits and gives the provider what they left (#272) |
 | [`across.rs`](../../../../core/crates/layerfs-content/tests/compare/across.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test compare across` | any | Each version's answer equals walking it alone on seeded random histories; per-window demands on depth-12, 10k-entry, symlink, hardlink, created-path and kind-change histories |
-| [`merge_units.rs`](../../../../core/crates/layerfs-content/tests/standalone/merge_units.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test standalone merge_units` | any | Unit admission and coverage; a relink is no change; ours wins a tie |
+| [`merge_units.rs`](../../../../core/crates/layerfs-content/tests/content_cases/merge_units.rs) | `cargo +1.85.1 test --locked -p layerfs-content --test content_cases merge_units::` | any | Unit admission and coverage; a relink is no change; ours wins a tie |
 | [`units.rs`](../../../../engine/crates/layerfs-store-service/tests/merge/units.rs) | `cargo +1.85.1 test --locked -p layerfs-store-service --test merge units` | any | `branch.merge` with `units`: a unit both sides changed comes whole from the later side |
 | [`by_serial.rs`](../../../../engine/crates/layerfs-store-service/tests/merge/by_serial.rs) | `cargo +1.85.1 test --locked -p layerfs-store-service --test merge by_serial` | any | Moves follow their serial; crossed directory moves and delete-against-edit conflict |
 

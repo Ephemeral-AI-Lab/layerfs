@@ -12,7 +12,7 @@
 //! (never opened by the read), daemons are this test's own process or a
 //! child that ended. The inspect permits are the process's, so every test
 //! that asks takes one lock.
-use crate::shortened;
+use crate::{shortened::shortened, HARD_NOW, SHORT, SOFT_NOW};
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::MachineName;
 use layerfs_os::process::LocalProcess;
@@ -22,24 +22,12 @@ use layerfs_sandbox::record::{DaemonRecord, Local};
 use layerfs_sandbox::route::inspect::SOFT;
 use layerfs_sandbox::status::stats as process;
 use layerfs_sandbox::status::stats::KernelStat;
-use shortened::shortened;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
-/// The soft budget and the deadline of the tests that shorten them.
-const SOFT_NOW: Duration = Duration::from_millis(1_500);
-const HARD_NOW: Duration = Duration::from_millis(2_250);
-const SHORT: (&str, u64) = ("LAYERFS_TEST_INSPECT_SOFT_MS", 1_500);
-
 static NEXT: AtomicU32 = AtomicU32::new(0);
-
-/// The test's turn, once no earlier test's helper is still running.
-fn serial() -> MutexGuard<'static, ()> {
-    crate::inspect_serial()
-}
 
 fn t(s: &str) -> SdkValue {
     SdkValue::text(s)
@@ -347,7 +335,7 @@ fn usage_is_a_namespaces_sandbox_s_cgroup_v2_files() {
 
 #[test]
 fn machine_stats_checks_each_daemon_record_on_the_side_that_runs_it() {
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("live");
     let run = paths::run_root(&home);
     sandbox(
@@ -434,7 +422,7 @@ fn machine_stats_checks_each_daemon_record_on_the_side_that_runs_it() {
 
 #[test]
 fn machine_stats_of_native_is_read_in_this_process_with_no_worker() {
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home(layerfs_home::names::HOST_MACHINE);
     let run = paths::run_root(&home);
     // Stores: one on this machine with a write-ahead log, one sparse and
@@ -658,7 +646,7 @@ fn a_request_past_its_soft_budget_answers_what_it_has_and_says_so() {
     if !shortened(name, &[SHORT]) {
         return;
     }
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("deadline");
     let run = paths::run_root(&home);
     store_record(&home, "shop", layerfs_home::names::HOST_MACHINE);
@@ -719,7 +707,7 @@ fn a_request_past_its_soft_budget_answers_what_it_has_and_says_so() {
 #[test]
 #[ignore = "load: tools/run_tests.py load"]
 fn fifty_sandboxes_and_forty_stores_answer_inside_the_soft_budget() {
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("many");
     let run = paths::run_root(&home);
     let (up, dead) = (
@@ -814,7 +802,7 @@ fn proc_stat_gives_processor_counters_in_microseconds_and_the_boot_time() {
 
 #[test]
 fn a_worker_s_rows_read_each_sandbox_s_record_on_its_side() {
-    let _turn = serial();
+    let _turn = crate::permits();
     // a worker's root: a namespaces Sandbox, one whose record names no
     // daemon, one whose record is not readable, one not recorded there
     let root = scratch("rows");

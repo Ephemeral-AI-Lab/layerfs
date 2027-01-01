@@ -12,14 +12,14 @@ use std::collections::BTreeSet;
 
 use layerfs_content::filesystem::{
     build_filesystem, update_filesystem, update_filesystem_backed, DirectoryUpdate,
-    FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources, FilesystemRootId,
-    InodeUpdate, LogicalPath, PathName,
+    FilesystemInput, FilesystemObjects, FilesystemResources, FilesystemRootId, InodeUpdate,
+    PathName,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{ObjectId, ObjectRole};
 use support::filesystem::{
     count_role, resources, synthetic, value, with_objects, CountingProvider, RecordingBacking,
-    Session, TempDir, TreeStore,
+    Session, TempDir, TreeReader, TreeStore,
 };
 
 fn name(value: &str) -> PathName {
@@ -454,11 +454,9 @@ fn released_subtrees_are_traversed_in_bounded_pages_and_aliases_survive() {
     // The moved-out alias survives with one binding.
     let mut merged = session.store.clone();
     merged.absorb(&sink);
-    let mut read =
-        FilesystemRead::new(&merged, FilesystemRootId(result.root.0)).expect("new root readable");
-    let kept = read
-        .stat(&LogicalPath::new("kept").unwrap())
-        .expect("the moved-out child survives");
+    let read =
+        TreeReader::new(&merged, FilesystemRootId(result.root.0)).expect("new root readable");
+    let kept = read.stat("kept").expect("the moved-out child survives");
     assert_eq!(kept.namespace_ref_count, 1);
     assert_eq!(kept.content_root, synthetic("bounds/kept-content"));
     assert!(merged.role(session.root).is_some());

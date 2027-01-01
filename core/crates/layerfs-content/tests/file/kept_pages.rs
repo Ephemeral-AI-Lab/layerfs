@@ -2,7 +2,7 @@
 //! meets a kept page neither reads nor decodes it again, and answers or
 //! refuses exactly as it does without it.
 
-use crate::support::edits::{Edits, Parts};
+use crate::support::edits::{apply_edits, EditRequest, Edits, Parts};
 use crate::support::{disabled_scope, read_back, MemoryStore};
 use layerfs_content::file::mapping::{
     decode_file_state, emit_file_state, encode_chunk_object, encode_file_state, encode_node,
@@ -13,8 +13,8 @@ use layerfs_content::filesystem::tree::pages::decoded::{
     mapping_pages, DecodedPages, DECODED_PAGE_BYTES,
 };
 use layerfs_content::{
-    apply_edits, read_range, AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult,
-    Edit, EditRequest, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
+    read_range, AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult, Edit,
+    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
 };
 use std::ops::Range;
 

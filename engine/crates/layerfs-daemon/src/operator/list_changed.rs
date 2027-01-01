@@ -1,10 +1,12 @@
 //! `backend.daemon.workspace.list_changed`: what a Commit would capture now.
-use super::get_storage::selected;
 use crate::workspace::status::changed::{Changed, Page, Position, ROWS};
 use crate::workspace::Service;
 use layerfs_protocol::daemon::{Answer as ControlAnswer, Reply};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use layerfs_store_service::lookup::{self as args, Answer};
+use layerfs_store_service::{
+    families::args::text,
+    lookup::{self as args, Answer},
+};
 
 /// The most rows one page reads.
 pub(crate) const MAX_ROWS: i64 = 1000;
@@ -51,7 +53,9 @@ const EMPTY_PAGES: usize = 16;
 /// answers an empty, `partial` list: its changes are lost.
 pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
     let mut page = page(args).map_err(args::failed)?;
-    let workspace = selected(service, args)?;
+    let workspace = service
+        .operator_workspace(text(args, "path")?)
+        .map_err(|e| args::failed(format!("{e:?}")))?;
     let activity = service.operator_activity(&workspace);
     let under = args.get_text("under");
     let (word, phase, since) = match activity {

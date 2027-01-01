@@ -1269,6 +1269,9 @@ fn run_alone(marker: &str, name: &str) {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("the test binary starts again");
+    // Drain while the child runs so a long failure report cannot fill the pipe.
+    let stdout = child.stdout.take().unwrap();
+    let output = std::thread::spawn(move || std::io::read_to_string(stdout));
     let started = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().expect("the child's status") {
@@ -1281,11 +1284,7 @@ fn run_alone(marker: &str, name: &str) {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        use std::io::Read;
-        stdout.read_to_string(&mut out).expect("child stdout");
-    }
+    let out = output.join().unwrap().expect("child stdout");
     assert!(
         status.success() && out.contains("test result: ok. 1 passed"),
         "{name} did not run and pass exactly 1 test in its own process ({status}): {out}"

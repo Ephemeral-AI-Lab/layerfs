@@ -50,14 +50,9 @@ path = "tests/standalone/home_get.rs"
 name = "native_start"
 path = "tests/standalone/native_start.rs"
 
-
-
-
 [[test]]
 name = "doctor_747"
 path = "tests/standalone/doctor_747.rs"
-
-
 
 [[test]]
 name = "doctor_store_session"

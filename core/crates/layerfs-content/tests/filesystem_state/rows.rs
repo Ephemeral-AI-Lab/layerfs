@@ -25,12 +25,12 @@ use layerfs_content::filesystem::construction::input::{
 };
 use layerfs_content::filesystem::{
     update_filesystem, DirectoryUpdate, FilesystemResources, FilesystemRootId, InodeUpdate,
-    LogicalPath, PathName,
+    PathName,
 };
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{ContentError, ObjectId};
 use std::path::{Path, PathBuf};
-use support::filesystem::{synthetic, value, with_objects, Session, TreeStore};
+use support::filesystem::{synthetic, value, with_objects, Session, TreeReader, TreeStore};
 
 /// Names one wide generation binds.
 const WIDE: usize = 1_024;
@@ -228,12 +228,8 @@ fn a_spooled_update_publishes_the_same_root_as_resident_rows() {
     assert!(spool.value_for(third + 1).expect("lookup").is_none());
 
     // And the result reads back through the public API.
-    let mut read =
-        layerfs_content::filesystem::FilesystemRead::new(&spooled_store, FilesystemRootId(spooled))
-            .expect("read");
-    let listing = read
-        .list(&LogicalPath::root(), None, 8, 4096)
-        .expect("listing");
+    let read = TreeReader::new(&spooled_store, FilesystemRootId(spooled)).expect("read");
+    let listing = read.list("", None, 8, 4096).expect("listing");
     let listed: Vec<Vec<u8>> = listing
         .entries
         .iter()
@@ -286,13 +282,12 @@ fn a_wide_spooled_generation_applies_every_row_from_the_file() {
     };
     let root = apply(&mut store, &update).expect("wide spooled update");
 
-    let mut read = layerfs_content::filesystem::FilesystemRead::new(&store, FilesystemRootId(root))
-        .expect("read");
+    let read = TreeReader::new(&store, FilesystemRootId(root)).expect("read");
     let mut seen = 0_usize;
     let mut after: Option<PathName> = None;
     loop {
         let page = read
-            .list(&LogicalPath::root(), after.as_ref(), 128, 64 * 1024)
+            .list("", after.as_ref(), 128, 64 * 1024)
             .expect("listing");
         seen += page.entries.len();
         match page.continuation {

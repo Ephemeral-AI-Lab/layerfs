@@ -75,6 +75,12 @@ It does not run the parts that *use* what you changed: for the lowest parts that
 nearly every test. Nor does it run a slow test you just wrote or changed: run that one
 by name. The default tier takes both, before the merge.
 
+**Adding an integration test.** Put the module in an existing suite that can
+share its process and fixtures. If it needs a new suite, give its
+`tests/<name>/main.rs` a name unique across the workspace, such as
+`workspace_cases`. Cargo builds every matching `--test <name>` before the
+runner selects packages. Keep tests that change process-wide state isolated.
+
 **What makes a load test.** It fails when the machine is busy or slow, and what it
 checks is only speed, memory or how many are served at once. A clear refusal, a full
 listing or a caller that is served in the end is a right answer, not speed. It carries

@@ -20,5 +20,3 @@ layerfs-storage = { path = "../../../core/crates/layerfs-storage" }
 layerfs-telemetry = { path = "../../../core/crates/layerfs-telemetry" }
 libc = "=0.2.189"
 layerfs-store-service = { path = "../layerfs-store-service" }
-
-

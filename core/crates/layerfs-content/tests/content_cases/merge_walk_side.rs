@@ -29,7 +29,7 @@ use layerfs_content::filesystem::tree::attribute::{
     build_attribute_tree, decode_attribute_page, emit_value, read_portable, read_value,
     AttributeEntry, AttributeKey, AttributePage, AttributeReadWork, PortableMetadata,
 };
-use layerfs_content::filesystem::tree::entries::{locate, TreeTable};
+use layerfs_content::filesystem::tree::entries::{list_directory, locate, TreeTable};
 use layerfs_content::filesystem::{scope_for_seed, FilesystemRootId, SymlinkTarget};
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::merge::{
@@ -40,8 +40,8 @@ use layerfs_content::{
     build_filesystem, construct_bytes, read_all, update_filesystem, AuthenticatedObjects,
     ConstructionPolicy, ContentError, ContentResult, DirectoryUpdate, EditRecordApply,
     EditRecordChange, EditRecordExpected, EditRecordKey, FilesystemInput, FilesystemObjects,
-    FilesystemRead, FilesystemResources, FinalizedConsumer, FinalizedObject, IndexedEditBacking,
-    InodeUpdate, ObjectId, PathName,
+    FilesystemResources, FinalizedConsumer, FinalizedObject, IndexedEditBacking, InodeUpdate,
+    ObjectId, PathName,
 };
 use layerfs_telemetry::timer::Timing;
 
@@ -497,7 +497,7 @@ fn value(pool: &Pool, node: &Node, listing: Option<ObjectId>) -> InodeValue {
 fn tree(pool: &Pool, model: &Model, base: Option<(&Model, FilesystemRootId)>) -> FilesystemRootId {
     let reach = model.reachable();
     let base_reach = base.map(|(base, _)| base.reachable()).unwrap_or_default();
-    let mut stored = base.map(|(_, root)| FilesystemRead::new(pool, root).expect("base reader"));
+    let stored = base.map(|(_, root)| TreeTable::open(pool, root).expect("base tree"));
     let mut directories = Vec::new();
     for (dir, names) in &model.dirs {
         if !reach.contains(dir) {
@@ -546,9 +546,10 @@ fn tree(pool: &Pool, model: &Model, base: Option<(&Model, FilesystemRootId)>) ->
         if old.is_none() {
             new.push(*serial);
         }
-        let listing = match (&mut stored, old) {
-            (Some(read), Some(_)) if node.body == Body::Dir => Some(
-                read.lookup_inodes(&[*serial]).expect("base value")[0]
+        let listing = match (&stored, old) {
+            (Some(tree), Some(_)) if node.body == Body::Dir => Some(
+                tree.value(pool, *serial)
+                    .expect("base value")
                     .expect("base inode")
                     .content_root,
             ),
@@ -593,33 +594,30 @@ fn roots(pool: &Pool, base: &Model, ours: &Model, theirs: &Model) -> [Filesystem
 }
 
 /// Every path of a tree with the serial bound there, sorted.
-fn entries(read: &mut FilesystemRead<'_>) -> Vec<(String, u64)> {
-    let entries = valued_entries(read).into_iter();
+fn entries(pool: &Pool, root: FilesystemRootId) -> Vec<(String, u64)> {
+    let entries = valued_entries(pool, root).into_iter();
     entries.map(|(path, serial, _)| (path, serial)).collect()
 }
 
 /// [`entries`] with each inode's value, one demand for those of a listing.
-fn valued_entries(read: &mut FilesystemRead<'_>) -> Vec<(String, u64, InodeValue)> {
+fn valued_entries(pool: &Pool, root: FilesystemRootId) -> Vec<(String, u64, InodeValue)> {
     let mut entries = Vec::new();
-    let root = read.resolve_inode(ROOT).expect("inode").value;
+    let tree = TreeTable::open(pool, root).expect("tree");
+    let root = tree.value(pool, ROOT).expect("root").expect("inode");
     let mut stack = vec![("/".to_owned(), ROOT, root)];
     while let Some((path, serial, value)) = stack.pop() {
         if value.kind == InodeKind::Directory {
-            let mut after: Option<PathName> = None;
-            loop {
-                let page = read
-                    .list_inode(serial, after.as_ref(), 256, 1 << 20)
-                    .expect("listing");
-                let serials: Vec<u64> = page.entries.iter().map(|(_, child)| *child).collect();
-                let values = read.lookup_inodes(&serials).expect("inodes");
-                for ((name, child), value) in page.entries.iter().zip(values) {
-                    let value = value.expect("inode");
-                    stack.push((join(&path, name.as_str()), *child, value));
-                }
-                match page.continuation {
-                    Some(next) => after = Some(next),
-                    None => break,
-                }
+            let mut names = Vec::new();
+            let mut serials = Vec::new();
+            list_directory(pool, value.content_root, |name, child| {
+                names.push(join(&path, name.as_str()));
+                serials.push(child);
+                Ok(true)
+            })
+            .expect("listing");
+            let values = tree.values(pool, &serials).expect("inodes");
+            for ((path, child), value) in names.into_iter().zip(serials).zip(values) {
+                stack.push((path, child, value.expect("inode")));
             }
         }
         entries.push((path, serial, value));
@@ -640,8 +638,7 @@ fn dump(pool: &Pool, root: FilesystemRootId) -> Rc<Vec<String>> {
 }
 
 fn read_dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
-    let mut read = FilesystemRead::new(pool, root).expect("reader");
-    let entries = valued_entries(&mut read);
+    let entries = valued_entries(pool, root);
     let mut groups: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
     for (path, serial, _) in &entries {
         groups.entry(*serial).or_default().insert(path.clone());
@@ -2725,9 +2722,9 @@ fn a_file_only_one_side_edited_is_not_named() {
     theirs.touch("/d/same");
     let (sides, outcome) = merge(&base, &ours, &theirs);
     let content = |root| {
-        let mut read = FilesystemRead::new(&pool, root).expect("reader");
-        let inode = read.resolve_inode(base.get("/d/same")).expect("inode");
-        inode.value.content_root
+        let tree = TreeTable::open(&pool, root).expect("tree");
+        let inode = tree.value(&pool, base.get("/d/same")).expect("lookup");
+        inode.expect("inode").content_root
     };
     assert_ne!(content(sides[0]), content(sides[1]), "two stored forms");
     assert_eq!(outcome.naming.inodes, 0, "{:?}", outcome.naming);

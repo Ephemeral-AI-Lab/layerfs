@@ -7,34 +7,23 @@
 //! daemon record in the home, with no worker log.
 //!
 //! The permits are the process's, so every test here takes one lock.
-use crate::shortened;
+use crate::{shortened::shortened, HARD_NOW, SHORT, SOFT_NOW};
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::MachineName;
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::{DaemonRecord, Local};
-use shortened::shortened;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, MutexGuard};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use {
     layerfs_inspect::{self, Window},
     layerfs_sandbox::route::inspect::{HARD, PERMITS, SOFT},
 };
 
-/// The soft budget and the deadline of the tests that shorten them.
-const SOFT_NOW: Duration = Duration::from_millis(1_500);
-const HARD_NOW: Duration = Duration::from_millis(2_250);
-const SHORT: (&str, u64) = ("LAYERFS_TEST_INSPECT_SOFT_MS", 1_500);
-
 static NEXT: AtomicU32 = AtomicU32::new(0);
-
-/// The test's turn, once no earlier test's helper is still running.
-fn serial() -> MutexGuard<'static, ()> {
-    crate::inspect_serial()
-}
 
 fn until(within: Duration, what: &str, done: impl Fn() -> bool) {
     let started = Instant::now();
@@ -142,7 +131,7 @@ fn the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline()
     if !shortened(name, &[SHORT]) {
         return;
     }
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("busy");
     running_sandbox(&home, "started\n");
     let window = Window::default();
@@ -224,7 +213,7 @@ fn work_past_its_soft_budget_answers_what_it_has_so_far() {
     if !shortened(name, &[SHORT]) {
         return;
     }
-    let _turn = serial();
+    let _turn = crate::permits();
     let started = Instant::now();
     // a walk of many units, as a folder listing is
     let answer = layerfs_inspect::admit(|budget| {
@@ -256,7 +245,7 @@ fn work_past_its_soft_budget_answers_what_it_has_so_far() {
 
 #[test]
 fn work_that_panics_is_failed_and_frees_its_permit() {
-    let _turn = serial();
+    let _turn = crate::permits();
     for _ in 0..3 {
         let refusal = layerfs_inspect::admit(|_| panic!("a read\nwent wrong")).unwrap_err();
         assert_eq!(refusal.code, "Failed", "{refusal:?}");
@@ -274,7 +263,7 @@ fn work_that_panics_is_failed_and_frees_its_permit() {
 
 #[test]
 fn the_local_route_reads_a_native_sandbox_s_log_from_its_recorded_run_folder() {
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("log");
     let folder = running_sandbox(&home, "one\ntwo\n");
     let first = layerfs_inspect::sandbox_log(&home, "s1", &Window::default()).unwrap();
@@ -355,7 +344,7 @@ fn the_local_route_reads_a_native_sandbox_s_log_from_its_recorded_run_folder() {
 
 #[test]
 fn a_sandbox_with_no_run_folder_on_this_side_is_no_such_sandbox() {
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("lost");
     let window = Window::default();
     // no record
@@ -419,7 +408,7 @@ fn a_sandbox_with_no_run_folder_on_this_side_is_no_such_sandbox() {
 
 #[test]
 fn overlay_sizes_are_read_by_stat_without_opening_a_file() {
-    let _turn = serial();
+    let _turn = crate::permits();
     let home = new_home("overlay");
     let folder = running_sandbox(&home, "");
     let overlay = folder.join("overlay");

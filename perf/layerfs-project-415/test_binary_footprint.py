@@ -4,9 +4,8 @@
     python3 perf/layerfs-project-415/test_binary_footprint.py <main-tree> <change-tree> [<main Commit> <change Commit>]
 
 Compares `cargo metadata` integration test binary counts (per crate and total),
-`.rs` test files/lines, and Markdown files/lines. Writes `result.json` next to
-itself. (The `build_link_bench` block in `result.json` records a separate
-single-run `cargo test --no-run` wall/disk/executable-byte measurement.)
+`.rs` test files/lines, and Markdown files/lines. Prints JSON to stdout. The checked-in
+result.json is historical and includes a separate link measurement.
 """
 import json
 import os
@@ -14,8 +13,6 @@ import platform
 import subprocess
 import sys
 from pathlib import Path
-
-HERE = Path(__file__).resolve().parent
 
 
 def cargo_test_bins(tree: Path):
@@ -32,7 +29,7 @@ def cargo_test_bins(tree: Path):
 def rs_stats(tree: Path):
     test_files = test_lines = src_lines = 0
     for p in tree.rglob("*.rs"):
-        parts = p.parts
+        parts = p.relative_to(tree).parts
         if "target" in parts:
             continue
         lines = sum(1 for _ in p.open("rb"))
@@ -47,7 +44,7 @@ def rs_stats(tree: Path):
 def md_stats(tree: Path):
     files = lines = bytes_n = 0
     for p in tree.rglob("*.md"):
-        if "target" in p.parts:
+        if "target" in p.relative_to(tree).parts:
             continue
         files += 1
         data = p.read_bytes()
@@ -78,14 +75,7 @@ def main(args):
         "rs": {"main": rs_stats(main_tree), "change": rs_stats(chg_tree)},
         "md": {"main": md_stats(main_tree), "change": md_stats(chg_tree)},
     }
-    print(f"Integration test binaries: {total0} -> {total1} ({total1 - total0:+d}, {(total1 - total0) / total0 * 100:+.1f}%)")
-    print("\n| Package | Main bins | Change bins | Delta |")
-    print("| --- | ---: | ---: | ---: |")
-    for pkg, d in per_pkg.items():
-        print(f"| {pkg} | {d['main']} | {d['change']} | {d['delta']:+d} |")
-    print("\nRS stats:", out["rs"])
-    print("MD stats:", out["md"])
-    (HERE / "result.json").write_text(json.dumps(out, indent=2) + "\n")
+    print(json.dumps(out, indent=2))
 
 
 if __name__ == "__main__":

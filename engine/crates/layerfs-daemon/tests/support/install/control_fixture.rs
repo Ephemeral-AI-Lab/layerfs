@@ -2,8 +2,8 @@
 use super::support;
 use layerfs_content::{
     filesystem::{
-        FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources, FilesystemRootId,
-        InodeUpdate, PathName,
+        tree::entries::TreeTable, FilesystemInput, FilesystemObjects, FilesystemResources,
+        FilesystemRootId, InodeUpdate, PathName,
     },
     ConstructionPolicy,
 };
@@ -84,9 +84,9 @@ pub fn construct(
     tag: u8,
     policy: ConstructionPolicy,
 ) -> Result<FilesystemRootId, CommitError> {
-    let mut reader = FilesystemRead::new(save, FilesystemRootId(snapshot.effective_root))?;
-    let root = reader.root();
-    let mut file = reader.resolve_child(root.root_inode().serial(), &PathName::new("file")?)?;
+    let tree = TreeTable::open(save, FilesystemRootId(snapshot.effective_root))?;
+    let serial = tree.at(save, "/file")?.expect("a bound name");
+    let mut value = tree.value(save, serial)?.expect("its inode");
     let mut sink = save.sink();
     let built = Timing::disabled("control.construct", |scope| {
         layerfs_content::construct_bytes(
@@ -98,16 +98,13 @@ pub fn construct(
         )
     })
     .0?;
-    file.value.content_root = built.root;
+    value.content_root = built.root;
     let input = FilesystemInput {
         base: Some(FilesystemRootId(snapshot.effective_root)),
-        scope: root.scope(),
-        root_serial: root.root_inode().serial(),
+        scope: tree.root.scope(),
+        root_serial: tree.root_serial(),
         directories: &[],
-        inodes: &[InodeUpdate {
-            serial: file.serial,
-            value: file.value,
-        }],
+        inodes: &[InodeUpdate { serial, value }],
         new_inodes: &[],
         resources: FilesystemResources::default(),
     };
