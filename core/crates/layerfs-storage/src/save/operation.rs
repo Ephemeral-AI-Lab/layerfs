@@ -97,6 +97,7 @@ impl<'a> Save<'a> {
         })();
         if result.is_err() {
             self.terminal.set(true);
+            self.state.borrow_mut().release_ahead();
         }
         result
     }
@@ -144,9 +145,11 @@ impl<'a> Save<'a> {
     /// batch is returned instead of published.
     fn seal(&self, hold: bool) -> StorageResult<Option<super::publish::register::Held>> {
         if let Some(error) = self.failure.borrow_mut().take() {
+            self.state.borrow_mut().release_ahead();
             return Err(error);
         }
         if self.terminal.get() {
+            self.state.borrow_mut().release_ahead();
             return Err(StorageError::Aborted);
         }
         let mut state = self.state.borrow_mut();
@@ -161,7 +164,9 @@ impl<'a> Save<'a> {
         // The last wave is published below, with the sealed tail. Objects
         // held for a base of this Save (#810) are selected before it, after
         // one publication of those bases.
-        state.prepare(objects)?;
+        let prepared = state.prepare(objects);
+        state.release_ahead();
+        prepared?;
         if !state.deferred.is_empty() {
             state.publish_wave()?;
         }

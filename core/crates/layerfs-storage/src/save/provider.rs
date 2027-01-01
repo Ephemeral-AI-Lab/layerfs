@@ -27,6 +27,7 @@ impl Save<'_> {
         let result = self.read_inner(ids, locators, budget.min(READ_CANONICAL_BYTES_LIMIT));
         if result.is_err() {
             self.terminal.set(true);
+            self.state.borrow_mut().release_ahead();
         }
         result
     }
@@ -48,6 +49,7 @@ impl Save<'_> {
         };
         if result.is_err() {
             self.terminal.set(true);
+            self.state.borrow_mut().release_ahead();
         }
         result
     }
@@ -246,6 +248,7 @@ impl Save<'_> {
         })();
         if result.is_err() {
             self.terminal.set(true);
+            self.state.borrow_mut().release_ahead();
         }
         result
     }

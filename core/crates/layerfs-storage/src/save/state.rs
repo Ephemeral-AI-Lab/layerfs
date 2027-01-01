@@ -190,6 +190,9 @@ pub(super) struct State<'a> {
     /// The current membership slice's FULL records, encoded by workers
     /// while it is admitted (`prepare/ahead.rs`, #342).
     pub(super) ahead: Option<std::sync::Arc<super::prepare::ahead::Shared>>,
+    /// Set once this Save has offered a slice to the encode worker pool, so
+    /// worker regions stay reusable across its slices and release when it ends.
+    pub(super) ahead_pool: Option<&'static super::prepare::ahead::Pool>,
     /// The current page's chunk trials prepared ahead (`prepare/trials.rs`).
     pub(super) trials: super::prepare::trials::Trials,
 }
@@ -250,11 +253,25 @@ impl<'a> State<'a> {
             wave_chain: None,
             peers: vec![None; super::publish::register::IN_FLIGHT],
             ahead: None,
+            ahead_pool: None,
             trials: Default::default(),
             next_pack: 0,
             pack_end: 0,
         };
         state.reserve_initial()?;
         Ok(state)
+    }
+
+    /// Releases this Save's hold on idle encode worker regions (idempotent).
+    pub(super) fn release_ahead(&mut self) {
+        if let Some(pool) = self.ahead_pool.take() {
+            pool.release_save();
+        }
+    }
+}
+
+impl Drop for State<'_> {
+    fn drop(&mut self) {
+        self.release_ahead();
     }
 }

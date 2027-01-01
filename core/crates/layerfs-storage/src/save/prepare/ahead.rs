@@ -38,16 +38,17 @@
 //! in its life, so no late result meets a newer one: one that was dropped
 //! while a worker had it is thrown away by that worker.
 //!
-//! A worker that found nothing more to do keeps its regions while any slice is
-//! open, as the next trial of it may be a moment away, and gives them back
-//! when none is.
+//! A worker that found nothing more to do keeps its regions while any slice or
+//! Save that used the workers is active (capped at [`MAX_RETAINED_WORKERS`]
+//! workers and [`MAX_RETAINED_ENCODE_BYTES`] of encode scratch across all
+//! concurrent Saves), and wakes sleeping workers to give them back when none is.
 use super::{
     super::state::{Kept, State, IDLE_ENCODE},
     trials::{Trial, Tried},
 };
 use crate::{
     encoding::{
-        codec::{CompressionWorkspace, DecompressionWorkspace},
+        codec::{CompressionWorkspace, DecompressionWorkspace, ENCODE_WORKSPACE_BYTES},
         encode_full, EncodedRecord,
     },
     error::{StorageError, StorageResult},
@@ -65,19 +66,27 @@ use std::{
     time::Instant,
 };
 
+/// Most encode workers whose regions may stay retained between slices of
+/// active Saves across the whole process, regardless of concurrent Save count.
+const MAX_RETAINED_WORKERS: usize = 8;
+/// Most encode workspace bytes retained by idle workers between slices of
+/// active Saves across the whole process (128 MiB).
+const MAX_RETAINED_ENCODE_BYTES: usize = MAX_RETAINED_WORKERS * ENCODE_WORKSPACE_BYTES;
+
 /// Encode workers of the process: the cores less two (a Save's producer and
-/// its own thread), at most eight. Each holds an encode region while it
-/// encodes a slice; the regions return to the idle pool between slices.
+/// its own thread), at most [`MAX_RETAINED_WORKERS`]. Each holds an encode
+/// region while a slice or Save that used the workers is active, and returns
+/// it to the idle pool once none is.
 fn workers() -> usize {
     std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .saturating_sub(2)
-        .clamp(1, 8)
+        .clamp(1, MAX_RETAINED_WORKERS)
 }
 
 /// The fewest canonical bytes of new objects for which a slice is offered to
-/// the workers. Each worker readies an encode region before it claims an
-/// object, about 25 ms of CPU over eight workers for a small file write.
+/// the workers. Each worker readies an encode region on its first claimed
+/// piece of work, about 25 ms of CPU over eight workers for a small file write.
 /// Measured with and without the workers (#1440), below this they save no time
 /// for one file, and about 5 ms for a Commit of 100 small files; from 1 MiB of
 /// text they save more, growing with the size. The bound is per slice: a slice
@@ -129,10 +138,17 @@ struct Slot {
     held: Mutex<Handed>,
 }
 
+/// What a worker writes for one FULL record slot.
+enum SlotRecord {
+    Ready(Encoded),
+    /// Worker could not acquire an encode region; admission encodes inline.
+    Handback,
+}
+
 /// What the Save thread and the workers hand each other for one object.
 #[derive(Default)]
 struct Handed {
-    record: Option<Encoded>,
+    record: Option<SlotRecord>,
     trial: Option<Arc<Trial>>,
     tried: Option<Tried>,
 }
@@ -162,6 +178,12 @@ pub(crate) struct Shared {
     by_save: AtomicUsize,
     /// The workers' queue, to wake one for a trial.
     jobs: Arc<Jobs>,
+}
+
+/// One piece of work claimed by a worker before borrowing scratch.
+enum Claimed {
+    Trial(usize, Arc<Trial>),
+    Record(usize),
 }
 
 /// What admission finds for one object.
@@ -348,78 +370,112 @@ impl Shared {
             self.by_save.fetch_add(1, Ordering::Relaxed);
             return Taken::Inline;
         }
-        let encoded = lock(&slot.held).record.take();
-        Taken::Record(encoded.unwrap_or(Err(StorageError::Integrity("encode worker"))))
+        match lock(&slot.held).record.take() {
+            Some(SlotRecord::Ready(encoded)) => Taken::Record(encoded),
+            Some(SlotRecord::Handback) => {
+                self.by_save.fetch_add(1, Ordering::Relaxed);
+                Taken::Inline
+            }
+            None => Taken::Record(Err(StorageError::Integrity("encode worker"))),
+        }
     }
 
-    /// One worker on this slice: claims the next unclaimed object until the
-    /// slice ends or admission leaves it. An encode that panics is that
-    /// object's error. `regions` are the worker's: the encode region from its
-    /// first piece of work on, the decode region from its first trial.
-    fn work(&self, regions: &mut Regions) {
-        if self.drained() {
-            return;
-        }
-        if regions.encode.is_none() {
-            regions.encode = Kept::new(&IDLE_ENCODE).ok();
-        }
-        let Some(encode) = regions.encode.as_mut() else {
-            // No region: the slice stops, so no worker comes back to it for
-            // one, and admission encodes what no worker has claimed.
-            self.stop.store(true, Ordering::Release);
-            return;
-        };
+    /// Claims the next trial or unclaimed FULL record before borrowing scratch.
+    fn claim_next(&self) -> Option<Claimed> {
         while !self.stop.load(Ordering::Acquire) {
             if let Some((at, trial)) = self.next_trial() {
-                if regions.decode.is_none() {
-                    regions.decode = DecompressionWorkspace::decoder_only().ok();
-                }
-                let (tried, panicked) = trial.run(self, at, encode, regions.decode.as_mut());
-                drop(trial);
-                let slot = &self.slots[at];
-                lock(&slot.held).tried = Some(tried);
-                if !self.finish(&slot.trial) {
-                    lock(&slot.held).tried = None;
-                }
-                if panicked {
-                    *regions = Regions::default();
-                    return;
-                }
-                continue;
+                return Some(Claimed::Trial(at, trial));
+            }
+            let next = self.next.load(Ordering::Relaxed);
+            if next >= self.slots.len() {
+                return None;
             }
             let at = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some(&object) = self.todo.get(at) else {
+            let slot = self.slots.get(at)?;
+            if slot.record.moves(TODO, ENCODING) {
+                return Some(Claimed::Record(at));
+            }
+        }
+        None
+    }
+
+    /// One worker on this slice: claims the next trial or unclaimed object
+    /// before borrowing scratch, until the slice ends or admission leaves it.
+    /// An encode that panics is that object's error. `regions` are the worker's:
+    /// the encode region from its first claimed piece of work on, the decode
+    /// region from its first trial.
+    fn work(&self, regions: &mut Regions) {
+        while let Some(claimed) = self.claim_next() {
+            if regions.encode.is_none() {
+                regions.encode = Kept::new(&IDLE_ENCODE).ok();
+            }
+            let Some(encode) = regions.encode.as_mut() else {
+                // No region: the slice stops, so no worker comes back to it for
+                // one, and this claimed slot goes back to admission.
+                self.stop.store(true, Ordering::Release);
+                match claimed {
+                    Claimed::Trial(at, trial) => {
+                        drop(trial);
+                        let slot = &self.slots[at];
+                        lock(&slot.held).tried = Some(Ok((None, 0)));
+                        if !self.finish(&slot.trial) {
+                            lock(&slot.held).tried = None;
+                        }
+                    }
+                    Claimed::Record(at) => {
+                        let slot = &self.slots[at];
+                        lock(&slot.held).record = Some(SlotRecord::Handback);
+                        self.finish(&slot.record);
+                    }
+                }
                 return;
             };
-            let object = &self.objects[object];
-            let slot = &self.slots[at];
-            if !slot.record.moves(TODO, ENCODING) {
-                continue;
-            }
-            let mut profile = SaveProfile::default();
-            let started = Instant::now();
-            let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                encode_full(
-                    object.canonical(),
-                    object.role(),
-                    &self.capacities,
-                    encode,
-                    &mut profile,
-                )
-            }));
-            // A panic may leave the workspace half used: this worker leaves
-            // the slice, and the region's next user builds a new one in it.
-            let panicked = encoded.is_err();
-            let encoded = encoded.unwrap_or(Err(StorageError::Integrity("encode worker")));
-            lock(&slot.held).record = Some(encoded.map(|record| {
-                SaveProfile::charge(&mut profile.full_ns, started);
-                (record, profile)
-            }));
-            self.by_workers.fetch_add(1, Ordering::Relaxed);
-            self.finish(&slot.record);
-            if panicked {
-                *regions = Regions::default();
-                return;
+            match claimed {
+                Claimed::Trial(at, trial) => {
+                    if regions.decode.is_none() {
+                        regions.decode = DecompressionWorkspace::decoder_only().ok();
+                    }
+                    let (tried, panicked) = trial.run(self, at, encode, regions.decode.as_mut());
+                    drop(trial);
+                    let slot = &self.slots[at];
+                    lock(&slot.held).tried = Some(tried);
+                    if !self.finish(&slot.trial) {
+                        lock(&slot.held).tried = None;
+                    }
+                    if panicked {
+                        *regions = Regions::default();
+                        return;
+                    }
+                }
+                Claimed::Record(at) => {
+                    let object = &self.objects[self.todo[at]];
+                    let slot = &self.slots[at];
+                    let mut profile = SaveProfile::default();
+                    let started = Instant::now();
+                    let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        encode_full(
+                            object.canonical(),
+                            object.role(),
+                            &self.capacities,
+                            encode,
+                            &mut profile,
+                        )
+                    }));
+                    // A panic may leave the workspace half used: this worker leaves
+                    // the slice, and the region's next user builds a new one in it.
+                    let panicked = encoded.is_err();
+                    let encoded = encoded.unwrap_or(Err(StorageError::Integrity("encode worker")));
+                    lock(&slot.held).record = Some(SlotRecord::Ready(encoded.map(|record| {
+                        SaveProfile::charge(&mut profile.full_ns, started);
+                        (record, profile)
+                    })));
+                    self.by_workers.fetch_add(1, Ordering::Relaxed);
+                    self.finish(&slot.record);
+                    if panicked {
+                        *regions = Regions::default();
+                        return;
+                    }
+                }
             }
         }
     }
@@ -431,10 +487,13 @@ impl Shared {
 struct Regions {
     encode: Option<Kept<CompressionWorkspace>>,
     decode: Option<DecompressionWorkspace>,
+    /// Encode workspace bytes accounted in `Queue::retained_encode_bytes` while
+    /// this worker sleeps between slices of an active Save.
+    retained_bytes: usize,
 }
 
 /// Encode workers and the slices offered to them, oldest first.
-struct Pool {
+pub(crate) struct Pool {
     jobs: Arc<Jobs>,
     /// The workers that started.
     size: usize,
@@ -450,6 +509,12 @@ struct Jobs {
 #[derive(Default)]
 struct Queue {
     slices: VecDeque<Arc<Shared>>,
+    /// Active Saves that offered at least one slice and have not ended yet.
+    active_saves: usize,
+    /// Sleeping workers currently retaining regions for `active_saves`.
+    retained_workers: usize,
+    /// Encode workspace bytes retained by sleeping workers for `active_saves`.
+    retained_encode_bytes: usize,
     /// Set when the pool is dropped: idle workers end.
     closed: bool,
 }
@@ -479,20 +544,38 @@ impl Pool {
         POOL.get_or_init(|| Self::start(workers()))
     }
 
-    fn offer(&self, shared: &Arc<Shared>) {
-        lock(&self.jobs.queue).slices.push_back(Arc::clone(shared));
+    fn offer(&self, shared: &Arc<Shared>, register_save: bool) {
+        let mut queue = lock(&self.jobs.queue);
+        queue.slices.push_back(Arc::clone(shared));
+        if register_save {
+            queue.active_saves += 1;
+        }
+        drop(queue);
         self.jobs.offered.notify_all();
     }
 
-    /// Takes `shared` off the queue. After the last slice the workers asleep
-    /// give their regions back.
+    /// Takes `shared` off the queue. Once no slice and no active Save remains,
+    /// sleeping workers wake to give their regions back.
     fn withdraw(&self, shared: &Arc<Shared>) {
-        let last = {
-            let slices = &mut lock(&self.jobs.queue).slices;
-            slices.retain(|queued| !Arc::ptr_eq(queued, shared));
-            slices.is_empty()
+        let release = {
+            let mut queue = lock(&self.jobs.queue);
+            queue.slices.retain(|queued| !Arc::ptr_eq(queued, shared));
+            queue.slices.is_empty() && queue.active_saves == 0
         };
-        if last {
+        if release {
+            self.jobs.offered.notify_all();
+        }
+    }
+
+    /// Ends one Save's active hold on worker regions. Once no active Save and
+    /// no open slice remains, sleeping workers wake to release their regions.
+    pub(crate) fn release_save(&self) {
+        let release = {
+            let mut queue = lock(&self.jobs.queue);
+            queue.active_saves = queue.active_saves.saturating_sub(1);
+            queue.active_saves == 0 && queue.slices.is_empty()
+        };
+        if release {
             self.jobs.offered.notify_all();
         }
     }
@@ -507,11 +590,22 @@ impl Drop for Pool {
 
 impl Jobs {
     /// One worker: joins the oldest slice with something left to claim, and
-    /// waits when there is none, without its regions once no slice is open.
+    /// waits when there is none, releasing its regions once no slice and no
+    /// active Save remain.
     fn serve(&self) {
         let mut regions = Regions::default();
         while let Some(shared) = self.next_slice(&mut regions) {
             shared.work(&mut regions);
+        }
+    }
+
+    fn release_retained(queue: &mut Queue, regions: &mut Regions) {
+        if regions.retained_bytes > 0 {
+            queue.retained_workers = queue.retained_workers.saturating_sub(1);
+            queue.retained_encode_bytes = queue
+                .retained_encode_bytes
+                .saturating_sub(regions.retained_bytes);
+            regions.retained_bytes = 0;
         }
     }
 
@@ -520,6 +614,7 @@ impl Jobs {
     fn next_slice(&self, regions: &mut Regions) -> Option<Arc<Shared>> {
         let mut queue = lock(&self.queue);
         loop {
+            Self::release_retained(&mut queue, regions);
             // Counted before the look, so that an offer after it wakes this
             // worker (`Shared::offer_trial`).
             self.asleep.fetch_add(1, Ordering::SeqCst);
@@ -530,12 +625,29 @@ impl Jobs {
                 self.asleep.fetch_sub(1, Ordering::SeqCst);
                 return found.filter(|_| !queue.closed);
             }
-            if queue.slices.is_empty() && regions.encode.is_some() {
-                self.asleep.fetch_sub(1, Ordering::SeqCst);
-                drop(queue);
-                *regions = Regions::default();
-                queue = lock(&self.queue);
-                continue;
+            if queue.slices.is_empty() && (regions.encode.is_some() || regions.decode.is_some()) {
+                let encode_bytes = regions
+                    .encode
+                    .as_ref()
+                    .map_or(0, |encode| encode.workspace_bytes());
+                // Safe while `workers() <= MAX_RETAINED_WORKERS`: workers sleeping
+                // on a non-empty drained slice hold at most one region each.
+                let can_retain = queue.active_saves > 0
+                    && encode_bytes > 0
+                    && queue.retained_workers < MAX_RETAINED_WORKERS
+                    && queue.retained_encode_bytes.saturating_add(encode_bytes)
+                        <= MAX_RETAINED_ENCODE_BYTES;
+                if can_retain {
+                    queue.retained_workers += 1;
+                    queue.retained_encode_bytes += encode_bytes;
+                    regions.retained_bytes = encode_bytes;
+                } else {
+                    self.asleep.fetch_sub(1, Ordering::SeqCst);
+                    drop(queue);
+                    *regions = Regions::default();
+                    queue = lock(&self.queue);
+                    continue;
+                }
             }
             queue = self
                 .offered
@@ -563,13 +675,14 @@ impl Drop for Stop<'_> {
 /// offered and `admit` sees no shared slice.
 fn with_workers<R>(
     pool: Option<&Pool>,
+    register_save: bool,
     objects: &Arc<[FinalizedObject]>,
     todo: Vec<usize>,
     capacities: StorageCapacities,
-    admit: impl FnOnce(Option<&Arc<Shared>>) -> R,
+    admit: impl FnOnce(Option<&Arc<Shared>>, bool) -> R,
 ) -> R {
     let Some(pool) = pool.filter(|pool| pool.size >= 2) else {
-        return admit(None);
+        return admit(None, false);
     };
     let shared = Arc::new(Shared::new(
         Arc::clone(objects),
@@ -577,12 +690,12 @@ fn with_workers<R>(
         capacities,
         Arc::clone(&pool.jobs),
     ));
-    pool.offer(&shared);
+    pool.offer(&shared, register_save);
     let _stop = Stop {
         pool,
         shared: &shared,
     };
-    admit(Some(&shared))
+    admit(Some(&shared), register_save)
 }
 
 impl State<'_> {
@@ -613,17 +726,28 @@ impl State<'_> {
         let todo = self.ahead_todo(objects, slice);
         let bytes: usize = todo.iter().map(|&at| objects[at].canonical().len()).sum();
         let pool = (todo.len() >= 2 && bytes >= MIN_BYTES).then(Pool::process);
+        let register_save = self.ahead_pool.is_none();
         let capacities = self.storage.capacities();
-        let result = with_workers(pool, objects, todo, capacities, |shared| {
-            self.ahead = shared.cloned();
-            let admitted = admit(self);
-            if let Some(shared) = shared {
-                let index = &mut self.profile.index;
-                index.ahead_by_workers += shared.by_workers.load(Ordering::Relaxed) as u64;
-                index.ahead_by_save += shared.by_save.load(Ordering::Relaxed) as u64;
-            }
-            admitted
-        });
+        let result = with_workers(
+            pool,
+            register_save,
+            objects,
+            todo,
+            capacities,
+            |shared, registered| {
+                if registered {
+                    self.ahead_pool = pool;
+                }
+                self.ahead = shared.cloned();
+                let admitted = admit(self);
+                if let Some(shared) = shared {
+                    let index = &mut self.profile.index;
+                    index.ahead_by_workers += shared.by_workers.load(Ordering::Relaxed) as u64;
+                    index.ahead_by_save += shared.by_save.load(Ordering::Relaxed) as u64;
+                }
+                admitted
+            },
+        );
         // However the slice ended, no trial of it is taken any more.
         self.trials = Default::default();
         self.ahead = None;
