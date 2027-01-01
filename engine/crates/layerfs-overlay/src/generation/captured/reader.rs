@@ -3,6 +3,13 @@ use crate::{
     db::{integer, unsigned},
     Capture, CapturedReader, Overlay, OverlayError, OverlayResult, StatementKind,
 };
+/// The limit of a window of sealed rows: 1 to PAGE_ROWS.
+pub(super) fn window(limit: usize) -> OverlayResult<i64> {
+    match limit {
+        1..=crate::PAGE_ROWS => Ok(limit as i64),
+        _ => Err(OverlayError::Invalid("captured window")),
+    }
+}
 impl Overlay {
     /// Acquire before construction/read passes. The exact captured root/floor
     /// are stored, and a lost result can be observed by its request identity.
@@ -33,14 +40,8 @@ impl Overlay {
                 reader,
                 "duplicate captured request",
             )?;
-            self.captured_reference(capture.generation.0, true)?;
             Ok(reader)
         })
-    }
-    /// Coherent original custody; absence is not permission to repeat acquisition.
-    pub fn retained_captured_reader(&self, request: u64) -> OverlayResult<Option<CapturedReader>> {
-        self.state()?;
-        Ok(self.open.borrow().captured.retained(integer(request)?))
     }
     pub(crate) fn check_captured_reader(&self, reader: CapturedReader) -> OverlayResult<()> {
         self.state()?;
@@ -56,39 +57,24 @@ impl Overlay {
         }
         Ok(())
     }
-    fn captured_reference(&self, generation: i64, add: bool) -> OverlayResult<()> {
-        let mut open = self.open.borrow_mut();
-        let count = open
-            .captured_generations
-            .rows
-            .get(&generation)
-            .copied()
-            .unwrap_or(0);
-        let next = if add {
-            count.checked_add(1)
-        } else {
-            count.checked_sub(1)
-        }
-        .ok_or(OverlayError::Stale)?;
-        if next == 0 {
-            open.captured_generations.remove(generation);
-        } else {
-            open.captured_generations.put(generation, next);
-        }
-        Ok(())
-    }
-    /// Fixed sealed metadata pages remain valid after install/definite failure.
+    /// At most `limit` sealed inodes, no more than PAGE_ROWS, after serial
+    /// `after`. They remain valid after install/definite failure.
     pub fn reader_inodes(
         &self,
         reader: CapturedReader,
         after: u64,
+        limit: usize,
     ) -> OverlayResult<Vec<crate::Inode>> {
         self.check_captured_reader(reader)?;
         self.query(
             StatementKind::Capture,
-            crate::sql::INODE_CAPTURE,
-            &[&reader.capture.generation.0, &integer(after)?],
-            24,
+            crate::sql::SEALED_INODES,
+            &[
+                &reader.capture.generation.0,
+                &integer(after)?,
+                &window(limit)?,
+            ],
+            32,
             crate::inode::decode,
         )
     }
@@ -116,21 +102,30 @@ impl Overlay {
         )
         .map(|mut rows| rows.pop())
     }
+    /// At most `limit` sealed names, no more than PAGE_ROWS, strictly after
+    /// `after` by directory and name, whiteouts included.
     pub fn reader_directory_entries(
         &self,
         reader: CapturedReader,
         after: Option<(u64, &[u8])>,
+        limit: usize,
     ) -> OverlayResult<Vec<crate::DirectoryEntry>> {
         self.check_captured_reader(reader)?;
+        let limit = window(limit)?;
         let (parent, name) = after.unwrap_or((0, &[]));
         if name.len() > 255 {
             return Err(OverlayError::Invalid("captured name cursor"));
         }
         self.query(
             StatementKind::Capture,
-            crate::sql::DIRECTORY_ENTRY_CAPTURE,
-            &[&reader.capture.generation.0, &integer(parent)?, &name],
-            24 + name.len() as u64,
+            crate::sql::SEALED_NAMES,
+            &[
+                &reader.capture.generation.0,
+                &integer(parent)?,
+                &name,
+                &limit,
+            ],
+            32 + name.len() as u64,
             |r| {
                 Ok(crate::DirectoryEntry {
                     parent: unsigned(r, 0)?,
@@ -148,13 +143,10 @@ impl Overlay {
     pub fn release_captured_reader(&self, reader: CapturedReader) -> OverlayResult<()> {
         self.atomic_cleanup(|| {
             self.check_captured_reader(reader)?;
-            let c = reader.capture;
             self.open
                 .borrow_mut()
                 .captured
                 .remove(reader.owner, |held| *held == reader)?;
-            self.captured_reference(c.generation.0, false)?;
-            self.wake_generation(c.generation.0)?;
             Ok(())
         })
     }

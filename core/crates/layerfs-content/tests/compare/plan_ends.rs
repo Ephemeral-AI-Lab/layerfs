@@ -7,8 +7,9 @@
 //! lost pages and lost names.
 use crate::support;
 
-use layerfs_content::compare::{BindingHints, Memo, Plan, TreeTable};
+use layerfs_content::compare::{BindingHints, Memo, Plan};
 use layerfs_content::filesystem::name::path::PathName;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemResources;
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
 use std::cell::RefCell;

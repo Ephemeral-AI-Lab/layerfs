@@ -11,7 +11,7 @@
 //! no two inode value blocks overlapping, no locator into a missing pack,
 //! no value or pack past its allocator (`verify768` on PostgreSQL, the same
 //! SQL on SQLite), amcheck (PostgreSQL) or `PRAGMA integrity_check`
-//! (SQLite), and the Store's own full audit. At the end every Branch, read
+//! (SQLite). At the end the Store's own full audit, and every Branch, read
 //! by a fresh service, holds exactly the seed plus every file a Commit
 //! answered `Committed` for. The seed of each run is printed; a failure
 //! names its round and operation.
@@ -29,10 +29,8 @@ use verify768x::{alloc, allocation_failures, Rng};
 
 const SEED: &[(&str, &[u8])] = &[("/seed", b"seed\n")];
 const BRANCHES: usize = 3;
-/// Rounds per run. PostgreSQL runs fewer: the Store's full audit, run after
-/// every round, costs about 1 s more per round as history grows (0.9 s at
-/// round 0, 16 s at round 14 on this Mac), so ten rounds fit the 120 s
-/// ceiling with two runs in parallel.
+/// Rounds per run. The Store's full audit runs once, after the last: its cost
+/// grows with history, and what a round breaks stays broken to the end.
 const SQLITE_ROUNDS: usize = 30;
 const POSTGRES_ROUNDS: usize = 10;
 
@@ -165,7 +163,7 @@ impl World {
         }
     }
 
-    fn check(&self, round: usize) {
+    fn check(&self, round: usize, last: bool) {
         let kind = self.store.kind;
         let started = std::time::Instant::now();
         let failures = allocation_failures(&self.store);
@@ -175,12 +173,14 @@ impl World {
             "{kind:?} round {round}: {failures:#?}\n{:#?}",
             self.log
         );
-        let audit = self.store.integrity_failures();
-        assert!(
-            audit.is_empty(),
-            "{kind:?} round {round}: audit {audit:#?}\n{:#?}",
-            self.log
-        );
+        if last {
+            let audit = self.store.integrity_failures();
+            assert!(
+                audit.is_empty(),
+                "{kind:?} round {round}: audit {audit:#?}\n{:#?}",
+                self.log
+            );
+        }
         println!(
             "CHECK {{\"kind\":\"{kind:?}\",\"round\":{round},\"allocation_ms\":{allocation_ms},\"total_ms\":{}}}",
             started.elapsed().as_millis()
@@ -254,7 +254,7 @@ fn run(store: TestStore, seed: u64, rounds: usize) {
                 _ => world.close(s),
             }
         }
-        world.check(round);
+        world.check(round, false);
         println!(
             "ROUND {{\"kind\":\"{kind:?}\",\"round\":{round},\"ms\":{},\"alloc\":\"{:?}\"}}",
             started.elapsed().as_millis(),
@@ -263,7 +263,7 @@ fn run(store: TestStore, seed: u64, rounds: usize) {
     }
     world.close(0);
     world.close(1);
-    world.check(rounds);
+    world.check(rounds, true);
     for (b, branch) in world.branches.iter().enumerate() {
         assert_eq!(
             world.store.tree(*branch),

@@ -5,9 +5,7 @@
 //! unsupported-format failure, and the declared allocation, frame and pack bounds
 //! are enforced on the bytes rather than assumed.
 
-#[path = "../support/mod.rs"]
-mod support;
-
+use crate::support;
 use layerfs_storage::pack::layout::{
     body_area_offset, directory_entry_len, directory_group_views, group_view, parse_header,
     sized_body_offset, PackLane, PACK_MAGIC, TIGHT_GROUPS, USED_OFFSET, VERSION_CHUNK,

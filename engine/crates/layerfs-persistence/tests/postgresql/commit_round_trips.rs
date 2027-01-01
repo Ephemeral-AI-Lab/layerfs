@@ -417,21 +417,22 @@ fn commit_store_calls_are_counted_on_both_engines() {
     // #67: a Branch snapshot is one statement outside any transaction.
     let snapshot = pg("branch_snapshot");
     assert_eq!((snapshot.round_trips, snapshot.transactions), (1, 0));
-    // A reservation is BEGIN, one UPDATE … RETURNING, COMMIT.
-    assert_eq!(pg("reserve").round_trips, 3);
+    // A reservation is one message: BEGIN, one UPDATE … RETURNING, COMMIT
+    // (#412: three round trips before).
+    assert_eq!(pg("reserve").round_trips, 1);
     // The lane: its BEGIN, the head read, commit_branch's BEGIN, one read of
     // the Branch, its roots and its project epoch (spec §5: one snapshot),
-    // the position read, Commit insert, parent line, lineage insert, advance,
-    // the epoch's FOR SHARE re-check, and the lane check with COMMIT in one
-    // round trip (finding #10: `pg_xact_status` of the lane transaction on
+    // the position read, Commit insert and parent line in one message,
+    // lineage insert, advance, the epoch's FOR SHARE re-check, and the lane
+    // check with COMMIT in one round trip (finding #10: `pg_xact_status` of the lane transaction on
     // the writer), then the lane's ROLLBACK. The lane barrier rides in the
     // lane's BEGIN and the nested write's BEGIN, so it adds no round trip.
     // Before #768's Commit cuts: 15 (a Branch probe, the epoch read and a
     // re-read; the lane check on the lane connection).
-    assert_eq!(pg("lane + head + commit_branch").round_trips, 12);
+    assert_eq!(pg("lane + head + commit_branch").round_trips, 11);
     // The Workspace Commit's form: the head check rides in the lane's BEGIN
     // batch, so an unmoved head costs no read in the lane.
-    assert_eq!(pg("lane with head check + commit_branch").round_trips, 11);
+    assert_eq!(pg("lane with head check + commit_branch").round_trips, 10);
     // #70: descriptors and bodies in one statement, found or missing.
     assert_eq!(pg("read_packs 2").round_trips, 1);
     assert_eq!(pg("read_packs missing").round_trips, 1);

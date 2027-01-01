@@ -2,9 +2,27 @@
 use crate::{
     location::{PackDomain, PackInfo},
     pack::layout::{self, PackLane},
-    port::{PackRange, PackReadChoice, PackReadPlan, PersistenceError},
+    port::{GroupRead, PackRange, PackReadChoice, PackReadPlan, PersistenceError},
     StorageError, StorageResult,
 };
+
+/// One pack a page plans: its uncached wanted groups, sorted, whether an
+/// authoritative row names it, its request with its returned-byte cost, and
+/// those of its groups that no consumer wants
+/// ([`Fetch::read_on`](super::super::Fetch::read_on)).
+#[derive(Clone)]
+pub(super) struct Planned {
+    pub(super) info: PackInfo,
+    pub(super) groups: Vec<usize>,
+    pub(super) own: bool,
+    pub(super) read: Option<(GroupRead, usize)>,
+    pub(super) extra: Vec<usize>,
+}
+impl Planned {
+    pub(super) fn cost(&self) -> usize {
+        self.read.as_ref().map_or(0, |read| read.1)
+    }
+}
 
 pub(crate) struct GroupPlan<'a> {
     id: i64,

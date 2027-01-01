@@ -7,11 +7,14 @@ use harness::Bench;
 use layerfs_content::filesystem::FilesystemUpdateCounters;
 use layerfs_overlay::{DirectoryEntry, PAGE_ROWS, RECORD_ROWS};
 use layerfs_vfs::CapturedNamespaceWork;
-use producer::{build_over, evidence, Call, Drive, Log, Recording, CALLS, FRESH, HEADER, VALUE};
+use producer::{build_over, drain, evidence, Call, Drive, Log, Recording, CALLS, HEADER, VALUE};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One namespace page: the overlay's `PAGE_ROWS`.
 const WINDOW: usize = PAGE_ROWS;
+/// One page of the update that goes on over several directories: its job holds
+/// the Workspace's lock, so it reads no more than about one directory's names.
+const ACROSS: usize = 128;
 /// One sealed-record window and one content classification window.
 const KEYS: usize = RECORD_ROWS;
 /// One parent's captured names in binary order, whiteouts as None.
@@ -51,46 +54,29 @@ fn by_parent(all: &[DirectoryEntry]) -> BTreeMap<u64, Rows> {
     }
     parents
 }
-/// Every parent-local pass starts at the beginning, resumes after its own
-/// last name and, when it reaches its short page, has returned exactly that
-/// parent's sealed rows. Returns the number of complete passes per parent.
-fn passes(log: &Log, sealed: &BTreeMap<u64, Rows>) -> BTreeMap<u64, usize> {
-    let mut open = BTreeMap::<u64, Rows>::new();
-    let mut complete = BTreeMap::<u64, usize>::new();
+/// Every page the update reads is exactly the sealed sequence after its own
+/// cursor, a full page of it or what is left: of the one directory that was
+/// asked for, or of all from there on. The update got every sealed row.
+fn replayed(log: &Log, all: &[DirectoryEntry]) {
+    let next = |after: (u64, &[u8]), last: u64, most: usize| -> Vec<&DirectoryEntry> {
+        let rows = all
+            .iter()
+            .filter(|row| (row.parent, &row.name[..]) > after && row.parent <= last);
+        rows.take(most).collect()
+    };
+    for page in &log.change_pages {
+        let (parent, name) = page.after.as_ref().expect("a page of the update");
+        let expected = next((*parent, name), u64::MAX, ACROSS);
+        assert_eq!(page.rows.iter().collect::<Vec<_>>(), expected);
+    }
     for page in &log.parent_pages {
-        let parent = page.parent;
-        let expected = sealed
-            .get(&parent)
-            .unwrap_or_else(|| panic!("a pass over parent {parent}, which has no sealed name"));
-        assert!(page.rows.len() <= WINDOW);
-        if page.after.is_none() {
-            // An abandoned earlier pass must still have been an exact prefix.
-            if let Some(seen) = open.insert(parent, Rows::new()) {
-                assert!(expected.starts_with(&seen), "parent {parent}");
-            }
-        }
-        let seen = open
-            .get_mut(&parent)
-            .unwrap_or_else(|| panic!("parent {parent}: a continuation without a pass"));
-        assert_eq!(
-            page.after.as_deref(),
-            seen.last().map(|row| row.0.as_slice()),
-            "parent {parent}: a page resumes after its last name"
-        );
-        for row in &page.rows {
-            assert_eq!(row.parent, parent);
-            seen.push((row.name.clone(), row.serial));
-        }
-        if page.rows.len() < WINDOW {
-            assert_eq!(*seen, *expected, "parent {parent}: one complete pass");
-            *complete.entry(parent).or_default() += 1;
-            open.remove(&parent);
-        }
+        let name = page.after.as_deref().unwrap_or_default();
+        let expected = next((page.parent, name), page.parent, WINDOW);
+        assert_eq!(page.rows.iter().collect::<Vec<_>>(), expected);
     }
-    for (parent, seen) in open {
-        assert!(sealed[&parent].starts_with(&seen), "parent {parent}");
-    }
-    complete
+    let key = |row: &DirectoryEntry| (row.parent, row.name.clone(), row.serial);
+    let read: BTreeSet<_> = log.update_names().map(key).collect();
+    assert_eq!(read, all.iter().map(key).collect());
 }
 /// Every name point answers exactly the sealed row of that name, or nothing.
 fn points(log: &Log, sealed: &BTreeMap<u64, Rows>) {
@@ -175,24 +161,16 @@ fn every_cursor_pass_and_point_answers_the_same_sealed_rows() {
         vec![(b"renamed".to_vec(), Some(8)), (b"result".to_vec(), None),]
     );
 
-    // Replays: each complete pass is exactly the sealed sequence again.
-    let complete = passes(&log, &sealed);
-    for parent in [1, 7, wide] {
-        assert!(
-            complete.get(&parent).copied().unwrap_or(0) >= 1,
-            "parent {parent} was never read to its end"
-        );
-    }
-    let widest = log
-        .parent_pages
-        .iter()
-        .filter(|page| page.parent == wide)
-        .map(|page| page.rows.len())
-        .max()
-        .unwrap();
-    assert_eq!(widest, WINDOW, "a full window, never more");
+    // Replays: each page is exactly the sealed sequence again, a full one.
+    replayed(&log, &all);
+    let widest = log.change_pages.iter().map(|page| page.rows.len()).max();
+    assert_eq!(widest, Some(ACROSS), "a full page, never more");
+    assert!(log.change_pages.len() <= 3 * all.len().div_ceil(ACROSS));
+    assert_eq!(log.parent_pages.len(), 0, "no directory is out of its turn");
+    // Each name is checked right after its row: the page that holds it answers,
+    // and no name takes a read of its own.
     points(&log, &sealed);
-    assert!(!log.points.is_empty(), "the update asked no name point");
+    assert_eq!(log.points.len(), 0, "a name was read twice");
     assert!(log.largest_page <= WINDOW);
     assert!(built.work.largest_page <= WINDOW as u64);
     assert_eq!(built.work.entry_rows, all.len() as u64);
@@ -214,11 +192,9 @@ fn every_cursor_pass_and_point_answers_the_same_sealed_rows() {
         .map(|row| serial_key(row.serial))
         .collect();
     // Fresh: every created file and the directory that holds them.
-    let mut fresh: BTreeSet<[u8; 32]> =
-        created.values().map(|serial| serial_key(*serial)).collect();
-    fresh.insert(serial_key(wide));
+    assert_eq!(built.work.fresh_serials, created.len() as u64 + 1);
     let headers: BTreeSet<[u8; 32]> = [1, 7, wide].into_iter().map(serial_key).collect();
-    for (kind, expected) in [(VALUE, &live), (FRESH, &fresh), (HEADER, &headers)] {
+    for (kind, expected) in [(VALUE, &live), (HEADER, &headers)] {
         let keys: BTreeSet<[u8; 32]> = log
             .key_windows
             .iter()
@@ -227,6 +203,105 @@ fn every_cursor_pass_and_point_answers_the_same_sealed_rows() {
             .collect();
         assert_eq!(&keys, expected, "kind {kind:#x}");
     }
+    drop(log);
+    built.release(&b);
+}
+
+#[test]
+fn a_change_within_the_held_windows_is_read_once_by_all_passes() {
+    let b = Bench::new("cc-held");
+    let mut d = Drive::new(&b);
+    for folder in 0..3 {
+        d.mkdir(&format!("held{folder}"), 0o755);
+        for index in 0..70 {
+            d.create(&format!("held{folder}/f{index:05}"), 0o644);
+        }
+    }
+    let recording = Recording::new(&b.overlay);
+    let built = build_over(&b, &recording, &d.model, "held");
+    let log = recording.log.borrow();
+    let pages = (log.change_pages.len(), log.parent_pages.len());
+    assert_eq!(pages, (2, 0), "213 names of the root and three folders");
+    assert_eq!(log.points.len(), 0);
+    // Four values more than files, in windows of 64, the ranks with them. The
+    // headers were read once before, from the first new directory on.
+    for (kind, windows) in [(VALUE, 4), (HEADER, 2)] {
+        let read: Vec<_> = log
+            .key_windows
+            .iter()
+            .filter(|window| window.kind == kind)
+            .map(|window| window.after)
+            .collect();
+        let distinct: BTreeSet<_> = read.iter().copied().collect();
+        assert_eq!(
+            (read.len(), distinct.len()),
+            (windows, windows),
+            "{kind:#x}"
+        );
+    }
+    // The passes themselves are there as before.
+    assert!(built.work.change_opens > 2 * 4 && built.work.header_opens > 2);
+    drop(log);
+    built.release(&b);
+}
+
+#[test]
+fn directories_in_turn_share_their_pages_and_one_out_of_turn_is_read_alone() {
+    const FOLDERS: usize = 400;
+    let b = Bench::new("cc-turn");
+    let mut d = Drive::new(&b);
+    for folder in 0..FOLDERS {
+        d.mkdir(&format!("in{folder:03}"), 0o755);
+        d.mkdir(&format!("in{folder:03}/sub"), 0o755);
+        for name in ["a", "b", "c"] {
+            d.create(&format!("in{folder:03}/{name}"), 0o644);
+        }
+    }
+    let recording = Recording::new(&b.overlay);
+    let built = build_over(&b, &recording, &d.model, "in turn");
+    let log = recording.log.borrow();
+    let all = whole(&log);
+    assert_eq!(all.len(), FOLDERS * 5);
+    replayed(&log, &all);
+    // Three passes over sixteen pages of names, whatever the directories.
+    assert_eq!(all.len().div_ceil(ACROSS), 16);
+    assert!(log.change_pages.len() <= 48, "{}", log.change_pages.len());
+    assert_eq!(log.parent_pages.len() + log.points.len(), 0);
+    drop(log);
+    built.install(&b);
+    drain(&b);
+
+    // The `sub`s change places. Then each gets a new name where it is: the
+    // update looks at the folder's names once more for that, in the order of
+    // the renamed directories, which is no longer that of the folders.
+    for folder in 0..FOLDERS {
+        let to = format!("in{:03}/was", folder * 7 % FOLDERS);
+        d.rename(&format!("in{folder:03}/sub"), &to);
+    }
+    d.build("moved").install(&b);
+    drain(&b);
+    for folder in 0..FOLDERS {
+        let folder = format!("in{folder:03}");
+        d.rename(&format!("{folder}/was"), &format!("{folder}/is"));
+        d.create(&format!("{folder}/d"), 0o644);
+        d.create(&format!("{folder}/e"), 0o644);
+    }
+    let recording = Recording::new(&b.overlay);
+    let built = build_over(&b, &recording, &d.model, "out of turn");
+    let log = recording.log.borrow();
+    let all = whole(&log);
+    assert!(all.len() > WINDOW);
+    replayed(&log, &all);
+    // Alone, a directory's page has its own few names, not a window of them; or
+    // none, when a page over several ended with the directory's last name.
+    assert!(log.parent_pages.len() > FOLDERS / 4);
+    let mut pages = log.parent_pages.iter().map(|page| page.rows.len());
+    assert!(pages.all(|rows| rows == 4 || rows == 0));
+    evidence(format_args!(
+        "names in turn: {} pages over several directories, {} of one",
+        log.change_pages.len(),
+        log.parent_pages.len()
+    ));
     drop(log);
     built.release(&b);
 }

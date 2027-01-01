@@ -4,13 +4,13 @@
 //! and in a bounded daemon diagnostic" and "A reader session quarantined |
 //! `EIO` for the demand that observed it | reader excluded and reported".
 //!
-//! 1. **The failed-demand marker at the READ step.** `mounted_failure_scope.rs`
+//! 1. **The failed-demand marker at the READ step.** `mounted/failure_scope.rs`
 //!    reads a cold file whole, so the request that observes the quarantined
 //!    reader is whichever of LOOKUP, OPEN and READ makes the first demand.
 //!    Here the file is looked up and opened with `O_DIRECT` while both
 //!    readers are healthy; then the test takes the other read session through
 //!    the public Store API and puts the remaining one into an uncertain state
-//!    the way `store_read_service.rs` does it, through the provider's public
+//!    the way `mounted/failure_scope.rs` does it, through the provider's public
 //!    port with the provider's own answer. The next request of the mount is
 //!    one synchronous READ, and its own base demand is the one that observes
 //!    the reader.
@@ -45,11 +45,12 @@
 #![cfg(target_os = "linux")]
 use crate::installed;
 use crate::mounted;
+use crate::mounted::MountWork;
 use crate::rig;
 use layerfs_content::ObjectId;
 use layerfs_daemon::store::{PortError, Store, StoreReader};
 use layerfs_persistence::{SqliteHandles, SqlitePersistenceProfile, StorageProvider};
-use layerfs_protocol::daemon::{MountWork, WorkspaceToken};
+use layerfs_protocol::daemon::WorkspaceToken;
 use layerfs_storage::{
     location::PackInfo,
     port::{PackPersistence, PackReadChoice, PackReadPlan, PersistenceError},
@@ -114,7 +115,7 @@ fn eventually(mut condition: impl FnMut() -> bool) -> bool {
     }
 }
 fn work(harness: &Harness, token: WorkspaceToken) -> MountWork {
-    harness.status(token).kernel.unwrap().work.unwrap()
+    harness.mount_work(token)
 }
 /// Two consecutive observations of a connection with nothing received, no
 /// request admitted beyond those retained, and none completed in between.
@@ -281,7 +282,7 @@ impl PackReadPlan for Uncertain {
         Err(PersistenceError::Uncertain)
     }
 }
-/// As `store_read_service.rs`: one scoped pack read on the session's own
+/// As `mounted/failure_scope.rs`: one scoped pack read on the session's own
 /// provider whose plan answers `Uncertain`, which the provider keeps.
 fn quarantine(provider: &StorageProvider, root: ObjectId) {
     let mut rows = Vec::new();

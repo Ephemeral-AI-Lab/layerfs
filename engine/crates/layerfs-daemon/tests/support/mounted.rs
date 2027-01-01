@@ -1,13 +1,14 @@
 //! One real kernel serving assembly over an installed Store, for mounted proofs.
+#[path = "kernel/fusectl.rs"]
+#[allow(dead_code)]
+pub(crate) mod fusectl;
 use layerfs_daemon::{
     store::Store,
     workspace::{Failure, KernelConfig, KernelServing, Service, Success},
     Owner, OwnerConfig,
 };
 use layerfs_history::{BranchId, WorkspaceId};
-use layerfs_protocol::daemon::{
-    MountPhase, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken};
 use nix::unistd::{Gid, Uid};
 use std::{
     cell::Cell,
@@ -21,9 +22,11 @@ use std::{
 /// Runtime command identity: every inode's owner, never the mount owner.
 pub const COMMAND: u32 = 65534;
 pub const READ_HANDLES: usize = 4;
+/// How long a teardown waits for its loops and requests to end.
+pub const DRAIN_WAIT: Duration = Duration::from_secs(3);
 /// F-046: a process forked by any thread of the test process copies the
 /// whole descriptor table and, until its exec closes the copies, holds every
-/// mount file another thread had open at that moment. A plain unmount in that
+/// mount file another thread had open at that moment. A detach in that
 /// window is the kernel's correct EBUSY. So a test process runs one mounted
 /// test at a time: a Harness holds this gate for its whole life, and nested
 /// Harnesses on the same thread share it.
@@ -68,7 +71,47 @@ pub struct Harness {
     /// Dropped last, after the service and serving it outlives.
     _serial: Serial,
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MountWork {
+    pub loops_configured: u16,
+    pub loops_entered: u16,
+    pub loops_exited: u16,
+    pub loops_joined: u16,
+    pub active: u32,
+    pub retained: usize,
+    pub completed: u64,
+    pub served: u64,
+    pub inline: u64,
+    pub refused: u64,
+    pub terminal: u64,
+    pub forget_units: u64,
+}
+
+pub fn mount_work(service: &Service, token: WorkspaceToken) -> Option<MountWork> {
+    let facts = service.observed_kernel(token).ok()??.facts();
+    let lane = facts.work.ok()?;
+    let loops = facts.loops?;
+    Some(MountWork {
+        loops_configured: loops.configured.try_into().unwrap(),
+        loops_entered: loops.entered.try_into().unwrap(),
+        loops_exited: loops.exited.try_into().unwrap(),
+        loops_joined: loops.joined.try_into().unwrap(),
+        active: lane.active.try_into().unwrap(),
+        retained: lane.retained,
+        completed: lane.completed,
+        served: facts.opcodes.served,
+        inline: facts.opcodes.inline,
+        refused: facts.opcodes.refused,
+        terminal: facts.opcodes.terminal,
+        forget_units: facts.opcodes.forget_units,
+    })
+}
+
 impl Harness {
+    pub fn mount_work(&self, token: WorkspaceToken) -> MountWork {
+        mount_work(&self.service, token).expect("serving FUSE session")
+    }
+
     pub fn new(store: Arc<Store>, directory: &Path, branch: BranchId) -> Self {
         Self::with_profile_command(
             store,
@@ -101,16 +144,90 @@ impl Harness {
         branch: BranchId,
         profile: layerfs_overlay::ProfileConfig,
     ) -> Self {
-        Self::with_profile_command(store, directory, branch, profile, (COMMAND, COMMAND))
+        Self::with_profile_command_mounting(
+            store,
+            directory,
+            branch,
+            profile,
+            (COMMAND, COMMAND),
+            layerfs_fuse::mount::Mounting::Direct,
+        )
+    }
+    /// [`Self::with_command`] using an explicit kernel mount route (`Direct` or
+    /// `User` via `fusermount3`).
+    pub fn with_mounting(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        command: (u32, u32),
+        mounting: layerfs_fuse::mount::Mounting,
+    ) -> Self {
+        Self::with_profile_command_mounting(
+            store,
+            directory,
+            branch,
+            layerfs_overlay::ProfileConfig::default(),
+            command,
+            mounting,
+        )
+    }
+    /// [`Self::new`] whose drain and Join waits end after `drain_wait`, for a
+    /// test that stages a teardown which cannot drain.
+    pub fn with_drain_wait(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        drain_wait: Duration,
+    ) -> Self {
+        Self::built(
+            store,
+            directory,
+            branch,
+            layerfs_overlay::ProfileConfig::default(),
+            (COMMAND, COMMAND),
+            drain_wait,
+            layerfs_fuse::mount::Mounting::Direct,
+        )
     }
     fn with_profile_command(
         store: Arc<Store>,
         directory: &Path,
         branch: BranchId,
         profile: layerfs_overlay::ProfileConfig,
+        command: (u32, u32),
+    ) -> Self {
+        Self::with_profile_command_mounting(
+            store,
+            directory,
+            branch,
+            profile,
+            command,
+            layerfs_fuse::mount::Mounting::Direct,
+        )
+    }
+    fn with_profile_command_mounting(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        profile: layerfs_overlay::ProfileConfig,
+        command: (u32, u32),
+        mounting: layerfs_fuse::mount::Mounting,
+    ) -> Self {
+        Self::built(
+            store, directory, branch, profile, command, DRAIN_WAIT, mounting,
+        )
+    }
+    fn built(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        profile: layerfs_overlay::ProfileConfig,
         (command_uid, command_gid): (u32, u32),
+        drain_wait: Duration,
+        mounting: layerfs_fuse::mount::Mounting,
     ) -> Self {
         let serial = Serial::take();
+        fusectl::mount();
         let owner = Owner::start(
             &directory.join("overlay.sqlite"),
             profile,
@@ -128,9 +245,9 @@ impl Harness {
                 command_uid,
                 command_gid,
                 ready_wait: Duration::from_secs(3),
-                drain_wait: Duration::from_secs(3),
+                drain_wait,
                 control: layerfs_fuse::mount::CONTROL.into(),
-                mounting: layerfs_fuse::mount::Mounting::Direct,
+                mounting,
             })
             .unwrap(),
         );
@@ -144,61 +261,58 @@ impl Harness {
             _serial: serial,
         }
     }
-    pub fn bind(&self, tag: u8) -> WorkspaceToken {
+    /// One combined Mount (bind + attach) with explicit options.
+    pub fn try_mount_options(
+        &self,
+        tag: u8,
+        options: layerfs_protocol::daemon::MountOptions,
+    ) -> Result<Success, Failure> {
         let workspace = WorkspaceId::from_authority([tag; 32]).unwrap();
+        self.service.execute_control(&Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(self.branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options,
+        })
+    }
+    pub fn mount(&self, tag: u8) -> ReadyMount {
         match self
-            .service
-            .execute_control(&Request::Mount {
-                workspace,
-                branch: self.branch,
-            })
+            .try_mount_options(tag, layerfs_protocol::daemon::MountOptions::default())
             .unwrap()
             .reply
         {
-            Reply::Bound { token, .. } => token,
+            Reply::Mounted {
+                ready: Some(ready), ..
+            } => *ready,
             other => panic!("{other:?}"),
         }
     }
-    pub fn try_attach(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::Attach(token))
+    /// One Mount with an explicit kernel cache profile, attempted once.
+    pub fn try_mount_with(&self, tag: u8, writeback: bool) -> Result<Success, Failure> {
+        self.try_mount_options(
+            tag,
+            layerfs_protocol::daemon::MountOptions {
+                writeback,
+                ..Default::default()
+            },
+        )
     }
-    pub fn attach(&self, token: WorkspaceToken) -> ReadyMount {
-        match self.try_attach(token).unwrap().reply {
-            Reply::Ready(ready) => *ready,
-            other => panic!("{other:?}"),
-        }
-    }
-    pub fn mount(&self, tag: u8) -> ReadyMount {
-        self.attach(self.bind(tag))
-    }
-    /// One Attach with an explicit kernel cache profile, attempted once.
-    pub fn try_attach_with(
-        &self,
-        token: WorkspaceToken,
-        writeback: bool,
-    ) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::AttachWith {
-            token,
-            writeback,
-            name: None,
-            target: None,
-            allow_other: false,
-        })
-    }
-    /// One Attach at an explicit mount target, attempted once.
-    pub fn try_attach_at(&self, token: WorkspaceToken, target: &Path) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::AttachWith {
-            token,
-            writeback: false,
-            name: None,
-            target: Some(target.display().to_string()),
-            allow_other: false,
-        })
+    /// One Mount at an explicit mount target, attempted once.
+    pub fn try_mount_at(&self, tag: u8, target: &Path) -> Result<Success, Failure> {
+        self.try_mount_options(
+            tag,
+            layerfs_protocol::daemon::MountOptions {
+                target: Some(target.display().to_string()),
+                ..Default::default()
+            },
+        )
     }
     /// A new Workspace mounted with the kernel writeback cache; Ready on return.
     pub fn mount_writeback(&self, tag: u8) -> ReadyMount {
-        match self.try_attach_with(self.bind(tag), true).unwrap().reply {
-            Reply::Ready(ready) => *ready,
+        match self.try_mount_with(tag, true).unwrap().reply {
+            Reply::Mounted {
+                ready: Some(ready), ..
+            } => *ready,
             other => panic!("{other:?}"),
         }
     }
@@ -206,14 +320,17 @@ impl Harness {
     pub fn try_drain(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         self.service.execute_control(&Request::Drain(token))
     }
-    /// One normal unmount that keeps uncommitted changes (refuses them).
-    pub fn try_unmount_kept(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: false,
-            },
-        ))
+    /// The Workspace's own engine row, observed on its owner as the
+    /// daemon's Status observes it; its revision, capture and base readers
+    /// are not part of the control Status record. `None` when the
+    /// Workspace is closing or the owner refuses the observation.
+    pub fn try_local(&self, token: WorkspaceToken) -> Option<layerfs_overlay::WorkspaceState> {
+        let route = self.service.operation(token).ok()?.workspace().route();
+        self.owner.client().observe_state(route).ok()
+    }
+    /// [`Self::try_local`] of a Workspace whose row must be observable.
+    pub fn local(&self, token: WorkspaceToken) -> layerfs_overlay::WorkspaceState {
+        self.try_local(token).expect("local row")
     }
     pub fn status(&self, token: WorkspaceToken) -> WorkspaceStatus {
         match self
@@ -226,46 +343,53 @@ impl Harness {
             other => panic!("{other:?}"),
         }
     }
-    pub fn phase(&self, token: WorkspaceToken) -> MountPhase {
-        self.status(token).kernel.unwrap().phase
+    pub fn mounted(&self, token: WorkspaceToken) -> bool {
+        self.status(token).kernel.unwrap().mounted
     }
     /// One product control Commit: the captured namespace producer through
     /// `execute_control`, attempted once on the caller's thread.
     pub fn try_commit(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service
-            .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
+        self.service.execute_control(&Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
                 caller: None,
                 token,
                 force: false,
                 message: None,
                 expected: None,
-            }))
-    }
-    pub fn try_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
             },
+            None,
         ))
     }
-    /// One forced terminal unmount, attempted once.
-    pub fn try_force(
-        &self,
-        token: WorkspaceToken,
-        relinquish_unknown: bool,
-    ) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown,
-        })
+    pub fn release(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        self.service.unmount(token)
+    }
+    pub fn try_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        self.service.unmount(token)
     }
     /// Terminal success with its complete receipts checked.
     pub fn unmount(&self, ready: &ReadyMount) -> Success {
         let done = self.try_unmount(ready.token).unwrap();
-        assert_eq!(done.reply, Reply::Unmounted(ready.token));
-        let receipt = format!("{:?}", done.kernel.as_ref().expect("drain receipt"));
-        assert!(receipt.contains("Drained"), "{receipt}");
+        let Reply::ForceUnmounted(closed) = &done.reply else {
+            panic!("unexpected unmount reply: {:?}", done.reply);
+        };
+        assert_eq!(closed.token, ready.token);
+        if let Some(receipt) = &done.kernel {
+            assert_eq!((receipt.work.active, receipt.work.retained), (0, 0));
+        } else {
+            assert_eq!(
+                closed.cleanup,
+                layerfs_protocol::daemon::ForcedCleanup::Held
+            );
+            until("deferred close retires this generation", || {
+                matches!(
+                    self.service.execute_control(&Request::Status(ready.token)),
+                    Err(Failure::Rejected(
+                        layerfs_protocol::daemon::ControlCode::Missing,
+                        _
+                    ))
+                )
+            });
+        }
         assert!(mount_entry(&ready.directory).is_none());
         assert!(!Path::new(&ready.directory).exists());
         done
@@ -290,6 +414,20 @@ impl Harness {
         drop(self.service);
         drop(self.serving);
         self.owner.stop().unwrap();
+    }
+}
+/// The doctor's registry generation, a hash over every entry's internal
+/// control epoch (the Status record no longer carries one): equal before
+/// and after means no entry changed in between. `None` when the registry
+/// admission is busy.
+pub fn doctor_generation(service: &Service) -> Option<String> {
+    let call = Request::Sdk(layerfs_protocol::sdk::SdkCall {
+        method: "sandbox.doctor_workspaces".into(),
+        args: layerfs_protocol::sdk::SdkValue::map([]),
+    });
+    match service.execute_control(&call).ok()?.reply {
+        Reply::Sdk(page) => page.get_text("generation").map(str::to_owned),
+        _ => None,
     }
 }
 /// A bounded observation loop for asynchronous kernel or maintenance effects.

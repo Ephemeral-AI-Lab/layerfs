@@ -14,7 +14,7 @@
 #![cfg(unix)]
 use layerfs_api::home::{self, lease, paths, read_record, write_record};
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_sandbox::record::{DaemonRecord, Local, WorkspaceRecord};
+use layerfs_sandbox::record::{DaemonRecord, Local};
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -158,7 +158,7 @@ fn local_sandbox(root: &Path, log: &str) -> PathBuf {
         &paths::sandbox_record(root, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t("process")),
@@ -176,7 +176,7 @@ fn worker_sandbox(home: &Path) {
         &paths::sandbox_record(home, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t("box")),
             ("id", t("s1")),
         ]),
@@ -297,42 +297,6 @@ fn no_lease(root: &Path) {
     let file = paths::store_file(root, "shop");
     assert!(!file.exists(), "a Store file was made");
     assert!(!layerfs_store::admin::open::close::close(&file).unwrap());
-}
-
-#[test]
-fn the_table_lists_both_calls_with_a_cursor_window() {
-    for (name, positional, want) in [
-        ("machine.log", "machine", ["limit", "cursor"].as_slice()),
-        // records layout 4: `--store` names one daemon of several
-        (
-            "sandbox.log",
-            "sandbox",
-            ["store", "limit", "cursor"].as_slice(),
-        ),
-    ] {
-        let call = layerfs_api::find(name).unwrap_or_else(|| panic!("{name}"));
-        let args: Vec<_> = call.args.iter().map(|a| (a.name, a.optional)).collect();
-        assert_eq!(args, [(positional, false)], "{name}");
-        let options: Vec<_> = call.options.iter().map(|a| a.name).collect();
-        assert_eq!(options, want, "{name}");
-        assert!(call.quiet, "{name}");
-    }
-    for gone in ["logs.machine", "logs.sandbox"] {
-        assert!(layerfs_api::find(gone).is_none(), "{gone}: no alias (R1)");
-    }
-    // discovery: the table front ends build their functions from lists them
-    let table = layerfs_home::json::parse(&layerfs_api::table_json()).unwrap();
-    let SdkValue::List(calls) = table else {
-        panic!()
-    };
-    let logs: Vec<_> = calls
-        .iter()
-        .filter(|c| c.get_text("family") == Some("logs"))
-        .map(|c| c.get_text("call").unwrap())
-        .collect();
-    // the `logs` family is gone: the call log's own two calls are
-    // `home.log` and `home.clear_log`, the logs `machine.log` and `sandbox.log`
-    assert!(logs.is_empty(), "{logs:?}");
 }
 
 #[test]
@@ -563,96 +527,4 @@ fn a_stopped_machine_is_unavailable_and_nothing_starts_it() {
     assert_eq!(code, "Unavailable");
     assert_eq!(files(&home), before);
     std::fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn a_forwarded_sandbox_s_run_folder_is_read_in_its_machine() {
-    let _turn = crate::serial();
-    let (scratch, home, root) = boxed("forwarded");
-    // the home reaches the daemon directly and keeps the Workspace records
-    let forward = map(&[("address", t("127.0.0.1:1")), ("machine", t("box"))]);
-    write_record(
-        &paths::sandbox_record(&home, "s1"),
-        &map(&[
-            ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
-            ("machine", t("box")),
-            ("id", t("s1")),
-            ("runtime", t("namespaces")),
-            (
-                "daemon",
-                map(&[("name", t("layerfs-0a1b2c3d-s1")), ("forward", forward)]),
-            ),
-        ]),
-    )
-    .unwrap();
-    let mut namespaces = Vec::new();
-    for n in [1, 2, 5] {
-        let id = format!("{n:064x}");
-        let record = WorkspaceRecord::mounted(
-            id.clone(),
-            None,
-            ("api", "shop"),
-            ("main", &format!("/w/{n}")),
-            n,
-        );
-        let file = paths::workspace_dir(&home, "s1").join(format!("{id}.json"));
-        record.write(&file).unwrap();
-        namespaces.push(("shop".to_owned(), n));
-    }
-    // the run folder, its log and the overlay files are in the machine
-    let folder = local_sandbox(&root, "in the guest\n");
-    std::fs::write(folder.join("overlay/overlay.sqlite"), vec![0u8; 4096]).unwrap();
-    std::fs::write(folder.join("overlay/1.sqlite"), vec![0u8; 4096]).unwrap();
-    std::fs::write(folder.join("overlay/5.sqlite"), vec![0u8; 12288]).unwrap();
-    settle(&home);
-    let (before, guest) = (files(&home), files(&root));
-    let log = call(&home, "sandbox.log", &[("sandbox", t("s1"))]).unwrap();
-    assert_eq!(texts(&log), ["in the guest"]);
-    // the sizes of the Workspaces the home's records name, null for one
-    // with no overlay file in the machine
-    let record = layerfs_sandbox::record::sandbox(&home, "s1")
-        .unwrap()
-        .unwrap();
-    let sizes =
-        layerfs_sandbox::status::overlay::overlay_sizes(&home, record.machine(), "s1", &namespaces);
-    let sizes = sizes.unwrap();
-    assert_eq!(
-        layerfs_home::json::print(sizes.get("overlay_sizes").unwrap()),
-        concat!(
-            r#"[{"store":"shop","namespace":1,"bytes":4096},"#,
-            r#"{"store":"shop","namespace":2,"bytes":null},"#,
-            r#"{"store":"shop","namespace":5,"bytes":12288}]"#
-        )
-    );
-    // with them, the daemon process the worker's record names
-    // (layerfs-project#164): this test's own, a host process
-    let SdkValue::Map(fields) = &sizes else {
-        panic!("{sizes:?}")
-    };
-    let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
-    // and its Workspaces' cgroups, of which a host process has none
-    assert_eq!(
-        names,
-        [
-            "overlay_sizes",
-            "daemon",
-            "usage",
-            "usage_reason",
-            "workspace_usage",
-            "workspace_usage_reason"
-        ]
-    );
-    assert_eq!(
-        sizes.get_text("workspace_usage_reason"),
-        Some("host_process")
-    );
-    assert_eq!(
-        sizes.get("daemon").unwrap().get_int("pid"),
-        Some(i64::from(std::process::id()))
-    );
-    assert_eq!(sizes.get_text("usage_reason"), Some("host_process"));
-    assert_eq!(files(&home), before);
-    assert_eq!(files(&root), guest);
-    std::fs::remove_dir_all(scratch).unwrap();
 }

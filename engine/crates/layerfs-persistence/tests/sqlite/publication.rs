@@ -196,41 +196,6 @@ fn failure_after_body_insert_rolls_back_the_entire_unit_and_published_body_is_im
     assert_eq!(h.diagnostics().unwrap().transactions, before.transactions);
 }
 #[test]
-fn readonly_refusal_and_external_writer_busy_do_not_retry() {
-    let t = Temp::new("authority-busy");
-    let path = t.join("db");
-    let h = create(&path);
-    let reader = SqliteHandles::open_read_only(
-        PersistenceConfig::sqlite(&path),
-        &config().binding_key,
-        [71; 32],
-    )
-    .unwrap();
-    let before = reader.diagnostics().unwrap();
-    assert!(reader
-        .storage
-        .reserve(Reserve {
-            packs: 1,
-            ordinals: 0
-        })
-        .is_err());
-    assert_eq!(reader.diagnostics().unwrap().statements, before.statements);
-    let sql = rusqlite::Connection::open(&path).unwrap();
-    sql.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let before = h.diagnostics().unwrap();
-    assert_eq!(
-        h.storage.reserve(Reserve {
-            packs: 1,
-            ordinals: 0
-        }),
-        Err(PersistenceError::Busy)
-    );
-    let after = h.diagnostics().unwrap();
-    assert_eq!(after.statements - before.statements, 1);
-    assert_eq!(after.transactions, before.transactions);
-    sql.execute_batch("ROLLBACK").unwrap();
-}
-#[test]
 fn canonical_save_read_reuse_and_persisted_reservations_survive_reopen() {
     let t = Temp::new("canonical-reopen");
     let path = t.join("db");

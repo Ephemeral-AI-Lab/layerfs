@@ -28,8 +28,8 @@ pub(crate) fn group_of(child: u64) -> i64 {
     (child >> GROUP_BITS) as i64
 }
 
-fn valid(hint: &BindingHint) -> bool {
-    hint.child != 0 && hint.parent != 0 && (1..=255).contains(&hint.name.len())
+fn valid(child: u64, parent: u64, name: &[u8]) -> bool {
+    child != 0 && parent != 0 && (1..=255).contains(&name.len())
 }
 
 fn shared(a: &[u8], b: &[u8]) -> usize {
@@ -96,7 +96,7 @@ impl Open {
 /// without repeats; a full block continues in another of the same group.
 pub(crate) fn encode(rows: &[BindingHint]) -> Result<Vec<Block>, BackendError> {
     let mut sorted: Vec<&BindingHint> = rows.iter().collect();
-    if !sorted.iter().all(|hint| valid(hint)) {
+    if !(sorted.iter()).all(|hint| valid(hint.child, hint.parent, &hint.name)) {
         return Err(BackendError::Integrity);
     }
     sorted.sort_unstable();
@@ -125,8 +125,14 @@ pub(crate) fn encode(rows: &[BindingHint]) -> Result<Vec<Block>, BackendError> {
     Ok(blocks)
 }
 
-/// Every hint of one block of `group`, in its stored order.
-pub(crate) fn decode(group: i64, body: &[u8]) -> Result<Vec<BindingHint>, BackendError> {
+/// Checks the sum of one block of `group` and gives its hints, as child,
+/// parent and name in the stored order, to `each` until that answers false.
+/// Nothing is copied: a name is written over the one before.
+pub(crate) fn visit(
+    group: i64,
+    body: &[u8],
+    mut each: impl FnMut(u64, u64, &[u8]) -> bool,
+) -> Result<(), BackendError> {
     if body.len() > BODY_LIMIT || group < 0 {
         return Err(BackendError::Integrity);
     }
@@ -138,34 +144,43 @@ pub(crate) fn decode(group: i64, body: &[u8]) -> Result<Vec<BindingHint>, Backen
     if count == 0 || count > BODY_LIMIT as u64 {
         return Err(BackendError::Integrity);
     }
-    let mut hints: Vec<BindingHint> = Vec::with_capacity(count as usize);
     let (mut child, mut parent) = ((group as u64) << GROUP_BITS, 0u64);
-    for _ in 0..count {
+    let mut name = Vec::with_capacity(255);
+    for at in 0..count {
+        let last = (child, parent);
         child = child
             .checked_add(reader.varint()?)
             .ok_or(BackendError::Integrity)?;
         parent = (parent as i64).wrapping_add(frame::unzigzag(reader.varint()?)) as u64;
         let common = usize::from(reader.byte()?);
         let rest = usize::try_from(reader.varint()?).map_err(|_| BackendError::Integrity)?;
-        let previous: &[u8] = hints.last().map_or(&[], |hint| &hint.name);
-        if common > previous.len() {
+        let rest = reader.take(rest)?;
+        // Both names begin with the same bytes, so what follows orders them.
+        let left = name.get(common..).ok_or(BackendError::Integrity)?;
+        let ascends = at == 0 || (last.0, last.1, left) < (child, parent, rest);
+        name.truncate(common);
+        name.extend_from_slice(rest);
+        if !ascends || !valid(child, parent, &name) || group_of(child) != group {
             return Err(BackendError::Integrity);
         }
-        let mut name = previous[..common].to_vec();
-        name.extend_from_slice(reader.take(rest)?);
-        let hint = BindingHint {
+        if !each(child, parent, &name) {
+            return Ok(());
+        }
+    }
+    reader.finished()
+}
+
+/// Every hint of one block of `group`, in its stored order.
+pub(crate) fn decode(group: i64, body: &[u8]) -> Result<Vec<BindingHint>, BackendError> {
+    let mut hints = Vec::new();
+    visit(group, body, |child, parent, name| {
+        let name = name.to_vec();
+        hints.push(BindingHint {
             child,
             parent,
             name,
-        };
-        if !valid(&hint)
-            || group_of(child) != group
-            || hints.last().is_some_and(|last| *last >= hint)
-        {
-            return Err(BackendError::Integrity);
-        }
-        hints.push(hint);
-    }
-    reader.finished()?;
+        });
+        true
+    })?;
     Ok(hints)
 }

@@ -1,9 +1,18 @@
 //! Observational PostgreSQL Store engine entry points, without leases or
 //! writable opens; credentials are resolved only here.
 use crate::admin::record::{identity::Identity, store::StoreRecord};
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::unavailable;
 use layerfs_persistence::diagnostic::{Observation, Options, Outcome};
 use layerfs_protocol::sdk::SdkRefusal;
+
+fn selection(record: &StoreRecord) -> Result<layerfs_persistence::PostgresSelection, SdkRefusal> {
+    let pg = super::connect::selection(record)?;
+    Ok(super::open::selection(
+        pg.url()?,
+        &pg.schema()?,
+        &pg.setting()?,
+    ))
+}
 
 /// Diagnoses a registered PostgreSQL Store, resolving credentials only here.
 pub fn postgresql(
@@ -13,12 +22,7 @@ pub fn postgresql(
     connection_only: bool,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), SdkRefusal> {
-    let selected = crate::backend::postgresql::connect::selection(record)?;
-    let selection = crate::backend::postgresql::open::selection(
-        selected.url()?,
-        &selected.schema()?,
-        &selected.setting()?,
-    );
+    let selection = selection(record)?;
     if connection_only {
         return layerfs_persistence::diagnostic::postgresql_connection(
             &selection,
@@ -27,16 +31,11 @@ pub fn postgresql(
             &mut layerfs_os::network::resolve_all_within,
             observer,
         )
-        .map_err(|_| {
-            refused(
-                "Unavailable",
-                "PostgreSQL connection diagnosis did not complete",
-            )
-        });
+        .map_err(|_| unavailable("PostgreSQL connection diagnosis did not complete"));
     }
     open_admitted(&selection, identity, options, observer)?
         .diagnose(options, observer)
-        .map_err(|_| refused("Unavailable", "PostgreSQL Store integrity diagnosis did not complete; credentials and driver error text omitted"))
+        .map_err(|_| unavailable("PostgreSQL Store integrity diagnosis did not complete; credentials and driver error text omitted"))
 }
 
 /// Opens and validates a read-only Store with an absolute deadline that
@@ -46,9 +45,7 @@ pub fn catalog_before(
     deadline: std::time::Instant,
 ) -> Result<layerfs_persistence::PostgresHandles, SdkRefusal> {
     let identity = crate::admin::record::identity::identity_in(record)?;
-    let pg = crate::backend::postgresql::connect::selection(record)?;
-    let selection =
-        crate::backend::postgresql::open::selection(pg.url()?, &pg.schema()?, &pg.setting()?);
+    let selection = selection(record)?;
     layerfs_persistence::PostgresHandles::open_diagnostic(
         &selection,
         &identity.binding,
@@ -56,12 +53,7 @@ pub fn catalog_before(
         Some(deadline),
         &mut layerfs_os::network::resolve_all_within,
     )
-    .map_err(|_| {
-        refused(
-            "Unavailable",
-            "the PostgreSQL read-only catalog did not open",
-        )
-    })
+    .map_err(|_| unavailable("the PostgreSQL read-only catalog did not open"))
 }
 
 /// The read-only, admitted open of the PostgreSQL Store `selection` names
@@ -98,14 +90,9 @@ fn open_admitted(
             observer(observation);
         },
     )
-    .map_err(|_| {
-        refused(
-            "Unavailable",
-            "PostgreSQL read-only admission did not complete",
-        )
-    })?;
+    .map_err(|_| unavailable("PostgreSQL read-only admission did not complete"))?;
     if !admitted || !identity_confirmed {
-        return Err(refused("Unavailable","PostgreSQL authority/access admission did not pass; logical integrity checks were not started"));
+        return Err(unavailable("PostgreSQL authority/access admission did not pass; logical integrity checks were not started"));
     }
     layerfs_persistence::PostgresHandles::open_diagnostic_admitted(
             selection,
@@ -124,9 +111,7 @@ fn open_admitted(
                 observer(Observation::new("store.schema.admission", Outcome::Fail,
                     "PostgreSQL Store schema or saved authority failed validation"));
             }
-            refused(
-                "Unavailable",
-                "PostgreSQL read-only Store open failed; credentials and driver error text omitted",
+            unavailable("PostgreSQL read-only Store open failed; credentials and driver error text omitted",
             )
         })
 }
@@ -139,13 +124,8 @@ pub fn verify(
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<bool, SdkRefusal> {
-    let selected = crate::backend::postgresql::connect::selection(record)?;
-    let selection = crate::backend::postgresql::open::selection(
-        selected.url()?,
-        &selected.schema()?,
-        &selected.setting()?,
-    );
+    let selection = selection(record)?;
     open_admitted(&selection, identity, options, observer)?
         .verify(project, options, observer)
-        .map_err(|_| refused("Unavailable", "PostgreSQL audit did not complete"))
+        .map_err(|_| unavailable("PostgreSQL audit did not complete"))
 }

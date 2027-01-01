@@ -278,16 +278,26 @@ impl<'a, D: Copy> ObjectBatcher<'a, D> {
         scope: &TimingScope<'_, Active>,
         out: &mut dyn Served<D>,
     ) -> ContentResult<()> {
-        let wanted: Vec<ObjectId> = group.slots.iter().map(|slot| ids[*slot]).collect();
+        // A wave usually names consecutive lookahead slots. Later waves
+        // can revisit earlier objects in a different order, even at full size.
+        let start = group.slots[0];
+        let range = start..start + group.slots.len();
+        let gathered: Vec<_>;
+        let wanted = if group.slots.iter().copied().eq(range.clone()) {
+            &ids[range]
+        } else {
+            gathered = group.slots.iter().map(|slot| ids[*slot]).collect();
+            &gathered
+        };
         let payload = scope.child("mapping.payload");
         let values = match lengths {
             Some(_) => {
                 self.reader
-                    .read_canonical_shared_batch_within(&wanted, group.bytes, payload)?
+                    .read_canonical_shared_batch_within(wanted, group.bytes, payload)?
             }
             None => self
                 .reader
-                .read_canonical_shared_batch_scoped(&wanted, payload)?,
+                .read_canonical_shared_batch_scoped(wanted, payload)?,
         };
         if values.len() != wanted.len() {
             return Err(ContentError::BatchCardinality {

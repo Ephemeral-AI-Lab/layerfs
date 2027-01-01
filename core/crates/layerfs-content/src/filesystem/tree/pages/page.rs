@@ -6,10 +6,10 @@
 //! the identity its parent row records and is not read: a branch row holds a key
 //! and an identity, a stored non-root page is filled by construction, and the
 //! parent's recorded totals already include it. It is read only when its own
-//! rows are needed - it joins an underfull neighbour, or its parent page splits
-//! or is itself joined - and is then checked against its parent row like any
-//! other child. A localized update therefore costs the changed paths, not every
-//! sibling beneath the branch pages on them.
+//! rows are needed - it joins an underfull neighbour, or its parent page splits,
+//! alone or after a neighbour joined it - and is then checked against its parent
+//! row like any other child. A localized update therefore costs the changed
+//! paths, not every sibling beneath the branch pages on them.
 
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -586,34 +586,40 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
         })
     }
 
-    /// Loads the decoded rows of a node, reading it when it is still stored.
-    ///
-    /// Every row of the returned page carries its own summary: a stored child
-    /// that was not read before is read and checked here.
-    pub(crate) fn materialize(
+    /// The rows of a node, whose page is read when it is still stored. A child
+    /// of a stored branch page is not read for it: it stays the identity its
+    /// row records, and the page carries what those children hold together.
+    pub(crate) fn open(
         &mut self,
         node: Node<F::Key, F::Value>,
     ) -> ContentResult<Page<F::Key, F::Value>> {
         if let Some(page) = node.pending {
-            let mut page = *page;
-            self.resolve(&mut page)?;
-            return Ok(page);
+            return Ok(*page);
         }
         let id = node.id.ok_or(ContentError::IdentityMismatch)?;
-        if !node.unread {
-            let read = self.read(id, true)?;
-            return self.page_from_wire(id, read);
+        let read = self.read(id, !node.unread)?;
+        if node.unread {
+            // First read of this child: the checks the merge applies to a
+            // child it descends into, and its totals join those read beneath
+            // its parent.
+            if read.wire.level != node.level
+                || read.wire.entries.last().map(|entry| &entry.key) != node.max.as_ref()
+            {
+                return Err(ContentError::InvalidRecord("tree child summary"));
+            }
+            self.credit(&read.wire)?;
         }
-        // First read of this child: the checks the merge applies to a child it
-        // descends into, and its totals join those read beneath its parent.
-        let read = self.read(id, false)?;
-        if read.wire.level != node.level
-            || read.wire.entries.last().map(|entry| &entry.key) != node.max.as_ref()
-        {
-            return Err(ContentError::InvalidRecord("tree child summary"));
-        }
-        self.credit(&read.wire)?;
         self.page_from_wire(id, read)
+    }
+
+    /// The rows of a node, each carrying its own summary.
+    pub(crate) fn materialize(
+        &mut self,
+        node: Node<F::Key, F::Value>,
+    ) -> ContentResult<Page<F::Key, F::Value>> {
+        let mut page = self.open(node)?;
+        self.resolve(&mut page)?;
+        Ok(page)
     }
 
     /// Reads every child of `page` that has not been read, so that each row
@@ -679,84 +685,47 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
         Ok(())
     }
 
-    /// Expands one decoded page into entries, reading each child summary.
-    pub(crate) fn page_from_wire(
+    /// One decoded page as an unfinished one, none of its children read. The
+    /// totals a branch page records are carried with it unproven: only
+    /// [`Self::resolve`] compares them with those of its children.
+    fn page_from_wire(
         &mut self,
         id: ObjectId,
         read: ReadPage<F::Key, F::Value>,
     ) -> ContentResult<Page<F::Key, F::Value>> {
         let mut page = self.page(read.wire.level)?;
         page.origin = Some(id);
-        if page.level == 0 {
-            for entry in read.wire.entries {
-                self.append_entry(
-                    &mut page,
-                    Entry {
-                        bytes: F::width(&entry.key, 0) as u64,
-                        key: entry.key,
-                        id: None,
-                        value: entry.value,
-                        count: 1,
-                        size: 0,
-                        items: 0,
-                        unread: false,
-                        pending: None,
-                    },
-                )?;
+        let leaf = page.level == 0;
+        let (count, bytes) = (read.wire.count, read.wire.bytes);
+        for entry in read.wire.entries {
+            if !leaf && entry.child.is_none() {
+                return Err(ContentError::InvalidRecord("branch row"));
             }
-        } else {
-            // The children of a materialized branch are read in bounded
-            // authenticated groups, exactly as the merge reads them: one wave per
-            // group instead of one per child, with every page still authenticated,
-            // decoded and context-checked, and the same pages charged.
-            let entries = read.wire.entries;
-            let count = entries.len();
-            let mut start = 0;
-            while start < count {
-                let width = BATCH_CHILDREN.min(count - start);
-                let group = &entries[start..];
-                let (chunk, mut available, mut retained) =
-                    self.batch_children(width, &mut |position| {
-                        group[position]
-                            .child
-                            .ok_or(ContentError::InvalidRecord("branch row"))
-                    })?;
-                for entry in &entries[start..start + chunk] {
-                    let child = entry
-                        .child
-                        .ok_or(ContentError::InvalidRecord("branch row"))?;
-                    let key = entry.key.clone();
-                    let read = self.fetched(child, &mut available, &mut retained)?;
-                    self.check_child(page.level, &key, &read.wire)?;
-                    self.append_entry(
-                        &mut page,
-                        Entry {
-                            bytes: read.wire.bytes,
-                            key,
-                            id: Some(child),
-                            value: None,
-                            count: read.wire.count,
-                            size: read.wire.size,
-                            items: read.wire.entries.len(),
-                            unread: false,
-                            pending: None,
-                        },
-                    )?;
-                }
-                start += chunk;
-            }
+            let width = F::width(&entry.key, 0) as u64;
+            self.append_entry(
+                &mut page,
+                Entry {
+                    key: entry.key,
+                    id: entry.child,
+                    value: entry.value,
+                    count: u64::from(leaf),
+                    bytes: if leaf { width } else { 0 },
+                    size: 0,
+                    items: 0,
+                    unread: !leaf,
+                    pending: None,
+                },
+            )?;
         }
-        let count = page.entries.iter().try_fold(0_u64, |total, entry| {
-            total
-                .checked_add(entry.count)
-                .ok_or(ContentError::LengthOverflow)
-        })?;
-        let bytes = page.entries.iter().try_fold(0_u64, |total, entry| {
-            total
-                .checked_add(entry.bytes)
-                .ok_or(ContentError::LengthOverflow)
-        })?;
-        if count != read.wire.count || bytes != read.wire.bytes {
+        let sound = if leaf {
+            let widths = page.entries.iter().map(|entry| entry.bytes).sum::<u64>();
+            (count, bytes) == (page.entries.len() as u64, widths)
+        } else {
+            // Each child holds at least one entry.
+            page.carried = Some((count, bytes));
+            count.min(bytes) >= page.unread as u64
+        };
+        if !sound {
             return Err(ContentError::InvalidRecord("tree subtree summary"));
         }
         Ok(page)

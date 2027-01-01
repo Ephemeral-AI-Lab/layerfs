@@ -7,10 +7,5 @@ mod lima;
 mod provider_state;
 #[path = "../support/standin.rs"]
 mod standin;
-// Linux refuses to run a file open for writing; macOS runs it (#1365)
-#[cfg(target_os = "linux")]
-mod standin_race;
 mod stop_force;
-#[path = "../support/thread_limit.rs"]
-mod thread_limit;
-mod tool_threads;
+mod test_wait;

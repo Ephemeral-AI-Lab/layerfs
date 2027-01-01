@@ -122,7 +122,7 @@ fn reached(found: &SdkValue, machine: &str) -> Option<Verdict> {
                 format!("its file is of an older format: {why}"),
             )
             .evidence(schema::with_format(vec![reason, on()], format))
-            .no_fix("no remedy is proven yet: `layerfs store upgrade` brings an older format to this build's, and has no proof test"),
+            .no_fix("keep the file: the message says how to bring it to this build's format, and no proof test covers that yet"),
         );
     }
     if let Some(why) = text("schema_error") {

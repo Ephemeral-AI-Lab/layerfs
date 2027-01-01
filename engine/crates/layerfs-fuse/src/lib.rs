@@ -15,6 +15,6 @@ pub mod request;
 pub mod session;
 
 pub use dispatch::{
-    DispatchError, FailureView, InputFailure, MountRequests, MountWork, Received,
-    RequestDisposition, RequestFuture, RequestOwner, MAX_INPUT_BYTES, RECEIVE_SLOTS,
+    DispatchError, FailureView, MountRequests, MountWork, Received, RequestDisposition,
+    RequestFuture, RequestOwner, MAX_INPUT_BYTES, RECEIVE_SLOTS,
 };

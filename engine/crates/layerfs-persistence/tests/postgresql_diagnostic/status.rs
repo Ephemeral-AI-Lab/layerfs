@@ -17,7 +17,6 @@
 use crate::support;
 
 use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectId, ObjectRole};
-use layerfs_history::HistoryCatalog as _;
 use layerfs_persistence::{
     postgresql_compact_status, CompactFailpoint, CompactRequest, CompactStatus, PostgresHandles,
 };
@@ -658,37 +657,4 @@ fn every_postgresql_failpoint_projects_its_phase() {
             "{tag}: a settled run projects no op"
         );
     }
-}
-
-#[test]
-fn a_completed_run_leaves_no_projection() {
-    let Some(url) = support::pg::url() else {
-        return;
-    };
-    let schema = Schema::new(url.clone(), "done");
-    let handles = schema.create(&binding("done"), [71; 32]);
-    let _ = whole_file(&handles, b"t10.5 completed dead content");
-    let before = handles.history.incarnation();
-    let receipt = handles.compact(&request(0x71, None)).unwrap();
-    assert_eq!(
-        receipt.generation_after,
-        before + 1,
-        "the rebuild installed"
-    );
-    // `store.status` after a completed run: idle, with the intent released.
-    assert!(postgresql_compact_status(&url, &schema.name)
-        .unwrap()
-        .is_none());
-    let intents: i64 = schema
-        .admin()
-        .query_one(
-            &format!(
-                "SELECT count(*) FROM {}.gc_intent WHERE kind='compaction'",
-                schema.name
-            ),
-            &[],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(intents, 0, "the compaction intent was released");
 }

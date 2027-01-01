@@ -18,7 +18,7 @@ use super::super::params;
 use super::super::statement::rows::{
     cell, commit_column, commit_row, layer_column, many, one, required, sql, stack_column, unsigned,
 };
-use super::super::statement::transaction::Transaction;
+use super::super::statement::transaction::{Asked, Transaction};
 use layerfs_history::error::{HistoryError, HistoryResult, Missing};
 use layerfs_history::identity::{CommitId, LayerId, LayerStackId, NodeId};
 use layerfs_history::records::CommitRecord;
@@ -40,6 +40,9 @@ const REACH: &str = "lineage_reach";
 const REACH_PRUNE: &str = "lineage_reach_prune";
 const REACH_INSERT: &str = "lineage_reach_insert";
 const CHAIN_WINDOW: &str = "lineage_chain_window";
+
+/// Merged Commits whose lines one message asks at most ([`Transaction::learn`]).
+const LINES: usize = 64;
 
 /// The height of a Layer that does not exist: absorbed by none yet.
 pub(crate) const NEVER: i64 = i64::MAX;
@@ -82,6 +85,16 @@ pub(crate) fn layer_line(tx: &Transaction<'_>, id: LayerId) -> HistoryResult<Lay
         })
     })?
     .ok_or(HistoryError::Missing(Missing::Layer))
+}
+
+/// [`commit_line`]'s read, for [`Transaction::ahead`].
+pub(crate) fn ask_commit_line(id: CommitId) -> Asked {
+    (COMMIT, params![id.as_slice()])
+}
+
+/// [`layer_line`]'s read, for [`Transaction::ahead`].
+pub(crate) fn ask_layer_line(id: LayerId) -> Asked {
+    (LAYER, params![id.as_slice()])
 }
 
 /// The newest Layers of `stack` above `floor` up to `top`, newest first.
@@ -208,6 +221,20 @@ pub(crate) fn record_commit(tx: &Transaction<'_>, record: &CommitRecord) -> Hist
     )
 }
 
+/// The reads of a new Commit's parents, for [`Transaction::ahead`]: what
+/// [`record_commit`] asks before it writes.
+pub(crate) fn ask_parents(record: &CommitRecord) -> Vec<Asked> {
+    let mut reads = vec![match record.parent {
+        Some(parent) => (PARENT, params![parent.as_slice()]),
+        None => ask_layer_line(record.base_layer),
+    }];
+    reads.extend(record.second_parent.map(|second| match second {
+        NodeId::Commit(id) => ask_commit_line(id),
+        NodeId::Layer(id) => ask_layer_line(id),
+    }));
+    reads
+}
+
 /// Records one Commit's lineage; its parents' rows exist.
 pub(crate) fn record_parents(
     tx: &Transaction<'_>,
@@ -279,6 +306,17 @@ pub(crate) fn record_parents(
     Ok(())
 }
 
+/// [`record_layer`]'s insert, for [`Transaction::ahead`].
+pub(crate) fn ask_record_layer(
+    id: LayerId,
+    stack: LayerStackId,
+    height: i64,
+    overwrote: i64,
+) -> Asked {
+    let row = params![id.as_slice(), stack.as_slice(), height, overwrote];
+    (INSERT_LAYER, row)
+}
+
 pub(crate) fn record_layer(
     tx: &Transaction<'_>,
     id: LayerId,
@@ -286,11 +324,8 @@ pub(crate) fn record_layer(
     height: i64,
     overwrote: i64,
 ) -> HistoryResult<()> {
-    tx.execute(
-        INSERT_LAYER,
-        params![id.as_slice(), stack.as_slice(), height, overwrote],
-    )
-    .map_err(sql)?;
+    let (key, row) = ask_record_layer(id, stack, height, overwrote);
+    tx.execute(key, row).map_err(sql)?;
     Ok(())
 }
 
@@ -309,6 +344,11 @@ pub(crate) fn absorbed_below(
     )
 }
 
+/// [`absorbed_below`]'s read, for [`Transaction::learn`].
+fn ask_absorbed_below(run: CommitId, below: i64) -> Asked {
+    (ABSORBED_BELOW, params![run.as_slice(), below])
+}
+
 /// The height of the Layer that absorbed the Commit, or [`NEVER`].
 pub(crate) fn absorbed_height(tx: &Transaction<'_>, line: &CommitLine) -> HistoryResult<i64> {
     Ok(one(
@@ -325,12 +365,13 @@ fn reach(tx: &Transaction<'_>, key: &[u8], x: i64) -> HistoryResult<Option<i64>>
     one(tx, REACH, params![key, x], |row| cell(row, 0))
 }
 
-/// Adds the newest Layer to a frontier, dropping the rows it dominates.
-fn reach_insert(tx: &Transaction<'_>, key: &[u8], x: i64, height: i64) -> HistoryResult<()> {
-    tx.execute(REACH_PRUNE, params![key, x]).map_err(sql)?;
-    tx.execute(REACH_INSERT, params![key, x, height])
-        .map_err(sql)?;
-    Ok(())
+/// Adds the newest Layer to a frontier: drops the rows it dominates, then
+/// inserts its own.
+fn reach_insert(key: &[u8], x: i64, height: i64) -> [Asked; 2] {
+    [
+        (REACH_PRUNE, params![key, x]),
+        (REACH_INSERT, params![key, x, height]),
+    ]
 }
 
 /// Depths `(lo, hi]` of `run`: local Commits no Layer below the explore's
@@ -343,14 +384,16 @@ pub(crate) struct Segment {
 }
 
 /// Visits the run segments of `start`'s local Commits (reached without
-/// passing a Layer) that no Layer below height `below` absorbed. A skipped
-/// region is in that Layer's ancestry. Each segment's merges are followed
-/// through their Commit second parents, and a run's start through its first
-/// parent. Returns true when `visit` stopped the walk.
+/// passing a Layer) that no Layer below the first height of `below`
+/// absorbed. A skipped region is in that Layer's ancestry. Each segment's
+/// merges are followed through their Commit second parents, and a run's
+/// start through its first parent. Returns true when `visit` stopped the
+/// walk. Any other height is one the caller explores `start` at next: what
+/// was absorbed below it is asked in the same message.
 pub(crate) fn explore(
     tx: &Transaction<'_>,
     start: &CommitLine,
-    below: i64,
+    below: &[i64],
     visit: impl FnMut(Segment) -> HistoryResult<bool>,
 ) -> HistoryResult<bool> {
     walk(tx, &[(start.run, start.depth)], below, |_, _| {}, visit)
@@ -379,7 +422,7 @@ pub(crate) fn held_by_another(
     walk(
         tx,
         tops,
-        below,
+        &[below],
         |run, depth| {
             if let Some(&index) = index.get(&run) {
                 held[index] |= depth >= tops[index].1;
@@ -395,7 +438,7 @@ pub(crate) fn held_by_another(
 fn walk(
     tx: &Transaction<'_>,
     starts: &[(CommitId, i64)],
-    below: i64,
+    below: &[i64],
     mut stepped: impl FnMut(CommitId, i64),
     mut visit: impl FnMut(Segment) -> HistoryResult<bool>,
 ) -> HistoryResult<bool> {
@@ -406,7 +449,8 @@ fn walk(
             Some(&(_, done)) if done >= hi => continue,
             Some(&(lo, done)) => (lo, done.max(lo), false),
             None => {
-                let lo = absorbed_below(tx, run, below)?;
+                tx.learn(|| below.iter().map(|at| ask_absorbed_below(run, *at)))?;
+                let lo = absorbed_below(tx, run, below[0])?;
                 (lo, lo, true)
             }
         };
@@ -418,15 +462,24 @@ fn walk(
         if visit(Segment { run, lo, hi })? {
             return Ok(true);
         }
-        let merges = many(tx, MERGES, params![run.as_slice(), from, hi], |row| {
+        let merges = params![run.as_slice(), from, hi];
+        let start = first && lo == 0;
+        tx.learn(|| {
+            let merges = std::iter::once((MERGES, merges.clone()));
+            merges.chain(start.then(|| ask_commit_line(run)))
+        })?;
+        let merges = many(tx, MERGES, merges, |row| {
             required(commit_column(row, 0)?, "Commit second parent")
         })?;
-        for merged in merges {
-            let line = commit_line(tx, merged)?;
-            stepped(line.run, line.depth);
-            pending.push((line.run, line.depth));
+        for merges in merges.chunks(LINES) {
+            tx.learn(|| merges.iter().map(|merged| ask_commit_line(*merged)))?;
+            for merged in merges {
+                let line = commit_line(tx, *merged)?;
+                stepped(line.run, line.depth);
+                pending.push((line.run, line.depth));
+            }
         }
-        if first && lo == 0 {
+        if start {
             if let Some(parent) = commit_line(tx, run)?.parent {
                 let line = commit_line(tx, parent)?;
                 stepped(line.run, line.depth);
@@ -452,10 +505,18 @@ pub(crate) fn covered(
     if covered >= head {
         return Ok(head);
     }
+    tx.ahead(|| {
+        let run = source.run.as_slice();
+        vec![
+            (REACH, params![stack.as_slice(), covered]),
+            ask_absorbed_below(source.run, covered + 1),
+            (REACH, params![run, source.depth]),
+        ]
+    })?;
     if let Some(height) = reach(tx, stack.as_slice(), covered)? {
         covered = covered.max(height);
     }
-    explore(tx, source, source.newest + 1, |segment| {
+    explore(tx, source, &[source.newest + 1], |segment| {
         if let Some(height) = reach(tx, segment.run.as_slice(), segment.hi)? {
             covered = covered.max(height);
         }
@@ -464,23 +525,46 @@ pub(crate) fn covered(
     Ok(covered.min(head))
 }
 
+/// [`absorb`]'s first two reads, for [`Transaction::ahead`].
+pub(crate) fn ask_absorb(source: &CommitLine) -> [Asked; 2] {
+    let run = source.run.as_slice();
+    [
+        (ABSORBED_HEIGHT, params![run, source.depth]),
+        ask_absorbed_below(source.run, NEVER),
+    ]
+}
+
 /// Records what the Layer at `height`, published from `source`, absorbs and
-/// adds it to the frontiers. Runs inside the publishing transaction.
+/// adds it to the frontiers. Runs inside the publishing transaction. `then`:
+/// what the caller asks next, sent with the frontiers' rows.
 pub(crate) fn absorb(
     tx: &Transaction<'_>,
     stack: LayerStackId,
     source: &CommitLine,
     height: i64,
+    then: impl FnOnce() -> Vec<Asked>,
 ) -> HistoryResult<()> {
     let before = absorbed_height(tx, source)?;
-    explore(tx, source, NEVER, |segment| {
-        tx.execute(ABSORB, params![segment.run.as_slice(), segment.hi, height])
-            .map_err(sql)?;
+    explore(tx, source, &[NEVER], |segment| {
+        let Segment { run, lo, hi } = segment;
+        let absorbed = params![run.as_slice(), hi, height];
+        // What the walk asks once this run is visited.
+        tx.ahead(|| {
+            let merges = (MERGES, params![run.as_slice(), lo, hi]);
+            let mut asked = vec![(ABSORB, absorbed.clone()), merges];
+            asked.extend((lo == 0).then(|| ask_commit_line(run)));
+            asked
+        })?;
+        tx.execute(ABSORB, absorbed).map_err(sql)?;
         Ok(false)
     })?;
-    reach_insert(tx, source.run.as_slice(), source.depth, height)?;
+    let mut frontiers = reach_insert(source.run.as_slice(), source.depth, height).to_vec();
     if before != NEVER {
-        reach_insert(tx, stack.as_slice(), before, height)?;
+        frontiers.extend(reach_insert(stack.as_slice(), before, height));
+    }
+    tx.ahead(|| [frontiers.clone(), then()].concat())?;
+    for (key, row) in frontiers {
+        tx.execute(key, row).map_err(sql)?;
     }
     Ok(())
 }

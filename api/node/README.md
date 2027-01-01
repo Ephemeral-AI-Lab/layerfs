@@ -66,10 +66,12 @@ try {
 }
 ```
 
-Save it as `demo.mjs` and run `node demo.mjs`; it prints `# notes`. It uses a
-throwaway home and no machine or Sandbox. The temporary directory must be on
-ext4, xfs or btrfs (a Store needs SQLite locks); on Linux set `TMPDIR` to such
-a directory if `/tmp` is not one.
+Save it as `demo.mjs` and run `LAYERFS_CALLER=demo node demo.mjs`; it prints
+`# notes`. Every call needs a caller, who makes it: `LAYERFS_CALLER`, or a
+`caller` option on the call (`{ caller: "demo" }`); a call with neither is
+refused `InvalidInput`. It uses a throwaway home and no machine or Sandbox.
+The temporary directory must be on ext4, xfs or btrfs (a Store needs SQLite
+locks); on Linux set `TMPDIR` to such a directory if `/tmp` is not one.
 
 ## Errors and uncertain outcomes
 

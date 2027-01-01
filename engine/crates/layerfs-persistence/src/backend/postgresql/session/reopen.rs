@@ -43,7 +43,9 @@
 //!    it, for a later reopen without failing this one (#862). The
 //!    delete names one op and is a no-op once the row is gone, so sending
 //!    it at a later reopen never touches another op's row.
-//! 5. The mount statements prepared at open are prepared again.
+//! 5. What the writer or the mount admission peer had prepared ahead of its
+//!    use is prepared again: a daemon's Commit statements, those of a change
+//!    of files, those of a mount. A reader's are prepared at their next use.
 //!
 //! Every change to `held_ops` and `orphans` happens inside a writer turn,
 //! with the statement that changes what the connection holds, and a reopen
@@ -60,7 +62,7 @@
 //! new connection in turn. A call inside a held lane never reopens: its lane
 //! relies on the closed connection.
 use super::connection::{LostBackend, Session, SessionKey, State};
-use super::driver::Driver;
+use super::{driver::Driver, first::Ahead, rows};
 use crate::backend::error::BackendError;
 use crate::backend::postgresql::history::{mount, release, statements};
 use postgres::SimpleQueryMessage;
@@ -147,32 +149,39 @@ pub(crate) fn endable(lost: &LostBackend, noted: i64) -> Result<(i32, i64), Back
     Ok((pid, start))
 }
 
-/// One statement that terminates each of `targets` still listed with that
+/// One message that terminates each of `targets` still listed with that
 /// start, each `pg_terminate_backend` waiting up to `bound` ms until the
-/// process has exited: per target `t` (gone), `f` (not gone in time) or
-/// NULL (not listed: already gone). Only integers are written into it.
+/// process has exited, then reads the list anew: per target `t` (gone: not
+/// listed) or `f`. The list decides, not the termination's answer, which is
+/// `false` too for a backend that exited by itself just before the signal. A
+/// backend leaves the list only after its transaction ended. One with that
+/// pid whose start is hidden counts as still there when it is of this login:
+/// another login's reused the pid. Only integers are written into it.
 pub(crate) fn end_sql(targets: &[(i32, i64)], bound: i64) -> String {
     let values: Vec<String> = (targets.iter())
         .map(|(pid, start)| format!("({pid}::int,{start}::bigint)"))
         .collect();
+    let lost = format!("(VALUES {}) v(pid, start)", values.join(","));
+    let same = "(extract(epoch FROM a.backend_start) * 1000000)::bigint = v.start";
     format!(
-        "SELECT (SELECT pg_terminate_backend(a.pid, {bound}) FROM pg_catalog.pg_stat_activity a \
-          WHERE a.pid = v.pid AND (extract(epoch FROM a.backend_start) * 1000000)::bigint = v.start) \
-         FROM (VALUES {}) v(pid, start)",
-        values.join(",")
+        "SELECT count(pg_terminate_backend(a.pid, {bound})) FROM pg_catalog.pg_stat_activity a \
+           JOIN {lost} ON a.pid = v.pid AND {same}; \
+         SELECT pg_catalog.pg_stat_clear_snapshot(); \
+         SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
+           WHERE a.pid = v.pid AND COALESCE({same}, a.usename = session_user)) FROM {lost}"
     )
 }
 
 /// Per target of [`end_sql`], whether its backend is proven gone; `None`
-/// when the reply does not have one row per target.
+/// when the reply does not have the two rows before and one per target.
 pub(crate) fn ended(messages: &[SimpleQueryMessage], targets: usize) -> Option<Vec<bool>> {
-    let gone: Vec<bool> = (messages.iter())
+    let rows: Vec<bool> = (messages.iter())
         .filter_map(|message| match message {
-            SimpleQueryMessage::Row(row) => Some(row.get(0).is_none_or(|seen| seen == "t")),
+            SimpleQueryMessage::Row(row) => Some(row.get(0) == Some("t")),
             _ => None,
         })
         .collect();
-    (gone.len() == targets).then_some(gone)
+    (rows.len() == targets + 2).then(|| rows[2..].to_vec())
 }
 
 impl Session {
@@ -310,15 +319,17 @@ impl Session {
 
     /// Step 2: the new backend and the Store's generation, in one statement.
     pub(crate) fn read_backend(&self, state: &mut State) -> Result<(), BackendError> {
-        self.read_backend_checked(state, None)
+        self.read_backend_checked(state, None, Ahead::default())
     }
 
     /// [`Self::read_backend`] with an optional piggybacked #813 transaction-pooler
-    /// check (`opened_pid`, `nonce`) for `open_mount_peer` (#274 WS5C).
+    /// check (`opened_pid`, `nonce`) for `open_mount_peer` (#274 WS5C), and
+    /// `ahead` in the same message.
     pub(crate) fn read_backend_checked(
         &self,
         state: &mut State,
         pooler_probe: Option<(i64, &str)>,
+        ahead: Ahead,
     ) -> Result<(), BackendError> {
         let sql = if pooler_probe.is_some() {
             format!(
@@ -341,8 +352,7 @@ impl Session {
         state.work.round_trips += 1;
         state.work.statements += 1;
         let messages = state
-            .client
-            .simple_query(&sql)
+            .opening(&sql, ahead, &self.settings.bounded_read_begin())
             .map_err(|error| error.backend())?;
         state.work.read_snapshots += 1;
         let row = (messages.iter())
@@ -452,11 +462,11 @@ impl Session {
         Ok(())
     }
 
-    /// Step 5: the mount and create statements the open prepared, prepared
-    /// again, in one flight. Parsing a statement locks the tables it names,
-    /// so the flight is bounded by `lock_timeout` (#862): under an operator
-    /// lock (on `gc_intent`, say) it is refused like any other refused
-    /// prepare instead of holding the reopen until the lock goes.
+    /// Step 5: what the writer or the mount admission peer had prepared ahead
+    /// of its use, prepared again in one flight. Parsing a statement locks the
+    /// tables it names, so the flight is bounded by `lock_timeout` (#862):
+    /// under an operator lock (on `gc_intent`, say) it is refused like any
+    /// other refused prepare instead of holding the reopen until the lock goes.
     fn prepare_again(&self, state: &mut State) -> Result<(), BackendError> {
         let mut texts = Vec::new();
         if self.commit_reads.load(Ordering::SeqCst) {
@@ -466,7 +476,7 @@ impl Session {
             texts.extend(mount::writer_texts(&self.settings.schema)?);
         }
         if self.sdk_writes.load(Ordering::SeqCst) {
-            texts.extend(mount::create_texts(&self.settings.schema)?);
+            texts.extend(mount::change_texts(&self.settings.schema)?);
         }
         if texts.is_empty() {
             return Ok(());
@@ -478,6 +488,57 @@ impl Session {
             // A refused prepare is prepared again at its first use.
             _ => Ok(()),
         }
+    }
+
+    /// Gives up the intent `op_id` of a call that is over, after this session
+    /// or its mount admission peer lost a reply: one question on one new
+    /// connection ([`Connector::ask`]), all of it within the connect limit. It
+    /// ends every backend the two recorded lost, for which the server waits at
+    /// most half that limit, and once all are proven gone deletes the row.
+    /// `Ok` only then. With none recorded a reopen for another thread has
+    /// proven them gone already, and the row is all that is left.
+    ///
+    /// The rest of the call reopens neither session: the close that follows
+    /// gives the op's keys back on a peer still connected, and is refused at
+    /// once on a closed one, whose keys went with its backend. Reading each
+    /// record takes that session's state lock, which a statement of another
+    /// thread holds while it runs.
+    ///
+    /// [`Connector::ask`]: super::connection::Connector::ask
+    pub(crate) fn release_lost(&self, op_id: &[u8; 16]) -> Result<(), BackendError> {
+        let peer = self.mount_session_if_open();
+        let sessions = || std::iter::once(self).chain(peer.as_deref());
+        let (mut lost, mut targets) = (Vec::new(), Vec::new());
+        for session in sessions() {
+            first_attempt(session);
+            let mut state = session.state.lock().map_err(|_| BackendError::Unknown)?;
+            if !state.quarantined && !state.client.alive() {
+                state.quarantine();
+            }
+            let noted = session.backend_pid.load(Ordering::SeqCst);
+            for backend in &state.lost {
+                targets.push(endable(backend, noted)?);
+                lost.push(*backend);
+            }
+        }
+        let half = i64::try_from(self.connector.limit().as_millis() / 2).unwrap_or(i64::MAX);
+        let end = end_sql(&targets, self.end_bound().min(half).max(1));
+        let delete = release::alone(self, *op_id)?;
+        self.connector.ask(&self.lane_work, move |client| {
+            if targets.is_empty() {
+                return delete(client);
+            }
+            let messages = (client.simple_query(&end)).map_err(|error| rows::error(&error))?;
+            match ended(&messages, targets.len()) {
+                Some(gone) if gone.iter().all(|gone| *gone) => delete(client),
+                _ => Err(BackendError::Busy),
+            }
+        })?;
+        for session in sessions() {
+            let mut state = session.state.lock().map_err(|_| BackendError::Unknown)?;
+            state.lost.retain(|kept| !lost.contains(kept));
+        }
+        Ok(())
     }
 
     /// Records an intent no caller will release (step 4), inside the

@@ -10,7 +10,7 @@
 
 use super::super::params;
 use super::super::statement::rows::{one, unsigned};
-use super::super::statement::transaction::Transaction;
+use super::super::statement::transaction::{Asked, Transaction};
 use layerfs_history::error::{HistoryError, HistoryResult};
 use layerfs_history::identity::{LayerStackId, NodeId};
 
@@ -33,6 +33,17 @@ pub(crate) fn high_water(tx: &Transaction<'_>) -> HistoryResult<u64> {
 pub(crate) fn next_serial(tx: &Transaction<'_>) -> HistoryResult<u64> {
     one(tx, NEXT_SERIAL, params![], |row| unsigned(row, 0))?
         .ok_or(HistoryError::Integrity("history position"))
+}
+
+/// [`next_serial`]'s statement, for [`Transaction::ahead`]. One taken by a
+/// request that is then refused leaves a gap, as a rolled back one does.
+pub(crate) fn ask_next_serial() -> Asked {
+    (NEXT_SERIAL, params![])
+}
+
+/// [`node_serial`]'s read, for [`Transaction::ahead`].
+pub(crate) fn ask_node_serial(node: &[u8]) -> Asked {
+    (NODE_SERIAL, params![node])
 }
 
 /// The largest `history_serial` in one Stack, for the `UpToDate` test.

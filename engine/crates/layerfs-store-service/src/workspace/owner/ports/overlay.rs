@@ -9,7 +9,7 @@ fn error(error: OwnerError) -> WorkspaceError {
     WorkspaceError::Service(Box::new(error))
 }
 impl OwnerClient {
-    pub fn read_job<T>(
+    fn read_job<T>(
         &self,
         command: impl FnOnce(&crate::OwnerClient, layerfs_vfs::Route) -> Result<T, crate::OwnerError>
             + Send,

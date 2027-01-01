@@ -1,15 +1,15 @@
 //! Locator caching, batched metadata acquisition and complete-pack integrity.
 
-use super::{super::Diagnostics, locator_cache::LocatorCache};
+use super::{super::Diagnostics, arriving::Carried, locator_cache::LocatorCache};
 use crate::save::select::counters::PortWait;
 use crate::{
     error::{StorageError, StorageResult},
-    location::{ObjectLocation, PackDomain, PackInfo, SignatureRow, Source},
+    location::{LocatedObject, ObjectLocation, PackDomain, PackInfo, SignatureRow, Source},
     pack::layout,
     policy::{DEPENDENCY_PACK_CACHE_BYTES, READ_OBJECT_LIMIT, SINGLETON_PACK_LIMIT},
     port::PackPersistence,
 };
-use layerfs_content::{inode_leaf::INODE_VALUE_BYTES, ObjectId};
+use layerfs_content::{inode_leaf::INODE_VALUE_BYTES, ObjectId, ObjectRole};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -52,6 +52,10 @@ impl Published {
     }
     pub(super) fn get(&self, id: i64) -> Option<&(PackInfo, Arc<Vec<u8>>)> {
         self.bodies.iter().find(|(info, _)| info.pack_id == id)
+    }
+    /// The packs held, each once.
+    pub(super) fn ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.bodies.iter().map(|(info, _)| info.pack_id)
     }
     fn insert(&mut self, info: PackInfo, body: Arc<Vec<u8>>) {
         // A body is kept once: a held tail's bodies live only in `Held`
@@ -113,6 +117,8 @@ pub(crate) struct Fetch {
     /// Remote value requests may share a flight while a captured Save runs.
     pub(super) paired_inode_values: Cell<bool>,
     pub(super) captured_locators: RefCell<Option<super::super::LocatorMode>>,
+    /// Where the Store's other readers found whole files (`places.rs`, #412).
+    pub(crate) places: Option<Arc<super::places::SharedPlaces>>,
     counters: RefCell<Diagnostics>,
     /// Store calls waited on (`waits.rs`, #414).
     pub(super) waits: Cell<crate::save::PortWaits>,
@@ -174,6 +180,7 @@ impl Fetch {
             compact_inode_packs: Cell::new(false),
             paired_inode_values: Cell::new(false),
             captured_locators: RefCell::new(None),
+            places: None,
             counters: RefCell::default(),
             window: RefCell::default(),
             ring: RefCell::default(),
@@ -355,7 +362,7 @@ impl Fetch {
                 && (self.published.borrow().get(id).is_some() || self.own_holds(id))
     }
     pub(crate) fn locate(&self, ids: &[ObjectId]) -> StorageResult<()> {
-        self.locate_inner(ids, None, false)
+        self.locate_inner(ids, None, false, None)
     }
     pub(crate) fn locate_for_save(
         &self,
@@ -363,30 +370,34 @@ impl Fetch {
         packs: &mut crate::encoding::PackCache,
     ) -> StorageResult<()> {
         let packs = (ids.len() > 1 && self.metadata.batched_chain_reads()).then_some(packs);
-        self.locate_inner(ids, packs, false)
+        self.locate_inner(ids, packs, false, None)
     }
+    /// A read's locate: whole metadata packs that come with it enter `packs`,
+    /// and `carried`, when given, rebuilds the chunks whose groups do.
     pub(crate) fn locate_with_packs(
         &self,
         ids: &[ObjectId],
         packs: &mut crate::encoding::PackCache,
+        carried: Option<Carried<'_>>,
     ) -> StorageResult<()> {
         let packs = self.metadata.batched_chain_reads().then_some(packs);
-        self.locate_inner(ids, packs, true)
+        self.locate_inner(ids, packs, true, carried)
     }
     fn locate_inner(
         &self,
         ids: &[ObjectId],
         mut packs: Option<&mut crate::encoding::PackCache>,
         all_domains: bool,
+        mut carried: Option<Carried<'_>>,
     ) -> StorageResult<()> {
         let mut missing = BTreeSet::new();
+        let mut chunks = Vec::new();
         for id in ids {
+            let kept = self.locators.borrow().get(id).map(|row| row.location);
             // An id a per-object demand found unpacked is not located again.
-            if self.locators.borrow().contains_key(id)
-                || self.absent.borrow().contains(id)
-                || self.unpacked(*id).is_some()
-            {
+            if kept.is_some() || self.absent.borrow().contains(id) || self.unpacked(*id).is_some() {
                 self.note(|c| c.locator_hits += 1);
+                chunks.extend(kept.filter(|at| carried.is_some() && at.role == ObjectRole::Chunk));
             } else {
                 self.note(|c| c.locator_misses += 1);
                 missing.insert(*id);
@@ -396,6 +407,11 @@ impl Fetch {
         let mut held = self.held_locations(&mut missing);
         // So do the rows this Save published (#414).
         self.window_locations(&mut missing, &mut held);
+        // And the whole files another reader of the Store located (#412).
+        self.told_locations(&mut missing, &mut held)?;
+        if let Some(packs) = packs.as_deref().filter(|_| !chunks.is_empty()) {
+            super::joined::locate_again(chunks, packs, &mut missing);
+        }
         let missing: Vec<_> = missing.into_iter().collect();
         // The whole demand is protected from eviction, searched sorted.
         let mut protected = Vec::new();
@@ -427,54 +443,11 @@ impl Fetch {
             let mut bodies = Vec::new();
             if let Some((kept, closure)) = self.retained_locators(page) {
                 (rows, chains) = (kept, closure);
-            } else if let Some(packs) = packs.as_deref().filter(|_| all_domains || page.len() > 1) {
-                self.note_locate(page.len());
-                let published = self.published.borrow();
-                // The Store packs `published_has` serves (published metadata
-                // bodies and kept own packs) are named resident: the Store
-                // sends none of them, and `admit_joined_packs` refuses one.
-                // Held bodies are not in the Store yet; no row names them.
-                let own = match self.serve_published.get() {
-                    true => self.own_ids(),
-                    false => Vec::new(),
-                };
-                let resident: Vec<_> = packs
-                    .resident_ids()
-                    .chain(published.bodies.iter().map(|(info, _)| info.pack_id))
-                    .chain(own)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                if all_domains {
-                    self.waited(PortWait::Locate, || {
-                        self.metadata.locate_chains_with_all_packs(
-                            page,
-                            &resident,
-                            &mut rows,
-                            &mut chains,
-                            &mut bodies,
-                        )
-                    })?;
-                } else {
-                    self.waited(PortWait::Locate, || {
-                        self.metadata.locate_chains_with_packs(
-                            page,
-                            &resident,
-                            &mut rows,
-                            &mut chains,
-                            &mut bodies,
-                        )
-                    })?;
-                }
-                if bodies
-                    .iter()
-                    .any(|body| resident.binary_search(&body.info().pack_id).is_ok())
-                {
-                    return Err(StorageError::Integrity(
-                        "joined read returned resident pack",
-                    ));
-                }
-                self.note(|c| c.joined_pack_locates += 1);
+            } else if let Some(packs) =
+                (packs.as_deref_mut()).filter(|_| all_domains || page.len() > 1)
+            {
+                let answer = (&mut rows, &mut chains, &mut bodies);
+                self.locate_joined(page, packs, all_domains, carried.as_mut(), answer)?;
             } else {
                 self.note_locate(page.len());
                 self.locate_page(page, &mut rows, &mut chains)?;
@@ -482,6 +455,17 @@ impl Fetch {
             if rows.len() > page.len() {
                 return Err(StorageError::Integrity("locator cardinality"));
             }
+            // The whole answer, rows and chains, is checked before any of it
+            // is kept, or told to another reader.
+            let seen = checked_rows(page, &rows)?;
+            self.check_chains(&seen, &chains)?;
+            if !bodies.is_empty() {
+                let packs = packs
+                    .as_deref_mut()
+                    .ok_or(StorageError::Integrity("unsolicited packs"))?;
+                self.admit_joined_packs(packs, &rows, bodies, all_domains)?;
+            }
+            self.tell_places(&rows, &chains);
             {
                 let mut cache = self.locators.borrow_mut();
                 if cache.len().saturating_add(rows.len()) > READ_OBJECT_LIMIT {
@@ -493,32 +477,7 @@ impl Fetch {
                     });
                 }
             }
-            // The whole answer, rows and chains, is checked before any of it
-            // is kept.
-            let mut seen = BTreeMap::new();
-            for row in &rows {
-                let location = row.location;
-                if page.binary_search(&location.object_id).is_err()
-                    || seen.insert(location.object_id, location.role).is_some()
-                    || location.pack_id != row.pack.pack_id
-                    || location.pack_id <= 0
-                    || bad_position(
-                        location.group_number,
-                        location.record_number,
-                        location.canonical_length,
-                    )
-                {
-                    return Err(StorageError::Integrity("port locator"));
-                }
-                check_info(row.pack)?;
-            }
-            if !bodies.is_empty() {
-                let packs = packs
-                    .as_deref_mut()
-                    .ok_or(StorageError::Integrity("unsolicited packs"))?;
-                self.admit_joined_packs(packs, &rows, bodies, all_domains)?;
-            }
-            self.install_chains(&seen, &rows, chains)?;
+            self.install_chains(&rows, chains);
             for row in rows {
                 self.remember_pack(row.pack)?;
                 let mut cache = self.locators.borrow_mut();
@@ -592,7 +551,7 @@ impl Fetch {
                 return Err(StorageError::Integrity("inconsistent pack descriptor"));
             }
             self.descriptors.borrow_mut().remove(&info.pack_id);
-            self.forget_hints();
+            self.forget_hints(&[info.pack_id]);
             self.stale()?;
         }
         let mut cache = self.descriptors.borrow_mut();
@@ -967,6 +926,31 @@ impl Source for Fetch {
     fn drop_hints(&self, chain: &[ObjectId]) -> StorageResult<bool> {
         Fetch::drop_hints(self, chain)
     }
+}
+/// One locate page's rows, each asked for once and well formed: the role of
+/// every object located.
+pub(super) fn checked_rows(
+    page: &[ObjectId],
+    rows: &[LocatedObject],
+) -> StorageResult<BTreeMap<ObjectId, ObjectRole>> {
+    let mut seen = BTreeMap::new();
+    for row in rows {
+        let location = row.location;
+        if page.binary_search(&location.object_id).is_err()
+            || seen.insert(location.object_id, location.role).is_some()
+            || location.pack_id != row.pack.pack_id
+            || location.pack_id <= 0
+            || bad_position(
+                location.group_number,
+                location.record_number,
+                location.canonical_length,
+            )
+        {
+            return Err(StorageError::Integrity("port locator"));
+        }
+        check_info(row.pack)?;
+    }
+    Ok(seen)
 }
 /// Whether a located position is out of bounds: a row's and a chain
 /// member's alike (a member's length must also be at least one).

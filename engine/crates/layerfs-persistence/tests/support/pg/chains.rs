@@ -3,20 +3,23 @@
 //! delta bases, the reference chain of a stored row decoded from record
 //! headers, and the counted cost of a cold read.
 #![allow(dead_code)]
+#[path = "../../../../../../core/crates/layerfs-content/tests/support/versions.rs"]
+mod versions;
+
 use layerfs_content::{
-    construct_bytes_with_predecessor, encode_whole_file_payload, AdvisoryPredecessors,
-    ConstructionPolicy, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
-    PredecessorBase,
+    encode_whole_file_payload, AdvisoryPredecessors, ConstructionPolicy, ContentResult,
+    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole, PredecessorBase,
 };
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{PostgresHandles, PostgresSelection, SqlWork};
 use layerfs_storage::{
     encoding::{delta::read::ChainBases, DecompressionWorkspace, PackCache},
     location::{ObjectLocation, SignatureRow, Source},
-    Diagnostics, Storage, StorageError, StoragePolicy, StorageResult,
+    Diagnostics, KeptReads, Storage, StorageError, StoragePolicy, StorageResult,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+pub use versions::construct_version;
 
 pub const BINDING: &[u8] = b"postgresql-ancestor-lists";
 pub const CURSOR: [u8; 32] = [75; 32];
@@ -107,6 +110,16 @@ impl Drop for Store {
             drop_schema(&self.url, &self.name);
         }
     }
+}
+
+/// Takes every object out of the Store `admin` is on and starts its totals,
+/// pack ids and ordinals again, as a new Store has them: cases that need an
+/// empty one share it, each with sessions of its own. History stays.
+pub fn empty(admin: &mut postgres::Client) {
+    let sql = "TRUNCATE pack, object_location, inode_value_block, content_signature; \
+               UPDATE store_totals SET canonical = 0, stored = 0, metadata = 0; \
+               UPDATE store_policy SET next_pack_id = 1, next_ordinal = 1";
+    admin.batch_execute(sql).unwrap();
 }
 
 pub fn drop_schema(url: &str, name: &str) {
@@ -213,7 +226,7 @@ impl Files {
             .zip(&self.roots)
             .map(|(bytes, base)| {
                 layerfs_telemetry::timer::Timing::disabled("test.construct", |scope| {
-                    construct_bytes_with_predecessor(
+                    construct_version(
                         policy,
                         &policy.capacities(),
                         bytes,
@@ -267,8 +280,10 @@ const ROW: &str =
 
 /// Every stored location row.
 pub fn rows(store: &Store) -> Vec<Row> {
-    store
-        .admin()
+    rows_by(&mut store.admin())
+}
+fn rows_by(admin: &mut postgres::Client) -> Vec<Row> {
+    admin
         .query(ROW, &[])
         .unwrap()
         .iter()
@@ -281,8 +296,11 @@ pub fn rows(store: &Store) -> Vec<Row> {
 
 /// The stored row of `id`.
 pub fn row(store: &Store, id: ObjectId) -> Row {
-    let found = store
-        .admin()
+    row_by(&mut store.admin(), id)
+}
+/// The same on a connection there is.
+pub fn row_by(admin: &mut postgres::Client, id: ObjectId) -> Row {
+    let found = admin
         .query(
             &format!("{ROW} WHERE object_id=$1"),
             &[&id.as_bytes().as_slice()],
@@ -380,20 +398,34 @@ impl Source for Reference<'_> {
 /// base the record names, then that base's, down to a FULL record, each at
 /// its winning row. Returns `(stored, reference)` per row.
 pub fn lists(store: &Store) -> BTreeMap<ObjectId, (Option<Vec<u8>>, Vec<u8>)> {
-    let all = rows(store);
+    walked(store, |_| true)
+}
+/// The same of the rows of `ids` alone: no other record is read.
+pub fn lists_of(store: &Store, ids: &[ObjectId]) -> BTreeMap<ObjectId, (Option<Vec<u8>>, Vec<u8>)> {
+    walked(store, |id| ids.contains(id))
+}
+fn walked(
+    store: &Store,
+    wanted: impl Fn(&ObjectId) -> bool,
+) -> BTreeMap<ObjectId, (Option<Vec<u8>>, Vec<u8>)> {
+    let mut admin = store.admin();
+    let all = rows_by(&mut admin);
     let located: BTreeMap<ObjectId, ObjectLocation> = all
         .iter()
         .map(|row| (row.location.object_id, row.location))
         .collect();
     let source = Reference {
-        client: RefCell::new(store.admin()),
+        client: RefCell::new(admin),
         rows: &located,
     };
     let mut packs = PackCache::new();
     let mut chain = ChainBases::new(&mut packs);
     let mut workspace = DecompressionWorkspace::new().unwrap();
     let mut out = BTreeMap::new();
-    for row in all {
+    for row in all
+        .into_iter()
+        .filter(|row| wanted(&row.location.object_id))
+    {
         let mut reference = Vec::new();
         let (mut at, mut previous) = (row.location, row.location.pack_id);
         while let Some(base) = chain.base_of(&source, &mut workspace, &at).unwrap() {
@@ -468,6 +500,19 @@ pub fn cold_read(
     storage.set_strict_hints(strict);
     let before = handles.diagnostics().unwrap();
     let read = storage.reader().unwrap().read_objects(ids);
+    let after = handles.diagnostics().unwrap();
+    (read, Cost::of(&before, &after, &storage.diagnostics()))
+}
+
+/// [`cold_read`] as a mount's reader demands it, strict about hints.
+pub fn mounted_read(
+    handles: &PostgresHandles,
+    ids: &[ObjectId],
+) -> (StorageResult<Vec<Vec<u8>>>, Cost) {
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    storage.set_strict_hints(true);
+    let before = handles.diagnostics().unwrap();
+    let read = storage.read_kept(&mut KeptReads::new(), ids, usize::MAX);
     let after = handles.diagnostics().unwrap();
     (read, Cost::of(&before, &after, &storage.diagnostics()))
 }

@@ -115,64 +115,6 @@ fn the_four_gc_calls_take_ids_only() {
 }
 
 #[test]
-fn wrong_kinds_and_unknown_options_are_refused_before_any_effect() {
-    let home = tempdir("types");
-    layerfs_api::home::open(&home).unwrap();
-    let wrong: &[(&str, &[(&str, SdkValue)])] = &[
-        (
-            "branch.remove",
-            &[("project", t("shop/api")), ("branch", SdkValue::Int(1))],
-        ),
-        ("project.delete", &[("project", SdkValue::Int(1))]),
-        (
-            "project.hide_path",
-            &[("project", t("shop/api")), ("path", SdkValue::Int(1))],
-        ),
-        ("store.compact", &[("store", SdkValue::Int(1))]),
-    ];
-    for &(name, fields) in wrong {
-        let (code, message) = refused(&home, name, fields);
-        assert_eq!(code, "InvalidInput", "{name}: {message}");
-        assert!(message.starts_with(name), "{name}: {message}");
-    }
-    let unknown: &[(&str, &[(&str, SdkValue)])] = &[
-        (
-            "branch.remove",
-            &[
-                ("project", t("shop/api")),
-                ("branch", t("main")),
-                ("force", SdkValue::Bool(true)),
-            ],
-        ),
-        (
-            "project.delete",
-            &[("project", t("shop/api")), ("force", SdkValue::Bool(true))],
-        ),
-        (
-            "project.hide_path",
-            &[
-                ("project", t("shop/api")),
-                ("path", t("/base.txt")),
-                ("force", SdkValue::Bool(true)),
-            ],
-        ),
-        (
-            "store.compact",
-            &[("store", t("shop")), ("force", SdkValue::Bool(true))],
-        ),
-    ];
-    for &(name, fields) in unknown {
-        let (code, message) = refused(&home, name, fields);
-        assert_eq!(code, "InvalidInput", "{name}: {message}");
-        assert!(
-            message.contains("unknown argument `force`"),
-            "{name}: {message}"
-        );
-    }
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
 fn branch_remove_refuses_reserved_and_absent_branches() {
     let (home, folder) = project();
     let (code, message) = refused(&home, "branch.remove", &[p(), ("branch", t("main"))]);
@@ -476,6 +418,23 @@ fn a_live_mount_intent_of_a_forgotten_sandbox_keeps_holding_the_store() {
         (code.as_str(), message.as_str()),
         ("InUse", "mounts active: 1 holder(s)")
     );
+    let refusal = layerfs_api::call(
+        Some(crate::root::root_of(&home)),
+        "branch.remove",
+        map(&[p(), ("branch", t("gone"))]),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        refusal.detail.get_text("fix"),
+        Some(
+            "layerfs branch remove shop/api gone # again once running file writes have ended; \
+             then unmount its own Workspaces, those with BRANCH gone in `layerfs workspace \
+             list --project shop/api`; if it stays and no other computer mounts it: layerfs \
+             store repair-mount-holders shop/api gone preview"
+        ),
+        "{refusal:?}"
+    );
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(folder);
 }
@@ -528,7 +487,7 @@ fn ended_native_sandbox(home: &Path, project: &str) {
     write_record(
         &paths::sandbox_record(home, "sb1"),
         &map(&[
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("sb1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("sb1")),
@@ -577,6 +536,7 @@ fn force_removed(home: &Path) -> (Vec<String>, Vec<String>) {
         &mut events,
         &request,
         layerfs_workspace::route::dispatch::call,
+        layerfs_workspace::route::dispatch::call_held,
     ) {
         Ok(layerfs_sandbox::family::Removed::Stopped { unmounted, left }) => (unmounted, left),
         Ok(_) => panic!("Sandbox sb1 was not stopped"),

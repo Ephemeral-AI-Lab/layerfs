@@ -69,6 +69,7 @@ pub fn help() -> ExitCode {
         SdkValue::map([("name", SdkValue::text(name)), ("calls", strings(applies))])
     };
     let mut switches = vec![
+        switch("--caller", all()),
         switch("--text", all()),
         switch("--json", all()),
         switch("--patch", vec!["file.apply".to_owned()]),

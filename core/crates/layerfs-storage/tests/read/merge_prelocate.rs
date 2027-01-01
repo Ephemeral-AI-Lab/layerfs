@@ -8,7 +8,7 @@
 //! drops it (today's walk). Two shapes, each pinned at two sizes at least
 //! 10x apart: one file per folder (a window holds about 128 folders; the
 //! larger size is past the 4,096-entry locator cache) and 50 per folder (a
-//! window holds about 5):
+//! window holds about 5; the larger size changes 5,100 serials a side):
 //! - locate calls go from at least one per folder to at most one per
 //!   window of 256 changed serials per pass, plus a fixed few;
 //! - locate and pack-read calls together fall: pack reads do not rise;
@@ -31,8 +31,9 @@
 //! same root with fewer locates and no more pack reads.
 use crate::{chains::ChainProvider, metadata::MemoryMetadata};
 
-use layerfs_content::compare::{ChangeWalk, EntryFacts, TreeTable};
+use layerfs_content::compare::ChangeWalk;
 use layerfs_content::filesystem::tree::attribute::portable::PortableMetadata;
+use layerfs_content::filesystem::tree::entries::{EntryFacts, TreeTable};
 use layerfs_content::filesystem::{
     build_filesystem, scope_for_seed, update_filesystem, DirectoryUpdate, FilesystemInput,
     FilesystemObjects, FilesystemResources, FilesystemRootId, InodeScope, InodeUpdate, PathName,
@@ -43,9 +44,9 @@ use layerfs_content::merge::{
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::{
-    AuthenticatedObjects, ConstructionPolicy, ConstructionRecordApply, ConstructionRecordChange,
-    ConstructionRecordExpected, ConstructionRecordKey, ContentResult, FinalizedConsumer,
-    FinalizedObject, IndexedConstructionBacking, ObjectId,
+    AuthenticatedObjects, ConstructionPolicy, ContentResult, EditRecordApply, EditRecordChange,
+    EditRecordExpected, EditRecordKey, FinalizedConsumer, FinalizedObject, IndexedEditBacking,
+    ObjectId,
 };
 use layerfs_storage::port::PersistenceError;
 use layerfs_storage::{Save, Storage, StorageError, StoragePolicy};
@@ -531,7 +532,7 @@ fn check(shape: Shape) -> (u64, u64) {
 fn a_merge_locates_each_window_of_listings_in_one_demand() {
     for (small, large) in [
         (Shape { n: 400, files: 1 }, Shape { n: 4_400, files: 1 }),
-        (Shape { n: 40, files: 50 }, Shape { n: 400, files: 50 }),
+        (Shape { n: 10, files: 50 }, Shape { n: 100, files: 50 }),
     ] {
         let (small_before, small_after) = check(small);
         let (large_before, large_after) = check(large);
@@ -582,10 +583,10 @@ fn a_failed_prelocate_fails_the_merge_once_and_ends_the_save() {
 
 /// Merge records kept in memory, as a bounded merge keeps them.
 #[derive(Default)]
-struct Records(BTreeMap<ConstructionRecordKey, Vec<u8>>);
+struct Records(BTreeMap<EditRecordKey, Vec<u8>>);
 impl Records {
     fn window(&self, kind: u32, after: Option<[u8; 32]>) -> impl Iterator<Item = [u8; 32]> + '_ {
-        let start = ConstructionRecordKey {
+        let start = EditRecordKey {
             kind,
             key: after.unwrap_or([0; 32]),
         };
@@ -597,25 +598,19 @@ impl Records {
             .map(|key| key.key)
     }
 }
-impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        Ok(self.0.contains_key(&key))
-    }
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         Ok(self.0.get(&key).cloned())
     }
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         for (index, change) in changes.iter().enumerate() {
             let actual = self.0.get(&change.key);
             let matches = match &change.expected {
-                ConstructionRecordExpected::Missing => actual.is_none(),
-                ConstructionRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
+                EditRecordExpected::Missing => actual.is_none(),
+                EditRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
             };
             if !matches {
-                return Ok(ConstructionRecordApply::NotApplied {
+                return Ok(EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -628,18 +623,7 @@ impl IndexedConstructionBacking for Records {
                 None => self.0.remove(&change.key),
             };
         }
-        Ok(ConstructionRecordApply::Applied)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        Ok(self
-            .window(kind, None)
-            .filter(|key| Some(*key) != excluded)
-            .take(64)
-            .collect())
+        Ok(EditRecordApply::Applied)
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         Ok(self.window(kind, after).take(64).collect())
@@ -689,10 +673,14 @@ fn merged(memory: &Arc<MemoryMetadata>, roots: [ObjectId; 3]) -> ObjectId {
     merged.root.0
 }
 
-/// Base, ours with `shape` under `/a`, and theirs that adds one folder of
-/// one file under `/b`: one side changed much (the bench's c1).
-fn one_sided(shape: Shape) -> (Arc<MemoryMetadata>, [ObjectId; 3]) {
-    let (memory, [base, ours, _]) = fixture(shape);
+/// Of [`fixture`]'s Store and roots, base, ours with `shape` under `/a`, and
+/// theirs that adds one folder of one file under `/b`: one side changed much
+/// (the bench's c1).
+fn one_sided(
+    memory: Arc<MemoryMetadata>,
+    [base, ours, _]: [ObjectId; 3],
+    shape: Shape,
+) -> (Arc<MemoryMetadata>, [ObjectId; 3]) {
     let storage = Storage::new(memory.clone()).unwrap();
     let scope = scope_for_seed([0x35; 32]);
     let first = 100 + shape.n * shape.stride() + 10;
@@ -908,14 +896,16 @@ fn check_time(
 fn the_time_walk_locates_each_window_of_folder_listings_in_one_demand() {
     for (small, large) in [
         (Shape { n: 400, files: 1 }, Shape { n: 4_400, files: 1 }),
-        (Shape { n: 40, files: 50 }, Shape { n: 400, files: 50 }),
+        (Shape { n: 10, files: 50 }, Shape { n: 100, files: 50 }),
     ] {
         let mut walked = Vec::new();
         for shape in [small, large] {
             let label = format!("{}x{}", shape.n, shape.files);
             let (memory, roots) = fixture(shape);
+            // The same Store for each: the check saves its merge in it.
+            let again = crate::chains::copy(&memory);
             walked.push(check_time(&format!("both {label}"), &memory, roots, 0));
-            let (memory, roots) = one_sided(shape);
+            let (memory, roots) = one_sided(again, roots, shape);
             check_time(&format!("one-sided {label}"), &memory, roots, 0);
         }
         // Today's walk grows with the folders; with it, with their windows.

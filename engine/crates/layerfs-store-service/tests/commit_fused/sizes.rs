@@ -27,7 +27,7 @@ use crate::adversary;
 use crate::verify_sizes as sizes;
 
 use adversary::{Kind, Op};
-use sizes::{one_file_seed, run, tiny, Cell, Stores};
+use sizes::{one_file_seed, run, tiny, Cell, Stores, Take};
 
 const BOTH: &[Kind] = &[Kind::Sqlite, Kind::Postgres];
 
@@ -71,11 +71,10 @@ fn chains(cell: usize, chains: usize, depth: usize) -> Vec<Op> {
 }
 
 fn one_directory_cells() -> Vec<Cell> {
-    let cases: [(usize, &str); 5] = [
-        (1_023, "below every bound"),
-        (4_095, "READ_OBJECT_LIMIT and hint BATCH 4,096, just below"),
-        (4_096, "READ_OBJECT_LIMIT and hint BATCH 4,096, at"),
-        (4_097, "READ_OBJECT_LIMIT and hint BATCH 4,096, just above"),
+    let cases: [(usize, &str); 3] = [
+        // The directory is a binding too, so 4,095 files fill the batch.
+        (4_095, "hint BATCH 4,096 filled, carried by the Commit"),
+        (4_096, "READ_OBJECT_LIMIT at 4,096, hint BATCH just above"),
         (8_200, "TRANSACTION_ROW_LIMIT 8,191 in files alone"),
     ];
     cases
@@ -95,16 +94,11 @@ fn one_directory_cells() -> Vec<Cell> {
 }
 
 fn many_directories_cells() -> Vec<Cell> {
-    let cases: [(usize, usize, &str); 3] = [
-        (
-            64,
-            64,
-            "4,096 files and 64 directories: hint BATCH crossed by directories",
-        ),
+    let cases: [(usize, usize, &str); 2] = [
         (
             512,
             8,
-            "512 directory tables (BATCH_OBJECT_LIMIT 512 of tables)",
+            "512 directory tables (BATCH_OBJECT_LIMIT 512 of tables), 4,096 files: hint BATCH crossed by directories",
         ),
         (
             4_200,
@@ -131,9 +125,8 @@ fn many_directories_cells() -> Vec<Cell> {
 }
 
 fn chain_cells() -> Vec<Cell> {
-    let cases: [(usize, usize, &str); 3] = [
-        (1, 128, "one chain 128 deep, a file at every level"),
-        (1, 400, "one chain 400 deep"),
+    let cases: [(usize, usize, &str); 2] = [
+        (1, 400, "one chain 400 deep, a file at every level"),
         (64, 16, "64 chains 16 deep: 1,024 directories"),
     ];
     cases
@@ -193,6 +186,7 @@ fn staging_set_sqlite() {
         &one_file_seed(),
         &staging_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -204,6 +198,7 @@ fn staging_set_postgresql() {
         &one_file_seed(),
         &staging_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -215,6 +210,7 @@ fn one_directory_sqlite() {
         &one_file_seed(),
         &one_directory_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -226,6 +222,7 @@ fn one_directory_postgresql() {
         &one_file_seed(),
         &one_directory_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -237,6 +234,7 @@ fn many_directories_sqlite() {
         &one_file_seed(),
         &many_directories_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -248,6 +246,7 @@ fn many_directories_postgresql() {
         &one_file_seed(),
         &many_directories_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -259,6 +258,7 @@ fn deep_chains_sqlite() {
         &one_file_seed(),
         &chain_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -270,5 +270,6 @@ fn deep_chains_postgresql() {
         &one_file_seed(),
         &chain_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }

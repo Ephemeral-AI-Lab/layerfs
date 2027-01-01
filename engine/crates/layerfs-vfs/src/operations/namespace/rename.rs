@@ -24,9 +24,9 @@ pub(crate) struct Move<'a> {
 /// retained parent index instead: one row per kernel-known directory, written
 /// by the transactions that looked it up, created it or moved it, with the
 /// name it had there, and read here in the publishing job. It is engine
-/// state, not a caller's claim. An install never rewrites those rows, and a
-/// merged install can move a directory the kernel still holds as a cwd or an
-/// open descriptor without any LOOKUP refreshing its row. So every link of
+/// state, not a caller's claim. A merged install can move a directory
+/// the kernel still holds as a cwd or an open descriptor without any LOOKUP,
+/// and its row is corrected only right after the install. So every link of
 /// the chain is checked against the current view in this job: its parent
 /// must still bind its name to it. Directories have exactly one binding, so
 /// a chain whose every link holds is the destination's whole current
@@ -141,16 +141,13 @@ pub(crate) fn rename(
     // The source parent loses the moved binding; the destination gains it and
     // loses the binding it replaces. In one parent the moved binding only
     // changes its name, so the row's net change is the replaced binding alone.
-    let lost = replaced.as_ref().map(|old| old.kind);
+    let lost = replaced.is_some();
     let mut inodes = if same {
-        match lost {
-            Some(lost) => vec![touched(&from, now, None, Some(lost))?],
-            None => vec![touched(&from, now, Some(moved.kind), Some(moved.kind))?],
-        }
+        vec![touched(&from, now, false, lost)?]
     } else {
         vec![
-            touched(&from, now, None, Some(moved.kind))?,
-            touched(&to, now, Some(moved.kind), lost)?,
+            touched(&from, now, false, true)?,
+            touched(&to, now, true, lost)?,
         ]
     };
     // A regular file put in place of another offers that one to its Commit
@@ -187,6 +184,7 @@ pub(crate) fn rename(
         cell: None,
         write: None,
         claims: None,
+        mode_before: None,
         predecessor,
     })))
 }

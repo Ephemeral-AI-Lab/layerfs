@@ -15,16 +15,18 @@ use layerfs_sandbox::{
     CommandIdentity, ExecRequest,
 };
 use nix::sys::signal::Signal;
+use std::io::Read;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 /// `script` in a process group of its own, and its stop handle.
 fn group(script: &str) -> (Child, Stop) {
     let child = Command::new("/bin/sh")
         .args(["-c", script])
+        .stdout(Stdio::piped())
         .process_group(0)
         .spawn()
         .unwrap();
@@ -62,9 +64,12 @@ fn a_group_and_its_background_children_end_with_sigterm() {
 
 #[test]
 fn a_group_that_ignores_sigterm_ends_with_sigkill_after_the_grace() {
-    let (child, stop) = group("trap '' TERM; sleep 600 & wait; sleep 600");
+    let (mut child, stop) = group("trap '' TERM; echo set; sleep 600 & wait; sleep 600");
+    // the shell says when it ignores SIGTERM: one sent before would end it
+    let mut said = [0; 4];
+    child.stdout.take().unwrap().read_exact(&mut said).unwrap();
+    assert_eq!(&said, b"set\n");
     let waiter = reaped(child);
-    std::thread::sleep(Duration::from_millis(200));
     let outcome = cancel(&stop, Duration::from_millis(300)).unwrap();
     assert_eq!(outcome, Cancelled::Signalled(Signal::SIGKILL));
     waiter.join().unwrap();
@@ -78,6 +83,25 @@ fn an_ended_group_is_not_signalled() {
         cancel(&stop, Duration::from_secs(1)).unwrap(),
         Cancelled::Ended
     );
+}
+
+/// macOS takes a moment to end a process with much memory and refuses a
+/// signal to its group meanwhile: nothing of it runs, so the cancel succeeds.
+/// It guards `layerfs_os::process::processes`, which leaves such a process out.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_command_that_is_just_ending_is_not_refused() {
+    for _ in 0..5 {
+        let (mut child, stop) =
+            group("exec perl -e '$|=1; $x = \"a\" x 200000000; print \"set\\n\"; sleep 600'");
+        let mut said = [0; 4];
+        child.stdout.take().unwrap().read_exact(&mut said).unwrap();
+        let id = nix::unistd::Pid::from_raw(child.id() as i32);
+        let waiter = reaped(child);
+        nix::sys::signal::killpg(id, Signal::SIGKILL).unwrap();
+        cancel(&stop, Duration::from_secs(1)).unwrap();
+        waiter.join().unwrap();
+    }
 }
 
 #[test]

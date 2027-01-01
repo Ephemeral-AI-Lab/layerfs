@@ -68,11 +68,30 @@ impl Fixture {
         Self::spawn(&self.paths.home)
     }
 
+    /// [`Self::start`] with the wait of a hidden variable shortened to `ms`.
+    pub fn start_with(&self, wait: &str, ms: u64) -> Worker {
+        Self::spawn_with(&self.paths.home, &[(wait, ms.to_string())])
+    }
+
+    /// [`Self::start_with`] for several waits.
+    #[allow(dead_code)]
+    pub fn start_with_waits(&self, waits: &[(&str, u64)]) -> Worker {
+        let waits: Vec<_> = (waits.iter())
+            .map(|(wait, ms)| (*wait, ms.to_string()))
+            .collect();
+        Self::spawn_with(&self.paths.home, &waits)
+    }
+
     pub fn spawn(home: &Path) -> Worker {
+        Self::spawn_with(home, &[])
+    }
+
+    fn spawn_with(home: &Path, waits: &[(&str, String)]) -> Worker {
         Worker {
             child: Command::new(BINARY)
                 .args(["worker", "--host"])
                 .env("LAYERFS_ROOT", crate::root::root_of(home))
+                .envs(waits.iter().map(|(name, ms)| (name, ms)))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .spawn()

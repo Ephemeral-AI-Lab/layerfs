@@ -80,6 +80,8 @@ struct Measured {
     root: String,
 }
 
+// layerfs-project#471: a write asks first whether its own label is live, one
+// statement more.
 // Base (e11d8c8d0f), PostgreSQL writer round trips [construct, finish,
 // logical.count, bindings, total]: edits [803, 3, 263, 393, 1463], adds
 // [1421, 261, 200, 201, 2085], one [10, 4, 3, 0, 18]; SQLite statements:
@@ -95,25 +97,32 @@ struct Measured {
 // #1409: the logical count finds the inode pages the Save carried and reads
 // nothing for `edits` and `one` (SQLite 12 and 13 statements before,
 // PostgreSQL `one` 3 trips).
+// #469 Step 5: directory stat no longer derives `subdirs` by scanning a
+// directory's children before Commit, so `construct` reads a few cold inode
+// pages itself (edits 87 -> 91, total 107 -> 111; adds 60 -> 61, total
+// 94 -> 95); saved objects and roots are unchanged.
 const SQLITE: &[Pin] = &[
     Pin {
         scenario: "edits",
-        work: [[0, 87], [0, 2], [0, 0], [0, 0], [0, 107], [0, 1]],
+        work: [[0, 91], [0, 2], [0, 0], [0, 0], [0, 112], [0, 1]],
         wave: [0, 0],
         saved: [519, 0, 2, 38382],
         root: "9bc9a227567d0c246b1338f7e47ce57828917068926b918e1eae31253e07f533",
     },
     Pin {
         scenario: "adds",
-        // #414: construct statements 61 → 60, total 116 → 115.
-        work: [[0, 60], [0, 10], [0, 14], [0, 7], [0, 115], [0, 0]],
+        // #414: construct statements 61 → 60, total 116 → 115. #412: the
+        // logical count and the hints come from the construction, as on
+        // PostgreSQL, and read nothing: 21 statements less. #469: 60 -> 61,
+        // total 94 -> 95 without pre-Commit subdirs scans.
+        work: [[0, 61], [0, 10], [0, 0], [0, 0], [0, 96], [0, 0]],
         wave: [0, 0],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",
     },
     Pin {
         scenario: "one",
-        work: [[0, 26], [0, 5], [0, 0], [0, 0], [0, 45], [0, 0]],
+        work: [[0, 26], [0, 5], [0, 0], [0, 0], [0, 46], [0, 0]],
         wave: [0, 0],
         saved: [5, 0, 2, 573],
         root: "70ed856c5cc7ac85d11a4710a8abe1f6e2b81f9ad25c7c2158e2fa79c11204a8",
@@ -145,7 +154,9 @@ const POSTGRESQL: &[Pin] = &[
         // #414: construct [27, 29] (main) → [18, 20] (round 1) → [19, 21],
         // total [31, 42] (main) → [22, 33] (round 1) → [23, 34]: the bounded
         // ring fill follows one lone proposal locate.
-        work: [[20, 22], [3, 3], [0, 0], [0, 0], [24, 35], [1, 1]],
+        // #412: the block of ids and the similarity ring take one message each:
+        // construct [20, 22], total [24, 35] before.
+        work: [[18, 25], [3, 3], [0, 0], [0, 0], [22, 38], [1, 1]],
         wave: [3, 5],
         saved: [519, 0, 2, 38382],
         root: "9bc9a227567d0c246b1338f7e47ce57828917068926b918e1eae31253e07f533",
@@ -155,7 +166,9 @@ const POSTGRESQL: &[Pin] = &[
         // #414: construct [21, 24] (main) → [17, 20] (round 1) → [18, 21],
         // total [31, 44] (main) → [27, 40] (round 1) → [28, 41]: the bounded
         // ring fill follows one lone proposal locate.
-        work: [[19, 22], [9, 9], [0, 0], [0, 0], [29, 42], [0, 0]],
+        // #412: the unused ordinals go back in one message: finish [9, 9],
+        // total [29, 42] before.
+        work: [[19, 22], [7, 12], [0, 0], [0, 0], [27, 45], [0, 0]],
         wave: [0, 0],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",

@@ -30,6 +30,11 @@ fn usage_error_refusal_and_success_have_their_own_codes() {
         assert_eq!(c, Some(2), "{words:?}: {err}");
         assert!(out.is_empty() && err.starts_with("layerfs: "), "{words:?}");
     }
+    // so is a call that was removed: it is named, and nothing runs
+    let (c, out, err) = code(&home, &["project", "remove", "shop/api"]);
+    assert_eq!((c, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("no call `project remove`"), "{err}");
+    assert!(!home.join("store").exists(), "no call reached a home");
     // the library refused: exit 125, a JSON refusal on stderr
     let (c, out, err) = code(&home, &["store", "get", "nope"]);
     assert_eq!(c, Some(125));
@@ -109,14 +114,14 @@ fn stdin_and_from_feed_the_content_and_json_positionals() {
     // empty or closed stdin is empty input, not a failure to read
     let (c, _, err) = code(&home, &call);
     assert_eq!(c, Some(2), "empty is not JSON: {err}");
-    // --from reads a file, and stdin is then not read
+    // --from reads a file, and stdin is then not read. It is a file too: the
+    // call can end before a pipe is written.
     let file = home.join("changes.json");
     std::fs::write(&file, json).unwrap();
-    let from = file.to_str().unwrap();
-    let out = run_with_stdin(
-        &mut layerfs(&home, &[&call[..], &["--from", from]].concat()),
-        b"{x",
-    );
+    let unread = home.join("unread.json");
+    std::fs::write(&unread, b"{x").unwrap();
+    let words = [&call[..], &["--from", file.to_str().unwrap()]].concat();
+    let out = run(layerfs(&home, &words).stdin(std::fs::File::open(&unread).unwrap()));
     assert_eq!(out.status.code(), Some(125), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("no Store named s"));
     // a file that cannot be read is a wrong command line
@@ -169,6 +174,193 @@ fn a_repeated_option_is_a_usage_error_except_with() {
             "{words:?}: {err}"
         );
     }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn from_option_cannot_duplicate_an_inline_option_or_positional() {
+    let home = tempdir("repeat-from");
+    let file = home.join("val.txt");
+    std::fs::write(&file, "/other.txt").unwrap();
+    let val = file.to_str().unwrap();
+
+    for (words, flag) in [
+        (
+            &[
+                "file",
+                "write",
+                "s/p",
+                "dev",
+                "/a.txt",
+                "-m",
+                "inline",
+                "--message-from",
+                val,
+                "--from",
+                val,
+            ][..],
+            "--message",
+        ),
+        (
+            &[
+                "file",
+                "write",
+                "s/p",
+                "dev",
+                "/a.txt",
+                "--message-from",
+                val,
+                "-m",
+                "inline",
+                "--from",
+                val,
+            ][..],
+            "--message",
+        ),
+        (
+            &[
+                "file",
+                "write",
+                "s/p",
+                "dev",
+                "/a.txt",
+                "--message",
+                "inline",
+                "--message-from",
+                val,
+                "--from",
+                val,
+            ][..],
+            "--message",
+        ),
+        (
+            &[
+                "file",
+                "write",
+                "s/p",
+                "dev",
+                "/a.txt",
+                "--message-from",
+                val,
+                "--message-from",
+                val,
+                "--from",
+                val,
+            ][..],
+            "--message",
+        ),
+        (
+            &[
+                "file",
+                "grep",
+                "s/p",
+                "dev",
+                "pat",
+                "--cursor",
+                "abc",
+                "--cursor-from",
+                val,
+            ][..],
+            "--cursor",
+        ),
+        (
+            &[
+                "branch",
+                "list",
+                "s/p",
+                "--exclude_prefix=a",
+                "--exclude-prefix-from",
+                val,
+            ][..],
+            "--exclude-prefix",
+        ),
+        (
+            &[
+                "branch",
+                "list",
+                "s/p",
+                "--exclude-prefix-from",
+                val,
+                "--exclude_prefix=a",
+            ][..],
+            "--exclude-prefix",
+        ),
+        (
+            &[
+                "branch",
+                "list",
+                "s/p",
+                "--exclude_prefix=a",
+                "--exclude-prefix=b",
+            ][..],
+            "--exclude-prefix",
+        ),
+        (
+            &[
+                "file",
+                "grep",
+                "s/p",
+                "dev",
+                "pat",
+                "--path-from",
+                val,
+                "--path-from",
+                val,
+            ][..],
+            "--path-from",
+        ),
+    ] {
+        let (c, out, err) = code(&home, words);
+        assert_eq!(c, Some(2), "{words:?}: {err}");
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(&format!("{flag} is given more than once")),
+            "{words:?}: {err}"
+        );
+    }
+
+    let (c, out, err) = code(
+        &home,
+        &[
+            "file",
+            "grep",
+            "s/p",
+            "dev",
+            "pat",
+            "/a.txt",
+            "--path-from",
+            val,
+        ],
+    );
+    assert_eq!(c, Some(2), "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("give `path` positionally or with --path-from, not both"),
+        "{err}"
+    );
+
+    // Repeating text options still allow mixing inline and --<opt>-from values.
+    let (c, _, err) = code(
+        &home,
+        &[
+            "file",
+            "edit",
+            "s/p",
+            "dev",
+            "/a.txt",
+            "--old-string",
+            "a",
+            "--old-string-from",
+            val,
+            "--new-string",
+            "b",
+            "--new-string-from",
+            val,
+        ],
+    );
+    assert_eq!(c, Some(125), "{err}");
+    assert!(err.contains("no Store named s"), "{err}");
+
     std::fs::remove_dir_all(home).unwrap();
 }
 

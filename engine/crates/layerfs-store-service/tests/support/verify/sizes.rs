@@ -46,6 +46,9 @@
 //! on every backend is printed (`FAIL ...` lines, with the exact refusal),
 //! then the test fails listing them all. A panic inside a cell is caught
 //! and reported the same way.
+use super::take;
+pub use take::Take;
+
 use super::adversary::{
     apply, commit, commit_forced, seed_tree, verdict, Kind, Node, Op, TestStore, Tree, Verdict,
 };
@@ -827,10 +830,18 @@ fn panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "a panic".into())
 }
 
-/// Runs the group's cells on `kind` and fails listing every failing cell.
+/// Runs the group's cells that `take` takes on `kind`, and fails listing every
+/// failing cell.
 /// `LAYERFS_SIZES_CELL`, when set, runs only the cells whose name contains
 /// it (for diagnosis; each keeps its own index and content).
-pub fn run(kind: Kind, label: &str, seed: &[(String, Vec<u8>)], cells: &[Cell], stores: Stores) {
+pub fn run(
+    kind: Kind,
+    label: &str,
+    seed: &[(String, Vec<u8>)],
+    cells: &[Cell],
+    stores: Stores,
+    take: Take,
+) {
     let only = std::env::var("LAYERFS_SIZES_CELL").ok();
     let seed: Vec<(&str, &[u8])> = seed
         .iter()
@@ -871,7 +882,13 @@ pub fn run(kind: Kind, label: &str, seed: &[(String, Vec<u8>)], cells: &[Cell], 
             begun.elapsed().as_secs_f64()
         );
         let mut tainted = false;
-        for (index, cell) in cells.iter().enumerate() {
+        // A cell asked for by name is taken whether it is listed or not.
+        let cells = cells.iter().enumerate().collect::<Vec<_>>();
+        let cells = match only {
+            Some(_) => cells,
+            None => take.of(label, cells),
+        };
+        for (index, cell) in cells {
             if only
                 .as_ref()
                 .is_some_and(|only| !cell.name.contains(only.as_str()))

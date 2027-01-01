@@ -12,9 +12,7 @@ use crate::host;
 
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::{
-    daemon::{
-        Answer, Call, DaemonPhase, HelloRequest, Reply, Request, StoreSession, UnmountControl,
-    },
+    daemon::{Answer, Call, DaemonPhase, HelloRequest, Reply, Request, StoreSession},
     duplex::{self, Connection},
     provision::daemon_setup::{DaemonLimits, DaemonSetup, IdleExit},
     DaemonStore, KernelRoute,
@@ -84,8 +82,6 @@ pub(crate) fn setup(directory: &Path) -> DaemonSetup {
         limits: DaemonLimits {
             connections: 8,
             handshake_ms: 10_000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 1024 * 1024,
             namespaces: 16,
             pager_kib: 1024,
@@ -184,8 +180,17 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
     let launched = launch(folder, &setup, &[], false, true);
     let mut connection = control(launched.address.unwrap());
     let workspace = WorkspaceId::from_authority([51; 32]).unwrap();
-    let bound = exchange(&mut connection, 2, Request::Mount { workspace, branch });
-    let Reply::Bound { token, .. } = bound else {
+    let bound = exchange(
+        &mut connection,
+        2,
+        Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
+        },
+    );
+    let Reply::Mounted { token, .. } = bound else {
         panic!("mount: {bound:?}");
     };
 
@@ -197,7 +202,9 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
         3,
         Request::Mount {
             workspace: WorkspaceId::from_authority([52; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     );
     assert!(matches!(stale, Reply::Refused(_)), "{stale:?}");
@@ -245,6 +252,12 @@ pub(crate) fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(File::create(log(directory)).unwrap()));
+    #[cfg(not(target_os = "macos"))]
+    {
+        command
+            .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
+            .env("LAYERFS_NFS_FORCE", "/usr/bin/true");
+    }
     if group {
         command.process_group(0);
     }
@@ -396,21 +409,35 @@ fn a_bind_cancels_the_quiet_period() {
     let mut connection = control(launched.address.unwrap());
     let mount = Request::Mount {
         workspace: WorkspaceId::from_authority([91; 32]).unwrap(),
-        branch: BranchId::from_authority([55; 16]),
+        target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     };
     let token = match exchange(&mut connection, 2, mount) {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("unexpected Mount reply: {other:?}"),
     };
     assert!(ended(&mut launched, Duration::from_millis(2500)).is_none());
-    let unmount = Request::Unmount(UnmountControl {
-        token,
-        discard: true,
-    });
-    match exchange(&mut connection, 3, unmount) {
-        Reply::Unmounted(_) => {}
+    // Pause the first connection after revocation. The recovering
+    // connection rotates its unconsumed ticket before the old one resumes.
+    assert_eq!(
+        exchange(&mut connection, 3, Request::RevokeForUnmount(token)),
+        Reply::Revoked(token, 1)
+    );
+    let mut resumed = control(launched.address.unwrap());
+    assert_eq!(
+        exchange(&mut resumed, 2, Request::RevokeForUnmount(token)),
+        Reply::Revoked(token, 2)
+    );
+    assert!(matches!(
+        exchange(&mut connection, 4, Request::DetachRevoked(token, 1)),
+        Reply::Refused(ref refusal) if refusal.code == layerfs_protocol::daemon::ControlCode::Invalid
+    ));
+    match exchange(&mut resumed, 3, Request::DetachRevoked(token, 2)) {
+        Reply::ForceUnmounted(done) => assert_eq!(done.token, token),
         other => panic!("unexpected Unmount reply: {other:?}"),
     }
+    drop(resumed);
     let released = Instant::now();
     drop(connection);
     let status = ended(&mut launched, Duration::from_secs(20)).expect("ended after unmount");
@@ -461,10 +488,12 @@ fn a_bound_workspace_leaves_the_watcher_asleep() {
     let mut connection = control(launched.address.unwrap());
     let mount = Request::Mount {
         workspace: WorkspaceId::from_authority([92; 32]).unwrap(),
-        branch: BranchId::from_authority([55; 16]),
+        target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     };
     let token = match exchange(&mut connection, 2, mount) {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("unexpected Mount reply: {other:?}"),
     };
     let pid = launched.child.id();
@@ -476,16 +505,96 @@ fn a_bound_workspace_leaves_the_watcher_asleep() {
         "the daemon used {used:.2} CPU s in 2 s while bound"
     );
     assert!(ended(&mut launched, Duration::from_millis(10)).is_none());
-    let unmount = Request::Unmount(UnmountControl {
-        token,
-        discard: true,
-    });
+    assert_eq!(
+        exchange(&mut connection, 3, Request::RevokeForUnmount(token)),
+        Reply::Revoked(token, 1)
+    );
     assert!(matches!(
-        exchange(&mut connection, 3, unmount),
-        Reply::Unmounted(_)
+        exchange(&mut connection, 4, Request::DetachRevoked(token, 1)),
+        Reply::ForceUnmounted(done) if done.token == token
     ));
     drop(connection);
     let status = ended(&mut launched, Duration::from_secs(20)).expect("ended after unmount");
     assert_eq!(status.code(), Some(0), "{status:?}");
     assert!(marked(&launched));
+}
+
+/// `--flush-volume <dir>` flushes the volume that holds the folder and ends,
+/// serving nothing; a folder that is not there, or none named, fails.
+#[test]
+fn the_flush_mode_flushes_one_volume_and_ends() {
+    let run = |words: &[&std::ffi::OsStr]| {
+        Command::new(env!("CARGO_BIN_EXE_layerfs-daemon"))
+            .args(words)
+            .output()
+            .unwrap()
+    };
+    let flag = std::ffi::OsStr::new("--flush-volume");
+    let folder = std::env::temp_dir();
+    let done = run(&[flag, folder.as_os_str()]);
+    assert!(done.status.success() && done.stdout.is_empty(), "{done:?}");
+    assert!(!run(&[flag]).status.success());
+    let extra = [flag, folder.as_os_str(), folder.as_os_str()];
+    assert!(!run(&extra).status.success());
+    #[cfg(target_os = "macos")]
+    assert!(!run(&[flag, folder.join("layerfs-absent").as_os_str()])
+        .status
+        .success());
+}
+
+/// A daemon on a Mac runs the write-back before a status in a child of its
+/// own program: with the served folder gone the child's exit status is in the
+/// refusal, which a flush in the daemon's own process would not have.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_drain_writes_back_in_a_child_of_the_daemon_s_program() {
+    let folder = directory("write-back");
+    let setup = ready_setup(&folder, "write-back");
+    let DaemonStore::Sqlite {
+        install: Some(manifest),
+        ..
+    } = &setup.store
+    else {
+        panic!("missing SQLite fixture");
+    };
+    let branch = BranchId::from_bytes(manifest.branch).unwrap();
+    let mut command = command(&folder, &setup, &[], false);
+    command
+        .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
+        .env("LAYERFS_NFS_FORCE", "/usr/bin/true")
+        .env_remove("LAYERFS_NFS_FLUSH");
+    let launched = started(command, folder, true);
+    let mut connection = control(launched.address.unwrap());
+    let workspace = WorkspaceId::from_authority([53; 32]).unwrap();
+    let bound = exchange(
+        &mut connection,
+        2,
+        Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
+        },
+    );
+    let Reply::Mounted {
+        token,
+        ready: Some(ready),
+        ..
+    } = bound
+    else {
+        panic!("mount: {bound:?}");
+    };
+    let drained = exchange(&mut connection, 4, Request::Drain(token));
+    assert_eq!(drained, Reply::Drained(token));
+    fs::remove_dir(&ready.directory).unwrap();
+    let refused = exchange(&mut connection, 5, Request::Drain(token));
+    let Reply::Refused(refusal) = refused else {
+        panic!("drain: {refused:?}");
+    };
+    assert_eq!(refusal.phase, "drain");
+    assert!(
+        refusal.detail.starts_with("exit status: 1") && refusal.detail.contains("sync_volume_np"),
+        "{}",
+        refusal.detail
+    );
 }

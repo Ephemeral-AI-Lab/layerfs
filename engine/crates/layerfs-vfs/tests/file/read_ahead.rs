@@ -416,6 +416,28 @@ fn a_sequential_read_fetches_each_window_in_one_demand() {
     );
 }
 
+/// #412: a file a little larger than the cache, read in order again. A window
+/// finds part of its chunks there; what it fetches for the rest pushed those
+/// out, being the oldest, and each of the next reads then asked for its own.
+#[test]
+fn a_file_larger_than_the_cache_is_read_again_in_windows() {
+    let f = fixture_with(noise(LARGE));
+    let (base, recording, cache) = open(&f, LARGE - MIB);
+    sequential(&base, &f.bytes);
+    for _ in 0..2 {
+        assert!(cache.diagnostics().unwrap().evictions > 0);
+        recording.demands.lock().unwrap().clear();
+        sequential(&base, &f.bytes);
+        let demands = recording.demands.lock().unwrap().clone();
+        assert!(
+            demands.len() <= 3 * LARGE.div_ceil(WINDOW) + 4,
+            "{demands:?}"
+        );
+        let served: usize = demands.iter().map(|(_, bytes)| *bytes).sum();
+        assert!(served < LARGE * 3 / 4, "served {served} of {LARGE}");
+    }
+}
+
 #[test]
 fn random_and_small_reads_fetch_nothing_ahead() {
     let f = fixture_with(noise(LARGE));

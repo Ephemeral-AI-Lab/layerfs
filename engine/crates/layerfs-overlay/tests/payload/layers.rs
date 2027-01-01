@@ -186,7 +186,10 @@ fn a_shrink_that_discards_one_page_leaves_nothing_to_clean() {
     for (written, to, kept) in [(1_024, 0, 0), (56 << 10, 5, 1), (9_000, 4_096, 1)] {
         file.write(0, &pattern(written, 9));
         file.resize(to);
-        assert!(db.maintenance_idle().unwrap(), "{written} to {to}");
+        assert!(
+            db.resources().unwrap().counts.maintenance_targets == 0,
+            "{written} to {to}"
+        );
         counts(kept, 0);
         file.check();
         file.resize(100_000);
@@ -199,7 +202,7 @@ fn a_shrink_that_discards_one_page_leaves_nothing_to_clean() {
     // More than a page is queued under a step, and the step stays live.
     file.write(0, &pattern(WRITE_WINDOW, 5));
     file.resize(3 * CELL_BYTES as u64);
-    assert!(!db.maintenance_idle().unwrap());
+    assert!(db.resources().unwrap().counts.maintenance_targets != 0);
     let mut cursor = MaintenanceCursor::default();
     while let Some(step) = db.maintain(cursor).unwrap() {
         cursor = step.cursor;
@@ -210,7 +213,7 @@ fn a_shrink_that_discards_one_page_leaves_nothing_to_clean() {
     file.check();
     // The next small shrink below it takes both away.
     file.resize(7);
-    assert!(db.maintenance_idle().unwrap());
+    assert!(db.resources().unwrap().counts.maintenance_targets == 0);
     counts(1, 0);
     file.resize(200_000);
     file.check();
@@ -223,7 +226,9 @@ fn a_tall_shrink_staircase_keeps_logarithmic_lookups_and_exact_bytes() {
     db.open_workspace([8; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let mut file = File::new(&db, source, 40, Vec::new());
-    const STEPS: u64 = 1_500;
+    // So many that a walk over the steps, 32 rows a statement, costs more than
+    // the bounds below.
+    const STEPS: u64 = 1_000;
     // Fill every cell, then repeatedly regrow one cell further and shrink back
     // to a boundary one cell higher than before: no step dominates another.
     file.write(0, &pattern(8 * 4096, 6));
@@ -237,7 +242,7 @@ fn a_tall_shrink_staircase_keeps_logarithmic_lookups_and_exact_bytes() {
         let cost = work(&db, || file.resize(boundary));
         shrink_work.push(cost.0);
         file.write(top - 1, &[7]);
-        if step % 300 == 0 {
+        if step % 200 == 0 {
             file.check();
         }
     }

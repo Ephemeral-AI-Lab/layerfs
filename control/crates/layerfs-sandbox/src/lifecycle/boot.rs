@@ -275,18 +275,13 @@ pub fn start_daemon(
         Ok(overlay) if namespaces => path_text(&Path::new(crate::SANDBOX_DAEMON).join(overlay))?,
         _ => path_text(&paths.overlay)?,
     };
-    // every daemon of a Sandbox mounts in its one mount home: a process
-    // daemon in the home's `sandbox/<name>/workspaces` (#846), a namespaces
-    // one at `/layerfs/workspaces` in the Sandbox's own root
-    let mount_home = (!namespaces).then(|| directory.join("workspaces"));
-    setup.mounts = match &mount_home {
-        Some(home) => path_text(home)?,
-        None => crate::SANDBOX_MOUNTS.to_owned(),
-    };
+    // every daemon of a Sandbox mounts in its one mount home
+    let mount_home = crate::backend::select::mount_home(&directory, namespaces);
+    setup.mounts = path_text(&mount_home)?;
     // a host daemon ends itself once idle (H-5), under the guard placement
     // and mount hold
     if id == layerfs_home::names::HOST_ENVIRONMENT {
-        let guard = directory.join(layerfs_store::data::project::record::discovery::TURN);
+        let guard = crate::record::discovery::turn_path(&directory);
         setup.idle_exit = Some(layerfs_protocol::provision::daemon_setup::IdleExit {
             after_ms: host_idle_ms(),
             guard: path_text(&guard)?,
@@ -294,7 +289,7 @@ pub fn start_daemon(
     }
     setup.encode().map_err(failed)?;
     let api = SandboxApi::with_runtime(Arc::new(runtime));
-    let options = launch_options(backend, identity, host, mount_home)?;
+    let options = launch_options(backend, identity, host, (!namespaces).then_some(mount_home))?;
     let pg_host = match &setup.store {
         DaemonStore::Postgres { url, .. } => Some(
             layerfs_machine::table::postgresql_url::url_hosts(url)
@@ -381,7 +376,6 @@ pub fn start_daemon(
         workspaces,
         identity,
         controls: crate::route::daemon::channel::pool::Controls::new(control, dial),
-        mounts: Default::default(),
     };
     let recorded = crate::record::discovery::save_daemon(
         &state,
@@ -657,7 +651,7 @@ fn abandon(
     let mut log = None;
     let mut last_line = None;
     let mut left = None;
-    if let Some(mut sandbox) = sandbox {
+    if let Some(sandbox) = sandbox {
         match sandbox.log_tail(
             crate::lifecycle::serve::LOG_LINES,
             crate::lifecycle::serve::LOG_BYTES,
@@ -672,11 +666,12 @@ fn abandon(
             }
             Err(error) => cause = format!("{cause}; its daemon's log could not be read: {error}"),
         }
-        let removed = sandbox.stop(1).and_then(|()| sandbox.delete());
+        let removed = crate::lifecycle::destroy::unrecorded(*sandbox, 1);
         left = removed.err().map(|error| {
             format!(
-                "its daemon {} could not be stopped and removed: {error}",
-                sandbox.identity()
+                "its daemon {} could not be stopped and removed: {}",
+                container.as_deref().unwrap_or(""),
+                error.message
             )
         });
     }
@@ -713,15 +708,7 @@ fn abandon(
 /// saying what is left.
 fn abandon_environment(id: &str, cause: String, sandbox: Option<Box<Sandbox>>) -> SdkRefusal {
     let container = sandbox.as_ref().map(|s| s.identity().to_string());
-    let left = sandbox.and_then(|mut sandbox| {
-        let removed = sandbox.stop(1).and_then(|()| sandbox.delete());
-        removed.err().map(|error| {
-            format!(
-                "its runtime {} could not be stopped and removed: {error}",
-                sandbox.identity()
-            )
-        })
-    });
+    let left = sandbox.and_then(|sandbox| crate::lifecycle::destroy::abandon(sandbox).err());
     let (code, message, removed) = match left {
         None => ("Failed", cause, container.is_some()),
         Some(left) => (

@@ -132,6 +132,7 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Edges<'s
             self.facts.serial,
             self.facts.final_size,
             self.facts.base_size,
+            false,
         )?;
         let mut done = 0;
         while done < length {

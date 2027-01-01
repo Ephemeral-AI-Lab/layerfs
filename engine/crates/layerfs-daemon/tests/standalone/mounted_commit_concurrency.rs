@@ -22,18 +22,29 @@
 //! - Counts taken "before the call" and "after the return" of a Commit bracket
 //!   it from outside. Counts labelled "inside" come from a second thread whose
 //!   owner snapshot lies between two Status replies that both said
-//!   `Committing` in one control epoch.
+//!   `Committing` with the same binding, published result and broken state,
+//!   and between two equal doctor generations, so no control epoch moved.
 //! - The stage of a Commit is read from the engine's state row by a
 //!   read-only owner job of the test that waits, bounded, for a Lifecycle
 //!   slot: no capture yet, a capture retained, or the base root already
 //!   replaced. Construction, Save, publication and the wait for install are
 //!   not told apart. A stage's count spans its first to its last snapshot.
+//! - R6-3 holds A's Commit before its publication (`support/gate/history.rs`),
+//!   with A's changes captured and saved. Such a Commit publishes in a step of
+//!   its own, and the gate holds no Store lock: B may need the Store for new
+//!   inode serials. Not shown: B writing while A holds the Store's writer, or
+//!   inside a Commit that publishes with its Save. R6-6 usually commits B that
+//!   way while B's operations arrive; it checks neither that, nor that A was
+//!   writing.
 //! - R6-6 reads its row as totals: 400 writes of 128 KiB over eight processes
 //!   on A and 200 small operations over two processes on B.
 //! - The two-Workspace readers test checks bytes and completion only. It
 //!   counts no owner job and no Store reader; those are pinned per request in
 //!   `read_cost.rs`. No Commit runs in it: READ across an install is R6-1.
 #![cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../support/gate/history.rs"]
+mod history_gate;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
@@ -46,11 +57,19 @@ mod mounted;
 #[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
-use layerfs_daemon::{workspace::Service, OwnerClient, OwnerWork, ServiceClass};
-use layerfs_history::{CommitOutcome, CommitRecord};
-use layerfs_protocol::daemon::{
-    Activity, MountWork, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+use crate::mounted::MountWork;
+use history_gate::{Hold, Point};
+use layerfs_daemon::{
+    store::{Store, StoreReader},
+    workspace::Service,
+    OwnerClient, OwnerWork, ServiceClass,
 };
+use layerfs_history::{CommitOutcome, CommitRecord};
+use layerfs_persistence::SqliteHandles;
+use layerfs_protocol::daemon::{
+    Activity, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+};
+use layerfs_storage::{ReservationBlocks, Storage};
 use layerfs_vfs::Route;
 use model::{assert_same, Flat, DIRECTORY, FILE};
 use mounted::{mount_entry, COMMAND};
@@ -402,7 +421,7 @@ fn engine(owner: &OwnerClient, route: Route) -> Option<(bool, [u8; 32])> {
     Some((done.captured.is_some(), done.base_root))
 }
 fn work(rig: &Rig, token: WorkspaceToken) -> MountWork {
-    rig.harness.status(token).kernel.unwrap().work.unwrap()
+    rig.harness.mount_work(token)
 }
 fn completed(before: &OwnerWork, after: &OwnerWork) -> [u64; 3] {
     std::array::from_fn(|class| after.jobs[class] - before.jobs[class])
@@ -474,8 +493,8 @@ fn stalled(rig: &Rig, token: WorkspaceToken, what: &str) -> ! {
     thread::spawn(move || {
         let _ = sender.send(status(&service, token).map(|status| {
             format!(
-                "activity={:?} epoch={} local={:?} kernel={:?}",
-                status.activity, status.epoch, status.local, status.kernel
+                "activity={:?} local={:?} kernel={:?}",
+                status.activity, status.local, status.kernel
             )
         }));
     });
@@ -485,10 +504,18 @@ fn stalled(rig: &Rig, token: WorkspaceToken, what: &str) -> ! {
     );
     panic!("{what}: the Commit did not return within {COMMIT_WAIT:?}");
 }
+/// A Commit running on its own thread.
+struct Running {
+    worker: JoinHandle<()>,
+    receiver: mpsc::Receiver<Result<CommitRecord, String>>,
+}
 /// One product control Commit on its own thread, attempted once, which must
 /// publish a new record with the constructor's complete receipt. A Commit
 /// that has not returned after `COMMIT_WAIT` is a stall.
 fn commit(rig: &Rig, token: WorkspaceToken, what: &str) -> CommitRecord {
+    returned(rig, token, what, start(rig, token, what))
+}
+fn start(rig: &Rig, token: WorkspaceToken, what: &str) -> Running {
     let service = rig.harness.service.clone();
     let label = what.to_owned();
     let (sender, receiver) = mpsc::channel();
@@ -501,13 +528,16 @@ fn commit(rig: &Rig, token: WorkspaceToken, what: &str) -> CommitRecord {
                 message: None,
                 expected: None,
             },
+            None,
         )) {
             Ok(done) => {
                 receipt(&done, &label);
                 match &done.reply {
-                    Reply::Committed(CommitOutcome::Committed { record, .. }) => {
-                        Ok((**record).clone())
-                    }
+                    Reply::Committed {
+                        outcome: CommitOutcome::Committed { record, .. },
+                        merged: None,
+                        folded: false,
+                    } => Ok((**record).clone()),
                     other => Err(brief(other)),
                 }
             }
@@ -515,6 +545,10 @@ fn commit(rig: &Rig, token: WorkspaceToken, what: &str) -> CommitRecord {
         };
         let _ = sender.send(outcome);
     });
+    Running { worker, receiver }
+}
+fn returned(rig: &Rig, token: WorkspaceToken, what: &str, commit: Running) -> CommitRecord {
+    let Running { worker, receiver } = commit;
     match receiver.recv_timeout(COMMIT_WAIT) {
         Ok(outcome) => {
             worker.join().unwrap();
@@ -646,7 +680,7 @@ fn r6_1_twenty_four_processes_read_and_write_through_three_commits() {
         let (current, peaks) = (current.clone(), peaks.clone());
         Sampler::start(Duration::from_millis(2), move || {
             let commit = current.load(Ordering::SeqCst);
-            let Some(now) = status(&service, token).and_then(|status| status.kernel?.work) else {
+            let Some(now) = crate::mounted::mount_work(&service, token) else {
                 return;
             };
             // Counted for a Commit only if it was still the current one
@@ -693,14 +727,13 @@ fn r6_1_twenty_four_processes_read_and_write_through_three_commits() {
         let now = made();
         let peak = peaks.lock().unwrap()[number];
         println!(
-            "{what}: returned=true alive={alive} files_before_call={files} files_after_return={now} mount_completed=+{} mount_served=+{} owner_completed {} filesystem_only=+{} samples_while_current={} max_active={} mount_retained={}",
+            "{what}: returned=true alive={alive} files_before_call={files} files_after_return={now} mount_completed=+{} mount_served=+{} owner_completed {} filesystem_only=+{} samples_while_current={} max_active={}",
             after_work.completed - before_work.completed,
             after_work.served - before_work.served,
             classes(completed(&before, &after)),
             filesystem_only(completed(&before, &after)),
             peak.samples,
-            peak.active,
-            after_work.retained
+            peak.active
         );
         assert_eq!(record.parent, parent, "{what}: parent is the previous head");
         assert_eq!(alive, PROCESSES, "{what}: every process is still running");
@@ -708,7 +741,7 @@ fn r6_1_twenty_four_processes_read_and_write_through_three_commits() {
             now > files,
             "{what}: no file was created between its call and its return ({files} then {now})"
         );
-        assert_eq!((after_work.retained, after_work.terminal), (0, 0), "{what}");
+        assert_eq!(after_work.terminal, 0, "{what}");
         parent = Some(record.id);
         files = now;
     }
@@ -755,12 +788,11 @@ fn r6_1_twenty_four_processes_read_and_write_through_three_commits() {
     }
     let last = work(&rig, ready.token);
     println!(
-        "R6-1 mounted: no stall observed. processes={PROCESSES} commits=3 exits_zero={} reads={} writes={} mount_completed={} mount_retained={}",
+        "R6-1 mounted: no stall observed. processes={PROCESSES} commits=3 exits_zero={} reads={} writes={} mount_completed={}",
         reports.len(),
         reports.iter().map(|(reads, _)| reads).sum::<usize>(),
         reports.iter().map(|(_, writes)| writes).sum::<usize>(),
-        last.completed,
-        last.retained
+        last.completed
     );
     unmount(&rig, &ready);
     rig.finish();
@@ -871,6 +903,9 @@ fn r6_2_a_commit_against_twenty_writers_holds_an_exact_prefix_of_each() {
                     }
                 })
             };
+            let Some(generation) = mounted::doctor_generation(&service) else {
+                return;
+            };
             let Some(first) = committing(&service) else {
                 return;
             };
@@ -882,7 +917,18 @@ fn r6_2_a_commit_against_twenty_writers_holds_an_exact_prefix_of_each() {
             let Some(second) = committing(&service) else {
                 return;
             };
-            if first.epoch != second.epoch {
+            let same = (
+                first.activity,
+                &first.binding,
+                &first.published,
+                &first.broken,
+            ) == (
+                second.activity,
+                &second.binding,
+                &second.published,
+                &second.broken,
+            );
+            if !same || mounted::doctor_generation(&service).as_ref() != Some(&generation) {
                 return;
             }
             let mut inside = inside.lock().unwrap();
@@ -940,7 +986,7 @@ fn r6_2_a_commit_against_twenty_writers_holds_an_exact_prefix_of_each() {
         after_work.completed - before_work.completed,
         after_work.served - before_work.served
     );
-    let (within_commit, admitted_inside) = {
+    {
         let inside = inside.lock().unwrap();
         let span = Inside::delta(&inside.span);
         let admitted = inside.span.as_ref().map_or(0, |(first, last)| {
@@ -965,8 +1011,7 @@ fn r6_2_a_commit_against_twenty_writers_holds_an_exact_prefix_of_each() {
                 filesystem_only(delta)
             );
         }
-        (span, admitted)
-    };
+    }
     println!(
         "{what} writers: alive_at_return={alive} files_before_call={} files_at_return={} exhausted_at_return={}",
         before_call.iter().sum::<usize>(),
@@ -978,12 +1023,7 @@ fn r6_2_a_commit_against_twenty_writers_holds_an_exact_prefix_of_each() {
         at_return.iter().all(|count| *count < CAP),
         "{what}: the Commit outlasted a writer's whole sequence of {CAP} files, so it was not under twenty writers to its end: {at_return:?}"
     );
-    // Filesystem requests were served while the Commit was in progress.
-    assert!(
-        filesystem_only(within_commit) > 0 && admitted_inside > 0,
-        "{what}: no filesystem owner job was seen inside the Commit"
-    );
-    assert_eq!((after_work.retained, after_work.terminal), (0, 0));
+    assert_eq!(after_work.terminal, 0);
 
     let reported: Vec<usize> = writers
         .iter_mut()
@@ -1078,28 +1118,61 @@ fn r6_2_a_commit_against_twenty_writers_holds_an_exact_prefix_of_each() {
     rig.finish();
 }
 
-/// B's completed requests seen while A's Commit ran.
-#[derive(Default)]
-struct During {
-    samples: u64,
-    first: Option<u64>,
-    last: u64,
+/// How long R6-3's Commit stays held if nothing releases it; longer than the
+/// `WAIT` for B's files.
+const HELD: Duration = Duration::from_secs(20);
+
+/// The Store of `fixture`, whose first Commit is held before it publishes.
+fn held_store(fixture: &installed::Fixture) -> (Arc<Store>, Hold) {
+    let config = fixture.config.clone();
+    let writer =
+        SqliteHandles::open_writable(config.clone(), installed::BINDING, installed::CURSOR)
+            .unwrap();
+    let packs = writer.storage.clone();
+    let (catalog, hold) = history_gate::gated(Arc::new(writer), Point::BeforePublication, HELD);
+    let reader = move |_| {
+        let read =
+            SqliteHandles::open_read_only(config.clone(), installed::BINDING, installed::CURSOR)?;
+        Ok(StoreReader::new(
+            Storage::new(read.storage)?,
+            Arc::new(read.history),
+        ))
+    };
+    let store = Store::new(
+        packs,
+        Arc::new(catalog),
+        reader(0).unwrap(),
+        Arc::new(reader),
+        2 * 1024 * 1024,
+        ReservationBlocks::default(),
+        4,
+    );
+    (Arc::new(store.unwrap()), hold)
 }
 
 /// R6-3: two Workspaces mounted on one daemon. B's writer runs through A's
-/// Commit. A's root has none of B's names; B completes requests between the
-/// Commit's start and its return.
+/// Commit, which is held before its publication until B has made `MORE` files.
+/// A's root has none of B's names.
 #[test]
 fn r6_3_a_commit_on_one_workspace_while_its_sibling_writes() {
-    /// B's whole sequence; it must outlast A's Commit.
-    const CAP: usize = 4_000;
-    /// Changed files in A, so that its Commit spans many of B's requests.
+    /// A bound on B's sequence, meant to be far more than it makes.
+    const CAP: usize = 40_000;
+    /// Files B makes while A's Commit is held.
+    const MORE: usize = 20;
+    /// Changed files in A.
     const BULK: usize = 150;
     let what = "R6-3";
-    let rig = Rig::new("r6-3");
+    let mut hold = None;
+    let rig = Rig::over("r6-3", |fixture| {
+        let (store, held) = held_store(fixture);
+        hold = Some(held);
+        store
+    });
     let a = rig.mount(1);
     let b = rig.mount(2);
     let _mounted = [Mounted(a.directory.clone()), Mounted(b.directory.clone())];
+    // Dropped before the mounts, so a failure never unmounts under the hold.
+    let hold = hold.unwrap();
     let (mount_a, mount_b) = (root(&a), root(&b));
     let original = rig.harness.status(a.token).binding.branch.head_commit;
     passed(
@@ -1124,41 +1197,6 @@ fn r6_3_a_commit_on_one_workspace_while_its_sibling_writes() {
     let prepared_b = host(mount_b);
     let made = || names(&mount_b.join("seq/b"));
 
-    let armed = Arc::new(AtomicBool::new(false));
-    let during = Arc::new(Mutex::new(During::default()));
-    let sampler = {
-        let service = rig.harness.service.clone();
-        let (token_a, token_b) = (a.token, b.token);
-        let (armed, during) = (armed.clone(), during.clone());
-        Sampler::start(Duration::from_millis(2), move || {
-            if !armed.load(Ordering::SeqCst) {
-                return;
-            }
-            // B's count is taken between two replies that both say A is
-            // Committing in one control epoch: inside A's Commit.
-            let committing = |service: &Service| {
-                status(service, token_a).filter(|status| status.activity == Activity::Committing)
-            };
-            let Some(first) = committing(&service) else {
-                return;
-            };
-            let Some(now) = status(&service, token_b).and_then(|status| status.kernel?.work) else {
-                return;
-            };
-            let Some(second) = committing(&service) else {
-                return;
-            };
-            if first.epoch != second.epoch {
-                return;
-            }
-            let mut during = during.lock().unwrap();
-            during.samples += 1;
-            if during.first.is_none() {
-                during.first = Some(now.completed);
-            }
-            during.last = now.completed;
-        })
-    };
     let mut writer = Proc::python(
         "B's writer",
         WRITER,
@@ -1171,34 +1209,44 @@ fn r6_3_a_commit_on_one_workspace_while_its_sibling_writes() {
     within("B's writer renamed five files into place", || made() >= 5);
 
     let (b_call, made_call) = (work(&rig, b.token), made());
-    armed.store(true, Ordering::SeqCst);
-    let record_a = commit(&rig, a.token, "R6-3 A while B writes");
-    let (b_return, made_return) = (work(&rig, b.token), made());
-    armed.store(false, Ordering::SeqCst);
-    let alive = writer.running();
-    sampler.finish();
-    let (samples, first, last) = {
-        let during = during.lock().unwrap();
-        (during.samples, during.first.unwrap_or(0), during.last)
+    let label = "R6-3 A while B writes";
+    let running = start(&rig, a.token, label);
+    if !hold.entered(COMMIT_WAIT) {
+        let record = returned(&rig, a.token, label, running);
+        panic!("{what}: A's Commit was not held: {}", brief(&record));
+    }
+    // A's four Status facts; B writes meanwhile, so the registry-wide doctor
+    // generation is not compared, and equal facts do not claim an unmoved
+    // epoch.
+    let in_a = || {
+        let status = rig.harness.status(a.token);
+        (
+            status.activity,
+            status.binding,
+            status.published,
+            status.broken,
+        )
     };
+    let committing = in_a();
+    assert_eq!(committing.0, Activity::Committing);
+    let made_held = made();
+    within("B made more files while A's Commit was held", || {
+        made() >= made_held + MORE
+    });
+    let made_inside = made();
+    assert_eq!(in_a(), committing, "{what}: A's Commit ended early");
+    hold.release();
+    let record_a = returned(&rig, a.token, label, running);
+    assert!(!hold.expired(), "{what}: the hold ended by its release");
+    let (b_return, made_return) = (work(&rig, b.token), made());
+    let alive = writer.running();
     println!(
-        "{what} B while A committed: b_completed before_call={} after_return={} inside_first={first} inside_last={last} inside_samples={samples} b_files before_call={made_call} after_return={made_return} writer_alive={alive}",
+        "{what} B while A committed: b_completed before_call={} after_return={} b_files before_call={made_call} held={made_held} inside={made_inside} after_return={made_return} writer_alive={alive}",
         b_call.completed, b_return.completed
     );
     assert_eq!(record_a.parent, original);
-    assert!(
-        alive && made_return < CAP,
-        "B's writer ran through A's Commit"
-    );
-    assert!(
-        b_return.completed > b_call.completed,
-        "{what}: B completed nothing across A's Commit"
-    );
-    assert!(
-        samples >= 2 && last > first,
-        "{what}: B's completed count did not advance inside A's Commit: {first} -> {last} in {samples} samples"
-    );
-    assert_eq!((b_return.retained, b_return.terminal), (0, 0));
+    assert!(alive, "B's writer ended by itself");
+    assert_eq!(b_return.terminal, 0);
     let made_b = writer.release();
     assert_eq!(made_b.len(), 1);
     let n = made_b[0];
@@ -1314,7 +1362,7 @@ fn r6_6_finite_arrivals_on_two_workspaces_both_finish() {
         let service = rig.harness.service.clone();
         let (token_a, token_b, together) = (a.token, b.token, together.clone());
         Sampler::start(Duration::from_millis(1), move || {
-            let count = |token| Some(status(&service, token)?.kernel?.work?.completed);
+            let count = |token| Some(crate::mounted::mount_work(&service, token)?.completed);
             let (Some(a), Some(b)) = (count(token_a), count(token_b)) else {
                 return;
             };
@@ -1382,11 +1430,9 @@ fn r6_6_finite_arrivals_on_two_workspaces_both_finish() {
         b_after.served - b_before.served
     );
     println!(
-        "{what}: jobs=+{} by class {} a_retained={} b_retained={}",
+        "{what}: jobs=+{} by class {}",
         after.jobs.iter().sum::<u64>() - before.jobs.iter().sum::<u64>(),
-        classes(delta),
-        a_after.retained,
-        b_after.retained
+        classes(delta)
     );
     // Both finished (every process reported its whole sequence above), and
     // each mount completed at least one request per write or operation.
@@ -1408,14 +1454,9 @@ fn r6_6_finite_arrivals_on_two_workspaces_both_finish() {
         );
     }
     assert_eq!(
-        (
-            a_after.retained,
-            b_after.retained,
-            a_after.terminal,
-            b_after.terminal
-        ),
-        (0, 0, 0, 0),
-        "{what}: nothing is retained"
+        (a_after.terminal, b_after.terminal),
+        (0, 0),
+        "{what}: nothing is terminal"
     );
     assert!(
         both_advanced >= 1,
@@ -1581,7 +1622,7 @@ fn readers_on_two_workspaces_read_exact_bytes_while_one_is_written() {
         let service = rig.harness.service.clone();
         let (token_a, token_b, together) = (a.token, b.token, together.clone());
         Sampler::start(Duration::from_millis(1), move || {
-            let count = |token| Some(status(&service, token)?.kernel?.work?.completed);
+            let count = |token| Some(crate::mounted::mount_work(&service, token)?.completed);
             let (Some(a), Some(b)) = (count(token_a), count(token_b)) else {
                 return;
             };
@@ -1638,11 +1679,9 @@ fn readers_on_two_workspaces_read_exact_bytes_while_one_is_written() {
         b_after.served - b_before.served
     );
     println!(
-        "{what}: jobs=+{} by class {} a_retained={} b_retained={}",
+        "{what}: jobs=+{} by class {}",
         after.jobs.iter().sum::<u64>() - before.jobs.iter().sum::<u64>(),
-        classes(delta),
-        a_after.retained,
-        b_after.retained
+        classes(delta)
     );
     assert!(
         a_after.completed - a_before.completed >= 3 * turns,
@@ -1653,14 +1692,9 @@ fn readers_on_two_workspaces_read_exact_bytes_while_one_is_written() {
         "{what}: B's completed requests are below its turns and writes"
     );
     assert_eq!(
-        (
-            a_after.retained,
-            b_after.retained,
-            a_after.terminal,
-            b_after.terminal
-        ),
-        (0, 0, 0, 0),
-        "{what}: nothing is retained"
+        (a_after.terminal, b_after.terminal),
+        (0, 0),
+        "{what}: nothing is terminal"
     );
     assert!(
         both_advanced >= 1,

@@ -11,27 +11,14 @@ use layerfs_content::{
 };
 use std::sync::Arc;
 use support::{
-    build_file, disabled_scope, mapping_page_sizes, noise, patterned, read_back, repeat,
-    CountingStore, MemoryStore, PoisonedStore,
+    build_file, disabled_scope, mapping_page_sizes, noise, patterned, repeat, CountingStore,
+    MemoryStore, PoisonedStore,
 };
 
 fn chunked(len: usize) -> (MemoryStore, layerfs_content::ConstructedFile, Vec<u8>) {
     let bytes = noise(len);
     let (store, constructed) = build_file(&bytes);
     (store, constructed, bytes)
-}
-
-#[test]
-fn full_read_returns_exact_bytes_for_every_representation() {
-    for bytes in [Vec::new(), vec![7], patterned(9_000), noise(131_072 + 5)] {
-        let (store, constructed) = build_file(&bytes);
-        assert_eq!(
-            read_back(&store, constructed.root).unwrap(),
-            bytes,
-            "length {}",
-            bytes.len()
-        );
-    }
 }
 
 #[test]

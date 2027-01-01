@@ -30,7 +30,7 @@ use std::{
 /// How long the reply stays held once the Commit was sent, unless the Commit
 /// answers first. A drain that does not wait answers in milliseconds; one that
 /// does has no answer to give before the release, however long this is.
-const COMMIT_RUNS: Duration = Duration::from_secs(1);
+const COMMIT_RUNS: Duration = Duration::from_millis(300);
 /// Both the change and the Commit end in milliseconds after the release. This
 /// only bounds ones that do not.
 const END: Duration = Duration::from_secs(20);
@@ -50,13 +50,16 @@ fn commit_during<T: Send + 'static>(
     let (service, token) = (rig.harness.service.clone(), ready.token);
     let (send, answer) = mpsc::channel();
     thread::spawn(move || {
-        let _ = send.send(service.execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        })));
+        let _ = send.send(service.execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        )));
     });
     let early = answer.recv_timeout(COMMIT_RUNS).ok();
     drop(hold);

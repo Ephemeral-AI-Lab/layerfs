@@ -17,6 +17,7 @@
 use crate::backup::bucket::pieces;
 use crate::backup::bucket::registry::store_object;
 use crate::backup::bucket::{progress, Driver, RemoteError};
+use crate::backup::copy::guard::{exists, refuse_open, sidecar, Verified, SIDECARS};
 use crate::backup::copy::heads::heads;
 use crate::backup::copy::object::BINDING;
 use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
@@ -26,12 +27,6 @@ use layerfs_store_service::store::open::open_store_observed;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-
-/// SQLite's sidecars of a Store in WAL mode. On Linux, where a pull runs,
-/// each exists while the Store is open and the last opener to close removes
-/// both. (macOS's system SQLite keeps empty ones; the kernel guard refuses
-/// a pull there before this check.)
-const SIDECARS: [&str; 2] = ["-wal", "-shm"];
 
 /// What a load installed: a new Store and the binding it opens with.
 #[derive(Debug)]
@@ -105,37 +100,6 @@ impl std::fmt::Display for PullFailure {
     }
 }
 
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
-fn exists(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// Refuses when the local Store `target` is open. Every opener (a daemon,
-/// so every mounted Workspace, and an SDK process or worker) holds SQLite's
-/// sidecars while it has the Store open.
-fn refuse_open(target: &Path) -> Result<(), String> {
-    for suffix in SIDECARS {
-        if exists(&sidecar(target, suffix)).map_err(|e| e.to_string())? {
-            return Err(format!(
-                "the local Store {} is open (its {suffix} exists): a daemon, a mounted \
-                 Workspace or an SDK or worker process holds it; stop them first (the macOS \
-                 worker closes a Store after a quiet minute) and pull again",
-                target.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Loads the remote Store file `file` from `driver` into the new Store
 /// `destination`, which must not exist. The binding comes from the remote
 /// file (recorded by push); `cursor_key` is the new Store's own cursor
@@ -147,7 +111,7 @@ pub fn load(
     destination: &Path,
     cursor_key: [u8; 32],
 ) -> Result<Loaded, PullFailure> {
-    fetch(driver, file, destination, cursor_key)
+    fetch(driver, file, destination, cursor_key, true).map(|(loaded, _)| loaded)
 }
 
 /// Runs the format chain on the private download at `path`, which no one
@@ -202,15 +166,17 @@ fn remote_binding(metadata: &crate::backup::bucket::Metadata) -> Result<Option<V
         .ok_or_else(|| format!("the remote Store's {BINDING} is malformed"))
 }
 
-/// Downloads, verifies, opens and installs a new Store.
-fn fetch(
+/// Downloads, verifies, opens and installs a new Store. A replacement
+/// reports install itself, once it can identify the verified download.
+pub(crate) fn fetch(
     driver: &dyn Driver,
     name: &str,
     destination: &Path,
     cursor_key: [u8; 32],
-) -> Result<Loaded, PullFailure> {
+    report_install: bool,
+) -> Result<(Loaded, fs::File), PullFailure> {
     let mut left = None;
-    let result = (|| -> Result<Loaded, Cause> {
+    let result = (|| -> Result<_, Cause> {
         let text = |error: io::Error| error.to_string();
         let object = store_object(name)?;
         // as install_local: the Store's own directory (`0700` when absent),
@@ -245,12 +211,25 @@ fn fetch(
         left = Some(temporary.clone());
         let moved = pieces::download(driver, &object, &mut file).map_err(Cause::remote)?;
         file.flush().map_err(text)?;
-        drop(file);
+        // Keep the downloaded inode alive until the caller has published
+        // it. A substituted path cannot reuse its inode during verification.
         if progress::stopped() {
             return Err(Cause::stop("stopped"));
         }
         // The verified bytes must open as this Store before they are
         // installed; closing it removes the sidecars it created.
+        let pin = || Verified::new(file.metadata().map_err(text)?).map_err(|e| e.message);
+        let check = |expected| -> Result<(), Cause> {
+            let current = Verified::new(fs::symlink_metadata(&temporary).map_err(text)?)
+                .map_err(|e| e.message)?;
+            if current != expected {
+                return Err("the downloaded Store changed during progress"
+                    .to_owned()
+                    .into());
+            }
+            Ok(())
+        };
+        let downloaded = pin()?;
         progress::begin("verify", None);
         if progress::stopped() {
             return Err(Cause::stop("stopped"));
@@ -259,6 +238,8 @@ fn fetch(
         // private download first, by the chain `store upgrade` runs (#804);
         // one the chain does not take (schema version 1, a newer build's)
         // is refused in the engine's words
+        check(downloaded)?;
+        refuse_open(&temporary)?;
         let upgrade = upgrade_download(&temporary)?;
         if progress::stopped() {
             return Err(Cause::stop("stopped"));
@@ -280,10 +261,16 @@ fn fetch(
                 return Err(format!("the pulled Store kept its {suffix} after closing").into());
             }
         }
-        progress::begin("install", None);
+        let verified = pin()?;
+        if report_install {
+            progress::begin("install", None);
+        }
         if progress::stopped() {
             return Err(Cause::stop("stopped"));
         }
+        check(verified)?;
+        refuse_open(&temporary)?;
+        refuse_open(&target)?;
         // a link fails if anything appeared at the target: never replaced
         fs::hard_link(&temporary, &target).map_err(|error| {
             format!(
@@ -299,15 +286,18 @@ fn fetch(
                 temporary.display()
             )
         })?;
-        Ok(Loaded {
-            binding,
-            bytes: moved.bytes,
-            sha256: moved.sha256,
-            pieces: moved.pieces,
-            heads: digest,
-            sqlite: remote_sqlite(&stat.metadata),
-            upgrade,
-        })
+        Ok((
+            Loaded {
+                binding,
+                bytes: moved.bytes,
+                sha256: moved.sha256,
+                pieces: moved.pieces,
+                heads: digest,
+                sqlite: remote_sqlite(&stat.metadata),
+                upgrade,
+            },
+            file,
+        ))
     })();
     result.map_err(|cause| PullFailure {
         stopped: cause.stopped,

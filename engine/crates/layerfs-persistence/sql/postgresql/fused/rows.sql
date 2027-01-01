@@ -24,7 +24,7 @@ FROM added WHERE store_totals.id=1+(abs(pg_backend_pid())%64) AND (added.n<>0 OR
 values_ AS (INSERT INTO {s}.inode_value_block(first_ordinal,last_ordinal,body) 
 SELECT n.f,n.l,n.b FROM unnest($9::bigint[],$18::bigint[],$10::bytea[]) n(f,l,b) WHERE NOT EXISTS (
 SELECT 1 FROM {s}.inode_value_block x WHERE x.first_ordinal=(SELECT max(y.first_ordinal) FROM {s}.inode_value_block y 
-WHERE y.first_ordinal<=n.l) AND x.last_ordinal>=n.f) RETURNING first_ordinal), 
+WHERE y.first_ordinal<=n.l) AND x.last_ordinal>=n.f OFFSET 0) RETURNING first_ordinal), 
 released AS (UPDATE {s}.store_policy SET next_ordinal=$11::bigint WHERE $13::boolean AND id=1 AND next_ordinal=$11::bigint+$12::bigint), 
 signed AS (INSERT INTO {s}.content_signature(slot,stamp,object_id,signature) 
 SELECT * FROM unnest($14::bigint[],$15::bigint[],$16::bytea[],$17::bytea[]) 

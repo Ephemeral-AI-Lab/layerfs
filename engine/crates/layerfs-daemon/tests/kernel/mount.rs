@@ -1,12 +1,12 @@
 //! Real kernel mounts: Ready evidence, complete-root reads through ordinary
-//! filesystem calls, remaining refusals, reversible Busy and full normal drain.
+//! filesystem calls, remaining refusals, and full teardown.
 #![cfg(target_os = "linux")]
 use crate::fixture;
 use crate::mounted;
 use crate::mutating;
-use layerfs_daemon::workspace::{Failure, Service};
+use layerfs_daemon::workspace::{Failure, KernelServing, Service};
 use layerfs_history::BranchId;
-use layerfs_protocol::daemon::{Activity, ControlCode, MountPhase, Reply, Request};
+use layerfs_protocol::daemon::{Activity, ControlCode, Reply, Request};
 use mounted::{mount_entry, until, Harness, COMMAND};
 use nix::{errno::Errno, fcntl::OFlag};
 use std::{
@@ -129,11 +129,10 @@ fn lookups(h: &Harness, through: layerfs_protocol::daemon::WorkspaceToken) -> u6
 #[test]
 fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
     let (f, h) = harness("-ready");
-    let helper = h.bind(1);
-    let token = h.bind(2);
-    assert_eq!(h.phase(token), MountPhase::Unattached);
-    let before = lookups(&h, token);
-    let ready = h.attach(token);
+    let helper = h.mount(1).token;
+    let before = lookups(&h, helper);
+    let ready = h.mount(2);
+    let token = ready.token;
     let root = Path::new(&ready.directory);
     assert_eq!(root, h.mounts.join(token.namespace.to_string()));
     // Ready evidence: kernel mount, negotiated profile and the loop serving.
@@ -170,14 +169,14 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
     let status = h.status(token);
     assert_eq!(status.activity, Activity::Idle);
     let kernel = status.kernel.unwrap();
-    assert_eq!(kernel.phase, MountPhase::Ready);
+    assert!(kernel.mounted);
     assert_eq!(kernel.ready.as_ref(), Some(&ready));
-    let work = kernel.work.unwrap();
+    let work = h.mount_work(token);
     assert_eq!(
         (work.loops_configured, work.loops_entered, work.loops_exited),
         (LOOPS, LOOPS, 0)
     );
-    assert_eq!((work.active, work.retained), (0, 0));
+    assert_eq!(work.active, 0);
 
     let (paths, regular) = complete_root(&f, root);
     mutating::refusals(root);
@@ -201,41 +200,18 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
     let backing = command(COMMAND, "cat", &f.directory.join("overlay.sqlite"));
     println!("BACKING_READ_BY_COMMAND status={:?}", backing.status.code());
 
-    let served = h.status(token).kernel.unwrap().work.unwrap();
+    let served = h.mount_work(token);
     // FLUSH, FSYNC and FSYNCDIR are refused once each with ENOSYS, beside
     // the two remaining refusals of `mutating::refusals`; symlink LINK now
     // succeeds and is proven separately. None is an inline reply.
     assert!(served.served > 0 && served.refused >= 5, "{served:?}");
-    assert_eq!((served.terminal, served.retained), (0, 0));
+    assert_eq!(served.terminal, 0);
     assert!(lookups(&h, token) > before);
     println!(
         "KERNEL_READY paths={paths} regular_bytes={regular} receipt={receipt:?} entry={entry:?} served={served:?}"
     );
 
-    // Reversible probe: each retained reference makes the kernel answer Busy,
-    // the Workspace stays Ready and no terminal error reaches any holder.
     let held = File::open(root.join(".git/index")).unwrap();
-    let busy = |what: &str| match h.try_unmount(token) {
-        Err(Failure::Kernel(failure)) => {
-            assert_eq!(
-                (failure.code, failure.phase),
-                (ControlCode::Busy, "unmount:kernel"),
-                "{what}"
-            );
-            let status = h.status(token);
-            assert_eq!(status.activity, Activity::Idle);
-            let kernel = status.kernel.unwrap();
-            assert_eq!(kernel.phase, MountPhase::Ready);
-            assert!(!kernel.detached);
-            assert_eq!(kernel.ready.unwrap().receipt, receipt, "same connection");
-            assert_eq!(
-                fs::read(root.join("ignored.bin")).unwrap(),
-                fixture::FILES[6].1
-            );
-        }
-        other => panic!("{what}: {other:?}"),
-    };
-    busy("open descriptor");
     let mut bytes = [0; 9];
     held.read_exact_at(&mut bytes, 0).unwrap();
     assert_eq!(&bytes, b"git-index");
@@ -245,7 +221,6 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
         .custom_flags(OFlag::O_PATH.bits())
         .open(root.join("output"))
         .unwrap();
-    busy("O_PATH descriptor");
     drop(path_only);
     let mut resident = Command::new("sleep")
         .arg("30")
@@ -255,7 +230,6 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    busy("working directory of a running command");
     // The command is the runtime's to end; the filesystem killed nothing.
     assert!(resident.try_wait().unwrap().is_none());
     resident.kill().unwrap();
@@ -268,14 +242,8 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
         "KERNEL_UNMOUNT lookup_owner_details={held} receipt={:?}",
         done.kernel
     );
-    for request in [Request::Status(token), Request::Attach(token)] {
-        assert!(matches!(
-            h.service.execute_control(&request),
-            Err(Failure::Rejected(ControlCode::Missing, _))
-        ));
-    }
     assert!(matches!(
-        h.service.execute_control(&Request::Locate(token.workspace)),
+        h.service.execute_control(&Request::Status(token)),
         Err(Failure::Rejected(ControlCode::Missing, _))
     ));
     // Indexed retirement and namespace deletion finish as bounded owner work.
@@ -283,38 +251,93 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
         h.engine(helper).namespaces == 1 && lookups(&h, helper) <= before
     });
     assert!(matches!(
-        h.try_unmount(helper).unwrap().reply,
-        Reply::Unmounted(_)
+        h.release(helper).unwrap().reply,
+        Reply::ForceUnmounted(done) if done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
     ));
     h.stop();
     f.cleanup();
 }
 
 #[test]
-fn attach_refusals_have_no_effect_and_a_failed_attach_returns_to_unattached() {
-    let (f, h) = harness("-refusal");
-    let helper = h.bind(1);
-    let token = h.bind(2);
-    // A control-only Service has no kernel half to report or attach.
-    let plain = Service::new(f.opened.store.clone(), &h.owner);
-    assert!(matches!(
-        plain.execute_control(&Request::Attach(token)),
-        Err(Failure::Rejected(ControlCode::Invalid, _))
+fn a_missing_abort_control_unwinds_the_mount_before_ready() {
+    unavailable_abort_control("-no-abort", 0, "FUSE abort control unavailable");
+}
+
+#[test]
+fn stacked_abort_controls_unwind_the_mount_before_ready() {
+    unavailable_abort_control("-stacked-abort", 2, "multiple mounts at the same path");
+}
+
+fn unavailable_abort_control(label: &str, layers: usize, detail: &str) {
+    use nix::mount::{mount, umount, MsFlags};
+
+    struct Bind<'a>(&'a Path);
+    impl Drop for Bind<'_> {
+        fn drop(&mut self) {
+            umount(self.0).unwrap();
+        }
+    }
+
+    let (f, mut h) = harness(label);
+    let control = f.directory.join("test-fusectl");
+    let mut binds = Vec::new();
+    if layers > 0 {
+        fs::create_dir(&control).unwrap();
+        for _ in 0..layers {
+            mount(
+                Some(mounted::fusectl::CONNECTIONS),
+                &control,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .unwrap();
+            binds.push(Bind(&control));
+        }
+    }
+    let mut config = h.serving.config().clone();
+    config.control = control.clone();
+    h.serving = Arc::new(KernelServing::start(config).unwrap());
+    h.service = Arc::new(Service::with_kernel(
+        f.opened.store.clone(),
+        &h.owner,
+        h.serving.clone(),
     ));
-    drop(plain);
-    let stale = layerfs_protocol::daemon::WorkspaceToken {
-        namespace: token.namespace + 1000,
-        ..token
+    let directory = h.mounts.join("1");
+    let Err(Failure::Kernel(failure)) = h.try_mount_options(1, Default::default()) else {
+        panic!("expected Mount to refuse the unavailable control");
+    };
+    assert_eq!(
+        (failure.code, failure.phase),
+        (ControlCode::Failed, "attach:abort")
+    );
+    drop(binds);
+    assert!(mount_entry(control.to_str().unwrap()).is_none());
+    assert!(failure.detail.contains(detail), "{failure:?}");
+    assert!(mount_entry(directory.to_str().unwrap()).is_none());
+    assert!(!directory.exists());
+    // Daemon rolled back the binding synchronously before answering.
+    let token = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: layerfs_history::WorkspaceId::from_authority([1; 32]).unwrap(),
+        namespace: 1,
     };
     assert!(matches!(
-        h.try_attach(stale),
-        Err(Failure::Rejected(ControlCode::Invalid, _))
+        h.service.execute_control(&Request::Status(token)),
+        Err(Failure::Rejected(ControlCode::Missing, _))
     ));
-    // The mount directory must be created by this attach; an existing path is
-    // refused before any device or mount effect.
-    let directory = h.mounts.join(token.namespace.to_string());
+    h.stop();
+    f.cleanup();
+}
+
+#[test]
+fn mount_refusals_have_no_effect_and_a_failed_mount_rolls_back_the_binding() {
+    let (f, h) = harness("-refusal");
+    let helper = h.mount(1).token;
+    // The mount directory must be created by this mount; an existing path is
+    // refused before any device or mount effect and rolls back the fresh bind.
+    let directory = h.mounts.join("2");
     fs::create_dir(&directory).unwrap();
-    match h.try_attach(token) {
+    match h.try_mount_options(2, Default::default()) {
         Err(Failure::Kernel(failure)) => {
             assert_eq!(
                 (failure.code, failure.phase),
@@ -323,41 +346,47 @@ fn attach_refusals_have_no_effect_and_a_failed_attach_returns_to_unattached() {
             );
 
             let evidence = format!("{:?}", failure.evidence);
-            assert!(evidence.contains("Directory") && evidence.contains("mounted: false"));
+            assert!(evidence.contains("phase: Directory"), "{evidence}");
+            assert!(evidence.contains("teardown: None"), "{evidence}");
+            assert!(evidence.contains("helper_unsettled: false"), "{evidence}");
         }
         other => panic!("{other:?}"),
     }
     assert!(mount_entry(directory.to_str().unwrap()).is_none());
     assert!(directory.exists(), "a foreign directory is never removed");
-    let status = h.status(token);
-    assert_eq!(status.activity, Activity::Idle);
-    assert_eq!(status.kernel.unwrap().phase, MountPhase::Unattached);
+    let rolled_back = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: layerfs_history::WorkspaceId::from_authority([2; 32]).unwrap(),
+        namespace: 2,
+    };
+    assert!(matches!(
+        h.service.execute_control(&Request::Status(rolled_back)),
+        Err(Failure::Rejected(ControlCode::Missing, _))
+    ));
     fs::remove_dir(&directory).unwrap();
     // The released engine owner retires as bounded maintenance; a later
-    // explicit Attach is a new operation with a new mount incarnation.
-    until("failed attach owner retired", || {
+    // explicit Mount with the same WorkspaceId succeeds cleanly.
+    until("failed mount owner retired", || {
         h.engine(helper).maintenance_targets == 0
     });
-    let ready = h.attach(token);
-    assert_eq!(Path::new(&ready.directory), directory);
-    match h.try_attach(token) {
-        Err(Failure::Kernel(failure)) => assert_eq!(
-            (failure.code, failure.phase),
-            (ControlCode::Invalid, "attach:admission")
-        ),
-        other => panic!("{other:?}"),
-    }
+    let ready = h.mount(2);
+    let token = ready.token;
+    let mounted_dir = Path::new(&ready.directory);
+    assert_eq!(mounted_dir, h.mounts.join(token.namespace.to_string()));
+    assert!(matches!(
+        h.try_mount_options(2, Default::default()),
+        Err(Failure::Rejected(ControlCode::Busy, _))
+    ));
     assert_eq!(h.status(token).kernel.unwrap().ready, Some(ready.clone()));
     assert_eq!(
-        fs::read(directory.join("node_modules/pkg/index.js")).unwrap(),
+        fs::read(mounted_dir.join("node_modules/pkg/index.js")).unwrap(),
         fixture::FILES[3].1
     );
     assert_eq!(
-        OsString::from(directory.join("opaque").read_link().unwrap()).as_bytes(),
+        OsString::from(mounted_dir.join("opaque").read_link().unwrap()).as_bytes(),
         fixture::LINKS[4].1
     );
     h.unmount(&ready);
-    h.try_unmount(helper).unwrap();
+    h.release(helper).unwrap();
     h.stop();
     f.cleanup();
 }
@@ -388,7 +417,7 @@ fn two_workspaces_mount_and_unmount_independently() {
     }
     // One mount's terminal drain leaves the other fully usable.
     h.unmount(&first);
-    assert_eq!(h.phase(second.token), MountPhase::Ready);
+    assert!(h.mounted(second.token));
     complete_root(&fixture, Path::new(&second.directory));
     h.unmount(&second);
     h.stop();

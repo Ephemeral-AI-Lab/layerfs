@@ -106,7 +106,7 @@ gh pr create --repo <owner>/<repo> --head <task> --base main --title '<title>' -
   of what was pushed.
 - **A LayerFS repository** (layerfs, dsh-layerfs, layerfs-project) needs
   evidence and trailers in this commit: follow
-  [contribute-to-layerfs](../../contribute-to-layerfs/references/pr.md#make-the-evidence)
+  [contribute-to-layerfs](../../contribute-to-layerfs/contribute/pull-request.md#make-the-evidence)
   from "Make the evidence", before the git commit. A documentation-only
   change needs neither.
 - Without write access, push to your fork and pass
@@ -157,7 +157,7 @@ mkdir -p <dir>
 layerfs workspace mount --caller <caller> <project> sync-<date> --host --path <dir> --name sync-<date> || exit
 git -C <dir> pull --ff-only origin main
 layerfs workspace commit --caller <caller> host:sync-<date> -m "sync from upstream $(git -C <dir> rev-parse HEAD)" || exit
-layerfs workspace unmount --caller <caller> host:sync-<date> --discard
+layerfs workspace unmount --caller <caller> host:sync-<date>
 layerfs branch publish --caller <caller> <project> sync-<date> --expected "$H" || exit
 ```
 

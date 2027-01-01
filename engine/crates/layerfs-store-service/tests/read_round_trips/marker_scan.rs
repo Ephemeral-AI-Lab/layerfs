@@ -10,8 +10,7 @@
 //!
 //! The PostgreSQL arm needs `LAYERFS_TEST_POSTGRES_URL` (NOT_RUN without it).
 //! `MARKER_SCAN_MIB` (default `16`) sets the file size and `MARKER_SCAN_SHAPES`
-//! (default every shape) the shapes, as in the Content probe
-//! (`layerfs-content` `tests/compare/marker_probe.rs`); `MARKER_SCAN_TEXT=noise`
+//! (default every shape) the shapes; `MARKER_SCAN_TEXT=noise`
 //! fills lines with letters that compress little, so a 1 MiB group spans
 //! several packs (#272 P1b). Each case prints one
 //! `MARKER_SCAN` JSON line; on Linux it includes the scan's resident peak

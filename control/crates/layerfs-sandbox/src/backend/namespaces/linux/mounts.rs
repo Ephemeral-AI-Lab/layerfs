@@ -83,6 +83,31 @@ pub(crate) fn table(text: &str) -> Vec<(u64, PathBuf, String)> {
     found
 }
 
+/// LayerFS's own FUSE mounts (source `layerfs`) a `mountinfo` table's text
+/// names at or under `directory`, each with its mount id and its
+/// connection's number in the kernel's FUSE control files: the minor of its
+/// anonymous device.
+pub fn fuse_under(text: &str, directory: &Path) -> Vec<(u64, PathBuf, u32)> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let kind = (fields.iter())
+            .position(|field| *field == "-")
+            .and_then(|separator| fields.get(separator + 1..separator + 3));
+        let [id, _, device, _, point, ..] = fields[..] else {
+            continue;
+        };
+        let number = device.strip_prefix("0:").and_then(|n| n.parse().ok());
+        let point = PathBuf::from(unescape(point));
+        if let (Some(["fuse", "layerfs"]), Ok(id), Some(number)) = (kind, id.parse(), number) {
+            if point.starts_with(directory) {
+                found.push((id, point, number));
+            }
+        }
+    }
+    found
+}
+
 fn unescape(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

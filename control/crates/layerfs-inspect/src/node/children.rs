@@ -414,7 +414,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Sandbox `record`'s Workspaces: from the home for a machine whose
-    /// calls run here and a Sandbox reached directly; otherwise one inspect
+    /// calls run here; otherwise one inspect
     /// `workspaces` read of its machine's worker, once per Sandbox, never
     /// sent while the Sandbox is blocked (its machine is not ready).
     fn workspaces(&self, records: &Records, record: &SandboxRecord) -> Result<Vec<Listed>> {
@@ -434,7 +434,7 @@ impl<'a> Reader<'a> {
             Some(machine) => record.status(&machine.state),
             None => State::Ready,
         };
-        if here || layerfs_sandbox::route::direct::forwarded(record) {
+        if here {
             match workspaces::read(self.home, name, &|| false) {
                 Ok((found, _)) => Ok(found),
                 Err(refusal) => Err(refusal),

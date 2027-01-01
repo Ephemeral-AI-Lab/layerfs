@@ -9,9 +9,8 @@
 
 use crate::support;
 
-use layerfs_content::{
-    apply_edits, construct_bytes, ConstructionPolicy, Edit, EditRequest, EditSource, ObjectId,
-};
+use layerfs_content::{construct_bytes, ConstructionPolicy, Edit, ObjectId};
+use support::edits::{apply_edits, EditRequest};
 use support::{
     disabled_scope, edits::Edits, edits::Parts, noise, patterned, read_back, MemoryStore,
 };
@@ -173,34 +172,6 @@ fn a_chunked_update_matches_the_model() {
             Edit::overwrite(300_000, 301_000),
         ],
         false,
-    );
-}
-
-#[test]
-fn conversions_match_the_model_and_their_fresh_construction() {
-    let cutoff = 131_072_usize;
-    let small = patterned(cutoff - 1);
-    let large = noise(cutoff + 50_000);
-    // Small -> small and small -> large are constructed as whole objects or through
-    // the complete builder, so a fresh construction is the oracle for both.
-    expect_model(
-        "small to small",
-        &small,
-        vec![Edit::overwrite(10, 20)],
-        true,
-    );
-    expect_model(
-        "small to large",
-        &small,
-        vec![Edit::insert(500, cutoff as u64)],
-        true,
-    );
-    // Large -> small assembles retained ranges into one whole object.
-    expect_model(
-        "large to small",
-        &large,
-        vec![Edit::delete(1_000, large.len() as u64 - 1_000)],
-        true,
     );
 }
 

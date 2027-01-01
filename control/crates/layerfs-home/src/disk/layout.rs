@@ -19,7 +19,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// The layout this build writes.
-pub const LAYOUT_VERSION: i64 = 4;
+pub const LAYOUT_VERSION: i64 = 5;
 
 /// What `layerfs.json` holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +114,7 @@ fn marked(home: &Path) -> Result<Option<Layout>, SdkRefusal> {
         return Ok(None);
     };
     Ok(Some(match value.get_int("layout") {
-        Some(version @ (3 | LAYOUT_VERSION)) => match parse(&value, version) {
+        Some(version @ (3 | 4 | LAYOUT_VERSION)) => match parse(&value, version) {
             Some(file) => {
                 if version == 3 {
                     super::native_names::check(home)?;
@@ -280,10 +280,11 @@ fn has_init_copy(dir: &Path) -> bool {
     })
 }
 
-/// The fix for a machine's worker root mistaken for a home: name the real
-/// home instead. It never moves or initializes the root.
+/// The fix for a machine's worker root mistaken for a home: drop the
+/// [`ROOT_ENV`](super::root::ROOT_ENV) that names it, so the call opens the
+/// default root's home. It never moves or initializes the root.
 pub fn worker_root_fix() -> &'static str {
-    "unset LAYERFS_HOME"
+    "unset LAYERFS_ROOT"
 }
 
 /// The refusal of a machine's worker root mistaken for a home:
@@ -292,7 +293,7 @@ pub fn worker_root(root: &Path) -> SdkRefusal {
     let refusal = refused(
         "Unsupported",
         format!(
-            "{} is a machine's worker root, not a LayerFS home; this build writes nothing in it: point LAYERFS_HOME at your home",
+            "{} is a machine's worker root, not a LayerFS home; this build writes nothing in it: point LAYERFS_ROOT at your LayerFS root",
             root.display()
         ),
     );

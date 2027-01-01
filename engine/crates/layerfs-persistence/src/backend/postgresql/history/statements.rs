@@ -25,12 +25,6 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
         "gc_tuple_read" => Ok(include_str!(
             "../../../../sql/postgresql/gc/mark/tuple_read.sql"
         )),
-        "removal_totals" => Ok(include_str!(
-            "../../../../sql/postgresql/history/removal/totals.sql"
-        )),
-        "history_remove_unreachable_totals" => Ok(include_str!(
-            "../../../../sql/postgresql/gc/unreachable_removal/totals.sql"
-        )),
         // The shared closure joins each round's new nodes to every history
         // edge, so a chain of n unpublished Commits costs n scans of the edge
         // set. This text follows each new node's own row by primary key.
@@ -47,6 +41,9 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
         )),
         "gc_lock_xact_exclusive" => Ok(include_str!(
             "../../../../sql/postgresql/gc/lock_xact_exclusive.sql"
+        )),
+        "gc_mount_preview" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/intent/mount_preview.sql"
         )),
         "gc_advisory_holder" => Ok(include_str!(
             "../../../../sql/postgresql/gc/advisory_holder.sql"
@@ -109,11 +106,21 @@ pub(crate) fn qualified(key: &str) -> Option<&'static str> {
         "commit_commit_by_id" => Some(include_str!(
             "../../../../sql/postgresql/history/node/commit_by_id.sql"
         )),
+        "commit_identity_range" => Some(include_str!(
+            "../../../../sql/postgresql/history/node/commit_identity_range.sql"
+        )),
+        "layerstack_identity_range" => Some(include_str!(
+            "../../../../sql/postgresql/history/layerstack/layer_identity_range.sql"
+        )),
         "layerstack_layer_by_id" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/layer_by_id.sql"
         )),
         "layerstack_layer_by_source" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/layer_by_source.sql"
+        )),
+        // A list of main's publications in windows; PostgreSQL only.
+        "layerstack_publications" => Some(include_str!(
+            "../../../../sql/postgresql/history/layerstack/publications.sql"
         )),
         "layerstack_stack_by_id" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/stack_by_id.sql"

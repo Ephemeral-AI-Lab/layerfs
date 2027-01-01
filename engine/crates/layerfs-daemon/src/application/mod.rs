@@ -5,7 +5,6 @@ mod failure;
 pub mod internals;
 pub(crate) mod observed;
 pub(crate) mod startup;
-pub use connection::retained::{RetainedFailure, RetainedSnapshot};
 pub use failure::{ApplicationError, ConnectionFailure};
 pub(crate) use observed::records::{commit_parts, namespace_values, save_values, storage_values};
 pub use observed::resources::{ResourceDiagnosticError, ResourceFailure, ResourceObservation};

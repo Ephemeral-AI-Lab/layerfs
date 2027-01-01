@@ -189,6 +189,9 @@ fn captured_save_uses_the_first_winner_and_releases_the_losing_pack() {
             .count(),
         1
     );
+    // The Save read its own copy to compare it, so the pack is among the
+    // last it read (`KEPT_READ_BYTES`); nothing else holds it.
+    storage.forget_reads();
     assert_eq!(Arc::strong_count(&state.packs[&loser].body), 2);
     drop(state);
 

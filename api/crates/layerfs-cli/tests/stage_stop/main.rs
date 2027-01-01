@@ -1,7 +1,6 @@
 //! A stop at every stage boundary (stopfix E1, rule S1): each case starts a
 //! real `layerfs` call parked at one named boundary of `layerfs-store`'s
-//! `admin/stage.rs` (`store.upgrade`'s: `layerfs-persistence`'s
-//! `backend/fault.rs` `stage`, the same gate), then `SIGKILL`s it there or sends `SIGINT`, and asserts
+//! `admin/stage.rs`, then `SIGKILL`s it there or sends `SIGINT`, and asserts
 //! #225 §9.3: I1 the Store is usable, I2 it is exactly the before or the
 //! after state, as the answer's `committed` and the records say, I3 `last_op` names the phase,
 //! I4 the call runs again, I5 the next maintenance call leaves nothing, and
@@ -27,4 +26,3 @@ mod move_stages;
 mod remove_stages;
 #[path = "../../../layerfs-api/tests/support/root.rs"]
 mod root;
-mod upgrade_stages;

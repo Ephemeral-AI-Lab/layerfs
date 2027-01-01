@@ -30,7 +30,8 @@ pub struct CapturedNamespaceWork {
     pub change_pages: u64,
     /// Largest captured page of either kind and either route, in rows.
     pub largest_page: u64,
-    /// Captured inode points that decided whether a parent keeps its header.
+    /// Fresh directories whose header was asked for: it stays, goes with a
+    /// tombstone or is written for no change.
     pub parent_points: u64,
     /// Grouped immutable-base demands, one per page that names a base inode.
     pub base_lookups: u64,
@@ -135,7 +136,7 @@ pub struct CapturedNamespaceWork {
     pub update_capture_ns: u64,
     pub update_emit_ns: u64,
     /// Content's own state in the same scope: calls, keys read or changed
-    /// (one statement each in the overlay) and their time in nanoseconds.
+    /// in the private index and their time in nanoseconds.
     pub backing_calls: u64,
     pub backing_keys: u64,
     pub backing_ns: u64,

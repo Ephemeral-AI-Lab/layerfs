@@ -5,7 +5,10 @@
 #[path = "../support/complete/bytes.rs"]
 mod bytes;
 mod changed_activity;
+mod changed_again;
+mod changed_names;
 mod changed_partial;
+mod changed_random;
 mod commit;
 mod conflict_markers;
 mod failures;
@@ -37,6 +40,9 @@ mod mounted;
 mod mutating;
 mod orphan;
 mod parallel;
+#[cfg(target_os = "linux")]
+#[path = "../../../layerfs-store-service/tests/support/reclaim_pin.rs"]
+mod reclaim_pin;
 mod recognizer;
 mod rewind;
 #[cfg(target_os = "linux")]

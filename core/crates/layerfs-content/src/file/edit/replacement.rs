@@ -94,7 +94,7 @@ impl FinalizedConsumer for Replacement<'_, '_, '_> {
         let node = decode_node_with_context(object.canonical(), true)?;
         let level = node.level();
         let index = usize::from(level);
-        let mut entries = Entries::stored(node)?;
+        let mut entries = Entries::stored(node);
         self.adopt(index, &mut entries);
         let mut pages = self.pages.borrow_mut();
         let page = pages.hold(level, entries)?;

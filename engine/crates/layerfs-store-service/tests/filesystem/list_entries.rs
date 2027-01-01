@@ -1,8 +1,8 @@
 //! A directory listing costs its own entries (#352 finding 011.a1, SPEC §4):
-//! the same 40-entry directory lists with the same work in a 400-file and a
-//! 30,000-file tree. Each entry's kind is looked up in the tree's inode table;
-//! without a memo every lookup re-read the table's upper pages, so the work
-//! per entry grew with the tree.
+//! the same 40-entry directory lists with the same work in a 70-file and a
+//! 3,000-file tree, whose inode table is a level taller. Each entry's kind is
+//! looked up in the tree's inode table; without a memo every lookup re-read the
+//! table's upper pages, so the work per entry grew with the tree.
 use crate::support;
 
 use layerfs_protocol::sdk::SdkValue;
@@ -37,7 +37,7 @@ fn tree(source: &std::path::Path, bulk: usize) -> usize {
 #[test]
 fn a_listing_costs_the_same_in_a_small_and_a_large_tree() {
     let mut observed = Vec::new();
-    for bulk in [12usize, 1000] {
+    for bulk in [1usize, 100] {
         let fixture = Fixture::new(&format!("sdk-list-entries-{bulk}"), |s| tree(s, bulk));
         let list = || {
             fixture.call(

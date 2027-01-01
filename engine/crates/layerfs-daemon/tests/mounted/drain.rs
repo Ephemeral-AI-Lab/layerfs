@@ -18,10 +18,12 @@
 #[path = "../support/kernel/holds.rs"]
 mod holds;
 use crate::mounted;
+use crate::mounted::MountWork;
+use crate::reclaim::Reclaim;
 use crate::rig;
 use layerfs_fuse::request::Opcode;
-use layerfs_overlay::{CleanupState, StoredCounts};
-use layerfs_protocol::daemon::{MountPhase, MountWork, Reply, WorkspaceToken};
+use layerfs_overlay::StoredCounts;
+use layerfs_protocol::daemon::{Reply, WorkspaceToken};
 use layerfs_store_service::OwnerClient;
 use mounted::mount_entry;
 use nix::libc;
@@ -29,9 +31,8 @@ use rig::{root, stamp_tree, Rig};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command as Process,
     thread,
     time::{Duration, Instant},
@@ -102,7 +103,7 @@ impl Drop for Mounted {
 }
 
 fn work(rig: &Rig, token: WorkspaceToken) -> MountWork {
-    rig.harness.status(token).kernel.unwrap().work.unwrap()
+    rig.harness.mount_work(token)
 }
 /// Two consecutive observations with nothing received or admitted and no
 /// request completed in between.
@@ -116,8 +117,8 @@ fn quiet(rig: &Rig, token: WorkspaceToken) {
         settled
     });
 }
-/// One maintained point observation of the namespace's close and cleanup.
-fn cleanup(client: &OwnerClient, route: Route, incarnation: [u8; 32]) -> CleanupState {
+/// One maintained point observation: the namespace's file is gone.
+fn cleanup(client: &OwnerClient, route: Route, incarnation: [u8; 32]) -> bool {
     // The Workspace file can already be gone. Observe through the daemon
     // roster, which authenticates the original namespace and incarnation.
 
@@ -149,48 +150,6 @@ fn counter(receipt: &str, name: &str) -> u64 {
         .unwrap()
 }
 
-/// Reclaim of the test container's own memory cgroup, and nothing wider.
-struct Reclaim(PathBuf);
-impl Reclaim {
-    /// Declared precondition, not a product effect: this container's cgroup
-    /// interface must be writable so reclaim can be requested for it. The
-    /// file is the `memory.reclaim` of the cgroup this process is a member
-    /// of, read from its own membership record.
-    fn own() -> Self {
-        let membership = fs::read_to_string("/proc/self/cgroup").unwrap();
-        let relative = membership
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .unwrap_or_else(|| panic!("precondition: a cgroup v2 membership: {membership}"));
-        let file = Path::new("/sys/fs/cgroup")
-            .join(relative.trim_start_matches('/'))
-            .join("memory.reclaim");
-        let remount = Process::new("mount")
-            .args(["-o", "remount,rw", "/sys/fs/cgroup"])
-            .output()
-            .unwrap();
-        assert!(
-            remount.status.success() && file.exists(),
-            "precondition: container-scoped {} is required: {remount:?}",
-            file.display()
-        );
-        println!(
-            "FP-31 reclaim scope: membership={:?} file={}",
-            membership.trim(),
-            file.display()
-        );
-        Self(file)
-    }
-    /// One reclaim request to the kernel, for more than the cgroup can give
-    /// back so that its dentry and inode lists are walked to the end. The
-    /// kernel's own answer to the request is not a product result.
-    fn request(&self) {
-        let _ = OpenOptions::new()
-            .write(true)
-            .open(&self.0)
-            .and_then(|mut file| file.write_all(b"1G"));
-    }
-}
 /// Reclaim requests, one per observation, until this mount is idle and the
 /// engine's daemon-wide owner rows are `rows`; returns the requests made.
 /// When the bound expires the counters as they are go into the failure.
@@ -288,7 +247,7 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
         stamp_tree(source);
     });
     let client = rig.harness.owner.client();
-    let helper = rig.harness.bind(1);
+    let helper = rig.harness.mount(1).token;
     let empty = owners(&rig, helper);
     let ready = rig.mount(2);
     let guard = Mounted(ready.directory.clone());
@@ -347,7 +306,7 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
         "the engine's decrement is the units received"
     );
     assert_eq!(kept.entries() - baseline.entries(), custody(KEPT, 2));
-    assert_eq!((partial.retained, partial.terminal), (0, 0), "{partial:?}");
+    assert_eq!(partial.terminal, 0, "{partial:?}");
 
     // The rest, once nothing references it.
     drop(pins);
@@ -362,8 +321,8 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
     quiet(&rig, token);
     let all = work(&rig, token);
     assert_eq!(all.forget_units, INODES, "one unit per inode in all");
-    assert_eq!((all.retained, all.terminal), (0, 0));
-    assert_eq!(rig.harness.phase(token), MountPhase::Ready);
+    assert_eq!(all.terminal, 0);
+    assert!(rig.harness.mounted(token));
 
     // Lookups still outstanding at the detach.
     let (again_names, again_inodes) = walk(&mount, AGAIN);
@@ -384,7 +343,7 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
         if states.last() != Some(&state) {
             states.push(state);
         }
-        state == CleanupState::Gone
+        state
     });
     let mut last = owners(&rig, helper);
     before(
@@ -420,13 +379,16 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
     assert_eq!(end.maintenance_rows, start.maintenance_rows);
     assert_eq!(end.sql_maintenance, start.sql_maintenance);
     assert_eq!(last.memory, empty.memory);
-    println!("FP-31 disposal: outstanding_entries={OUTSTANDING} row_cleanup_jobs=absent cleanup_states={states:?} counts_equal_baseline=true");
+    println!("FP-31 disposal: outstanding_entries={OUTSTANDING} row_cleanup_jobs=absent gone_states={states:?} counts_equal_baseline=true");
     assert_eq!(end.closed_namespaces, start.closed_namespaces + 1);
     assert!(client.maintenance_failure().unwrap().is_none());
     assert_eq!(last, empty);
     drop(guard);
-    let closed = rig.harness.try_unmount(helper).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(helper));
+    let closed = rig.harness.release(helper).unwrap();
+    assert!(matches!(
+        closed.reply,
+        Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(closed);
     rig.finish();
 }

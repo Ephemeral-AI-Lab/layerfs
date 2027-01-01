@@ -1,5 +1,6 @@
 //! Sequential read-ahead streams (#97/#272) and directory-keyed small-file
 //! sibling prefetch groups (#288 A2), kept alongside the shared cache allowance.
+use crate::base::runs::Runs;
 use layerfs_content::file::mapping::ReadStream;
 use layerfs_content::{policy::WHOLE_FILE_CANONICAL_OVERHEAD, ObjectId};
 use std::{
@@ -55,7 +56,7 @@ const SIBLING_GROUP_CHARGE: usize = 256;
 pub(crate) const SIBLING_BUDGET_DIVISOR: usize = 16;
 pub(crate) const SIBLING_RAMP_START: usize = 8;
 const SIBLING_RAMP_MID: usize = 32;
-const SIBLING_RAMP_MAX: usize = 128;
+pub(crate) const SIBLING_RAMP_MAX: usize = 128;
 pub(crate) const SIBLING_PREFETCH_BYTES: u64 = 1024 * 1024;
 pub(crate) const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
 
@@ -274,9 +275,13 @@ pub(crate) struct Streams {
     sibling_lru: BTreeMap<(u64, Binding), ()>,
     /// A singly linked inode's parent and name, within its own base.
     sibling_bindings: BTreeMap<Binding, (u64, Arc<[u8]>)>,
+    /// The folder of the small file read last. Reading a file that is not
+    /// remembered here, a larger one say, leaves it: a walk over folders reads
+    /// those as well (#412).
     last_dir: Option<Binding>,
     sibling_bytes: usize,
     sibling_epoch: u64,
+    pub(crate) runs: Runs,
 }
 impl Streams {
     /// Records a read by `owner` of `start..end` of `root`. When it continues
@@ -547,10 +552,7 @@ impl Streams {
     ) -> usize {
         self.touch_dir(dir);
         for (name, serial, root, length) in window {
-            if length == 0
-                || length > SIBLING_SMALL_FILE_MAX_BYTES
-                || self.sibling_bindings.contains_key(&(dir.0, serial))
-            {
+            if !is_small(length) || self.sibling_bindings.contains_key(&(dir.0, serial)) {
                 continue;
             }
             let charge = SIBLING_ENTRY_CHARGE + name.len();
@@ -602,8 +604,8 @@ impl Streams {
 
     /// Advances a known binding when its payload is served from memory.
     pub(crate) fn note_small_file_read(&mut self, binding: Binding) {
+        self.runs.read(binding);
         let Some((parent, name)) = self.sibling_bindings.get(&binding).cloned() else {
-            self.last_dir = None;
             return;
         };
         let dir = (binding.0, parent);
@@ -617,19 +619,18 @@ impl Streams {
         self.touch_dir(dir);
     }
 
-    /// Plans a bounded batch for a sequential read of a known binding.
+    /// Plans a bounded batch for a sequential read of a known binding; nothing
+    /// when its name is not remembered.
     /// The demanded object is first and each object ID appears once even
     /// when distinct sibling names share an identical payload.
     pub(crate) fn plan_sibling_batch(
         &mut self,
         binding: Binding,
         max_bytes: u64,
-        is_cached: impl Fn(ObjectId) -> bool,
-    ) -> Vec<ObjectId> {
-        let Some((parent, name)) = self.sibling_bindings.get(&binding).cloned() else {
-            self.last_dir = None;
-            return Vec::new();
-        };
+        is_cached: impl FnMut(ObjectId) -> bool,
+    ) -> Option<Vec<ObjectId>> {
+        self.runs.read(binding);
+        let (parent, name) = self.sibling_bindings.get(&binding).cloned()?;
         let dir = (binding.0, parent);
         let carried_ramp = self
             .last_dir
@@ -643,9 +644,7 @@ impl Streams {
 
         self.last_dir = Some(dir);
         self.touch_dir(dir);
-        let Some(group) = self.sibling_groups.get_mut(&dir) else {
-            return Vec::new();
-        };
+        let group = self.sibling_groups.get_mut(&dir)?;
         let sequential = group.sequential(&name);
         let inherited = carried_ramp
             .filter(|_| group.entries.first_key_value().map(|(first, _)| first) == Some(&name));
@@ -656,28 +655,47 @@ impl Streams {
             ramp
         } else {
             group.ramp = SIBLING_RAMP_START;
-            return Vec::new();
+            return Some(Vec::new());
         };
         group.ramp = if count == SIBLING_RAMP_START {
             SIBLING_RAMP_MID
         } else {
             SIBLING_RAMP_MAX
         };
-        let budget = SIBLING_PREFETCH_BYTES.min(max_bytes);
-        let mut ids = Vec::with_capacity(count);
-        let mut distinct = BTreeSet::new();
-        let mut bytes = 0_u64;
-        for (_, entry) in group.entries.range(name..).take(count) {
-            if !ids.is_empty() && is_cached(entry.root) || !distinct.insert(entry.root) {
-                continue;
-            }
-            let width = entry.length + WHOLE_FILE_CANONICAL_OVERHEAD as u64;
-            if bytes + width > budget {
-                break;
-            }
-            bytes += width;
-            ids.push(entry.root);
-        }
-        ids
+        let files = group.entries.range(name..).take(count);
+        let files = files.map(|(_, file)| (file.root, file.length));
+        Some(batch(files, max_bytes, is_cached))
     }
+}
+
+/// Whether a file of `length` bytes is fetched with others: a small one, which
+/// is not empty.
+pub(crate) const fn is_small(length: u64) -> bool {
+    length != 0 && length <= SIBLING_SMALL_FILE_MAX_BYTES
+}
+
+/// The objects one demand fetches for `files`, roots and lengths, the demanded
+/// one first: each once, of the others those the cache lacks, at most
+/// `max_bytes` and [`SIBLING_PREFETCH_BYTES`].
+pub(crate) fn batch(
+    files: impl Iterator<Item = (ObjectId, u64)>,
+    max_bytes: u64,
+    mut is_cached: impl FnMut(ObjectId) -> bool,
+) -> Vec<ObjectId> {
+    let budget = SIBLING_PREFETCH_BYTES.min(max_bytes);
+    let mut ids = Vec::new();
+    let mut distinct = BTreeSet::new();
+    let mut bytes = 0_u64;
+    for (root, length) in files {
+        if !ids.is_empty() && is_cached(root) || !distinct.insert(root) {
+            continue;
+        }
+        let width = length + WHOLE_FILE_CANONICAL_OVERHEAD as u64;
+        if bytes + width > budget {
+            break;
+        }
+        bytes += width;
+        ids.push(root);
+    }
+    ids
 }

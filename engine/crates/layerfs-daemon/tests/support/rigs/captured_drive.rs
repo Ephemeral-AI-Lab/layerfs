@@ -310,6 +310,10 @@ impl<'a> Session<'a> {
                     size: None,
                 },
             };
+            let carry_token = match &request {
+                Operation::Write { data, .. } => data.carry_token(),
+                _ => None,
+            };
             let outcome = operation
                 .workspace()
                 .mutate(operation.overlay(), operation.ports(), view, request, now)
@@ -317,12 +321,13 @@ impl<'a> Session<'a> {
             match outcome {
                 Outcome::Applied { publication, .. } => {
                     // What the request port records after a write it examined.
-                    if let Do::Recognized(path, offset, data) = step {
+                    if let (Do::Recognized(path, offset, data), Some(token)) = (step, carry_token) {
                         let serial = resolve(operation, view, path).serial;
                         operation.ports().recognizer().published(
                             self.workspace.route(),
                             serial,
                             (offset, offset + data.len() as u64),
+                            token,
                             publication.revision(),
                         );
                     }

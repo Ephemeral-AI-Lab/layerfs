@@ -3,7 +3,7 @@ use layerfs_home::disk;
 use layerfs_home::record::token::random;
 use layerfs_machine::route::{
     host_check_peer, read_host_frame, write_host_frame, HostHello, HostPaths, ATTACHED,
-    HOST_MAX_REQUEST, MAX_HELLO,
+    CALL_HELLO_WAIT, HOST_MAX_REQUEST, MAX_HELLO, READY_WAIT, STREAM_KEEPALIVE, STREAM_WAIT,
 };
 use layerfs_protocol::sdk::{hex, SdkValue};
 use std::fs;
@@ -33,6 +33,15 @@ impl Fixture {
     fn paths(&self) -> HostPaths {
         HostPaths::new(&self.0).unwrap()
     }
+}
+
+/// The waits that tests elsewhere shorten, as they are shipped. A call
+/// waits for its hello three times as long as a start does.
+#[test]
+fn the_shipped_waits_of_the_host_route() {
+    let seconds = [READY_WAIT, CALL_HELLO_WAIT, STREAM_WAIT, STREAM_KEEPALIVE].map(|w| w.as_secs());
+    assert_eq!(seconds, [10, 30, 30, 10]);
+    assert_eq!(CALL_HELLO_WAIT, READY_WAIT * 3);
 }
 
 impl Drop for Fixture {
@@ -236,6 +245,45 @@ fn buffered_frame_survives_peer_close() {
         drop(sender);
         let received = read_host_frame(&receiver, MAX_HELLO, end).unwrap();
         assert_eq!(received, Some(reply.clone()));
+    }
+}
+
+#[test]
+fn host_fit_matches_printed_envelope_at_both_limits() {
+    let fixture = Fixture::new();
+    let paths = fixture.paths();
+    let op = "store.close";
+    let zeros = "0".repeat(32);
+    let args = |n| {
+        SdkValue::map([
+            ("generation", SdkValue::text(&zeros)),
+            ("min", SdkValue::Int(i64::MIN)),
+            ("zero", SdkValue::Int(0)),
+            ("max", SdkValue::Int(i64::MAX)),
+            ("escape", SdkValue::text("\n\"\t\\\u{0001}")),
+            ("binary", SdkValue::Bytes(vec![0xff, 0, 1, 2])),
+            ("padding", SdkValue::text("x".repeat(n))),
+        ])
+    };
+    let envelope = SdkValue::map([
+        ("op", SdkValue::text(op)),
+        ("args", args(0)),
+        ("generation", SdkValue::text(&zeros)),
+        ("request_id", SdkValue::text(&zeros)),
+        ("trace_step", SdkValue::Bool(false)),
+    ]);
+    let base = layerfs_home::json::print(&envelope).len();
+    for limit in [MAX_HELLO, HOST_MAX_REQUEST] {
+        for size in [limit - 1, limit, limit + 1] {
+            let value = args(size - base);
+            assert_eq!(paths.request_fits(op, &value), size <= HOST_MAX_REQUEST);
+            let result = paths.call_existing(limit == MAX_HELLO, op, value);
+            if size <= limit {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert_eq!(result.unwrap_err().code, "TooLarge");
+            }
+        }
     }
 }
 

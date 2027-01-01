@@ -1,10 +1,10 @@
-//! `sandbox.list_workspaces` with `history: false` observes only the asked
-//! project's Workspaces. A Store holds many projects and this daemon serves a
-//! Workspace on each; a caller lists every project in turn. Each list spends
-//! one engine observation per Workspace of its own project and none on the
-//! others' (layerfs-project#409), and its rows are those of the whole read
-//! model and of a daemon serving that project alone. Over the control-only
-//! Service: Workspaces are bound, changed and committed with no kernel mount.
+//! `sandbox.list_workspaces` observes only the asked project's Workspaces. A
+//! Store holds many projects and this daemon serves a Workspace on each; a
+//! caller lists every project in turn. Each list spends one engine observation
+//! per Workspace of its own project and none on the others'
+//! (layerfs-project#409), and its rows are those of a daemon serving that
+//! project alone. Over the control-only Service: Workspaces are bound,
+//! changed and committed with no kernel mount.
 use crate::fixture;
 use layerfs_daemon::workspace::Service;
 use layerfs_history::{
@@ -12,7 +12,7 @@ use layerfs_history::{
 };
 use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
 use layerfs_project::store::{AddRequest, ProjectApi};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
 use layerfs_store_service::lookup::hex;
 use layerfs_telemetry::timer::Timing;
@@ -140,25 +140,25 @@ fn mount(service: &Service, branch: BranchId, tag: u8) -> WorkspaceToken {
     match service
         .execute_control(&Request::Mount {
             workspace: id(tag),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("{other:?}"),
     }
 }
 
 /// Ends the Workspace `token` names, dropping its changes.
 fn unmount(service: &Service, token: WorkspaceToken) {
-    let closed = service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
-        .unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    let closed = service.unmount(token).unwrap();
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
 }
 
 /// Unmounts `tokens`, then closes the Service and the Store.
@@ -203,8 +203,7 @@ fn jobs(fixture: &fixture::Fixture) -> u64 {
         .sum()
 }
 
-/// The Workspaces alone (`history: false`) of `project`, and the owner jobs
-/// the call spent.
+/// The Workspaces of `project`, and the owner jobs the call spent.
 fn listed(rig: &Rig, project: &str) -> (Result<SdkValue, SdkRefusal>, u64) {
     let before = jobs(&rig.fixture);
     let answer = list(
@@ -217,22 +216,7 @@ fn listed(rig: &Rig, project: &str) -> (Result<SdkValue, SdkRefusal>, u64) {
     (answer, jobs(&rig.fixture) - before)
 }
 
-/// The whole read model (`history: true`) of `project`, and the owner jobs
-/// the call spent.
-fn model(rig: &Rig, project: &str) -> (SdkValue, u64) {
-    let before = jobs(&rig.fixture);
-    let answer = list(
-        &rig.fixture.service,
-        vec![
-            ("project", SdkValue::text(project)),
-            ("history", SdkValue::Bool(true)),
-        ],
-    )
-    .unwrap();
-    (answer, jobs(&rig.fixture) - before)
-}
-
-/// The Workspaces alone of `project` to a caller polling with `since`.
+/// The Workspaces of `project` to a caller polling with `since`.
 fn polled(service: &Service, project: &str, version: &str) -> SdkValue {
     list(
         service,
@@ -279,13 +263,16 @@ fn sorted(tags: &[u8]) -> Vec<String> {
 /// One product Commit of the Workspace `token` names: its reply.
 fn commit(service: &Service, token: WorkspaceToken) -> Reply {
     service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap()
         .reply
 }
@@ -293,7 +280,11 @@ fn commit(service: &Service, token: WorkspaceToken) -> Reply {
 /// [`commit`] of a change the Branch takes: the Commit it published.
 fn committed(service: &Service, token: WorkspaceToken) -> CommitId {
     match commit(service, token) {
-        Reply::Committed(outcome) => match outcome {
+        Reply::Committed {
+            outcome,
+            merged: None,
+            folded: false,
+        } => match outcome {
             layerfs_history::CommitOutcome::Committed { record, .. } => record.id,
             other => panic!("{other:?}"),
         },
@@ -336,76 +327,11 @@ fn whole(answer: &SdkValue, gone: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// One Workspace on each of `projects` projects, then every project listed:
-/// the full list spends one observation per Workspace.
-#[test]
-fn a_full_list_spends_one_job_per_workspace_not_per_project_and_workspace() {
-    for projects in [1usize, 10] {
-        let beside = beside(projects - 1);
-        let names: Vec<&str> = beside.iter().map(String::as_str).collect();
-        let rig = rig(&format!("list-jobs-{projects}"), &names);
-        let tokens: Vec<_> = rig
-            .lanes
-            .iter()
-            .enumerate()
-            .map(|(n, (_, lane))| {
-                mount(&rig.fixture.service, *lane, 0xa0 + u8::try_from(n).unwrap())
-            })
-            .collect();
-        let mut spent_all = 0;
-        for (project, _) in &rig.lanes {
-            let (answer, spent) = listed(&rig, project);
-            assert_eq!(spent, 1, "{projects} projects: listing {project}");
-            assert_eq!(order(&answer.unwrap()).len(), 1);
-            spent_all += spent;
-        }
-        assert_eq!(
-            spent_all,
-            u64::try_from(projects).unwrap(),
-            "{projects} projects in a full list"
-        );
-        released(rig, tokens);
-    }
-}
-
-/// Two Workspaces of the asked project, each changed, with 0 and then 8
-/// changed Workspaces of other projects bound beside them: one list of the
-/// project spends two observations whatever else is bound.
-#[test]
-fn other_projects_workspaces_add_no_job_to_a_projects_list() {
-    for others in [0usize, 8] {
-        let beside = beside(others);
-        let names: Vec<&str> = beside.iter().map(String::as_str).collect();
-        let rig = rig(&format!("list-target-{others}"), &names);
-        let service = &rig.fixture.service;
-        let targets = [
-            mount(service, rig.lane(HOME), OURS),
-            mount(service, rig.lane(HOME), THEIRS),
-        ];
-        let unrelated: Vec<_> = names
-            .iter()
-            .enumerate()
-            .map(|(n, project)| mount(service, rig.lane(project), 0xc1 + u8::try_from(n).unwrap()))
-            .collect();
-        for token in &targets {
-            dirty(service, *token);
-        }
-        for token in &unrelated {
-            dirty(service, *token);
-        }
-        let (answer, spent) = listed(&rig, HOME);
-        assert_eq!(spent, 2, "{others} Workspaces of other projects bound");
-        assert_eq!(order(&answer.unwrap()), sorted(&[OURS, THEIRS]));
-        released(rig, targets.into_iter().chain(unrelated));
-    }
-}
-
 /// A project's rows among other projects' Workspaces are its rows once those
-/// are gone and its rows in the whole read model, field for field and in the
-/// registry's order; one `version` answers `unchanged`, and a change in
-/// another project leaves it alone.
+/// are gone, field for field and in the registry's order; one `version`
+/// answers `unchanged`, and a change in another project leaves it alone.
 #[test]
-fn a_project_lists_among_others_what_it_lists_alone_and_in_the_whole_model() {
+fn a_project_lists_among_others_what_it_lists_alone() {
     let beside = beside(8);
     let names: Vec<&str> = beside.iter().map(String::as_str).collect();
     let rig = rig("list-rows", &names);
@@ -446,8 +372,6 @@ fn a_project_lists_among_others_what_it_lists_alone_and_in_the_whole_model() {
     let (among, spent) = listed(&rig, HOME);
     let among = among.unwrap();
     assert_eq!(spent, 3);
-    let (model, spent) = model(&rig, HOME);
-    assert_eq!(spent, 11, "the whole model observes every bound Workspace");
 
     // A change in another project's Workspace leaves rows and version alone.
     dirty(service, unrelated[4]);
@@ -475,17 +399,12 @@ fn a_project_lists_among_others_what_it_lists_alone_and_in_the_whole_model() {
     );
 
     assert_eq!(order(&among), sorted(&[OURS, WATCH, THEIRS]));
-    assert_eq!(rows(&model).len(), 3);
-    for tag in [OURS, WATCH, THEIRS] {
-        for other in [&model, &alone] {
-            for field in FIELDS {
-                assert_eq!(
-                    find(&among, tag).unwrap().get(field),
-                    find(other, tag).unwrap().get(field),
-                    "{field} of Workspace {tag:#04x}"
-                );
-            }
-        }
+    for row in rows(&among) {
+        let SdkValue::Map(fields) = row else {
+            panic!("{row:?}")
+        };
+        let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, FIELDS);
     }
     // A conflicted Commit, a head that moved under an uncommitted change and
     // a published Commit: what each row shows of its Branch and its changes.
@@ -493,6 +412,7 @@ fn a_project_lists_among_others_what_it_lists_alone_and_in_the_whole_model() {
     let changed = SdkValue::map([("inodes", SdkValue::Int(1)), ("entries", SdkValue::Int(0))]);
     let text = |bytes: &[u8]| SdkValue::text(hex(bytes));
     let (first, second) = (text(first.as_slice()), text(second.as_slice()));
+    let layer = text(bound.branch.base_layer.as_slice());
     let (bound_root, moved_root) = (
         text(bound.effective_root.as_bytes()),
         text(moved.effective_root.as_bytes()),
@@ -518,6 +438,13 @@ fn a_project_lists_among_others_what_it_lists_alone_and_in_the_whole_model() {
         assert_eq!(row.get("dirty"), Some(changes), "{tag:#04x}");
         assert_eq!(row.get_text("branch"), Some(LANE), "{tag:#04x}");
         assert_eq!(row.get_text("activity"), Some("idle"), "{tag:#04x}");
+        assert_eq!(row.get("baseLayer"), Some(&layer), "{tag:#04x}");
+        assert_eq!(
+            row.get("mounted"),
+            Some(&SdkValue::Bool(false)),
+            "{tag:#04x}"
+        );
+        assert_eq!(row.get("directory"), Some(&SdkValue::Null), "{tag:#04x}");
         assert!(
             matches!(row.get("revision"), Some(SdkValue::Int(_))),
             "{row:?}"

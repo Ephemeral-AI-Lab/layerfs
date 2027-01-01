@@ -4,11 +4,11 @@
 //! read as its full id. A paged read's cursor carries its filters and that
 //! Commit, so a later page reads the same tree.
 use super::requests::FileRead;
-use super::FileOp;
-use crate::admin::route::methods::{next_fields, on_project, Args, StoreOp};
+use crate::admin::route::methods::{file_route, next_fields, project_call, Args};
+pub(super) use crate::data::page::{items, text};
 use layerfs_home::reply::cursor::{self, Carried};
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -28,11 +28,7 @@ pub(super) fn run(
     method: &'static str,
     args: Args,
 ) -> Outcome {
-    let op = FileOp {
-        method,
-        args: args.0,
-    };
-    on_project(home, events, project, StoreOp::File(&op)).map_err(next_fields)
+    project_call(home, events, project, file_route(method), || args.0).map_err(next_fields)
 }
 
 /// The value under `key`, null when absent.
@@ -63,10 +59,6 @@ pub(super) fn date(ms: Option<&SdkValue>) -> SdkValue {
     }
 }
 
-pub(super) fn text(value: &Option<String>) -> SdkValue {
-    value.clone().map_or(SdkValue::Null, SdkValue::Text)
-}
-
 /// The first and last line of a window of `limit` lines from `line`, a
 /// limit of at most `most` lines (`file.blame`'s [`MAX_LINES`]), or any
 /// positive number when `most` is none (`file.read`).
@@ -78,37 +70,18 @@ pub(super) fn window(
 ) -> Result<(i64, i64), SdkRefusal> {
     let (line, limit) = (line.unwrap_or(1), limit.unwrap_or(MAX_LINES));
     if line < 1 {
-        return Err(refused(
-            "InvalidInput",
-            format!("{call}: `line` is 1-based"),
-        ));
+        return Err(invalid_input(format!("{call}: `line` is 1-based")));
     }
     match most {
         Some(most) if !(1..=most).contains(&limit) => {
-            return Err(refused(
-                "InvalidInput",
-                format!("{call}: `limit` is 1 to {most}"),
-            ))
+            return Err(invalid_input(format!("{call}: `limit` is 1 to {most}")))
         }
-        None if limit < 1 => {
-            return Err(refused(
-                "InvalidInput",
-                format!("{call}: `limit` is 1 or more"),
-            ))
-        }
+        None if limit < 1 => return Err(invalid_input(format!("{call}: `limit` is 1 or more"))),
         _ => {}
     }
     // the last line stays a safe integer: a window that reaches past it
     // ends where the file does anyway
     Ok((line, line.saturating_add(limit - 1).min(MAX_SAFE).max(line)))
-}
-
-/// The items of an answer, each made by `each`.
-pub(super) fn items(value: &SdkValue, each: impl Fn(&SdkValue) -> SdkValue) -> SdkValue {
-    match value.get("items") {
-        Some(SdkValue::List(items)) => SdkValue::List(items.iter().map(each).collect()),
-        _ => SdkValue::List(Vec::new()),
-    }
 }
 
 /// One page of a paged read: its filters as given on the first page (a
@@ -206,18 +179,14 @@ pub fn read(home: &Path, events: &mut Events<'_>, request: &FileRead) -> Outcome
     };
     if let Some(offset) = request.offset {
         if offset < 0 {
-            return Err(refused(
-                "InvalidInput",
-                "offset must be a non-negative integer",
-            ));
+            return Err(invalid_input("offset must be a non-negative integer"));
         }
         if request.at.is_none() {
-            return Err(refused("InvalidInput", "offset requires --at <commit>"));
+            return Err(invalid_input("offset requires --at <commit>"));
         }
     }
     if request.offset.is_some_and(|offset| offset > 0) != request.offset_proof.is_some() {
-        return Err(refused(
-            "InvalidInput",
+        return Err(invalid_input(
             "positive offset and offset-proof must be given together",
         ));
     }

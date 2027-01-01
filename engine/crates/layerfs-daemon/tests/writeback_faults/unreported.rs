@@ -1,5 +1,4 @@
-//! A refused write-out no Commit has reported, at a normal unmount and at a
-//! Commit of a file with no local row. A view with no change left must not
+//! A Commit reports a refused write-out even with no local row. It must not
 //! take the record with it. Two ways to such a view: the file was removed,
 //! or the overlay was so full that it took neither the WRITEs nor the times.
 use crate::{
@@ -10,7 +9,7 @@ use crate::{
     rw,
     stale::{failed, quota, released, writeback},
 };
-use layerfs_protocol::daemon::{Activity, ReadyMount, Reply};
+use layerfs_protocol::daemon::{Activity, ReadyMount};
 use std::{
     fs::{self, File},
     io,
@@ -33,26 +32,12 @@ fn removed_and_refused(rig: &rig::Rig, ready: &ReadyMount) {
     drop(held);
     released(rig, ready);
 }
-/// Unmounted by a normal unmount.
-fn unmounted(rig: &rig::Rig, ready: &ReadyMount) {
-    let done = rig.harness.try_unmount_kept(ready.token).unwrap();
-    assert_eq!(done.reply, Reply::Unmounted(ready.token));
-}
 
-/// A normal unmount refuses while the record is unreported, again when asked
-/// again, and succeeds once a Commit has reported it.
 #[test]
-fn a_normal_unmount_refuses_until_a_commit_reports_the_record() {
+fn a_commit_reports_the_record_after_removal() {
     let (rig, ready) = writeback("wbf-unreported");
     removed_and_refused(&rig, &ready);
-    for _ in 0..2 {
-        failed(
-            rig.harness.try_unmount_kept(ready.token),
-            "unmount:writeback",
-            "no name left",
-        );
-        assert_eq!(rig.harness.status(ready.token).activity, Activity::Idle);
-    }
+    assert_eq!(rig.harness.status(ready.token).activity, Activity::Idle);
     let text = refusal(
         bounded_commit(&rig, ready.token, "unreported: report"),
         "unreported: report",
@@ -61,27 +46,16 @@ fn a_normal_unmount_refuses_until_a_commit_reports_the_record() {
         text.contains("commit:writeback") && text.contains("no name left"),
         "{text}"
     );
-    unmounted(&rig, &ready);
+    rig.harness.unmount(&ready);
     rig.finish();
 }
 
-/// Discard and forced unmounts drop an unreported record and end the
-/// Workspace.
+/// Teardown drops an unreported record.
 #[test]
-fn discard_and_force_end_a_workspace_with_an_unreported_record() {
-    // the abort control a forced unmount needs is bound at Attach
-    crate::fusectl::mount();
+fn teardown_ends_a_workspace_with_an_unreported_record() {
     let (rig, ready) = writeback("wbf-unreported-ends");
     removed_and_refused(&rig, &ready);
     rig.harness.unmount(&ready);
-    let forced = rig.mount_writeback(2);
-    removed_and_refused(&rig, &forced);
-    let done = rig.harness.try_force(forced.token, false).unwrap();
-    assert!(
-        matches!(done.reply, Reply::ForceUnmounted(_)),
-        "{:?}",
-        done.reply
-    );
     rig.finish();
 }
 
@@ -151,9 +125,9 @@ fn rows(rig: &rig::Rig, ready: &ReadyMount) -> u64 {
 
 /// A committed file overwritten on a full overlay and closed without looking
 /// at the error: neither the WRITEs nor the times are stored, so the view has
-/// no change, and a normal unmount still refuses.
+/// no change. Commit still reports the failure.
 #[test]
-fn a_normal_unmount_refuses_for_a_committed_file_a_full_overlay_did_not_take() {
+fn a_commit_reports_a_write_that_a_full_overlay_did_not_take() {
     let (rig, ready, path) = committed_file("wbf-unreported-full");
     let reserved = reserve(root(&ready));
     let made = fill(root(&ready));
@@ -175,11 +149,6 @@ fn a_normal_unmount_refuses_for_a_committed_file_a_full_overlay_did_not_take() {
             .local
             .is_some_and(|local| local.dirty_directory_entries == 0)
     });
-    failed(
-        rig.harness.try_unmount_kept(ready.token),
-        "unmount:writeback",
-        "/committed.bin",
-    );
     let text = refusal(
         bounded_commit(&rig, ready.token, "full: report"),
         "full: report",
@@ -188,7 +157,7 @@ fn a_normal_unmount_refuses_for_a_committed_file_a_full_overlay_did_not_take() {
         text.contains("commit:writeback") && text.contains("committed.bin"),
         "{text}"
     );
-    unmounted(&rig, &ready);
+    rig.harness.unmount(&ready);
     rig.finish();
 }
 

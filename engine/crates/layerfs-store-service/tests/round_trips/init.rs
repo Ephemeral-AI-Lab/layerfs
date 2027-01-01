@@ -26,8 +26,9 @@
 //!   meets a repeated (device, inode) every other child (I2's windows cut
 //!   before each repeat).
 //!
-//! The 10k shapes are pinned in `init_round_trips_10k.rs` (kept apart so
-//! each binary stays well under the 120 s ceiling on PostgreSQL).
+//! The larger shapes (10,000 and 4,200 files) are pinned in
+//! `init_round_trips_10k.rs` (kept apart so each binary stays well under the
+//! 120 s ceiling on PostgreSQL).
 //!
 //! Each case also checks that Init's recorded `logical` equals
 //! `logical_size(reader, root)` walked afterwards, and pins the logical
@@ -44,6 +45,8 @@ use rt::{Backend, InitMeasured, InitPin, Store};
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
+// layerfs-project#471: a write asks first whether its own label is live, one
+// statement more on both engines, in no round trip of its own.
 /// SQLite: session `[0, 0, statements, transactions]`. Baseline 3a904ac225
 /// (production source identical to 056e920166) in the comments; the pins
 /// are after #818 I1 (Init no longer walks the built root for its logical
@@ -56,7 +59,7 @@ const SQLITE: &[InitPin] = &[
     // probe init.nested_1k at baseline: 308 statements, 24 transactions
     pin(
         "nested_1k",
-        [0, 0, 288, 24],
+        [0, 0, 289, 24],
         9900,
         137268,
         "6ac312b34cca5d86",
@@ -64,7 +67,7 @@ const SQLITE: &[InitPin] = &[
     // probe init.flat_1k at baseline: 2,284 statements, 25 transactions
     pin(
         "flat_1k",
-        [0, 0, 360, 25],
+        [0, 0, 361, 25],
         10890,
         137359,
         "8a79e63caabd7530",
@@ -72,7 +75,7 @@ const SQLITE: &[InitPin] = &[
     // baseline [0, 0, 487, 23]
     pin(
         "hardlink_window",
-        [0, 0, 486, 23],
+        [0, 0, 487, 23],
         780,
         7524,
         "d767c58fa69403d6",
@@ -80,17 +83,17 @@ const SQLITE: &[InitPin] = &[
     // added before I2 (at I1: [0, 0, 1,702, 24])
     pin(
         "wide_hardlinks",
-        [0, 0, 1403, 24],
+        [0, 0, 1404, 24],
         5180,
         43894,
         "e6cba9e302a3c58f",
     ),
     // baseline [0, 0, 1,428, 25]
-    pin("dir_600", [0, 0, 273, 25], 6490, 82511, "f2238ebb0be91b92"),
+    pin("dir_600", [0, 0, 274, 25], 6490, 82511, "f2238ebb0be91b92"),
     // added at I1 (no baseline row)
     pin(
         "mixed",
-        [0, 0, 175, 24],
+        [0, 0, 176, 24],
         1100005,
         402976,
         "186f611869dd16c6",
@@ -120,13 +123,16 @@ const SQLITE: &[InitPin] = &[
 /// `BEGIN` batch and `COMMIT` in the release's one flight: 2 statements and
 /// 1 transaction more per Init, no round trip).
 // #389: a publication takes no lane row: 3 statements fewer per Init.
+// #412: a Save's small transactions take one message each: `nested_1k` 93 to
+// 87, `flat_1k` 100 to 94, `hardlink_window` 292 to 286, `wide_hardlinks` 703
+// to 697, `dir_600` 100 to 94 and 1 cases more.
 const POSTGRESQL: &[InitPin] = &[
     // probe init.nested_1k at baseline: [0, 229, 118, 33]
     // at I2a [0, 209, 98, 33]; at I3a [0, 158, 79, 18]; at I3c [0, 145, 88, 18]
     // at I3b C [0, 119, 93, 18]
     pin(
         "nested_1k",
-        [0, 93, 102, 19],
+        [0, 87, 109, 18],
         9900,
         137268,
         "6ac312b34cca5d86",
@@ -136,7 +142,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 129, 99, 19]
     pin(
         "flat_1k",
-        [0, 100, 111, 20],
+        [0, 94, 118, 19],
         10890,
         137359,
         "8a79e63caabd7530",
@@ -146,7 +152,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 468, 438, 18]
     pin(
         "hardlink_window",
-        [0, 292, 447, 19],
+        [0, 286, 454, 18],
         780,
         7524,
         "d767c58fa69403d6",
@@ -156,7 +162,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3c [0, 1,060, 995, 19]; at I3b C [0, 1,034, 1,000, 19]
     pin(
         "wide_hardlinks",
-        [0, 703, 1012, 20],
+        [0, 697, 1019, 19],
         5180,
         43894,
         "e6cba9e302a3c58f",
@@ -164,19 +170,13 @@ const POSTGRESQL: &[InitPin] = &[
     // baseline [0, 1,438, 1,317, 37]
     // at I2a [0, 228, 107, 37]; at I3a [0, 168, 85, 19]; at I3c [0, 155, 94, 19]
     // at I3b C [0, 129, 99, 19]
-    pin(
-        "dir_600",
-        [0, 100, 111, 20],
-        6490,
-        82511,
-        "f2238ebb0be91b92",
-    ),
+    pin("dir_600", [0, 94, 118, 19], 6490, 82511, "f2238ebb0be91b92"),
     // added at I1 (no baseline row)
     // at I2a [0, 255, 129, 38]; at I3a [0, 189, 105, 18]; at I3c [0, 173, 116, 18]
     // at I3b C [0, 147, 121, 18]
     pin(
         "mixed",
-        [0, 110, 130, 19],
+        [0, 104, 137, 18],
         1100005,
         402976,
         "186f611869dd16c6",
@@ -241,38 +241,6 @@ fn mixed(source: &Path) {
     symlink("missing", n.join("dangling")).unwrap();
 }
 
-/// Sets every entry's times under `path` (a directory's after its
-/// children), symlinks themselves included, to the instant
-/// `rt::freeze_times` uses; it never follows a link.
-fn freeze_nofollow(path: &Path) {
-    use nix::sys::stat::{utimensat, UtimensatFlags};
-    use nix::sys::time::TimeSpec;
-    let meta = std::fs::symlink_metadata(path).unwrap();
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(path).unwrap() {
-            freeze_nofollow(&entry.unwrap().path());
-        }
-    }
-    let at = TimeSpec::new(1_700_000_000, 0);
-    utimensat(
-        nix::fcntl::AT_FDCWD,
-        path,
-        &at,
-        &at,
-        UtimensatFlags::NoFollowSymlink,
-    )
-    .unwrap();
-}
-
-/// As `rt::init_shape`, with times fixed by [`freeze_nofollow`].
-fn init_nofollow(store: &mut Store, case: &'static str, build: fn(&Path)) -> InitMeasured {
-    let source = store.dir.join(format!("source-{case}"));
-    build(&source);
-    freeze_nofollow(&source);
-    let outcome = store.init(&source, &mut |_, _| {});
-    InitMeasured { case, outcome }
-}
-
 /// 50 files and 50 hard links to them, interleaved by name in one directory.
 fn hardlinks(source: &Path) {
     let dir = source.join("h");
@@ -303,11 +271,7 @@ fn run(backend: Backend) -> Option<Vec<InitMeasured>> {
             Backend::Sqlite => Store::sqlite(&format!("init-{case}")),
             Backend::Postgresql => Store::postgresql(&format!("init_{case}"))?,
         };
-        out.push(if *case == "mixed" {
-            init_nofollow(&mut store, case, *build)
-        } else {
-            rt::init_shape(&mut store, case, build)
-        });
+        out.push(rt::init_shape(&mut store, case, build));
     }
     out.iter().for_each(templates);
     Some(out)

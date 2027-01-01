@@ -9,9 +9,7 @@ impl OwnerClient {
         route: Route,
         request: u64,
     ) -> Result<layerfs_overlay::OperationOwner, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.acquire_operation(request)
-        })
+        self.serving(route, move |db| db.acquire_operation(request))
     }
     pub fn release_operation(&self, route: Route, owner: OperationOwner) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
@@ -58,27 +56,47 @@ impl OwnerClient {
         &self,
         route: Route,
     ) -> Result<layerfs_overlay::WorkspaceState, OwnerError> {
-        self.call_deferred(route, move |db| db.state())
+        self.observe(route, move |db| db.state())
     }
-    /// One window of the active generation's changed inodes.
-    pub fn active_inodes(
-        &self,
-        route: Route,
-        after: u64,
-    ) -> Result<Vec<layerfs_overlay::Inode>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.active_inodes(after)
-        })
-    }
-    /// One window of the active generation's changed name bindings.
-    pub fn active_directory_entries(
+    /// One window of the changed names the installed base does not hold yet
+    /// (`Overlay::changed_names`).
+    pub fn changed_names(
         &self,
         route: Route,
         after: Option<(u64, Vec<u8>)>,
-    ) -> Result<Vec<layerfs_overlay::DirectoryEntry>, OwnerError> {
+        rows: usize,
+    ) -> Result<Vec<layerfs_overlay::ChangedName>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.active_directory_entries(after.as_ref().map(|(p, n)| (*p, n.as_slice())))
+            db.changed_names(after.as_ref().map(|(p, n)| (*p, n.as_slice())), rows)
         })
+    }
+    /// One window of what a Commit would take, with its paths
+    /// (`Overlay::listed_changes`).
+    pub fn listed_changes(
+        &self,
+        route: Route,
+        from: Option<layerfs_overlay::ChangePosition>,
+        rows: usize,
+    ) -> Result<layerfs_overlay::ListedChanges, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.listed_changes(from.as_ref(), rows)
+        })
+    }
+    /// Follows names that an installed merge moved (`Overlay::rebind_places`).
+    pub fn rebind_places(
+        &self,
+        route: Route,
+        rebound: Vec<layerfs_overlay::Rebound>,
+        last: bool,
+    ) -> Result<(), OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.rebind_places(&rebound, last)
+        })
+    }
+    /// Forgets every name after a merge that was not followed
+    /// (`Overlay::forget_places`).
+    pub fn forget_places(&self, route: Route) -> Result<(), OwnerError> {
+        self.call(route, ServiceClass::General, None, |db| db.forget_places())
     }
     /// The serials of one window of `changed` that a changed active row
     /// overlaps (`Overlay::active_overlap`).
@@ -90,11 +108,6 @@ impl OwnerClient {
     pub fn release_base_source(&self, route: Route, source: BaseSource) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
             db.release_base_source(source)
-        })
-    }
-    pub fn cleanup_state(&self, route: Route) -> Result<layerfs_overlay::CleanupState, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.cleanup_state()
         })
     }
     /// Terminal close hands over no queued maintenance: the rows go with the

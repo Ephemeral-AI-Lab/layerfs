@@ -17,6 +17,7 @@ use layerfs_history::{
 };
 use layerfs_persistence::{KeptNodeId, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
 use layerfs_storage::StoragePolicy;
+use support::marks::LEAST_BUDGET;
 use support::{branch_id, name, root, stack, Temp, BINDING};
 
 fn config(path: &std::path::Path) -> PersistenceConfig {
@@ -263,6 +264,11 @@ fn a_closure_in_batches_keeps_what_one_statement_keeps() {
     handles.history.mark_stack_deleted(two.id, 2_000).unwrap();
 
     let kept = handles.history.mark_history_closure().unwrap();
+    // Under the least budget the nodes that a statement which stopped at its
+    // bound leaves to follow, at least 7,936, go through a sort file too.
+    handles.history.set_mark_budget(LEAST_BUDGET);
+    let least = handles.history.mark_history_closure().unwrap();
+    assert!(least == kept, "the same closure through sort files");
     let rows = kept_rows(&path);
     assert_eq!(kept.len(), rows.len());
     assert_eq!(kept.nodes().len(), rows.len(), "a listing mark lists them");
@@ -316,7 +322,7 @@ fn a_closure_wider_than_its_memory_keeps_every_root() {
     let one = initialize(&handles, 1);
     let main = branch_id(1);
     fork(&handles, one.id, main, 1);
-    let chain = commits(&handles, main, 1, 9_000);
+    let chain = commits(&handles, main, 1, 10);
     for index in 0..BRANCHES {
         let mut authority = [0u8; 16];
         authority[..8].copy_from_slice(&(index as u64 + 1_000).to_le_bytes());

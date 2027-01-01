@@ -13,7 +13,7 @@
 //! (`ancestry_oracle`), which keeps the #353 rank among maximal ones. The
 //! lineage statements are the same on SQLite and PostgreSQL (one statement
 //! per lookup), so the SQLite count is the count.
-use crate::ancestry_oracle::reference_merge_base;
+use crate::ancestry_oracle::{reference_merge_base, Whole};
 use crate::support;
 
 use layerfs_content::ObjectId;
@@ -187,7 +187,7 @@ fn measure(
     let before = fixture.work();
     let base = history.merge_base(heads[0], heads[1]).unwrap();
     let work = fixture.since(before);
-    let (want, maximal) = reference_merge_base(history, heads[0], heads[1]);
+    let (want, maximal) = reference_merge_base(&Whole::new(history), heads[0], heads[1]);
     assert_eq!(base, want, "{tag}: merge base");
     let last = NodeId::Commit(*sides.last().unwrap());
     match shape {
@@ -312,11 +312,12 @@ fn random_graph(seed: u64) {
         nodes.push(NodeId::Layer(id));
         layer = history.layer(id).unwrap().unwrap().parent;
     }
+    let whole = Whole::new(history);
     let (mut criss_cross, mut widest, mut commit_bases) = (0, 0, 0);
     for _ in 0..400 {
         let (a, b) = (nodes[rng.below(nodes.len())], nodes[rng.below(nodes.len())]);
         let base = history.merge_base(a, b).unwrap();
-        let (want, maximal) = reference_merge_base(history, a, b);
+        let (want, maximal) = reference_merge_base(&whole, a, b);
         assert_eq!(base, want, "seed {seed}: merge_base({a:?}, {b:?})");
         criss_cross += usize::from(maximal > 1);
         widest = widest.max(maximal);

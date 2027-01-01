@@ -1,5 +1,5 @@
 //! A Commit difference costs its own changed entries (#352 F-012, SPEC §4):
-//! the same changes cost the same in a 300-file and a 30,000-file tree, and
+//! the same changes cost the same in a 400-file and a 3,100-file tree, and
 //! a paged difference plans its changes once, so a later page costs what its
 //! own entries cost and not the whole difference again.
 use crate::support;
@@ -60,7 +60,7 @@ fn diff(fixture: &Fixture, from: &str, to: &str, size: i64, cursor: &SdkValue) -
 #[test]
 fn the_same_changes_cost_the_same_in_a_small_and_a_large_tree() {
     let mut observed: Vec<(usize, Work, usize)> = Vec::new();
-    for bulk in [10usize, 1000] {
+    for bulk in [10usize, 100] {
         let fixture = Fixture::new(&format!("sdk-diff-entries-{bulk}"), |s| tree(s, bulk));
         fixture.fork("work");
         let from = head(&fixture.apply("work", vec![write("/seed.txt", "seed\n")]));

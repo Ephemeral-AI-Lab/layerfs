@@ -25,7 +25,7 @@ reason listed under "Front-end problems":
 | Column | Has the call when |
 | --- | --- |
 | Node | the package binds a function for it |
-| CLI | `layerfs help <family>` prints its usage line with the table's arguments, without content and JSON positionals (read from stdin or `--from`), with `on_progress` as `--progress`. For `file.grep`, it checks `-A`, `-B`, `-C` and the variadic `[path ...]` in place of a `paths` flag. For `file.apply`, it checks the additional `[--patch [<file>\|-]]` route. |
+| CLI | `layerfs help <family>` prints its usage line with the table's arguments, without content and JSON positionals (read from stdin or `--from`), with `on_progress` as `--progress`, and with a `doctor` call's own `[--fail-on never|error|warning|not_checked]` switch. For `file.grep`, it checks `-A`, `-B`, `-C` and the variadic `[path ...]` in place of a `paths` flag. For `file.apply`, it checks the additional `[--patch [<file>\|-]]` route. |
 | MCP | the generated tool's schema and description match the table and its profile lists it; `admin` marks a call only `--profile admin` lists |
 
 `node api/scripts/coverage-doc.mjs` rewrites the block between the markers;
@@ -48,13 +48,13 @@ Front-end problems: none.
 | `home.get` | - | - | yes | yes | admin |
 | `home.log` | - | call, project, client, tag, store, outcome, by, workspace, not_by, not_tag, untagged, writes, since, limit, cursor | yes | yes | admin |
 | `home.clear_log` | - | - | yes | yes | admin |
-| `home.doctor` | - | full, on_progress() | yes | yes (--progress) | admin |
+| `home.doctor` | - | full, on_progress() | yes | yes (--progress, --fail-on) | admin |
 | `home.move` | to | - | yes | yes | admin |
 | `project.init` | project, folder | timeout, on_progress() | yes | yes (--progress) | admin |
 | `project.list` | - | store, limit, cursor | yes | yes | admin |
 | `project.get` | project | - | yes | yes | admin |
 | `project.stats` | project | branch, at, path | yes | yes | admin |
-| `project.doctor` | project | on_progress() | yes | yes (--progress) | admin |
+| `project.doctor` | project | on_progress() | yes | yes (--progress, --fail-on) | admin |
 | `project.verify` | project | on_progress() | yes | yes (--progress) | admin |
 | `project.export` | project, destination | branch, at, path, build_against, on_progress() | yes | yes (--progress) | admin |
 | `project.delete` | project | - | yes | yes | admin |
@@ -66,7 +66,7 @@ Front-end problems: none.
 | `branch.publish` | project, branch | at, expected, force | yes | yes | admin |
 | `branch.remove` | project, branch | - | yes | yes | admin |
 | `commit.list` | project, branch | at, limit, cursor | yes | yes | yes |
-| `commit.get` | project, commit | branch | yes | yes | admin |
+| `commit.get` | project, ?commit | branch, attempt | yes | yes | admin |
 | `commit.diff` | project, ref | from, path, limit, cursor | yes | yes | yes |
 | `file.read` | project, branch, path | at, line, limit, offset, offset_proof | yes | yes | yes |
 | `file.stat` | project, branch, path | at | yes | yes | admin |
@@ -89,16 +89,16 @@ Front-end problems: none.
 | `sandbox.files` | sandbox, ?path | depth, limit, cursor, byte_offset, byte_length | yes | yes | admin |
 | `sandbox.log` | sandbox | store, limit, cursor | yes | yes | admin |
 | `sandbox.tree` | sandbox | full | yes | yes | admin |
-| `sandbox.doctor` | sandbox | full, on_progress() | yes | yes (--progress) | admin |
+| `sandbox.doctor` | sandbox | full, on_progress() | yes | yes (--progress, --fail-on) | admin |
 | `workspace.list` | - | sandbox, project, by, limit, cursor | yes | yes | yes |
 | `workspace.mount` | project, branch | sandbox, host, path, name, writeback, allow_other, force | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, on_progress() | yes | yes (--progress) | yes |
 | `workspace.cancel` | workspace | exec | yes | yes | yes |
-| `workspace.commit` | workspace | message, expected, force | yes | yes | yes |
-| `workspace.unmount` | workspace | discard, force | yes | yes | admin |
+| `workspace.commit` | workspace | message, expected, attempt, force, on_progress() | yes | yes (--progress) | yes |
+| `workspace.unmount` | workspace | - | yes | yes | admin |
 | `workspace.status` | workspace | path | yes | yes | yes |
 | `workspace.changes` | workspace | path, limit, cursor | yes | yes | admin |
-| `workspace.doctor` | workspace | on_progress() | yes | yes (--progress) | admin |
+| `workspace.doctor` | workspace | on_progress() | yes | yes (--progress, --fail-on) | admin |
 | `machine.list` | - | - | yes | yes | admin |
 | `machine.get` | machine | - | yes | yes | admin |
 | `machine.images` | machine | - | yes | yes | admin |
@@ -113,7 +113,7 @@ Front-end problems: none.
 | `machine.remove` | machine | on_progress() | yes | yes (--progress) | admin |
 | `machine.update` | machine | cpus, memory, image, docker, wsl, workspaces | yes | yes | admin |
 | `machine.tree` | machine | full | yes | yes | admin |
-| `machine.doctor` | machine | full, on_progress() | yes | yes (--progress) | admin |
+| `machine.doctor` | machine | full, on_progress() | yes | yes (--progress, --fail-on) | admin |
 | `store.list` | - | machine | yes | yes | admin |
 | `store.get` | store | - | yes | yes | admin |
 | `store.create` | name | machine | yes | yes | admin |
@@ -127,14 +127,14 @@ Front-end problems: none.
 | `store.upgrade` | store | on_progress() | yes | yes (--progress) | admin |
 | `store.repair_mount_holders` | project, branch, action | op, legacy, force, expect_dead, operator, limit, cursor | yes | yes | admin |
 | `store.tree` | store | full | yes | yes | admin |
-| `store.doctor` | store | machine, full, on_progress() | yes | yes (--progress) | admin |
+| `store.doctor` | store | machine, full, on_progress() | yes | yes (--progress, --fail-on) | admin |
 | `store.verify` | store | on_progress() | yes | yes (--progress) | admin |
 | `backup.connect` | name, url | access_key, secret_key | yes | yes | admin |
 | `backup.disconnect` | bucket | - | yes | yes | admin |
 | `backup.list` | - | bucket | yes | yes | admin |
 | `backup.create` | store, bucket | file, on_progress() | yes | yes (--progress) | admin |
 | `backup.restore` | bucket, file, store | on_progress() | yes | yes (--progress) | admin |
-| `backup.doctor` | bucket | - | yes | yes | admin |
+| `backup.doctor` | bucket | - | yes | yes (--fail-on) | admin |
 | `backup.test_write` | bucket | - | yes | yes | admin |
 
 <!-- END GENERATED -->
@@ -195,7 +195,7 @@ end is not counted as agreeing.
 | `file.apply` with `[]` | commits nothing and answers `{ unchanged: true }` |
 | a refused removal inside `file.apply` | `NotFound` with `detail.index`, the change it stopped at |
 | engine argument refusals | say the value must be a safe integer (a `line` past 2^53-1); result keys are snake_case throughout |
-| a one-key `{ "base64": <text> }` map | is bytes when the text is base64; inside `changes` a non-base64 one is refused |
+| a one-key `{ "base64": <text> }` map inside `file.apply` changes | The JSON reader accepts base64 with or without padding. A final group of one character leaves the map intact, so the write fails at its change index and nothing is committed. The separate [MCP `Content` argument](../front-ends/mcp.md) requires padding when the last group is short. |
 
 ## Build and run
 

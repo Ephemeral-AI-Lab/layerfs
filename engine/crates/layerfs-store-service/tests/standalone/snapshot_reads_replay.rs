@@ -227,6 +227,7 @@ impl layerfs_content::AuthenticatedObjects for Counting<'_> {
 #[test]
 fn split() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("split") {
+        eprintln!("NOT_RUN: set LFS354_MODE=split and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -293,12 +294,13 @@ fn split() {
     let distinct: u64 = {
         let mut seen = std::collections::HashMap::new();
         let mut sum = 0;
+        let cached = layerfs_store_service::filesystem::cache::Cached::new(&reader).unwrap();
         // Size per distinct id: the first file's size (all copies are equal).
         window::walk(&reader, &snap, "/", |_, entry| {
             if entry.value.kind == InodeKind::RegularFile
                 && seen.insert(entry.value.content_root, ()).is_none()
             {
-                sum += root::size(&reader, &entry).unwrap();
+                sum += root::size_in(&cached, &entry).unwrap();
             }
             Ok(true)
         })
@@ -338,6 +340,7 @@ fn split() {
 #[test]
 fn export() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("export") {
+        eprintln!("NOT_RUN: set LFS354_MODE=export and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -426,6 +429,7 @@ fn part(name: &str) -> bool {
 #[test]
 fn dump() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("dump") {
+        eprintln!("NOT_RUN: set LFS354_MODE=dump and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -636,6 +640,7 @@ fn dump() {
 #[test]
 fn paging() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("paging") {
+        eprintln!("NOT_RUN: set LFS354_MODE=paging and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -682,6 +687,7 @@ fn paging() {
 #[test]
 fn time() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("time") {
+        eprintln!("NOT_RUN: set LFS354_MODE=time and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -737,6 +743,7 @@ fn storage(p: &Probe) -> layerfs_storage::Diagnostics {
 #[test]
 fn chain() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("chain") {
+        eprintln!("NOT_RUN: set LFS354_MODE=chain and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -861,6 +868,7 @@ fn chain() {
 #[test]
 fn reuse() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("reuse") {
+        eprintln!("NOT_RUN: set LFS354_MODE=reuse and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -955,6 +963,7 @@ fn reuse() {
 #[test]
 fn calls() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("calls") {
+        eprintln!("NOT_RUN: set LFS354_MODE=calls and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -1039,6 +1048,7 @@ fn calls() {
 #[test]
 fn fixed() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("fixed") {
+        eprintln!("NOT_RUN: set LFS354_MODE=fixed and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -1116,7 +1126,7 @@ fn fixed() {
         )
         .unwrap();
         let m2 = mark(&p);
-        root::size(&reader, &entry).unwrap();
+        root::size_in(&cached, &entry).unwrap();
         let m3 = mark(&p);
         // A refusal (Binary) is an answer too.
         let _ = window::lines(&cached, &entry, 48 * 1024, 1, |n, _| Ok(n < 2000));

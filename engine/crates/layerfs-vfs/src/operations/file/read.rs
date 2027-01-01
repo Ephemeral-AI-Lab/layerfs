@@ -2,7 +2,7 @@
 //! and the committed ranges its reference pieces name.
 use crate::{BaseView, OverlayFileRead, OverlayRead, SourceView, WorkspaceError, WorkspaceResult};
 use layerfs_content::{ContentError, SharedSlice};
-use layerfs_overlay::{mask_runs, CapturedReader, FileRead, InodeKind, LocalRead, READ_WINDOW};
+use layerfs_overlay::{mask_runs, CapturedReader, InodeKind, LocalRead, READ_WINDOW};
 use std::io::Write;
 
 impl SourceView {
@@ -34,44 +34,6 @@ impl SourceView {
             length,
             local,
             self.base.identity().0.to_bytes(),
-            sink,
-        )
-    }
-    /// Descriptor-read processing custody is independent of descriptor lifetime.
-    pub fn read_file(
-        &self,
-        overlay: &impl OverlayFileRead,
-        read: FileRead,
-        offset: u64,
-        length: u32,
-        sink: &mut dyn Write,
-    ) -> WorkspaceResult<u64> {
-        if read.source().engine() != self.source.engine() {
-            return Err(layerfs_overlay::OverlayError::Stale.into());
-        }
-        let local = overlay.file_read(read, offset, length)?;
-        self.read_file_window(read, offset, length, local, sink)
-    }
-    /// Compose a completed owner window using the same bounded inherited-range
-    /// algorithm. The caller retains that completion and the FileRead owner
-    /// through all provider/output consumers; this method submits no SQL.
-    pub fn read_file_window(
-        &self,
-        read: FileRead,
-        offset: u64,
-        length: u32,
-        local: Option<LocalRead>,
-        sink: &mut dyn Write,
-    ) -> WorkspaceResult<u64> {
-        if read.source().engine() != self.source.engine() {
-            return Err(layerfs_overlay::OverlayError::Stale.into());
-        }
-        self.emit_local(
-            read.serial(),
-            offset,
-            length,
-            local,
-            read.source().root(),
             sink,
         )
     }

@@ -163,7 +163,7 @@ fn measure(shape: Shape, bytes: usize, lines: usize) -> (usize, u128, usize, usi
     let start = Instant::now();
     let [base, ours, theirs] = shape(bytes, lines);
     let side = ours.len();
-    let merged = merge3(&base, &ours, &theirs, ["ours", "theirs"]);
+    let merged = merge3(&base, &ours, &theirs, ["ours", "theirs"]).unwrap();
     let elapsed_ns = start.elapsed().as_nanos();
     let hunks = merged.hunks.len();
     drop((base, ours, theirs, merged));

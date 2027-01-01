@@ -248,6 +248,57 @@ fn a_deleted_directory_against_a_move_keeps_the_moved_directory() {
     }
 }
 
+/// A directory one side moves below one the other side deletes keeps that one,
+/// with nothing else in it; replaced by a file, it is a conflict. Both ended
+/// in a refusal `Internal` or `InvalidRecord`.
+#[test]
+fn a_directory_moved_below_one_the_other_side_took_away() {
+    let moved = || vec![mv("/d2", "/d1/d2")];
+    let replaced = || [delete_d1(), vec![write("/d1", "file\n")]].concat();
+    for (name, left, right) in [
+        ("serial-move-below-delete", moved(), delete_d1()),
+        ("serial-delete-move-below", delete_d1(), moved()),
+    ] {
+        let fixture = seeded(name);
+        let (_, merged) = merge(&fixture, left, right);
+        let merged_view = merged_view(&fixture, merged);
+        assert_eq!(line(&merged_view, "/d1/a.txt"), None, "{name}");
+        assert_eq!(line(&merged_view, "/d2"), None, "{name}");
+        let kept = read(&fixture, "/d1/d2/c.txt");
+        assert_eq!(kept.as_deref(), Some("c\n"), "{name}");
+        fixture.cleanup();
+    }
+    for (name, left, right) in [
+        ("serial-move-below-file", moved(), replaced()),
+        ("serial-file-move-below", replaced(), moved()),
+    ] {
+        let fixture = seeded(name);
+        let (_, merged) = merge(&fixture, left, right);
+        let refusal = conflicted(merged);
+        assert!(refusal.contains("/d1"), "{name}: {refusal}");
+        fixture.cleanup();
+    }
+}
+
+/// A directory both sides deleted and one made again keeps what that side put
+/// in it. The merge deleted it without a word.
+#[test]
+fn a_directory_one_side_made_again_keeps_what_is_new_in_it() {
+    let again = || [delete_d1(), vec![write("/d1/new.txt", "new\n")]].concat();
+    for (name, left, right) in [
+        ("serial-delete-again", delete_d1(), again()),
+        ("serial-again-delete", again(), delete_d1()),
+    ] {
+        let fixture = seeded(name);
+        let (_, merged) = merge(&fixture, left, right);
+        let merged_view = merged_view(&fixture, merged);
+        assert_eq!(line(&merged_view, "/d1/a.txt"), None, "{name}");
+        let kept = read(&fixture, "/d1/new.txt");
+        assert_eq!(kept.as_deref(), Some("new\n"), "{name}");
+        fixture.cleanup();
+    }
+}
+
 #[test]
 fn a_deleted_directory_against_an_add_below_keeps_only_the_add() {
     let fixture = seeded("serial-delete-add");

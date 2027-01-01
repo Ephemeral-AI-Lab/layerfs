@@ -48,14 +48,17 @@ fn on_sqlite(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool, read
     ended
 }
 
+/// `test` names the Store's schema: the tests of this program run at once and
+/// race the same seeds.
 fn on_postgresql(
+    test: &str,
     seed: u64,
     prepare: impl Fn(&Storage, bool),
     may_refuse: bool,
     reads: bool,
 ) -> Ended {
     let url = url().expect("asked before");
-    let tag = format!("random_{seed}_{may_refuse}_{reads}");
+    let tag = format!("random_{test}_{seed}");
     let store = Store::with_policy(&url, &tag, StoragePolicy::default());
     let other = store.open();
     let admin = Mutex::new(store.admin());
@@ -85,7 +88,7 @@ fn sqlite_random_races_leave_every_object_readable() {
 fn postgresql_random_races_leave_every_object_readable() {
     if url().is_some() {
         races("postgresql", &SEEDS, |seed| {
-            on_postgresql(seed, |_, _| (), false, false)
+            on_postgresql("plain", seed, |_, _| (), false, false)
         });
     }
 }
@@ -97,7 +100,7 @@ fn postgresql_random_races_landing_late_leave_every_object_readable() {
     if url().is_some() {
         races("postgresql, landing late", &SEEDS, |seed| {
             let late = |storage: &Storage, _| storage.set_lands_late(1 + (seed % 3) as u32);
-            on_postgresql(seed, late, false, false)
+            on_postgresql("late", seed, late, false, false)
         });
     }
 }
@@ -123,7 +126,7 @@ fn sqlite_random_races_with_the_last_check_alone() {
 fn postgresql_random_races_with_the_last_check_alone() {
     if url().is_some() {
         races("postgresql, last check alone", &SEEDS, |seed| {
-            on_postgresql(seed, alone(seed), true, false)
+            on_postgresql("alone", seed, alone(seed), true, false)
         });
     }
 }
@@ -140,7 +143,7 @@ fn sqlite_random_races_of_a_save_that_reads_its_own_objects() {
 fn postgresql_random_races_of_a_save_that_reads_its_own_objects() {
     if url().is_some() {
         races("postgresql, reading its own", &SEEDS, |seed| {
-            on_postgresql(seed, |_, _| (), false, true)
+            on_postgresql("reads", seed, |_, _| (), false, true)
         });
     }
 }

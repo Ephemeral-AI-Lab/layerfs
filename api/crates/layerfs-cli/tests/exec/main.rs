@@ -2,6 +2,7 @@ mod cancel;
 mod cancel_worker;
 #[path = "../support/mod.rs"]
 mod common;
+mod dead_daemon;
 mod exit_code;
 mod live;
 #[path = "../../../layerfs-api/tests/support/root.rs"]

@@ -59,8 +59,8 @@ impl Shared {
     }
 }
 /// The real catalog with one gated publication.
-pub struct GatedHistory {
-    pub handles: Arc<SqliteHandles>,
+pub struct GatedHistory<H> {
+    pub handles: Arc<H>,
     point: Point,
     shared: Arc<Shared>,
 }
@@ -68,7 +68,7 @@ pub struct GatedHistory {
 pub struct Hold(Arc<Shared>);
 /// Wraps `handles`' catalog. `limit` bounds how long the Commit thread stays
 /// held if nothing releases it.
-pub fn gated(handles: Arc<SqliteHandles>, point: Point, limit: Duration) -> (GatedHistory, Hold) {
+pub fn gated<H>(handles: Arc<H>, point: Point, limit: Duration) -> (GatedHistory<H>, Hold) {
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             armed: true,
@@ -122,10 +122,23 @@ impl Drop for Hold {
 }
 macro_rules! forward {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
-        fn $name(&self, $($arg: $ty),*) -> $out { self.handles.history.$name($($arg),*) }
+        fn $name(&self, $($arg: $ty),*) -> $out { self.handles.catalog().$name($($arg),*) }
     )*};
 }
-impl HistoryCatalog for GatedHistory {
+trait Catalog {
+    fn catalog(&self) -> &dyn HistoryCatalog;
+}
+impl Catalog for SqliteHandles {
+    fn catalog(&self) -> &dyn HistoryCatalog {
+        &self.history
+    }
+}
+impl Catalog for layerfs_persistence::PostgresHandles {
+    fn catalog(&self) -> &dyn HistoryCatalog {
+        &self.history
+    }
+}
+impl<H: Catalog + Send + Sync + 'static> HistoryCatalog for GatedHistory<H> {
     forward! {
         catalog_id() -> CatalogId;
         incarnation() -> u64;
@@ -138,7 +151,6 @@ impl HistoryCatalog for GatedHistory {
         commit(id: CommitId) -> HistoryResult<Option<CommitRecord>>;
         layer(id: LayerId) -> HistoryResult<Option<LayerRecord>>;
         commit_history(request: &CommitHistoryRequest) -> HistoryResult<PageResult<CommitRecord>>;
-        layer_history(request: &LayerHistoryRequest) -> HistoryResult<PageResult<LayerRecord>>;
         initialize_layerstack(request: &StackInitialization) -> HistoryResult<LayerStackRecord>;
         fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
         merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
@@ -150,16 +162,16 @@ impl HistoryCatalog for GatedHistory {
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
         let held = std::mem::take(&mut self.shared.lock().armed);
         if !held {
-            return self.handles.history.commit_branch(request);
+            return self.handles.catalog().commit_branch(request);
         }
         match self.point {
             Point::BeforePublication => {
                 self.shared.hold();
-                self.handles.history.commit_branch(request)
+                self.handles.catalog().commit_branch(request)
             }
             Point::BeforeInstall => {
                 // The real, original outcome; only its return is delayed.
-                let outcome = self.handles.history.commit_branch(request);
+                let outcome = self.handles.catalog().commit_branch(request);
                 self.shared.hold();
                 outcome
             }

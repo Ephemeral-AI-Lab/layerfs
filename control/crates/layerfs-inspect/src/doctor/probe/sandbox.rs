@@ -1,13 +1,13 @@
 //! The Sandbox probe (layerfs-project#227 §2.3, from `sandbox/runtime.rs`
 //! and the Sandbox half of `sandbox/doctor.rs`): where its calls run (on
-//! this kernel, or behind its saved forward), whether its runtime is the
+//! this kernel or in its worker), whether its runtime is the
 //! recorded one, 2 s. A Sandbox on a worker machine is probed inside its
 //! worker (`remote.rs`), where this probe runs from the worker's own root.
 //!
 //! - `sandbox.runtime` (error): its records say it has no runtime (stopped,
 //!   none recorded, an unresolved operation, the retired docker backend),
-//!   its runtime process ended or its pid, start time or boot changed, or
-//!   its forward's process did. A runtime with no complete identity, or a
+//!   its runtime process ended or its pid, start time or boot changed. A
+//!   runtime with no complete identity, or a
 //!   kernel that cannot say, is `not_checked`.
 //! - `sandbox.network` (error, Linux): a running namespaces Sandbox's init
 //!   stage holds no network of its own, or its host end is missing or
@@ -58,9 +58,6 @@ fn judge(probe: &Probe<'_>, worker: bool) -> Verdict {
     };
     if let Some(verdict) = recorded(home, &record, worker) {
         return verdict;
-    }
-    if record.daemon().and_then(|d| d.forward()).is_some() {
-        return forward(&record);
     }
     let verdict = local(home, &record);
     if verdict.status != Status::Ok {
@@ -129,8 +126,6 @@ fn recorded(home: &Path, record: &SandboxRecord, worker: bool) -> Option<Verdict
                 ("reason", SdkValue::text(reason.word())),
             ]),
         )),
-        // `lost` and `not_answering` a live read recorded: this probe looks
-        // again
         _ => None,
     }
 }
@@ -212,66 +207,6 @@ fn local(home: &Path, record: &SandboxRecord) -> Verdict {
                 ]),
             )
         }
-    }
-}
-
-/// `sandbox.runtime` of a Sandbox behind its saved forward: the forward
-/// names its machine and an address, and its process, when it has one,
-/// still runs.
-fn forward(record: &SandboxRecord) -> Verdict {
-    let Some(daemon) = record.daemon() else {
-        return Verdict::ok();
-    };
-    let Some(forward) = daemon.forward() else {
-        return Verdict::ok();
-    };
-    if forward.machine() != Some(record.machine()) || forward.address().is_none() {
-        return gone(
-            "its saved forward names no address, or another machine than its own",
-            SdkValue::map([
-                ("cause", SdkValue::text("forward_incomplete")),
-                (
-                    "forward_machine",
-                    SdkValue::opt_text(forward.machine().map(str::to_owned)),
-                ),
-                ("sandbox_machine", SdkValue::text(record.machine())),
-                (
-                    "address_present",
-                    SdkValue::Bool(forward.address().is_some()),
-                ),
-            ]),
-        );
-    }
-    // a shared-port forward has no process of its own
-    let Some(pid) = forward.pid() else {
-        return Verdict::ok();
-    };
-    let raw = daemon.to_record();
-    let saved = raw.get("forward");
-    let start = saved.and_then(|v| v.get_text("pid_start"));
-    let boot = saved.and_then(|v| v.get_text("pid_boot"));
-    let Some(expected) = identity(Some(pid), start, boot) else {
-        return Verdict {
-            evidence: parts(Some(pid), start, boot),
-            ..unchecked(
-                Reason::Lost,
-                "its forward's process has no complete identity (pid, start time, boot)",
-            )
-        };
-    };
-    match observed(expected) {
-        Observation::Present => Verdict::ok(),
-        Observation::Unknown => {
-            unchecked(Reason::Lost, "its forward's process could not be inspected")
-        }
-        Observation::Gone => gone(
-            "its forward's process ended, or its pid was reused",
-            SdkValue::map([
-                ("cause", SdkValue::text("forward_process")),
-                ("pid", SdkValue::Int(i64::from(expected.pid))),
-                ("observed", SdkValue::text("ended_or_reused")),
-            ]),
-        ),
     }
 }
 

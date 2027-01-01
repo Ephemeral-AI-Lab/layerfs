@@ -1,7 +1,7 @@
 //! Public full-identity operation_record, atomicity, lifetime and scoped SQL observations.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{explain_indexed_operation_record, Temp};
 
 fn key(kind: u32, number: u64) -> IndexedOperationRecordKey {
     let mut key = [0; 32];
@@ -63,12 +63,10 @@ fn complete_keys_and_full_file_scopes_never_alias_other_custody() {
         key: [0xff; 32],
         ..low
     };
-    assert!(!db.indexed_operation_record_contains(first, low).unwrap());
     assert_eq!(db.indexed_operation_record_get(first, low).unwrap(), None);
     apply(&db, first, &[put(low, vec![]), put(high, vec![11])]);
     apply(&db, second, &[put(low, vec![12])]);
     apply(&db, other_file, &[put(low, vec![13])]);
-    assert!(db.indexed_operation_record_contains(first, low).unwrap());
     assert_eq!(
         db.indexed_operation_record_get(first, low).unwrap(),
         Some(vec![])
@@ -83,13 +81,6 @@ fn complete_keys_and_full_file_scopes_never_alias_other_custody() {
             Some(vec![expected])
         );
     }
-    let before = db.diagnostics();
-    assert!(db.indexed_operation_record_contains(first, high).unwrap());
-    let work = db.diagnostics().since(&before);
-    assert_eq!(
-        work.statements[StatementKind::OperationRecord as usize].returned_blob_bytes,
-        0
-    );
     let foreign_temp = Temp::new();
     let foreign = foreign_temp.db();
     assert!(matches!(
@@ -104,7 +95,7 @@ fn complete_keys_and_full_file_scopes_never_alias_other_custody() {
 }
 
 #[test]
-fn optional_exclusion_keeps_zero_identity_and_finds_new_lower_keys() {
+fn a_window_from_the_start_keeps_zero_identity_and_finds_new_lower_keys() {
     let temp = Temp::new();
     let db = temp.db();
     let scope = scope(&db, 221, 1, u64::MAX);
@@ -112,7 +103,9 @@ fn optional_exclusion_keeps_zero_identity_and_finds_new_lower_keys() {
     let rows: Vec<_> = (0..65).map(|n| put(key(19, n), vec![])).collect();
     apply(&db, scope, &rows);
     let before = db.diagnostics();
-    let first = db.indexed_operation_record_keys(scope, 19, None).unwrap();
+    let first = db
+        .indexed_operation_record_keys_after(scope, 19, None)
+        .unwrap();
     let work = db.diagnostics().since(&before);
     assert_eq!(first.len(), 64);
     assert_eq!(first[0], zero.key, "None never excludes a sentinel");
@@ -131,11 +124,11 @@ fn optional_exclusion_keeps_zero_identity_and_finds_new_lower_keys() {
     );
     assert_eq!(operation_record.bound_bytes, 32);
     assert_eq!(operation_record.fullscan_steps, 0);
-    let filtered = db
-        .indexed_operation_record_keys(scope, 19, Some(zero.key))
+    let after = db
+        .indexed_operation_record_keys_after(scope, 19, Some(zero.key))
         .unwrap();
-    assert_eq!(filtered.first(), Some(&key(19, 1).key));
-    assert_eq!(filtered.last(), Some(&key(19, 64).key));
+    assert_eq!(after.first(), Some(&key(19, 1).key));
+    assert_eq!(after.last(), Some(&key(19, 64).key));
     apply(
         &db,
         scope,
@@ -146,21 +139,19 @@ fn optional_exclusion_keeps_zero_identity_and_finds_new_lower_keys() {
         }],
     );
     assert_eq!(
-        db.indexed_operation_record_keys(scope, 19, None)
+        db.indexed_operation_record_keys_after(scope, 19, None)
             .unwrap()
             .first(),
         Some(&key(19, 1).key)
     );
     apply(&db, scope, &[put(zero, vec![])]);
     assert_eq!(
-        db.indexed_operation_record_keys(scope, 19, None)
+        db.indexed_operation_record_keys_after(scope, 19, None)
             .unwrap()
             .first(),
         Some(&zero.key)
     );
-    let plans = db
-        .explain_indexed_operation_record(scope, zero, zero.key)
-        .unwrap();
+    let plans = explain_indexed_operation_record(scope, zero, zero.key);
     assert!(plans
         .iter()
         .any(|p| p.starts_with("all-keys: SEARCH commit_record USING PRIMARY KEY")));
@@ -291,13 +282,12 @@ fn first_detached_window_finds_children_inserted_below_consumed_candidates() {
     let scope = scope(&db, 207, 1, 1);
     let changes: Vec<_> = (1..=80).map(|n| put(key(4, n), vec![])).collect();
     apply(&db, scope, &changes);
-    let root = key(4, 1);
     let keys = db
-        .indexed_operation_record_first_keys(scope, 4, root.key)
+        .indexed_operation_record_keys_after(scope, 4, None)
         .unwrap();
     assert_eq!(keys.len(), 64);
-    assert_eq!(keys.first(), Some(&key(4, 2).key));
-    assert_eq!(keys.last(), Some(&key(4, 65).key));
+    assert_eq!(keys.first(), Some(&key(4, 1).key));
+    assert_eq!(keys.last(), Some(&key(4, 64).key));
     apply(
         &db,
         scope,
@@ -311,12 +301,10 @@ fn first_detached_window_finds_children_inserted_below_consumed_candidates() {
         ],
     );
     let keys = db
-        .indexed_operation_record_first_keys(scope, 4, root.key)
+        .indexed_operation_record_keys_after(scope, 4, None)
         .unwrap();
     assert_eq!(keys.first(), Some(&key(4, 0).key));
-    assert!(!keys.contains(&root.key));
     assert!(!keys.contains(&key(4, 2).key));
-    assert!(db.indexed_operation_record_contains(scope, root).unwrap());
 }
 
 #[test]
@@ -354,18 +342,30 @@ fn state_exceeding_eight_mib_reclaims_in_windows_without_reusing_a_released_owne
         Some(vec![3; 7])
     );
     db.close().unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert!(db.resources().unwrap().counts.owner_rows > 0);
     assert!(db
-        .indexed_operation_record_contains(second, key(1, 0))
-        .unwrap());
+        .indexed_operation_record_get(second, key(1, 0))
+        .unwrap()
+        .is_some());
     assert!(matches!(
         db.indexed_operation_record_apply(second, &[put(key(2, 0), vec![])]),
         Err(OverlayError::Closed)
     ));
     db.release_operation(second.owner).unwrap();
     maintain(&db, 50);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
-    let counts = db.resources().unwrap().counts;
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert!(db.retained_kernel_mount().unwrap().is_none());
+    let counts = resources.counts;
     assert_eq!(
         (counts.operation_record_rows, counts.operation_record_bytes),
         (0, 0)
@@ -420,4 +420,30 @@ fn an_ended_operation_goes_in_pages_and_its_last_page_ends_the_cleanup() {
     assert_eq!(steps().len(), 1);
     db.release_operation(other.owner).unwrap();
     assert_eq!(steps(), [(1, 5, true)]);
+    // What the first page leaves goes at once if no other operation has a
+    // record, and else in pages.
+    let alone = IndexedOperationRecordScope {
+        owner: db.acquire_operation(5).unwrap(),
+        ..many
+    };
+    let record = |number| put(key(1, number), vec![4; 9]);
+    let page: Vec<_> = (0..64).map(record).collect();
+    for start in [0, 64, 128] {
+        let moved: Vec<_> = (start..start + 64).map(record).collect();
+        apply(&db, alone, &moved);
+    }
+    db.release_operation(alone.owner).unwrap();
+    assert_eq!(steps(), [(64, 64 * 9, false), (128, 0, true)]);
+    let (first, second) = (
+        db.acquire_operation(6).unwrap(),
+        db.acquire_operation(7).unwrap(),
+    );
+    let beside = |owner| IndexedOperationRecordScope { owner, ..many };
+    apply(&db, beside(first), &page);
+    apply(&db, beside(first), &[record(64)]);
+    apply(&db, beside(second), &[record(0)]);
+    db.release_operation(first).unwrap();
+    assert_eq!(steps(), [(64, 64 * 9, false), (1, 9, true)]);
+    let counts = db.resources().unwrap().counts;
+    assert_eq!(counts.operation_record_rows, 1);
 }

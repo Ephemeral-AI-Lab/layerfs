@@ -15,7 +15,7 @@
 //! rotation, a swap of two names. A displaced base binding whose directory is
 //! placed under the same parent marks that placement in place. A scanned parent
 //! is recorded, so several renames in one parent cost one scan. The work is the
-//! change rows of those parents and one placement point per displaced base
+//! change rows of those parents and one placement answer per displaced base
 //! binding; nothing resident outlives one window of rows.
 //!
 //! A name the row restates is not displaced: a directory that keeps its base
@@ -35,19 +35,17 @@ use crate::object::{AuthenticatedObjects, ObjectId};
 /// Marks every stored directory placed back under its own base parent.
 pub(super) fn mark_in_place(
     reader: &dyn AuthenticatedObjects,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     table: InodeTable,
     records: &mut TopologyRecords<'_, '_>,
     work: &mut ValidationWork,
 ) -> ContentResult<()> {
-    let mut after = None;
+    let mut pass = records.placements_pass();
     loop {
-        let window = records.placements_after(after)?;
-        let Some((last, _)) = window.last().copied() else {
+        let window = records.next_placements(&mut pass)?;
+        if window.is_empty() {
             return Ok(());
-        };
-        // A window of fewer than 64 placements held every remaining one.
-        let short = window.len() < RECORD_WINDOW;
+        }
         for (_, placement) in window {
             if !placement.stored || !placement.parent_stored || records.scanned(placement.parent)? {
                 continue;
@@ -63,10 +61,6 @@ pub(super) fn mark_in_place(
             .run(input)?;
             records.mark_scanned(placement.parent)?;
         }
-        if short {
-            return Ok(());
-        }
-        after = Some(last);
     }
 }
 
@@ -82,7 +76,7 @@ struct Scan<'a, 'r, 's, 'b> {
 }
 
 impl Scan<'_, '_, '_, '_> {
-    fn run(mut self, input: &dyn OperationInput) -> ContentResult<()> {
+    fn run(mut self, input: &OperationInput<'_>) -> ContentResult<()> {
         self.work.in_place_scans = self.work.in_place_scans.saturating_add(1);
         // A placement is stated in its parent's own header.
         let row = input
@@ -131,20 +125,21 @@ impl Scan<'_, '_, '_, '_> {
         let mut directory = DirectoryReadWork::default();
         let base = lookup_names(self.reader, DirectoryRoot(listing), &names, &mut directory)?;
         charge_directory(self.work, directory);
-        let mut kept = Vec::new();
-        for (base, stated) in base.into_iter().zip(stated) {
-            // The base bound this serial here and the row no longer does: the
-            // name is removed or names another inode. A placement of the
-            // displaced serial under this same parent is a rename.
-            let Some(serial) = base.filter(|serial| *stated != Some(*serial)) else {
-                continue;
-            };
-            if let Some(placement) = self.records.placed(serial)? {
-                if placement.parent == self.parent && !placement.in_place {
-                    kept.push((serial, placement));
-                }
-            }
-        }
+        // The base bound these serials here and their rows no longer do: the
+        // name is removed or names another inode. A placement of a displaced
+        // serial under this same parent is a rename.
+        let displaced = base
+            .into_iter()
+            .zip(stated)
+            .filter_map(|(base, stated)| base.filter(|serial| *stated != Some(*serial)))
+            .collect::<Vec<_>>();
+        let placements = self.records.placed_window(&displaced)?;
+        let kept = displaced
+            .into_iter()
+            .zip(placements)
+            .filter_map(|(serial, placement)| Some((serial, placement?)))
+            .filter(|(_, placement)| placement.parent == self.parent && !placement.in_place)
+            .collect::<Vec<_>>();
         self.work.in_place_directories = self
             .work
             .in_place_directories

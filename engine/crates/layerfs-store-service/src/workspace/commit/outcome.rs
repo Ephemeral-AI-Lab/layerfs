@@ -178,6 +178,9 @@ pub struct MergeReport {
     /// True when `written` may omit changed paths: the comparison stopped at
     /// its bound (#355 F-041). False only for a complete list.
     pub written_truncated: bool,
+    /// The files a conflicted merge wrote marker blocks into; the next
+    /// Commit is refused while one of them still holds a block.
+    pub marked: layerfs_content::merge::MarkedFiles,
     /// Paths the in-lane step decided when the head moved again after the
     /// merge; `None` when it did not (#355).
     pub lane_paths: Option<usize>,
@@ -223,18 +226,13 @@ pub struct CommitFailure {
     pub storage: Option<Diagnostics>,
     /// Some means publication is known even if local install failed.
     pub published: Option<CommitOutcome>,
+    /// Original merge diagnostics for a confirmed publication folded locally.
+    pub folded_merge: Option<Box<MergeReport>>,
     pub local_error: Option<OwnerError>,
     /// False means capture/unknown custody remains; another Commit is refused.
     pub locally_settled: bool,
     /// The product constructor's receipt, when its closure ran.
     pub namespace: Option<CapturedConstruction>,
-    /// For a merge: the Workspace's own constructed root and the serials
-    /// the merge changed against it (`live.rs`), which an install of the
-    /// merged root checks again.
-    pub merged_over: Option<(FilesystemRootId, Arc<[u64]>)>,
-    /// The Commit ran for a writeback Workspace: that install checks the
-    /// kernel's references too (`live.rs`).
-    pub writeback: bool,
 }
 impl CommitFailure {
     pub(super) fn new(error: CommitError, workspace: WorkspaceId, route: Route) -> Self {
@@ -250,11 +248,10 @@ impl CommitFailure {
             saved: None,
             storage: None,
             published: None,
+            folded_merge: None,
             local_error: None,
             locally_settled: false,
             namespace: None,
-            merged_over: None,
-            writeback: false,
         }
     }
 }
@@ -269,6 +266,11 @@ impl CommitFailure {
             CommitPhase::Publish if self.published.is_none() => self.error.uncertain(),
             _ => self.error.locally_uncertain(),
         }
+    }
+    /// Whether it is known that nothing was published: it failed before the
+    /// Publish phase, or the publication was refused. What is left is local.
+    pub fn unpublished(&self) -> bool {
+        self.published.is_none() && (self.phase != CommitPhase::Publish || !self.error.uncertain())
     }
 }
 impl fmt::Display for CommitFailure {
@@ -338,7 +340,7 @@ impl CommitError {
             Self::Workspace(WorkspaceError::Service(_)) => true,
             Self::Workspace(WorkspaceError::Overlay(
                 layerfs_overlay::OverlayError::Uncertain { .. }
-                | layerfs_overlay::OverlayError::Quarantined,
+                | layerfs_overlay::OverlayError::Broken,
             )) => true,
             _ => false,
         }
@@ -365,7 +367,7 @@ impl CommitError {
                 | WorkspaceError::Service(_)
                 | WorkspaceError::Overlay(
                     layerfs_overlay::OverlayError::Uncertain { .. }
-                    | layerfs_overlay::OverlayError::Quarantined,
+                    | layerfs_overlay::OverlayError::Broken,
                 ),
             ) => true,
             _ => false,
@@ -419,15 +421,14 @@ pub fn owner_uncertain(error: &OwnerError) -> bool {
         OwnerError::Attempted(failure) => owner_uncertain(&failure.cause),
         OwnerError::Retained(cause) => owner_uncertain(cause),
         OwnerError::Overlay(
-            layerfs_overlay::OverlayError::Uncertain { .. }
-            | layerfs_overlay::OverlayError::Quarantined,
+            layerfs_overlay::OverlayError::Uncertain { .. } | layerfs_overlay::OverlayError::Broken,
         ) => true,
         OwnerError::WorkspacePanicked(_) => true,
         OwnerError::Workspace(error) | OwnerError::Install { cause: error, .. } => matches!(
             error.as_ref(),
             WorkspaceError::Overlay(
                 layerfs_overlay::OverlayError::Uncertain { .. }
-                    | layerfs_overlay::OverlayError::Quarantined
+                    | layerfs_overlay::OverlayError::Broken
             ) | WorkspaceError::BindingPoisoned
                 | WorkspaceError::Service(_)
         ),

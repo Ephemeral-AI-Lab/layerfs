@@ -8,7 +8,7 @@ use super::netlink::{
     attributes, find, text, u32_of, Message, Socket, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
     NLM_F_EXCL,
 };
-use crate::network::pool::{is_link, Facts, Ipv4Net};
+use crate::network::pool::{Facts, Ipv4Net};
 use nix::sys::socket::SockProtocol;
 use std::io;
 use std::net::Ipv4Addr;
@@ -138,49 +138,27 @@ impl Routes {
         Ok(routes)
     }
 
-    /// The planner's facts and the MTU of the default route's link.
+    /// The planner's facts and the MTU of the default route's link. The links
+    /// are read last: other Sandboxes come and go meanwhile, so the link of
+    /// every route and address read before is among them, or is gone
+    /// ([`Facts::of`]).
     pub fn facts(&mut self) -> io::Result<(Facts, u32)> {
+        // LayerFS's own egress table (52) holds the pool's no-oif `throw` routes;
+        // they are this machine's, not foreign routes that clash with the pool.
+        let routes: Vec<_> = (self.routes()?.into_iter())
+            .filter(|(_, _, table)| *table == RT_TABLE_MAIN)
+            .map(|(net, oif, _)| (net, oif))
+            .collect();
+        let addresses = self.addresses()?;
         let links = self.links()?;
-        let sandbox = |index: u32| {
-            links
-                .iter()
-                .find(|link| link.index == index)
-                .filter(|link| is_link(&link.name))
-        };
-        let mut facts = Facts::default();
-        for link in links.iter().filter(|link| is_link(&link.name)) {
-            facts.links.push((link.name.clone(), Vec::new()));
-        }
-        for (index, net) in self.addresses()? {
-            match sandbox(index) {
-                Some(link) => {
-                    if let Some((_, held)) = facts.links.iter_mut().find(|(n, _)| *n == link.name) {
-                        held.push(net);
-                    }
-                }
-                None => facts.addresses.push(net.base()),
-            }
-        }
-        let mut mtu = None;
-        for (net, oif, table) in self.routes()? {
-            if oif.and_then(sandbox).is_some() {
-                continue;
-            }
-            // LayerFS's own egress table (52) holds the pool's no-oif `throw` routes;
-            // they are this machine's, not foreign routes that clash with the pool.
-            if table != RT_TABLE_MAIN {
-                continue;
-            }
-            if net.prefix == 0 {
-                if table == RT_TABLE_MAIN && mtu.is_none() {
-                    mtu = oif
-                        .and_then(|oif| links.iter().find(|l| l.index == oif))
-                        .map(|l| l.mtu);
-                }
-                continue;
-            }
-            facts.routes.push(net.base());
-        }
+        let mtu = (routes.iter())
+            .filter(|(net, _)| net.prefix == 0)
+            .find_map(|(_, oif)| links.iter().find(|link| Some(link.index) == *oif))
+            .map(|link| link.mtu);
+        let named: Vec<_> = (links.iter())
+            .map(|link| (link.index, link.name.as_str()))
+            .collect();
+        let facts = Facts::of(&routes, &addresses, &named);
         Ok((facts, mtu.filter(|mtu| *mtu > 0).unwrap_or(DEFAULT_MTU)))
     }
 

@@ -201,7 +201,7 @@ fn argv_has_positionals_options_flags_and_the_scope_before_it_rewrites() {
     // optional positionals stop at the first absent one
     let _ = call(&home, "backup.list", &[]);
     assert_eq!(argv(&last(&home)), ["backup", "list"]);
-    // the scope composes Branch names and prefixes exec commands; the line
+    // the scope composes Branch names and sets exec's default cwd; the line
     // shows what the caller asked for
     let scope = Scope::parse(&map(&[
         ("project", t("shop/api")),
@@ -323,7 +323,7 @@ fn free_text_credentials_content_and_json_are_byte_counts() {
         "store.connect",
         &[
             ("store", t("pg")),
-            ("url", t("postgres://db.internal/x")),
+            ("url", t("postgres://127.0.0.1:1/x")),
             ("user", t("app")),
             ("password", t("hunter2")),
         ],

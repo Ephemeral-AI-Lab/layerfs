@@ -284,7 +284,7 @@ fn glob_removed_count_counts_the_hidden_results_at_any_depth_on_every_page() {
     fixture.cleanup();
 }
 
-/// Twelve hidden directories, each with descendant markers, count each
+/// Count parity guard. Twelve hidden directories, each with descendant markers, count each
 /// hidden entry once. The markers are path-ordered, so a directory's marker
 /// is processed before its descendants; the names include `hidden-1` and
 /// `hidden-10`, a character-prefix pair that pins the `/` boundary.

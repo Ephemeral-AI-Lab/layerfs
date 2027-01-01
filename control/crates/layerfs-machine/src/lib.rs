@@ -24,6 +24,7 @@ pub mod setup;
 pub mod status;
 #[doc(hidden)]
 pub mod table;
+mod test_wait;
 #[cfg(feature = "machine")]
 mod update;
 pub(crate) mod users;
@@ -67,6 +68,8 @@ pub use setup::default_image::docker_default;
 pub use status::get::get;
 #[cfg(feature = "machine")]
 pub use status::list::list;
+#[doc(hidden)]
+pub use test_wait::{shorter, test_wait};
 #[cfg(feature = "machine")]
 pub use update::{update, MachineUpdate};
 pub use users::{Closed, MachineUsers, Reach, Related};

@@ -25,28 +25,39 @@ use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::Executor;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::Related;
+use crate::Result;
 use layerfs_home::disk::paths;
+use layerfs_home::lock::entity::EntityLock;
 use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::events::{Events, PhaseUpdate};
-use layerfs_home::reply::outcome::{refused, stopped, Outcome};
+use layerfs_home::reply::outcome::{conflict, in_use, stopped, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// One step on the machine that holds a Store's file: in this process, or
 /// its worker's `store.file` frame.
 pub fn step(home: &Path, executor: &mut Executor, frame: &StepFrame) -> Outcome {
+    dispatch_step(home, executor, Cow::Borrowed(frame))
+}
+
+pub(super) fn dispatch_step(
+    home: &Path,
+    executor: &mut Executor,
+    frame: Cow<'_, StepFrame>,
+) -> Outcome {
     match executor {
-        Executor::Local => crate::backend::sqlite::step_run::run(home, frame),
-        Executor::Worker(worker) => worker.call("store.file", frame.encode(), &mut |_| {}),
+        Executor::Local => crate::backend::sqlite::step_run::run(home, &frame),
+        Executor::Worker(worker) => {
+            worker.call("store.file", frame.into_owned().into_encoded(), &mut |_| {})
+        }
     }
 }
 
 /// [`step`] `step` on Store `name`.
 pub fn step_on(home: &Path, executor: &mut Executor, name: &str, step: StoreStep) -> Outcome {
-    self::step(home, executor, &StepFrame::on(name, step))
+    dispatch_step(home, executor, Cow::Owned(StepFrame::on(name, step)))
 }
 
 /// [`step`], passing on the events a worker sends and reporting a local
@@ -157,11 +168,12 @@ pub(crate) fn begin_maintenance_stoppable<T>(
     let _lock = layerfs_home::lock::home::take_stoppable(home, stop)?;
     let _store = store::lock_stoppable(home, name, stop)?;
     let record = StoreRecord::of(home, name)?;
-    if record
-        .op()
-        .is_some_and(|held| held.phase() == intent::WORKER_CLOSE)
+    // A caller may have reserved this exact intent through intent::begin.
+    if op.phase() == intent::WORKER_CLOSE
+        || record.field(op::FIELD) != Some(op.to_record())
+        || !op.mine()
     {
-        record.unheld()?;
+        record.require_settled()?;
     }
     record.admit_machine(home)?;
     let answer = check(&record)?;
@@ -178,13 +190,10 @@ pub(crate) fn begin_maintenance_stoppable<T>(
     Ok((answer, worker))
 }
 
-/// After `op` is written: closes this process's own open copy (Store I/O,
-/// so past the locks; `InUse` while a call runs on it), then, under the
-/// home lock and the Store's lock, finds the Store idle once more: no other
-/// holder, no lease of this process, no Sandbox. Answers this process's
-/// lease, taken there.
-pub fn settle(home: &Path, name: &str, related: Related, op: &Op) -> Result<lease::Lease> {
-    settle_stoppable(home, name, related, op, None)
+/// Removal already owns the durable intent. Take the external lock
+/// directly instead of creating a PID file just to unlink it before removal.
+pub fn settle(home: &Path, name: &str, related: Related, op: &Op) -> Result<EntityLock> {
+    settle_with(home, name, related, op, None, lease::exclude_locked)
 }
 
 pub(crate) fn settle_stoppable(
@@ -194,6 +203,23 @@ pub(crate) fn settle_stoppable(
     op: &Op,
     stop: Option<&AtomicBool>,
 ) -> Result<lease::Lease> {
+    let claim = match op.name() {
+        intent::MOVE => lease::hold_step_locked,
+        _ => lease::hold_exclusive_locked,
+    };
+    settle_with(home, name, related, op, stop, claim)
+}
+
+// Close outside the record locks. Recheck ownership, leases and Sandbox
+// users under the locks before admitting any maintenance file access.
+fn settle_with<T>(
+    home: &Path,
+    name: &str,
+    related: Related,
+    op: &Op,
+    stop: Option<&AtomicBool>,
+    claim: impl FnOnce(&Path, &str) -> Result<T>,
+) -> Result<T> {
     crate::admin::open::close::close(&paths::store_file(home, name))?;
     let _lock = layerfs_home::lock::home::take_stoppable(home, stop)?;
     let _store = store::lock_stoppable(home, name, stop)?;
@@ -202,19 +228,13 @@ pub(crate) fn settle_stoppable(
         .op()
         .is_some_and(|held| held.id() == op.id() && held.mine())
     {
-        return Err(refused(
-            "Conflict",
-            "the Store's maintenance intent changed",
-        ));
+        return Err(conflict("the Store's maintenance intent changed"));
     }
     if lease::held_here(home, name) {
-        return Err(refused(
-            "InUse",
-            format!("Store {name} is in use in this process"),
-        ));
+        return Err(in_use(format!("Store {name} is in use in this process")));
     }
     (related.store_idle)(home, name)?;
-    lease::hold_locked(home, name)
+    claim(home, name)
 }
 
 /// Under the Store's lock, replaces the record's `op` with `op` (`None`
@@ -239,7 +259,7 @@ pub(crate) fn advance_stop(
 }
 
 /// Ends a move, a remove or a create that failed or stopped at `phase` after
-/// writing `op`: a certain failure drops it (or puts back `previous`); a
+/// writing `op`: a certain failure drops it; a
 /// cooperative stop settles it into `last_op`; an uncertain one keeps it,
 /// marked uncertain, and is logged to `log/uncertain.jsonl`. An end that
 /// could not be written is answered ([`intent::unended`]) for the caller
@@ -251,22 +271,11 @@ pub fn ended(
     phase: &str,
     refusal: &SdkRefusal,
     uncertain: bool,
-    previous: Option<&Op>,
 ) -> Result<()> {
-    ended_with(
-        home,
-        name,
-        op,
-        phase,
-        refusal,
-        uncertain,
-        previous,
-        |r, _| r,
-    )
+    ended_with(home, name, op, phase, refusal, uncertain, |r, _| r)
 }
 
 /// [`ended`], applying `extra` under the Store's lock on definite outcomes.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn ended_with(
     home: &Path,
     name: &str,
@@ -274,11 +283,9 @@ pub(crate) fn ended_with(
     phase: &str,
     refusal: &SdkRefusal,
     uncertain: bool,
-    previous: Option<&Op>,
     extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
 ) -> Result<()> {
-    let op = op.clone().at(phase);
-    intent::end_refusal(home, name, &op, refusal, uncertain, previous, extra)
+    intent::end_refusal_at(home, name, op, Some(phase), refusal, uncertain, extra)
 }
 
 /// `{ phase, done, total }` (#536 §10b): `done` and `total` are bytes

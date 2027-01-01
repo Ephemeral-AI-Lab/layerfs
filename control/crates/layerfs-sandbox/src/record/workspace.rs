@@ -7,6 +7,7 @@
 //! null and mistyped fields as read, in file order.
 use layerfs_home::disk::{read_record, write_entity};
 use layerfs_home::record::fields::{self, Fields};
+use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -84,9 +85,13 @@ pub struct WorkspaceRecord {
 impl WorkspaceRecord {
     /// The record at `path`, if there is one.
     pub fn read(path: &Path) -> Result<Option<Self>> {
-        Ok(read_record(path)?.map(|value| Self {
-            fields: Fields::decode(&value),
-        }))
+        Ok(read_record(path)?.as_ref().map(Self::from_value))
+    }
+
+    pub(crate) fn from_value(value: &SdkValue) -> Self {
+        Self {
+            fields: Fields::decode(value),
+        }
     }
 
     /// The record of a Workspace just mounted: its id (64 hex digits), its
@@ -100,17 +105,24 @@ impl WorkspaceRecord {
         (branch, path): (&str, &str),
         namespace: i64,
     ) -> Self {
-        Self::mounted_by(id, name, (project, store), (branch, path), namespace, None)
+        Self::mounted_by(
+            id,
+            name,
+            (project, store),
+            (branch, path),
+            Some(namespace),
+            None,
+        )
     }
 
     /// [`mounted`] with the caller of the `workspace.mount` call, when it
-    /// had one.
+    /// had one; no `namespace` yet before the mount's answer gives it.
     pub fn mounted_by(
         id: String,
         name: Option<&str>,
         (project, store): (&str, &str),
         (branch, path): (&str, &str),
-        namespace: i64,
+        namespace: Option<i64>,
         caller: Option<&str>,
     ) -> Self {
         let mut known = vec![Field::Id(id)];
@@ -120,9 +132,9 @@ impl WorkspaceRecord {
             Field::Store(store.to_owned()),
             Field::Branch(branch.to_owned()),
             Field::Path(path.to_owned()),
-            Field::Namespace(namespace),
-            Field::Created(layerfs_home::disk::now_ms()),
         ]);
+        known.extend(namespace.map(Field::Namespace));
+        known.push(Field::Created(layerfs_home::disk::now_ms()));
         known.extend(caller.map(|caller| Field::Caller(caller.to_owned())));
         Self {
             fields: Fields::of(known),
@@ -132,6 +144,17 @@ impl WorkspaceRecord {
     /// Writes the record at `path`, with its version.
     pub fn write(&self, path: &Path) -> Result<()> {
         write_entity(path, &self.fields.encode())
+    }
+
+    pub(crate) fn write_for(&self, path: &Path, instance: &[u8; 32]) -> Result<()> {
+        write_entity(
+            path,
+            &layerfs_home::disk::with_field(
+                self.fields.encode(),
+                "instance",
+                SdkValue::text(layerfs_protocol::sdk::hex(instance)),
+            ),
+        )
     }
 
     fn text(&self, pick: fn(&Field) -> Option<&String>) -> Option<&str> {
@@ -214,5 +237,57 @@ impl WorkspaceRecord {
             Field::Namespace(n) => Some(*n),
             _ => None,
         })
+    }
+}
+
+/// The Workspaces a folder scope lets a call name (D4): those of its
+/// project and, when it has a Branch namespace, on a Branch of it. Both
+/// sides that keep Workspace records, the home and a machine's worker,
+/// check a record with [`WorkspaceScope::holds`]. As text, which a
+/// `sandbox.host` frame carries, it is `<store>/<project>`, with
+/// `/<namespace>` after it when there is one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceScope {
+    /// The project, `<store>/<project>`.
+    pub project: String,
+    /// The Branch namespace: Branches named `<namespace>.<name>`.
+    pub namespace: Option<String>,
+}
+
+impl WorkspaceScope {
+    /// The scope `text` names; refused `InvalidInput` when it names none.
+    pub fn parse(text: &str) -> Result<Self> {
+        let (project, namespace) = match text.match_indices('/').nth(1) {
+            Some((at, _)) => (&text[..at], Some(&text[at + 1..])),
+            None => (text, None),
+        };
+        layerfs_home::names::project(project).map_err(|why| refused("InvalidInput", why))?;
+        Ok(Self {
+            project: project.to_owned(),
+            namespace: namespace.map(str::to_owned),
+        })
+    }
+
+    /// Whether `record` is a Workspace of the scope. With a namespace, a
+    /// record that names no Branch is not.
+    pub fn holds(&self, record: &WorkspaceRecord) -> bool {
+        let in_namespace = |namespace: &str| {
+            (record.branch())
+                .and_then(|branch| branch.strip_prefix(namespace))
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|name| !name.is_empty())
+        };
+        record.qualified().as_deref() == Some(self.project.as_str())
+            && self.namespace.as_deref().is_none_or(in_namespace)
+    }
+}
+
+impl std::fmt::Display for WorkspaceScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.project)?;
+        match &self.namespace {
+            Some(namespace) => write!(f, "/{namespace}"),
+            None => Ok(()),
+        }
     }
 }

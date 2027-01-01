@@ -1,6 +1,6 @@
 //! One consuming captured namespace attempt; original custody never releases on Drop.
 use super::namespace::{
-    begin, names, seal, values, Backing, Builder, Cursor, Facts, Shared, State,
+    begin, names, seal, values, Backing, Builder, Cursor, Facts, Shared, State, HEADER, VALUE,
 };
 use super::outcome::{
     nanos, CapturedNamespaceAttempt, CapturedNamespaceCustody, CapturedNamespaceWork,
@@ -19,7 +19,7 @@ use layerfs_content::{
         FilesystemRootId, StreamedFilesystemInput,
     },
     AuthenticatedObjects, ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult,
-    FilesystemResult, FinalizedConsumer, FinalizedObject, ObjectId,
+    FilesystemResult, FinalizedConsumer, FinalizedObject, IndexedEditBacking, ObjectId,
 };
 use layerfs_overlay::{CapturedReader, IndexedOperationRecordScope, OperationOwner, OverlayError};
 use layerfs_telemetry::timer::{Active, Timing, TimingScope};
@@ -63,7 +63,6 @@ pub struct CapturedNamespace<'a, P: OverlayCapturedNamespace + OverlayOperationR
     operation: OperationOwner,
     digests: Option<&'a dyn FileDigests>,
     inode_read_ahead: bool,
-    logical_transitions: bool,
 }
 /// The borrowed inputs of the single running attempt.
 struct Attempt<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
@@ -77,7 +76,6 @@ struct Attempt<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?
     objects: &'s dyn AuthenticatedObjects,
     digests: Option<&'a dyn FileDigests>,
     inode_read_ahead: bool,
-    logical_transitions: bool,
 }
 impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> CapturedNamespace<'a, P> {
     /// Binds exact inputs. Performs no I/O: the Workspace's selected binding
@@ -103,7 +101,6 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
                 failure: None,
                 file: None,
                 work: CapturedNamespaceWork::default(),
-                directories: Vec::new(),
                 record_ns: 0,
             }),
             route: workspace.route(),
@@ -112,9 +109,15 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
             operation,
             digests: None,
             inode_read_ahead: false,
-            logical_transitions: false,
         }
     }
+    /// Keep this attempt's construction notes off the captured reader's
+    /// Workspace. The producer lends them for the duration of construction.
+    pub fn with_notes(self, notes: &'a std::cell::RefCell<dyn crate::CommitNotes + 'a>) -> Self {
+        self.shared.borrow_mut().records.notes = Some(notes);
+        self
+    }
+
     /// Records each fresh file's whole-content digest, when the overlay
     /// kept one, in the Store through `digests` (#364).
     pub fn with_digests(mut self, digests: &'a dyn FileDigests) -> Self {
@@ -125,13 +128,6 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
     /// bounded demands, and the earlier versions of replaced files together.
     pub fn with_inode_read_ahead(mut self, enabled: bool) -> Self {
         self.inode_read_ahead = enabled;
-        self
-    }
-
-    /// Retains the canonical inode transitions for the caller's later logical
-    /// count. The operation owner must stay held through that count.
-    pub fn with_logical_transitions(mut self, enabled: bool) -> Self {
-        self.logical_transitions = enabled;
         self
     }
 
@@ -156,7 +152,6 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
             operation,
             digests,
             inode_read_ahead,
-            logical_transitions,
         } = self;
         let attempt = Attempt {
             provider,
@@ -169,7 +164,6 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
             objects,
             digests,
             inode_read_ahead,
-            logical_transitions,
         };
         let (result, logical_changes) =
             match scope.run(|timing| attempt.run(base, consumer, timing)) {
@@ -320,9 +314,13 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_,
         let started = Instant::now();
         let result = timing.child("update").run(|_| {
             let mut backing = Backing(shared);
-            if self.logical_transitions && many_rows {
-                update_filesystem_streamed_backed_counted(&mut output, &input, &mut backing)
-                    .map(|(built, logical)| (built, Some(logical)))
+            if many_rows {
+                let (built, logical) =
+                    update_filesystem_streamed_backed_counted(&mut output, &input, &mut backing)?;
+                // No later pass needs the sealed rows. Keep the context that
+                // prevents a second attempt, and Content's count and hints.
+                backing.release_kinds(HEADER, VALUE)?;
+                Ok((built, Some(logical)))
             } else {
                 update_filesystem_streamed_backed(&mut output, &input, &mut backing, None)
                     .map(|built| (built, None))
@@ -332,14 +330,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_,
         let mut owner = shared.borrow_mut();
         owner.work.update_emit_ns = timed.ns;
         owner.work.update_record_ns = owner.record_ns.saturating_sub(recorded);
-        let directories = std::mem::take(&mut owner.directories);
         drop(owner);
-        // Each changed directory's new root gets the count its row holds, so
-        // the next change there need not list it again (#367). A cache fill:
-        // it never changes this attempt's result.
-        if let Ok((built, _)) = &result {
-            let _ = base.remember_constructed_counts(self.objects, built.root, &directories);
-        }
         result
     }
 }

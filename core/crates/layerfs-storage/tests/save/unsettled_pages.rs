@@ -31,7 +31,7 @@ type Page = fn(nth: u64, at: u64) -> FinalizedObject;
 /// alone.
 fn noise_page(role: ObjectRole, nth: u64, at: u64) -> FinalizedObject {
     let nth = nth as usize;
-    let mut bytes = support::noise(2_000 * (nth + 1)).split_off(2_000 * nth);
+    let mut bytes = support::noise_at(2_000 * nth, 2_000);
     for edit in 0..at as usize {
         bytes[100 + edit * 90..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
     }
@@ -263,7 +263,7 @@ fn leaves_a_prepared_tail_loses_together_are_read_as_this_save_made_them() {
 /// rebuild, and the cap would allow nine.
 fn large_page(nth: u64, at: u64) -> FinalizedObject {
     let nth = nth as usize;
-    let mut bytes = support::noise(7_900 * (nth + 1)).split_off(7_900 * nth);
+    let mut bytes = support::noise_at(7_900 * nth, 7_900);
     for edit in 0..at as usize {
         bytes[100 + edit * 90..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
     }

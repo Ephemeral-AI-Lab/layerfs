@@ -1,10 +1,11 @@
 //! Whole-stamp reads of a merge where one side adds K files under
 //! `node_modules` (matched by the rules) and the other edits a tracked file,
-//! at K = 2,000 and 40,000, with the K files on `ours` and on `theirs`.
+//! at K = 2,000 and 13,000 (one inode-table level more), with the K files on `ours` and on `theirs`.
 //! Every read reaches the counting store: no decoded-page cache, so the
 //! counts are cold-equivalent.
 
-use layerfs_content::compare::{inode_differences, DifferenceWork, TreeTable};
+use layerfs_content::compare::{inode_differences, DifferenceWork};
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::merge::Rules;
 
@@ -178,8 +179,8 @@ fn stamp_reads_follow_the_differences_with_the_change_on_ours_2k() {
 }
 
 #[test]
-fn stamp_reads_follow_the_differences_with_the_change_on_ours_40k() {
-    wide_case(40_000, true);
+fn stamp_reads_follow_the_differences_with_the_change_on_ours_13k() {
+    wide_case(13_000, true);
 }
 
 #[test]
@@ -188,6 +189,6 @@ fn stamp_reads_follow_the_differences_with_the_change_on_theirs_2k() {
 }
 
 #[test]
-fn stamp_reads_follow_the_differences_with_the_change_on_theirs_40k() {
-    wide_case(40_000, false);
+fn stamp_reads_follow_the_differences_with_the_change_on_theirs_13k() {
+    wide_case(13_000, false);
 }

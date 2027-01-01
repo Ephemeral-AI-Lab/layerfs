@@ -82,6 +82,37 @@ fn hints_are_merged_across_blocks_without_repeats() {
     assert!(catalog.bindings_of(1 << 40).unwrap().is_empty());
 }
 
+/// 1,024 groups with nine blocks each: more than the 8,192 blocks that one
+/// statement reads, so the rest follows in a second one.
+#[test]
+fn the_hints_of_many_inodes_are_read_in_parts() {
+    let t = Temp::new("hint-blocks-parts");
+    let catalog = create(&t.join("db"));
+    let child = |group: u64| group * 64 + 5;
+    for parent in 1..=9 {
+        let hints: Vec<_> = (1..=1024)
+            .map(|group| hint(child(group), parent, "name"))
+            .collect();
+        catalog.record_bindings(&hints).unwrap();
+    }
+    // Two serials of one group, and a serial and a group with none.
+    catalog.record_bindings(&[hint(70, 3, "other")]).unwrap();
+    let mut asked: Vec<u64> = (1..=1024).map(child).collect();
+    asked.extend([70, 71, child(5000)]);
+    let found = catalog.bindings_of_many(&asked).unwrap();
+    assert_eq!(found.len(), asked.len());
+    for (serial, hints) in found {
+        assert_eq!(hints, catalog.bindings_of(serial).unwrap(), "{serial}");
+        let count = match serial {
+            70 => 1,
+            71 => 0,
+            serial if serial == child(5000) => 0,
+            _ => 9,
+        };
+        assert_eq!(hints.len(), count, "{serial}");
+    }
+}
+
 #[test]
 fn a_hint_no_row_could_hold_is_refused_and_nothing_is_written() {
     let t = Temp::new("hint-blocks-refused");
@@ -118,6 +149,35 @@ fn a_changed_block_fails_the_read_of_its_group() {
         .unwrap();
     assert!(catalog.bindings_of(5).is_err());
     assert!(catalog.bindings_of(64).unwrap().is_empty());
+}
+
+/// Bit by bit, as the polynomial defines it.
+#[test]
+fn the_sum_of_a_block_is_its_crc32c() {
+    let sum = |bytes: &[u8]| {
+        !bytes.iter().fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0x82F6_3B78 * (crc & 1))
+            })
+        })
+    };
+    let block_sum = layerfs_persistence::internals::block_sum;
+    assert_eq!(block_sum(b"123456789"), 0xE306_9283);
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let bytes: Vec<u8> = (0..4_100)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u8
+        })
+        .collect();
+    for length in (0..80).chain(3_980..=4_000) {
+        for start in 0..9 {
+            let part = &bytes[start..start + length];
+            assert_eq!(block_sum(part), sum(part), "{length} bytes from {start}");
+        }
+    }
 }
 
 /// The blocks of four fixed hints, byte for byte (see

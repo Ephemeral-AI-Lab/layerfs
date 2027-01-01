@@ -53,7 +53,7 @@ impl<'a> Save<'a> {
     /// one message on PostgreSQL, with the ordinary publication's outcome
     /// and custody), and as an ordinary publication otherwise. Payloads are
     /// not kept, as for any non-captured Save. Used by Namespace Init
-    /// (#818 I3c).
+    /// (#818 I3c), a merge and a publication.
     pub fn publishing_in_flights(self) -> Self {
         self.state.borrow_mut().flights = true;
         self
@@ -199,9 +199,17 @@ impl<'a> Save<'a> {
         // An idle handle holds only its own connection (#342): this Save's
         // peers close; no other Save's are touched.
         state.peers.fill(None);
-        // This Save reads no more: a Commit's next reads may use its pages.
-        let State { resolved, pool, .. } = &mut *state;
+        // This Save reads no more: a Commit's next reads may use its pages,
+        // the reader that continues it and the next Save its packs.
+        let State {
+            resolved,
+            pool,
+            packs,
+            groups,
+            ..
+        } = &mut *state;
         storage.carry(resolved, pool);
+        storage.leave_reads(std::mem::take(packs), std::mem::take(groups));
         Ok(held)
     }
     /// After every batch was acknowledged: the unused pack ids and the kept
@@ -299,6 +307,7 @@ impl Drop for Save<'_> {
             state.storage.kept.set(state.unused_rest());
             state.storage.source.forget_published();
             drop(state.storage.take_carried());
+            state.storage.forget_reads();
             state.storage.source.close_window(false);
             state.storage.source.close_ring();
             state.storage.source.close_own_packs();

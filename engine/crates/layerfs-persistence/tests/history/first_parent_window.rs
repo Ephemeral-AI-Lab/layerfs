@@ -11,7 +11,9 @@ use crate::support;
 use layerfs_content::ObjectId;
 use layerfs_history::catalog::first_parent_window_serial;
 use layerfs_history::records::{CommitOutcome, ForkRequest, ForkSource};
-use layerfs_history::{BranchId, CommitId, HistoryCatalog, HistoryCatalogConfig, NodeId};
+use layerfs_history::{
+    BranchId, CommitId, HistoryCatalog, HistoryCatalogConfig, LayerId, NodeId, Publication,
+};
 
 const BINDING: &[u8] = b"first-parent-window";
 const CURSOR: [u8; 32] = [53; 32];
@@ -111,6 +113,9 @@ fn history_of(history: &dyn HistoryCatalog, seed: u64, steps: usize) -> Shapes {
                 let candidate =
                     ObjectId::for_bytes(&[b"fpw/".as_slice(), &roots.to_be_bytes()].concat());
                 let mut request = support::pg::commit_request(history, on, candidate);
+                if roots % 3 != 0 {
+                    request.meta.message = Some(format!("change {roots}"));
+                }
                 if !shapes.commits.is_empty() && random.below(4) == 0 {
                     let other = shapes.commits[random.below(shapes.commits.len())];
                     if Some(other) != record.head_commit {
@@ -126,6 +131,63 @@ fn history_of(history: &dyn HistoryCatalog, seed: u64, steps: usize) -> Shapes {
         }
     }
     shapes
+}
+
+/// `publications` answers what one read each of a Layer, of the Branch it came
+/// from and of the Commit it published answers, from every Layer of main; a
+/// missing one has none. SQLite answers none at all.
+fn check_publications(history: &dyn HistoryCatalog, shapes: &Shapes, windows: bool) {
+    let stack = history.commit(shapes.commits[0]).unwrap().unwrap().stack;
+    let main = history.layer_stack(stack).unwrap().unwrap().head_layer;
+    let one_by_one = |head: LayerId, count: usize| {
+        let (mut rows, mut next) = (Vec::new(), Some(head));
+        while let Some(id) = next.filter(|_| rows.len() < count) {
+            let record = history.layer(id).unwrap().expect("a Layer of main");
+            next = record.parent;
+            let branch = (record.source_branch).and_then(|id| history.branch_any(id).unwrap());
+            let commit = (record.source_commit).and_then(|id| history.commit(id).unwrap());
+            rows.push(Publication {
+                branch: branch.map(|branch| branch.name),
+                message: commit.and_then(|commit| commit.meta.message),
+                record,
+            });
+        }
+        rows
+    };
+    let all = one_by_one(main, usize::MAX);
+    assert_eq!(
+        all.len(),
+        shapes.publishes + 1,
+        "each publication is listed"
+    );
+    let gone = |publication: &Publication| {
+        let from = publication.record.source_branch;
+        from.is_some_and(|id| history.branch(id).unwrap().is_none())
+    };
+    let removed = all.iter().filter(|publication| gone(publication)).count();
+    let named = all
+        .iter()
+        .filter(|publication| publication.message.is_some());
+    assert!(
+        removed > 0 && named.count() > 0,
+        "{removed} removed Branches"
+    );
+    for head in all.iter().map(|publication| publication.record.id) {
+        for count in COUNTS {
+            let window = history.publications(head, count).unwrap();
+            let window: Vec<_> = window.into_iter().map(Result::unwrap).collect();
+            let expected = if windows {
+                one_by_one(head, count)
+            } else {
+                Vec::new()
+            };
+            assert_eq!(window, expected, "{head} count {count}");
+        }
+    }
+    let mut absent = [0x5a; 33];
+    absent[0] = 0x32;
+    let absent = LayerId::from_bytes(absent).expect("a Layer id");
+    assert!(history.publications(absent, 16).unwrap().is_empty());
 }
 
 /// Every Commit's windows equal the default's, and a missing Commit's
@@ -166,6 +228,7 @@ fn sqlite_window_equals_the_default() {
     .expect("catalog");
     let shapes = history_of(&history, 0x9e37_79b9_7f4a_7c15, 160);
     check(&history, &shapes);
+    check_publications(&history, &shapes, false);
 }
 
 #[test]
@@ -181,5 +244,6 @@ fn postgresql_window_equals_the_default() {
         let handles = schema.create(BINDING, CURSOR);
         let shapes = history_of(&handles.history, seed, 160);
         check(&handles.history, &shapes);
+        check_publications(&handles.history, &shapes, true);
     }
 }

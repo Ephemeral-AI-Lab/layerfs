@@ -1,7 +1,7 @@
 //! The drain's recorded kernel names under name churn: a rename over an
 //! open file's name, a cross-directory rename of a tree holding open files,
 //! a hard link made after open with the original unlinked and the alias
-//! renamed, and a READDIRPLUS listing of a 5,000-entry directory followed by
+//! renamed, and a READDIRPLUS listing of a 1,100-entry directory followed by
 //! a Commit (and a merge) with one entry open.
 use crate::{
     absent, bounded_commit, commit_ok, file, live_conflict, outcome, put, rig, rig::root, rw,
@@ -131,7 +131,9 @@ fn hard_link_after_open_original_unlinked_alias_renamed() {
     rig.finish();
 }
 
-const BIG: usize = 5000;
+/// Many listing replies of 4 KiB, more names than an overlay page of 1,024
+/// rows, and three owner jobs of at most 512 serials.
+const BIG: usize = 1100;
 
 fn big_tree(source: &std::path::Path) {
     rig::base_tree(source);
@@ -141,7 +143,7 @@ fn big_tree(source: &std::path::Path) {
     }
 }
 
-/// `ls -l` of a 5,000-entry directory (READDIRPLUS: every entry gets a
+/// `ls -l` of a 1,100-entry directory (READDIRPLUS: every entry gets a
 /// kernel lookup and a recorded name), then one entry open for writing
 /// while another Workspace appends to a different entry and commits. The
 /// writeback Workspace's Commit (a merge over a file referenced only by
@@ -166,7 +168,7 @@ fn readdirplus_huge_directory_then_commit() {
         "WB2 readdirplus: ls -l {lines} lines in {:?}",
         listed.elapsed()
     );
-    let open = rw(&root(&a).join("big/f02500"));
+    let open = rw(&root(&a).join("big/f00600"));
     put(&open, 5, b"A-unsynced\n");
     {
         let mut f = OpenOptions::new()
@@ -176,7 +178,7 @@ fn readdirplus_huge_directory_then_commit() {
         f.write_all(b"B-append\n").unwrap();
     }
     commit_ok(&rig, b.token, "readdirplus: B appends f00001");
-    let done = bounded_commit(&rig, a.token, "readdirplus: A merge, f02500 open");
+    let done = bounded_commit(&rig, a.token, "readdirplus: A merge, f00600 open");
     let view = root(&a).join("big/f00001");
     match live_conflict(&done) {
         Some(published) => {
@@ -190,7 +192,7 @@ fn readdirplus_huge_directory_then_commit() {
             let done = done.unwrap_or_else(|f| panic!("{}", crate::short(&f)));
             let tree = tree_of(&rig, &done, "readdirplus").expect("no content conflict");
             same_bytes(
-                file(&tree, "big/f02500"),
+                file(&tree, "big/f00600"),
                 b"base\nA-unsynced\n",
                 "open entry",
             );
@@ -213,7 +215,7 @@ fn readdirplus_huge_directory_then_commit() {
     )
     .expect("no conflict");
     same_bytes(
-        file(&tree, "big/f02500"),
+        file(&tree, "big/f00600"),
         b"base\nA-unsynced\n",
         "closed entry",
     );

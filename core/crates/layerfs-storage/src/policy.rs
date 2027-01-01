@@ -130,6 +130,22 @@ pub const SPILL_FREE_FLOOR_BYTES: u64 = 1024 * 1024 * 1024;
 pub const SAVE_ABSENT_MARKS: usize = 16 * READ_OBJECT_LIMIT;
 /// Total returned canonical bytes in one read wave, counting repeated demands.
 pub const READ_CANONICAL_BYTES_LIMIT: usize = 32 * 1024 * 1024;
+/// Encoded bytes of chunk groups a read's locate reply may carry at most
+/// ([`crate::port::LocatedGroups`]): what one group read returns.
+pub const LOCATED_GROUP_BYTES: usize = DEPENDENCY_PACK_CACHE_BYTES;
+/// The most objects a locate names whose reply carries groups: those of a
+/// random read, or of a sequential read's steps up to about 1 MiB.
+pub const LOCATED_GROUP_OBJECTS: usize = 32;
+/// Encoded bytes of chunk groups that the reply to a locate of `objects` may
+/// carry. A longer step of a sequential read brings none: its statement would
+/// be open for longer than any before, and in a daemon's heap the buffers of
+/// its reply would lie among the chunks, which stay for long.
+pub const fn located_group_bytes(objects: usize) -> usize {
+    match objects <= LOCATED_GROUP_OBJECTS {
+        true => LOCATED_GROUP_BYTES,
+        false => 0,
+    }
+}
 /// Canonical bytes a whole-file object adds over its raw payload: the 13-byte
 /// bytes-role envelope and the 10-byte whole-file value header. The chunk lane's
 /// equivalent is 21 bytes, because a chunk value carries only its eight-byte
@@ -249,6 +265,18 @@ pub const POOLED_VALUE_CACHE_BYTES: usize = 512 * 1024;
 /// cannot go stale within a wave. Visibility is checked before the cache is
 /// consulted, never after (see `encoding::delta::read::Resolver::decode_at`).
 pub const DECODED_GROUP_CACHE_BYTES: usize = 512 * 1024;
+/// Bytes a finished Save leaves of the packs it read, and as many of the
+/// groups it decoded, to the next Save of its handle.
+///
+/// Owner: the Storage handle. Bound: this many bytes of each, the least
+/// recently used released first. Live multiplicity: one per handle whose
+/// owner does not drop them ([`crate::Storage::forget_reads`]): of the Store
+/// service only its one idle handle keeps them, between file calls.
+/// Lifetime: until the next Save, or the reader that continues this one,
+/// takes them; a Save that does not finish drops its own. Small Commits write
+/// against the same few packs again and again. A released body is read again,
+/// so the bound costs work and never correctness.
+pub const KEPT_READ_BYTES: usize = 256 * 1024;
 /// Default pooled-metadata dependency depth.
 pub const DEFAULT_METADATA_DELTA_MAX_DEPTH: u8 = 8;
 /// Canonical bytes one pooled-metadata chain may reconstruct.

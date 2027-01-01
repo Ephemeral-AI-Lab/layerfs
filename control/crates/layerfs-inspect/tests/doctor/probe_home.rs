@@ -377,7 +377,7 @@ fn each_problem_gives_one_finding_and_the_first_is_the_verdict() {
     // a Sandbox with a daemon of a Store that is gone (records layout 4)
     let daemon = SdkValue::map([("store", t("gone")), ("state", t("started"))]);
     let sandbox = SdkValue::map([
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t("sx")),
         ("machine", t(HOST_MACHINE)),
         ("id", t("sx")),
@@ -468,7 +468,7 @@ fn an_orphan_project_folder_is_an_error_whose_delete_is_not_proven() {
         listed[0].2.contains("project shop/orphan has no record"),
         "{found:?}"
     );
-    // the candidate call is named, never emitted until a proof exists
+    // the call is named, never emitted until a proof exists
     assert!(found.remedy.is_none());
     assert!(found
         .no_fix_reason
@@ -829,6 +829,10 @@ fn a_worker_root_or_a_home_without_its_marker_fails_the_layout() {
     let found = verdict(&home);
     assert_eq!(layout(&found).get_text("layout"), Some("worker_root"));
     assert!(found.message.as_deref().unwrap().contains("worker root"));
+    assert_eq!(
+        found.no_fix_reason.as_deref(),
+        Some("no remedy: point LAYERFS_ROOT at your LayerFS root; a worker root is never moved")
+    );
     std::fs::remove_dir_all(home).unwrap();
     // a home that lost its marker: its data stays, adopting it is unproven
     let home = new_home("no-marker");

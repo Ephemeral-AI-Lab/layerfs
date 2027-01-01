@@ -1,7 +1,7 @@
 //! The inspect kind `overlay_sizes` (layerfs-project#178 `overlay_bytes`):
 //! the size of each Workspace's overlay file, read on the side that holds
 //! the Sandbox's run folder for a caller that holds the Workspace records
-//! (the home, for a Sandbox whose daemon it reaches directly), with what
+//! (the home, for a Sandbox on its own machine), with what
 //! that side sees of the Sandbox's daemon process: whether it runs, since
 //! when, and its cgroup's usage (layerfs-project#164). This file
 //! is the kind's routing: its name, its request `{ sandbox, namespaces }`

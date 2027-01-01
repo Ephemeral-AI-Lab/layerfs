@@ -127,7 +127,10 @@ impl Bench {
     }
     /// The same harness over another content-built root.
     pub fn over(tag: &str, fixture: Fixture, cache: usize) -> Self {
-        let cache = Arc::new(CanonicalCache::new(cache));
+        Self::sharing(tag, fixture, Arc::new(CanonicalCache::new(cache)))
+    }
+    /// The same harness over a cache that other Workspaces of a daemon share.
+    pub fn sharing(tag: &str, fixture: Fixture, cache: Arc<CanonicalCache>) -> Self {
         let client = Arc::new(CanonicalClient::with_cache(
             Arc::new(fixture.store.clone()),
             Some(Arc::new(fixture.store.clone())),

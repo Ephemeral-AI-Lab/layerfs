@@ -1,7 +1,8 @@
 use crate::support;
 use layerfs_content::{
-    construct_runs, construct_stream, read_range, ConstructionPolicy, ContentError, ContentResult,
-    FileRun, FileRuns, FinalizedConsumer, FinalizedObject,
+    construct_bytes, construct_next_whole, construct_runs, construct_stream, read_range,
+    ConstructionPolicy, ContentError, ContentResult, FileRun, FileRuns, FileView,
+    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
 };
 use std::{
     collections::VecDeque,
@@ -317,4 +318,98 @@ fn a_small_run_construction_declares_its_predecessor() {
     assert_ne!(root, base_root);
     assert_eq!(consumer.declared, vec![(root, vec![base_root])]);
     assert_eq!(root, build(40_000, None).0);
+}
+
+/// Every accepted object with its role and the ids it was offered.
+#[derive(Default)]
+struct Offered(Vec<(ObjectId, ObjectRole, Vec<ObjectId>)>);
+impl FinalizedConsumer for Offered {
+    fn accept(&mut self, object: FinalizedObject) -> ContentResult<()> {
+        let offers = object.predecessors().ids().collect();
+        self.0.push((object.id(), object.role(), offers));
+        Ok(())
+    }
+}
+
+#[test]
+fn the_next_version_of_a_whole_file_is_the_object_of_its_bytes_or_the_stored_one() {
+    let policy = ConstructionPolicy::frozen_default();
+    let whole = |bytes: &[u8]| {
+        let mut store = MemoryStore::new();
+        let file = disabled_scope(|scope| {
+            let scope = scope.child("bytes");
+            construct_bytes(policy, &policy.capacities(), bytes, &mut store, scope)
+        });
+        let root = file.unwrap().root;
+        (root, store.canonical(root).unwrap().to_vec())
+    };
+    let (stored, canonical) = whole(&noise(9_000));
+    let stored_view = FileView::from_canonical(stored, canonical).unwrap();
+    let next = |source: &mut dyn FileRuns, length| {
+        let mut accepted = Offered::default();
+        let file = disabled_scope(|scope| {
+            construct_next_whole(
+                policy,
+                &policy.capacities(),
+                &stored_view,
+                length,
+                source,
+                &mut accepted,
+                scope.child("next"),
+            )
+        });
+        (file.map(|file| (file.root, file.logical_len)), accepted.0)
+    };
+    for (prefix, zero, suffix, window) in [
+        (9_000, 0, 0, 700),
+        (9_000, 0, 0, 1 << 20),
+        (8_999, 0, 0, 1 << 20),
+        (9_000, 1, 0, 1 << 20),
+        (0, 9_000, 0, 1),
+        (4_096, 40_000, 77, 4_096),
+        (1, 131_070, 0, 1),
+        (0, 0, 1, 1),
+    ] {
+        let bytes = [noise(prefix), vec![0; zero], noise(suffix)].concat();
+        let length = bytes.len() as u64;
+        let mut runs = Runs::mixed(prefix, zero as u64, suffix, window);
+        let (file, accepted) = next(&mut runs, length);
+        let root = whole(&bytes).0;
+        assert_eq!(file.unwrap(), (root, length), "{prefix} {zero} {suffix}");
+        if bytes == noise(9_000) {
+            assert_eq!((root, accepted), (stored, Vec::new()));
+        } else {
+            assert_eq!(accepted, [(root, ObjectRole::WholeFile, vec![stored])]);
+        }
+        // Runs of another length than the one declared give nothing.
+        for (declared, last) in [(length - 1, length), (length + 1, length)] {
+            let mut runs = Runs::mixed(prefix, zero as u64, suffix, 1 << 20);
+            let (file, accepted) = next(&mut runs, declared);
+            let refusal = match file.unwrap_err() {
+                ContentError::LengthMismatch { expected, actual } => (expected, actual),
+                // An empty file and one kept in chunks are not stored whole.
+                ContentError::InvalidRecord("whole file length") => {
+                    assert!(declared == 0 || declared == 131_072);
+                    (declared, last)
+                }
+                other => panic!("{other:?}"),
+            };
+            assert_eq!((refusal, accepted), ((declared, last), Vec::new()));
+        }
+    }
+    struct Fixed(FileRun);
+    impl FileRuns for Fixed {
+        fn read_run(&mut self, _: &mut [u8]) -> ContentResult<FileRun> {
+            Ok(self.0)
+        }
+    }
+    for run in [
+        FileRun::Data(0),
+        FileRun::Data(32_769),
+        FileRun::Zero(0),
+        FileRun::Zero(u64::MAX),
+    ] {
+        let (file, accepted) = next(&mut Fixed(run), 100);
+        assert!(file.is_err() && accepted.is_empty(), "{run:?}");
+    }
 }

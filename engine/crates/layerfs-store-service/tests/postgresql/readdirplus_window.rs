@@ -101,20 +101,12 @@ struct Fact {
     kind: InodeKind,
     metadata: PortableMetadata,
     logical_len: u64,
-    subdirs: u64,
 }
 impl Fact {
-    /// What two Stores must answer identically: name, kind, permission bits,
-    /// length and child-directory count. The mtime is the source tree's, and
-    /// each test builds its own.
-    fn shape(&self) -> (&str, InodeKind, u32, u64, u64) {
-        (
-            &self.name,
-            self.kind,
-            self.metadata.mode,
-            self.logical_len,
-            self.subdirs,
-        )
+    /// What two Stores must answer identically: name, kind, permission bits
+    /// and length. The mtime is the source tree's, and each test builds its own.
+    fn shape(&self) -> (&str, InodeKind, u32, u64) {
+        (&self.name, self.kind, self.metadata.mode, self.logical_len)
     }
 }
 
@@ -257,7 +249,6 @@ fn measure(
             kind: stat.kind,
             metadata: stat.metadata,
             logical_len: stat.logical_len,
-            subdirs: stat.subdirs,
         });
     }
     // Every inherited name and the subdirectory, exactly once, with the bytes
@@ -279,7 +270,6 @@ fn measure(
         } else {
             assert_eq!(fact.name, "sub", "{tag}: the subdirectory");
             assert_eq!(fact.kind, InodeKind::Directory, "{tag}: kind sub");
-            assert_eq!(fact.subdirs, 0, "{tag}: sub holds no directory");
             assert_eq!(fact.logical_len, 0, "{tag}: a directory has no length");
         }
     }
@@ -535,10 +525,11 @@ fn a_postgresql_window_reads_its_facts_in_batches() {
         return;
     };
     let small = postgres_window(&url, 8, "small", [81; 16]);
+    let medium = postgres_window(&url, 120, "medium", [84; 16]);
     let large = postgres_window(&url, 200, "large", [82; 16]);
     // One length demand carries the whole window, and it names each ordinary
     // file once: no entry asks the provider for its own length.
-    for (measured, files) in [(&small, 8u64), (&large, 200)] {
+    for (measured, files) in [(&small, 8u64), (&medium, 120), (&large, 200)] {
         assert_eq!(measured.counts.length_batches, 1, "one length demand");
         assert_eq!(
             measured.counts.length_ids, files,
@@ -546,30 +537,30 @@ fn a_postgresql_window_reads_its_facts_in_batches() {
         );
     }
     // The window's object demands and length demands do not grow with the
-    // names it lists: one batch length demand carries the window's ordinary
-    // files, and one batch inode demand carries its inherited serials for each
-    // tree level the cache does not already hold, so the names add no batch
-    // while a deeper tree adds one. Here the visits before the window read the
-    // tree's upper level into the same cache, leaving one level: these are not
-    // a fully cold window's counts. This
-    // tree's metadata roots are inline and its subdirectory's child count was
-    // built with the Commit, so no entry here costs a read of its own; an
-    // entry whose metadata root is an object, a subdirectory counted by a scan
-    // and a symlink's target are still read one at a time.
+    // names it lists: 8 names fit on the single inode leaf OPENDIR already
+    // read (and `sub` reads no directory page now that live directories always
+    // project nlink = 1), while 120 and 200 names both pay one batch inode
+    // demand for the unread leaf level.
     assert_eq!(
-        large.counts.object_batches, small.counts.object_batches,
-        "8 names: {:?}, 200 names: {:?}",
-        small.counts, large.counts
+        small.counts.object_batches, 0,
+        "8 names fit on the cached leaf with no subdirs read: {:?}",
+        small.counts
     );
-    for (measured, files) in [(&small, 8u64), (&large, 200)] {
+    assert_eq!(
+        medium.counts.object_batches, large.counts.object_batches,
+        "120 names: {:?}, 200 names: {:?}",
+        medium.counts, large.counts
+    );
+    for (measured, files) in [(&medium, 120u64), (&large, 200)] {
         assert_eq!(
             measured.counts.object_batches, 1,
             "{files} names: one batch inode demand"
         );
     }
     assert_eq!(small.facts.len(), 9);
+    assert_eq!(medium.facts.len(), 121);
     assert_eq!(large.facts.len(), 201);
-    assert!(small.exhausted && large.exhausted);
+    assert!(small.exhausted && medium.exhausted && large.exhausted);
 }
 
 #[test]
@@ -577,8 +568,8 @@ fn a_sqlite_window_makes_the_same_batches_and_answers_the_same_facts() {
     let sqlite = sqlite_window(40, "sqlite");
     assert_eq!(
         (sqlite.counts.object_batches, sqlite.counts.length_batches),
-        (1, 1),
-        "one batch inode demand and one length demand: {:?}",
+        (0, 1),
+        "cached leaf needs zero object batches and one length demand: {:?}",
         sqlite.counts
     );
     assert_eq!(sqlite.counts.length_ids, 40);

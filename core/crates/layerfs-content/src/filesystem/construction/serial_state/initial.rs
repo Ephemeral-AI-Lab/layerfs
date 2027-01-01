@@ -13,7 +13,7 @@ enum Source<'a, 's, 'b> {
     Backed(InitialCursor<'a, 's, 'b>),
 }
 struct InitialCursor<'a, 's, 'b> {
-    input: &'a dyn OperationInput,
+    input: &'a OperationInput<'a>,
     state: &'a SerialState<'b>,
     roots: &'a RebuiltRoots<'s, 'b>,
     serials: Box<dyn SerialRowSource + 'a>,
@@ -22,7 +22,7 @@ struct InitialCursor<'a, 's, 'b> {
 }
 impl<'a, 's, 'b> InitialRows<'a, 's, 'b> {
     pub fn new(
-        input: &'a dyn OperationInput,
+        input: &'a OperationInput<'a>,
         state: &'a SerialState<'b>,
         roots: &'a RebuiltRoots<'s, 'b>,
     ) -> ContentResult<Self> {

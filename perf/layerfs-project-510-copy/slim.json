@@ -1,0 +1,81 @@
+{
+  "baseline": "3231442bdf4b28d538076f2e74c6d3c99fafc8e3934d9d6f16e59d150a291403d7",
+  "candidate": "1239eb0614671fe0c9a6a926fd5abf664031031a8d7decc518838ef31fda5e0e87",
+  "samples": [
+    {
+      "mode": "caller",
+      "size": 1024,
+      "A": {
+        "executable": "slim510-base",
+        "sha256": "ba2a54ad0702a5a826e8775641fb1a14787a0b65be4e190a0162c81dac0ca667",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1,
+          "layerfs-store/src/admin/route/methods.rs:238": 1
+        }
+      },
+      "B": {
+        "executable": "slim510-build-src",
+        "sha256": "8246183d392ce80d624f307d7c78939f08d030830029984134f2fb73b8d8ded3",
+        "repetitions": 3,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1
+        }
+      }
+    },
+    {
+      "mode": "caller",
+      "size": 1048576,
+      "A": {
+        "executable": "slim510-base",
+        "sha256": "ba2a54ad0702a5a826e8775641fb1a14787a0b65be4e190a0162c81dac0ca667",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1,
+          "layerfs-store/src/admin/route/methods.rs:238": 1
+        }
+      },
+      "B": {
+        "executable": "slim510-build-src",
+        "sha256": "8246183d392ce80d624f307d7c78939f08d030830029984134f2fb73b8d8ded3",
+        "repetitions": 3,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1
+        }
+      }
+    },
+    {
+      "mode": "caller",
+      "size": 104857600,
+      "A": {
+        "executable": "slim510-base",
+        "sha256": "ba2a54ad0702a5a826e8775641fb1a14787a0b65be4e190a0162c81dac0ca667",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1,
+          "layerfs-store/src/admin/route/methods.rs:238": 1
+        }
+      },
+      "B": {
+        "executable": "slim510-build-src",
+        "sha256": "8246183d392ce80d624f307d7c78939f08d030830029984134f2fb73b8d8ded3",
+        "repetitions": 3,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1
+        }
+      }
+    }
+  ]
+}

@@ -1,10 +1,9 @@
 //! Reply tickets of published jobs in one Workspace's engine. A publishing job
 //! issues a ticket; its request's one reply attempt settles it without an owner
 //! turn. Capture and terminal cleanup wait for this engine's pending tickets.
-use crate::{Generation, OverlayError, OverlayResult, Publication};
+use crate::{OverlayError, OverlayResult, Publication};
 use std::{
     collections::BTreeMap,
-    ops::Bound,
     sync::{Mutex, MutexGuard},
 };
 
@@ -66,18 +65,6 @@ impl ReplyTickets {
     }
     pub(crate) fn count(&self) -> u64 {
         self.state().pending.len() as u64
-    }
-    pub(crate) fn page(&self, after: i64, limit: usize) -> Vec<Publication> {
-        self.state()
-            .pending
-            .range((Bound::Excluded(after), Bound::Unbounded))
-            .take(limit)
-            .map(|(revision, generation)| Publication {
-                engine: self.engine,
-                revision: *revision,
-                generation: Generation(*generation),
-            })
-            .collect()
     }
     /// Records a send attempt, including a lost reply, from any thread. Never
     /// removes published state or claims delivery; an unheld ticket is Stale.

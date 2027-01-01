@@ -2,7 +2,7 @@
 //! as an ordinary user, mounts through the setuid `fusermount3` helper
 //! without `allow_other` (with it only when asked and `/etc/fuse.conf`
 //! allows it, #1207), serves commands of its own identity and detaches
-//! with `fusermount3 -u`.
+//! with fusermount3 -u. A missing or denied abort control must unwind Attach.
 //!
 //! Needs `/dev/fuse` and `fusermount3` on `PATH` (package `fuse3`). Run as
 //! an ordinary user, the daemon and every command are that user. Run as root
@@ -19,7 +19,7 @@ use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::{
     daemon::{
         Answer, Call, CommitControl, ControlCode, DaemonPhase, HelloRequest, ReadyMount, Reply,
-        Request, UnmountControl, WorkspaceToken,
+        Request, WorkspaceToken,
     },
     duplex::{self, Connection},
     provision::daemon_setup::{DaemonLimits, DaemonSetup},
@@ -134,8 +134,6 @@ fn prepared(label: &str, command: (u32, u32)) -> (PathBuf, DaemonSetup) {
         limits: DaemonLimits {
             connections: 8,
             handshake_ms: 10_000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 8 * 1024 * 1024,
             namespaces: 16,
             pager_kib: 1024,
@@ -245,61 +243,82 @@ impl Control {
             .unwrap()
             .reply
     }
-    fn bind(&mut self, tag: u8) -> WorkspaceToken {
-        match self.call(Request::Mount {
-            workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            branch: BranchId::from_authority([55; 16]),
-        }) {
-            Reply::Bound { token, .. } => token,
-            other => panic!("{other:?}"),
-        }
-    }
-    fn attach(
+    fn mount(
         &mut self,
-        token: WorkspaceToken,
+        tag: u8,
         writeback: bool,
         name: Option<&str>,
         target: Option<&Path>,
+        allow_other: bool,
     ) -> Reply {
-        self.call(Request::AttachWith {
-            token,
-            writeback,
-            name: name.map(str::to_owned),
-            target: target.map(|path| path.display().to_string()),
-            allow_other: false,
+        self.call(Request::Mount {
+            workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions {
+                writeback,
+                name: name.map(str::to_owned),
+                target: target.map(|path| path.display().to_string()),
+                allow_other,
+            },
         })
     }
-    fn ready(
-        &mut self,
-        token: WorkspaceToken,
-        writeback: bool,
-        target: Option<&Path>,
-    ) -> ReadyMount {
-        match self.attach(token, writeback, Some("named"), target) {
-            Reply::Ready(ready) => *ready,
+    /// A user mount requires a writable abort control. Check disposal if this
+    /// host does not expose it to the user (daemon rolls back the bind itself).
+    fn ready(&mut self, reply: Reply, point: &Path) -> Option<(WorkspaceToken, ReadyMount)> {
+        match reply {
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => {
+                assert!(ready.receipt.abort_bound, "{:?}", ready.receipt);
+                Some((token, *ready))
+            }
+            Reply::Refused(refusal) => {
+                assert_eq!(refusal.code, ControlCode::Failed, "{refusal:?}");
+                assert_eq!(refusal.phase, "attach:abort", "{refusal:?}");
+                assert!(
+                    refusal.detail.contains("Permission denied")
+                        || refusal.detail.contains("FUSE abort control unavailable"),
+                    "{refusal:?}"
+                );
+                assert!(row(point).is_none(), "failed mount left a mount");
+                eprintln!("NOT_RUN: serving requires a writable abort control: {refusal:?}");
+                None
+            }
             other => panic!("{other:?}"),
         }
     }
     fn commit(&mut self, token: WorkspaceToken) {
-        match self.call(Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: Some("host mode".into()),
-            expected: None,
-        })) {
-            Reply::Committed(_) => {}
+        match self.call(Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: Some("host mode".into()),
+                expected: None,
+            },
+            None,
+        )) {
+            Reply::Committed {
+                merged: None,
+                folded: false,
+                ..
+            } => {}
             other => panic!("{other:?}"),
         }
     }
     fn unmount(&mut self, token: WorkspaceToken) {
-        match self.call(Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        })) {
-            Reply::Unmounted(_) => {}
-            other => panic!("{other:?}"),
-        }
+        let Reply::Revoked(generation, ticket) = self.call(Request::RevokeForUnmount(token)) else {
+            panic!("failed to revoke {token:?}");
+        };
+        assert_eq!(generation, token);
+        let done = self.call(Request::DetachRevoked(token, ticket));
+        assert!(
+            matches!(&done, Reply::ForceUnmounted(closed) if closed.token == token),
+            "{done:?}"
+        );
     }
 }
 /// The mount-table row at exactly `point`: (type, source, super options).
@@ -345,8 +364,11 @@ fn a_user_daemon_mounts_at_an_explicit_target_and_commits() {
     owned(&target, 0o755);
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(1);
-    let ready = control.ready(token, false, Some(&target));
+    let reply = control.mount(1, false, Some("named"), Some(&target), false);
+    let Some((token, ready)) = control.ready(reply, &target) else {
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        return;
+    };
     let point = fs::canonicalize(&target).unwrap();
     assert_eq!(Path::new(&ready.directory), point);
     let (kind, source, options) = row(&point).expect("mounted at the target");
@@ -384,9 +406,12 @@ fn a_user_daemon_mounts_in_its_home_with_writeback() {
     let (directory, setup) = prepared("home", user());
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(2);
-    let ready = control.ready(token, true, None);
     let point = daemon.directory.join("mounts/named");
+    let reply = control.mount(2, true, Some("named"), None, false);
+    let Some((token, ready)) = control.ready(reply, &point) else {
+        assert!(!point.exists());
+        return;
+    };
     assert_eq!(Path::new(&ready.directory), point);
     assert!(ready.receipt.writeback(), "{:?}", ready.receipt);
     written(&point, "cached.txt", "through the page cache");
@@ -397,9 +422,7 @@ fn a_user_daemon_mounts_in_its_home_with_writeback() {
     deadline_ok(started);
 }
 
-/// A non-empty target is refused before any mount; forced unmount works
-/// when the abort control is bound (the shared fusectl tree), else it is
-/// refused before any effect and a normal unmount still detaches.
+/// A non-empty target is refused before any mount. A valid target detaches.
 #[test]
 fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
     let started = Instant::now();
@@ -409,8 +432,7 @@ fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
     fs::write(full.join("note"), b"x").unwrap();
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(3);
-    match control.attach(token, false, None, Some(&full)) {
+    match control.mount(3, false, None, Some(&full), false) {
         Reply::Refused(refusal) => {
             assert_eq!(refusal.code, ControlCode::Invalid);
             assert_eq!(refusal.phase, "attach:target");
@@ -418,23 +440,14 @@ fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
         other => panic!("{other:?}"),
     }
     assert!(row(&full).is_none());
-    let ready = control.ready(token, false, None);
-    let point = PathBuf::from(&ready.directory);
-    // As root the test mounted the shared fusectl tree, whose control files
-    // the kernel gives to each connection's mount owner.
-    if Uid::effective().is_root() {
-        assert!(ready.receipt.abort_bound, "{:?}", ready.receipt);
-    }
-    let forced = control.call(Request::ForceUnmount {
-        token,
-        relinquish_unknown: false,
-    });
-    if ready.receipt.abort_bound {
-        assert!(matches!(forced, Reply::ForceUnmounted(_)), "{forced:?}");
-    } else {
-        assert!(matches!(forced, Reply::Refused(_)), "{forced:?}");
-        control.unmount(token);
-    }
+    let point = daemon.directory.join("mounts/named");
+    let reply = control.mount(3, false, Some("named"), None, false);
+    let Some((token, ready)) = control.ready(reply, &point) else {
+        assert!(!point.exists());
+        return;
+    };
+    assert_eq!(Path::new(&ready.directory), point);
+    control.unmount(token);
     assert!(row(&point).is_none());
     deadline_ok(started);
 }
@@ -471,8 +484,7 @@ fn a_user_daemon_refuses_a_target_on_a_windows_drive() {
     let (directory, setup) = prepared("9p", user());
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(4);
-    let reply = control.attach(token, false, None, Some(&target));
+    let reply = control.mount(4, false, None, Some(&target), false);
     let mounted = row(&target);
     fs::remove_dir(&target).unwrap();
     match reply {
@@ -504,18 +516,15 @@ fn a_user_daemon_shares_its_mount_only_when_asked_and_allowed() {
     owned(&target, 0o755);
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(5);
     let allowed = layerfs_os::share::allows_other_here().unwrap();
     let point = fs::canonicalize(&target).unwrap();
-    let shared = control.call(Request::AttachWith {
-        token,
-        writeback: false,
-        name: Some("shared".into()),
-        target: Some(point.display().to_string()),
-        allow_other: true,
-    });
+    let shared = control.mount(5, false, Some("shared"), Some(&point), true);
     match shared {
-        Reply::Ready(ready) if allowed => {
+        reply if allowed => {
+            let Some((token, ready)) = control.ready(reply, &point) else {
+                assert_eq!(fs::read_dir(&point).unwrap().count(), 0);
+                return;
+            };
             assert_eq!(Path::new(&ready.directory), point);
             let (_, _, options) = row(&point).expect("mounted at the target");
             assert!(options.contains("allow_other"), "{options}");
@@ -575,6 +584,42 @@ fn fake_helper(directory: &Path, script: &str) -> PathBuf {
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     helpers
 }
+/// A helper returns a real FUSE descriptor but mounts a different source.
+/// Attach must keep custody without ever calling the detach helper.
+#[test]
+fn attach_does_not_detach_a_foreign_mount() {
+    let (directory, setup) = prepared("foreign", user());
+    let target = directory.join("places/foreign");
+    owned(&target, 0o755);
+    let helpers = fake_helper(
+        &directory,
+        r#"#!/bin/sh
+if [ "$1" = -u ]; then touch "$(dirname "$0")/detached"; exit 1; fi
+options=$(printf '%s' "$2" | sed 's/fsname=layerfs/fsname=foreign/')
+exec /usr/bin/fusermount3 -o "$options" -- "$4"
+"#,
+    );
+    let daemon = start_with(directory, &setup, true, Some(&helpers));
+    let mut control = Control::new(&daemon);
+    let reply = control.mount(6, false, None, Some(&target), false);
+    assert!(
+        matches!(
+            &reply,
+            Reply::Refused(refusal)
+                if refusal.code == ControlCode::Unknown && refusal.phase == "unmount:still_mounted"
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(row(&target).unwrap().1, "foreign");
+    assert!(!helpers.join("detached").exists());
+    // Only the fixture owns the mount and may remove it.
+    let status = as_user(Command::new("/usr/bin/fusermount3").arg("-u").arg(&target))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(row(&target).is_none());
+}
+
 /// One attach through a fake helper: refused `Failed` at `attach:mount`,
 /// in about the helper deadline, with the words of `expected`; the entry
 /// returns to Unattached, nothing is mounted at the target and the
@@ -587,9 +632,8 @@ fn helper_refusal(label: &str, script: &str, expected: &[&str]) {
     let helpers = fake_helper(&directory, script);
     let daemon = start_with(directory, &setup, true, Some(&helpers));
     let mut control = Control::new(&daemon);
-    let token = control.bind(4);
     let asked = Instant::now();
-    match control.attach(token, false, None, Some(&target)) {
+    match control.mount(4, false, None, Some(&target), false) {
         Reply::Refused(refusal) => {
             assert_eq!(
                 (refusal.code, refusal.phase.as_str()),
@@ -608,7 +652,14 @@ fn helper_refusal(label: &str, script: &str, expected: &[&str]) {
     let target = fs::canonicalize(&target).unwrap();
     assert!(row(&target).is_none(), "{:?}", row(&target));
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
-    control.unmount(token);
+    let rolled_back = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([4; 32]).unwrap(),
+        namespace: 1,
+    };
+    assert!(matches!(
+        control.call(Request::Status(rolled_back)),
+        Reply::Refused(refusal) if refusal.code == ControlCode::Missing
+    ));
     deadline_ok(started);
 }
 
@@ -648,4 +699,65 @@ fn a_mount_left_by_a_failed_helper_is_detached_once() {
             "the mount it left was detached",
         ],
     );
+}
+
+/// The helper mounted successfully but lost the device, and its one cleanup
+/// attempt failed. The daemon cannot release this binding as unattached.
+#[test]
+fn an_unsettled_helper_keeps_the_binding_and_is_not_replayed() {
+    let (directory, setup) = prepared("unsettled", user());
+    let target = directory.join("places/work");
+    owned(&target, 0o755);
+    let helpers = fake_helper(
+        &directory,
+        r#"#!/usr/bin/python3
+import os, socket, subprocess, sys
+with open(os.path.join(os.path.dirname(__file__), "calls"), "a") as log:
+    print(sys.argv[1], file=log)
+if sys.argv[1] != "-o":
+    sys.exit(1)
+mine, theirs = socket.socketpair()
+subprocess.run(['/usr/bin/fusermount3'] + sys.argv[1:], stdin=theirs,
+               env=dict(os.environ, _FUSE_COMMFD='0'), check=True)
+theirs.close()
+socket.recv_fds(mine, 1, 1)
+"#,
+    );
+    let daemon = start_with(directory, &setup, true, Some(&helpers));
+    let mut control = Control::new(&daemon);
+    let reply = control.mount(7, false, None, Some(&target), false);
+    assert!(
+        matches!(&reply, Reply::Refused(refusal)
+        if refusal.code == ControlCode::Unknown && refusal.phase == "attach:mount"
+        && refusal.detail.contains("the mount it left remains")),
+        "{reply:?}"
+    );
+    assert_eq!(row(&target).unwrap().1, "layerfs");
+    // An answer whose outcome is unknown is the last on its connection.
+    control.connection.receive.receive().unwrap_err();
+    // The binding is kept, broken, and a second Mount of it is refused.
+    let mut control = Control::new(&daemon);
+    let kept = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([7; 32]).unwrap(),
+        namespace: 1,
+    };
+    match control.call(Request::Status(kept)) {
+        Reply::Status(status) => assert!(status.broken.is_some(), "{status:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        control.mount(7, false, None, Some(&target), false),
+        Reply::Refused(refusal) if refusal.code == ControlCode::Busy
+    ));
+    assert_eq!(
+        fs::read_to_string(helpers.join("calls")).unwrap(),
+        "-o\n-u\n"
+    );
+    assert!(
+        as_user(Command::new("/usr/bin/fusermount3").arg("-u").arg(&target))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(row(&target).is_none());
 }

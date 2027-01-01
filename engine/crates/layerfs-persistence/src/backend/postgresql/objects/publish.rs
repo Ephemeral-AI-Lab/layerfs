@@ -34,8 +34,7 @@ use layerfs_storage::{location::PackDomain, pack::layout, port::*};
 use postgres::types::Type;
 use std::collections::BTreeSet;
 
-/// The pack bodies' `COPY`, which the SDK open prepares
-/// (`mount::create_texts`).
+/// The pack bodies' `COPY`.
 pub(crate) const COPY: &str =
     "COPY pack (pack_id,domain,digest,length,body,directory) FROM STDIN (FORMAT binary)";
 
@@ -85,8 +84,8 @@ fn directory(pack: &PublishedPack) -> Result<&[u8], BackendError> {
 /// count only locations this statement inserted, and a signature may name
 /// one of them. A NULL id row refuses the publication: a block's ordinals
 /// were already stored, or a signature names no location. `OFFSET 0` keeps
-/// each location probe a correlated index lookup: without it the planner
-/// may hash the whole table.
+/// each probe for a location or for a stored block a correlated index
+/// lookup: without it the planner may hash the whole table.
 ///
 /// `src` probes each batch id once (`lost`: a row of that id is stored).
 /// `lists` derives the ancestor lists of the rows to insert (module doc):

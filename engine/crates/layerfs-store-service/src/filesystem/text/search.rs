@@ -3,7 +3,9 @@
 //! bounds found only around a match. A call scans each content once.
 use super::window::{self, after_last_newline, newlines, Line, Open};
 use layerfs_content::merge::{Rule, Rules};
-use layerfs_content::{compare::EntryFacts, file::FileView, AuthenticatedObjects, ObjectId};
+use layerfs_content::{
+    file::FileView, filesystem::tree::entries::EntryFacts, AuthenticatedObjects, ObjectId,
+};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::HashMap;
 
@@ -329,6 +331,16 @@ impl Reuse {
     /// True when a scan of the content `id` is kept.
     pub fn kept(&self, id: &ObjectId) -> bool {
         self.found.contains_key(id)
+    }
+
+    /// Keeps that the content `id` has no matching line, as a scan of it
+    /// would.
+    pub fn none(&mut self, id: ObjectId) {
+        if self.spent + ENTRY <= KEPT && !self.kept(&id) {
+            self.spent += ENTRY;
+            let (lines, binary) = (Vec::new(), false);
+            self.found.insert(id, Found { lines, binary });
+        }
     }
 
     /// [`matches`] for `entry`, from a kept result when its content was

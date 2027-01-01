@@ -70,9 +70,8 @@ pub struct WriteRun {
     gate: Gate,
     /// File offset less source offset of the last claimed chunk.
     delta: Option<i64>,
-    /// Where the last range of the last claim begins and ends in the file,
-    /// and where it ends in its source.
-    file_start: u64,
+    /// Where the last range of the last claim ends in the file and in its
+    /// source.
     file_end: u64,
     source_end: u64,
     unmatched: u64,
@@ -89,7 +88,9 @@ struct Back {
     extent: Extent,
     /// The chunk's last bytes: the first bytes of that request.
     bytes: Arc<[u8]>,
-    /// Where that request's claim right after the chunk ends in the file.
+    /// Where that request's claim right after the chunk ends in the file,
+    /// at most where the request ends: bytes past it were not written by
+    /// the request whose revision a join names.
     reach: u64,
     sequence: Option<i64>,
 }
@@ -104,6 +105,9 @@ struct Carry {
     extent: Extent,
     /// The chunk's identity so far: its bytes up to the end of that request.
     identity: ChunkIdentity,
+    /// Where the last range that request claimed begins, when that range
+    /// ends where the chunk begins, in the file and in the source.
+    claimed: Option<u64>,
     /// The revision of the publication that stored them, once it is known.
     sequence: Option<i64>,
 }
@@ -155,6 +159,10 @@ impl WriteRun {
     /// allowance: one identity, and the end of one chunk.
     pub const CARRY_BYTES: usize =
         std::mem::size_of::<Carry>() + std::mem::size_of::<Back>() + MAXIMUM_CHUNK_BYTES;
+    /// Whether this pass left a chunk for a later write to complete.
+    pub fn carries(&self) -> bool {
+        self.carry.is_some() || self.back.is_some()
+    }
     /// Records the publication of the write of `[offset, end)` that this run
     /// examined last: the bytes a carried chunk left in that write are the
     /// stored ones from `revision`. Any other write records nothing.
@@ -298,7 +306,6 @@ impl WriteRun {
         self.back = pass.back();
         match pass.ranges.last() {
             Some(last) => {
-                self.file_start = last.offset;
                 self.file_end = last.offset + last.length;
                 self.source_end = last.source_offset + last.length;
                 self.unmatched = 0;
@@ -413,9 +420,12 @@ impl Pass<'_, '_> {
         if identity.finish()? != carry.extent.chunk {
             return Ok(None);
         }
+        // Only a claim of the request that stored the bytes proves those
+        // before the chunk: the last claim of an earlier request can end
+        // there too, under bytes that request then changed.
         let mut from = carry.file;
-        if run.file_end == carry.file && run.source_end == carry.extent.offset {
-            from = (from - from % CELL_BYTES as u64).max(run.file_start);
+        if let Some(claimed) = carry.claimed {
+            from = (from - from % CELL_BYTES as u64).max(claimed);
         }
         // Never before the request that stored the bytes, nor further back
         // than the engine accepts.
@@ -472,11 +482,12 @@ impl Pass<'_, '_> {
         if tail == 0 || tail >= extent.length as usize || first.source_offset != chunk {
             return None;
         }
+        let end = self.offset + self.data.len() as u64;
         Some(Box::new(Back {
-            stored: (self.offset, self.offset + self.data.len() as u64),
+            stored: (self.offset, end),
             extent,
             bytes: Arc::from(&self.data[..tail]),
-            reach: first.offset + first.length,
+            reach: (first.offset + first.length).min(end),
             sequence: None,
         }))
     }
@@ -486,11 +497,21 @@ impl Pass<'_, '_> {
         let mut identity = ChunkIdentity::new(extent.length as usize).ok()?;
         identity.update(&self.data[start..]).ok()?;
         self.work.hashed_bytes += (self.data.len() - start) as u64;
+        let file = self.offset + start as u64;
+        let claimed = self
+            .ranges
+            .last()
+            .filter(|last| {
+                last.offset + last.length == file
+                    && last.source_offset + last.length == extent.offset
+            })
+            .map(|last| last.offset);
         Some(Box::new(Carry {
             stored: (self.offset, self.offset + self.data.len() as u64),
-            file: self.offset + start as u64,
+            file,
             extent,
             identity,
+            claimed,
             sequence: None,
         }))
     }

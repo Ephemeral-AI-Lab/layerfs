@@ -110,6 +110,22 @@ fn default_store_budgets_are_unchanged() {
     assert_eq!(default.chain_encoded_limit, 262_144);
 }
 
+/// The budgets of a metadata page's chain, which every reader enforces: a page
+/// an earlier build stored within them must stay within them, or it can no
+/// longer be read. They are fixed numbers at every cutoff and depth.
+#[test]
+fn metadata_chain_budgets_are_fixed() {
+    for cutoff in CUTOFFS {
+        for policy in [policy(cutoff), policy(cutoff).with_metadata_depth(1)] {
+            let capacities = StorageCapacities::from_policy(policy).unwrap();
+            assert_eq!(capacities.metadata_chain_canonical_limit, 65_536);
+            assert_eq!(capacities.metadata_chain_encoded_limit, 139_281);
+        }
+    }
+    let default = StorageCapacities::from_policy(StoragePolicy::frozen_default()).unwrap();
+    assert_eq!(default.metadata_delta_max_depth, 8);
+}
+
 #[test]
 fn budgets_scale_with_every_cutoff() {
     for cutoff in CUTOFFS {

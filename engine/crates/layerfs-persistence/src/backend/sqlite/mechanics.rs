@@ -32,12 +32,9 @@ impl HistoryStatements for Transaction<'_> {
                 "",
                 ids,
             )),
-            ("hint_blocks_of_groups", [Column::I64(groups)]) => Some(sqlite_batch_i64(
-                self,
-                "SELECT grp, body FROM binding_hint_block WHERE grp IN",
-                " ORDER BY grp, seq",
-                groups,
-            )),
+            ("hint_blocks_of_groups", [Column::I64(groups), Column::I64(part)]) => {
+                Some(hint_blocks(self, groups, part))
+            }
             _ => None,
         }
     }
@@ -68,24 +65,33 @@ fn sqlite_batch_bytes(
     Ok(rows)
 }
 
-fn sqlite_batch_i64(
+/// The blocks of `groups`, ascending, after the one that `part` names first
+/// as `(grp, seq)`, and at most as many as it says then.
+fn hint_blocks(
     tx: &Transaction<'_>,
-    prefix: &str,
-    suffix: &str,
-    values: &[i64],
+    groups: &[i64],
+    part: &[i64],
 ) -> Result<Vec<Record>, BackendError> {
-    if values.is_empty() {
-        return Ok(Vec::new());
-    }
-    let chunk = tx.input_limit(1, 128, 2)?;
-    let mut rows = Vec::with_capacity(values.len());
-    for page in values.chunks(chunk) {
+    let &[group, seq, most] = part else {
+        return Err(BackendError::Integrity);
+    };
+    let chunk = tx.input_limit(1, 256, 2)?;
+    let mut rows = Vec::new();
+    for page in groups.chunks(chunk) {
         let placeholders = std::iter::repeat_n("?", page.len())
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!("{prefix}({placeholders}){suffix}");
+        // The plus keeps the plan on the groups: a range of the key would
+        // read every block between the first and the last.
+        let sql = format!(
+            "SELECT grp, seq, body FROM binding_hint_block WHERE grp IN ({placeholders}) \
+             AND (+grp, seq) > ({group}, {seq}) ORDER BY grp, seq LIMIT {most}"
+        );
         let params = page.iter().copied().map(Param::I64).collect();
         rows.extend(tx.query(&sql, params)?);
+        if rows.len() as i64 >= most {
+            break;
+        }
     }
     Ok(rows)
 }

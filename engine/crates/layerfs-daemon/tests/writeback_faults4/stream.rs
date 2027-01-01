@@ -4,41 +4,44 @@
 //! it again. Against the capture as merge base, X's latest `keep/stay.txt`
 //! wins with no Conflict (against the old base it would conflict).
 use crate::{
-    bounded_commit, check, clean, commit_through, conflict_of, defer_same, head_tree, late_append,
-    ordinary_changes, outcome, rig, rig::root, set, short, Window, MERGED_LATE,
+    bounded_commit, check, clean, commit_through, conflict_of, defer, head_tree, late_append,
+    line1, ordinary_changes, outcome, rig, rig::root, set, short, Deferred, MERGED_LATE,
 };
 use layerfs_protocol::daemon::{CommitControl, Request};
 use std::{
     fs,
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+/// The fold-back takes a few milliseconds, so on a busy machine X may publish
+/// nothing meanwhile: then once more, with everything new.
 #[test]
 fn foldback_against_commit_stream() {
+    assert!(
+        (0..6).any(|_| the_head_moved_during_the_foldback()),
+        "NOT_REACHED: the head did not move during the fold-back"
+    );
+}
+
+/// One fold-back beside X's stream, checked in full. Answers whether X
+/// published during it.
+fn the_head_moved_during_the_foldback() -> bool {
     let rig = rig::Rig::built("wb4-stream", crate::base);
     let b = rig.mount(2);
-    let a = rig.mount_writeback(1);
-    let mount = root(&a).to_path_buf();
-    let before = |k: usize| {
-        fs::write(mount.join("keep/stay.txt"), format!("stay-A{k}\n")).unwrap();
+    let prepare = |root: &Path, n: usize| {
+        fs::write(root.join("keep/stay.txt"), format!("stay-A{n}\n")).unwrap();
     };
-    let mut window = Window::default();
-    let mut next = 0;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let Some((fd, k)) = defer_same(&rig, &a, &b, &mut window, &mut next, deadline, &before) else {
-        let _ = rig.harness.try_unmount(a.token);
-        rig.harness.unmount(&b);
-        rig.finish();
-        panic!("NOT_REACHED: no published-not-installed attempt");
-    };
-    let name = format!("race/f{k:03}");
+    let Deferred {
+        a, fd, name, round, ..
+    } = defer(&rig, &b, &prepare, &line1);
     let mut problems = Vec::new();
     let mut model = head_tree(&rig);
-    if model["keep/stay.txt"].1 != format!("stay-A{k}\n").as_bytes() {
+    if model["keep/stay.txt"].1 != format!("stay-A{round}\n").as_bytes() {
         problems.push("the publication lacks the capture's stay-A".to_owned());
     }
     ordinary_changes(&a, &mut model);
@@ -63,13 +66,16 @@ fn foldback_against_commit_stream() {
                 .unwrap();
                 fs::write(dir.join("keep/stay.txt"), format!("stay-X{written}\n")).unwrap();
                 written += 1;
-                let done = service.execute_control(&Request::Commit(CommitControl {
-                    caller: None,
-                    token,
-                    force: false,
-                    message: None,
-                    expected: None,
-                }));
+                let done = service.execute_control(&Request::Commit(
+                    CommitControl {
+                        caller: None,
+                        token,
+                        force: false,
+                        message: None,
+                        expected: None,
+                    },
+                    None,
+                ));
                 match done {
                     Ok(_) => {
                         published.fetch_add(1, Ordering::SeqCst);
@@ -96,9 +102,6 @@ fn foldback_against_commit_stream() {
         conflict_of(&done),
         published.load(Ordering::SeqCst)
     );
-    if during == 0 {
-        problems.push("NOT_REACHED: the head did not move during the fold-back".to_owned());
-    }
     if !clean(&done) {
         problems.push(format!(
             "fold-back Commit: {answers:?} {:?}",
@@ -132,4 +135,5 @@ fn foldback_against_commit_stream() {
     rig.harness.unmount(&b);
     rig.finish();
     assert!(problems.is_empty(), "s9: {problems:#?}");
+    during > 0
 }

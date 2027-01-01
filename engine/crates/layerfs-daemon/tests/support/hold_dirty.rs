@@ -45,8 +45,8 @@ fn run(program: &str, args: &[&str], path: &Path) -> Result<(), String> {
     Err(String::from_utf8_lossy(&done.stderr).trim().to_owned())
 }
 
-/// Raises the share of the device under `mount`, or says why it cannot.
-pub fn hold_dirty_pages(mount: &Path) -> Result<Held, String> {
+/// Returns None only when the kernel rejects the min_ratio write with EINVAL.
+pub fn hold_dirty_pages(mount: &Path) -> Result<Option<Held>, String> {
     let device = fs::metadata(mount)
         .map_err(|error| format!("{}: {error}", mount.display()))?
         .dev();
@@ -75,9 +75,28 @@ pub fn hold_dirty_pages(mount: &Path) -> Result<Held, String> {
         held.remounted = true;
         raised = fs::write(&held.knob, "1");
     }
+    if matches!(&raised, Err(e) if e.raw_os_error() == Some(nix::libc::EINVAL)) {
+        // WSL2 6.6.87.2 scales the input twice on min_ratio. On that
+        // kernel writing 1 to min_ratio_fine reads back as 1 percent.
+        // Only accept that exact reservation on a fresh device. A normal
+        // fine-grained write of 0.0001 percent is insufficient.
+        let fine = held.knob.with_file_name("min_ratio_fine");
+        if previous.trim() == "0"
+            && fs::read_to_string(&fine).is_ok_and(|s| s.trim() == "0")
+            && fs::write(&fine, "1").is_ok()
+        {
+            held.knob = fine;
+            held.previous = Some("0".to_owned());
+            if fs::read_to_string(&held.knob).is_ok_and(|s| s.trim() == "10000") {
+                return Ok(Some(held));
+            }
+        }
+        eprintln!("NOT_RUN: dirty-page reservation (min_ratio write returned EINVAL)");
+        return Ok(None);
+    }
     raised.map_err(|e| failed(e, &held.knob))?;
     held.previous = Some(previous.trim().to_owned());
-    Ok(held)
+    Ok(Some(held))
 }
 
 impl Drop for Held {

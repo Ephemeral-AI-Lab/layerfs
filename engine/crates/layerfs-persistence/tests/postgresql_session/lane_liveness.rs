@@ -241,17 +241,21 @@ fn passing_the_lane_waits_for_a_publication_still_running() {
     let mut selection = schema.selection();
     selection.lock_timeout_ms = 200;
     let short = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
-    let holder = hold_for(
-        &schema,
-        "SELECT 1 FROM store_lane WHERE id = 1 FOR UPDATE".into(),
-        Duration::from_millis(1_500),
-    );
+    // Held until the refusal is there; the server ends the hold after 5 s, so
+    // a wait without a limit fails below instead of hanging.
+    let mut admin = schema.admin();
+    admin
+        .batch_execute(
+            "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '5s'; \
+             SELECT 1 FROM store_lane WHERE id = 1 FOR UPDATE",
+        )
+        .unwrap();
     let refused = short.history.pass_publication_lane().unwrap_err();
     assert!(
         matches!(refused, layerfs_history::HistoryError::Busy),
         "{refused:?}"
     );
-    holder.join().unwrap();
+    admin.batch_execute("COMMIT").unwrap();
     // Nothing is left held: the lane is free at once.
     first.history.pass_publication_lane().unwrap();
 }

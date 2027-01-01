@@ -1,7 +1,10 @@
+mod accept_w2_469_pr5;
 mod allocation_filesystem;
 mod build_options;
 mod captured_namespace;
+mod changed_windows;
 mod created_open;
+mod directory_link_count_schema;
 mod empty_overlay;
 mod error_identity;
 mod forgotten;
@@ -9,7 +12,9 @@ mod orphan_wake;
 mod orphans;
 mod page_cache;
 mod recent_rows;
+mod reclaim_ready;
 mod retire;
 mod size_limit;
 #[path = "../support/mod.rs"]
 mod support;
+mod sweep;

@@ -1,7 +1,7 @@
 //! Complete-key non-destructive traversal and actual scoped SQL work.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{explain_indexed_operation_record, Temp};
 
 fn key(kind: u32, number: u64) -> IndexedOperationRecordKey {
     let mut key = [0; 32];
@@ -60,9 +60,7 @@ fn sealed_pass_preserves_all_records_across_windows_and_exact_prefixes() {
     apply(&db, other_owner, &[put(key(9, 0), vec![2])]);
     apply(&db, scope, &[put(key(10, 0), vec![3])]);
     let counts = db.resources().unwrap().counts;
-    let plans = db
-        .explain_indexed_operation_record(scope, key(9, 63), key(9, 63).key)
-        .unwrap();
+    let plans = explain_indexed_operation_record(scope, key(9, 63), key(9, 63).key);
     assert!(plans.iter().any(|p| p.starts_with("keys-after:")
         && p.contains("SEARCH commit_record USING PRIMARY KEY")
         && p.contains("key>?")));
@@ -180,7 +178,7 @@ fn full_binary_exclusive_boundary_and_restart_handle_lower_insertions() {
         vec![zero.key, inserted.key, low.key, high.key, max.key]
     );
     assert_eq!(
-        db.indexed_operation_record_first_keys(scope, 7, zero.key)
+        db.indexed_operation_record_keys_after(scope, 7, Some(zero.key))
             .unwrap()[0],
         inserted.key
     );

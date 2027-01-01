@@ -1,4 +1,5 @@
-//! MOUNT program 100005 version 3 (RFC 1813 appendix I): one export.
+//! MOUNT program 100005 version 3 (RFC 1813 appendix I): one export, handed
+//! out by its path alone. No procedure tells the path.
 use crate::{
     kernel::Kernel,
     protocol::{
@@ -37,7 +38,8 @@ pub fn call(
             }
             Ok(())
         }
-        2 => {
+        // DUMP and EXPORT: empty lists.
+        2 | 5 => {
             out.bool(false);
             Ok(())
         }
@@ -47,13 +49,13 @@ pub fn call(
                 .map_err(|_| Accept::GarbageArguments)?;
             Ok(())
         }
-        5 => {
-            out.bool(true).opaque(path.as_bytes()).bool(false);
-            out.bool(false);
-            Ok(())
-        }
         _ => Err(Accept::ProcedureUnavailable),
     }
+}
+/// Whether a call of `procedure` names the export: MNT or UMNT of `path`.
+pub fn names_path(path: &str, procedure: u32, arguments: &mut Reader<'_>) -> bool {
+    matches!(procedure, 1 | 3)
+        && (arguments.opaque(MNTPATHLEN)).is_ok_and(|asked| exported(asked, path))
 }
 /// The export path, compared without trailing slashes ("/" names the root).
 fn exported(asked: &[u8], path: &str) -> bool {

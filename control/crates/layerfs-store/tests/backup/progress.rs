@@ -78,9 +78,15 @@ fn phases_end_on_their_exact_counts_and_pieces_are_not_reported() {
 fn counts_are_sent_while_the_transfer_runs() {
     let ended = Arc::new(AtomicBool::new(false));
     let mut during = Vec::new();
+    // tells the transfer that a count of one was sent
+    let (sent, counted) = std::sync::mpsc::channel();
     let mut sink = |event: SdkValue| {
         if !ended.load(Ordering::SeqCst) {
-            during.push(seen(&event));
+            let event = seen(&event);
+            if event.1 == Some(1) {
+                let _ = sent.send(());
+            }
+            during.push(event);
         }
     };
     let mut stream = Events::new(&mut sink);
@@ -88,10 +94,9 @@ fn counts_are_sent_while_the_transfer_runs() {
     Shown::new()
         .transfer(&mut stream, move || {
             bucket::begin("upload", Some(3));
-            for _ in 0..3 {
-                bucket::add(1);
-                std::thread::sleep(Duration::from_millis(400));
-            }
+            bucket::add(1);
+            let _ = counted.recv_timeout(Duration::from_secs(10));
+            bucket::add(2);
             flag.store(true, Ordering::SeqCst);
         })
         .expect("the transfer's thread starts")

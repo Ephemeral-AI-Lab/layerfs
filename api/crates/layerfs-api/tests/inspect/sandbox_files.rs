@@ -155,7 +155,7 @@ fn sandbox_as(root: &Path, runtime: &'static str) -> PathBuf {
         &paths::sandbox_record(root, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t(runtime)),
@@ -173,7 +173,7 @@ fn worker_sandbox(home: &Path) {
         &paths::sandbox_record(home, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t("box")),
             ("id", t("s1")),
         ]),
@@ -433,54 +433,6 @@ fn reads_its_home_only(home: &Path, tmp: &Path) {
 }
 
 #[test]
-fn the_table_lists_the_call_quiet_with_a_path_and_its_options() {
-    let call = layerfs_api::find("sandbox.files").unwrap();
-    let args: Vec<_> = call.args.iter().map(|a| (a.name, a.optional)).collect();
-    assert_eq!(args, [("sandbox", false), ("path", true)]);
-    let options: Vec<_> = call.options.iter().map(|a| a.name).collect();
-    assert_eq!(
-        options,
-        ["depth", "limit", "cursor", "byte_offset", "byte_length"]
-    );
-    // it, `home.get` (a setup poll), the home's call log calls,
-    // `sandbox.log`, `machine.stats` (layerfs-project#164, with `--with
-    // space`), `machine.files` and `machine.log` carry the flag: no family is
-    // skipped by its name
-    let quiet: Vec<_> = layerfs_api::calls()
-        .into_iter()
-        .filter(|call| call.quiet)
-        .map(|call| call.name())
-        .collect();
-    assert_eq!(
-        quiet,
-        [
-            "home.get",
-            "home.log",
-            "home.clear_log",
-            "home.move",
-            "sandbox.files",
-            "sandbox.log",
-            "machine.stats",
-            "machine.files",
-            "machine.log"
-        ]
-    );
-    let table = layerfs_home::json::parse(&layerfs_api::table_json()).unwrap();
-    let SdkValue::List(calls) = table else {
-        panic!()
-    };
-    let sandbox: Vec<_> = calls
-        .iter()
-        .filter(|c| c.get_text("family") == Some("sandbox"))
-        .map(|c| c.get_text("call").unwrap())
-        .collect();
-    assert_eq!(
-        sandbox,
-        ["create", "list", "get", "remove", "files", "log", "tree", "doctor"]
-    );
-}
-
-#[test]
 fn a_native_sandbox_s_files_are_read_here_with_no_lock_line_or_write() {
     let _turn = crate::serial();
     let home = tempdir(layerfs_home::names::HOST_MACHINE);
@@ -574,64 +526,6 @@ fn a_worker_reads_its_sandbox_s_files_and_neither_side_changes() {
     std::fs::remove_dir_all(paths::sandbox_dir(&root, "s1")).unwrap();
     let (code, message) = call(&home, "sandbox.files", &[("sandbox", t("s1"))]).unwrap_err();
     assert_eq!(code, "NotFound", "{message}");
-    std::fs::remove_dir_all(scratch).unwrap();
-}
-
-/// Sandbox `s1` on machine `box` as the home records one whose daemon it
-/// reaches directly: the home keeps its Workspace records, and the run
-/// folder is in the machine, which keeps none.
-fn forwarded_sandbox(home: &Path) {
-    let forward = map(&[("address", t("127.0.0.1:1")), ("machine", t("box"))]);
-    write_record(
-        &paths::sandbox_record(home, "s1"),
-        &map(&[
-            ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
-            ("machine", t("box")),
-            ("id", t("s1")),
-            ("runtime", t("namespaces")),
-            (
-                "daemon",
-                map(&[("name", t("layerfs-0a1b2c3d-s1")), ("forward", forward)]),
-            ),
-        ]),
-    )
-    .unwrap();
-}
-
-/// A listing in a forwarded Sandbox's root names its Workspace mounts
-/// from the home's records too: they go with a request that has a path,
-/// not only with the roots read.
-#[test]
-fn a_forwarded_sandbox_s_root_names_the_workspaces_the_home_records() {
-    let _turn = crate::serial();
-    let (scratch, home, root) = boxed("forwarded-root");
-    forwarded_sandbox(&home);
-    // this process stands in for the Sandbox's init: its root is `/`
-    let folder = sandbox_as(&root, "namespaces");
-    let mounts = folder.join("workspaces");
-    for n in ["2", "10"] {
-        std::fs::create_dir(mounts.join(n)).unwrap();
-    }
-    let ten = workspace(&home, 10, &mounts.join("10"));
-    let two = workspace(&home, 2, &mounts.join("2"));
-    assert!(!paths::workspace_dir(&root, "s1").exists());
-    settle(&home);
-    let asked = [("sandbox", t("s1")), ("path", t(mounts.to_str().unwrap()))];
-    let listed = call(&home, "sandbox.files", &asked);
-    if cfg!(target_os = "linux") && home::flock::euid() == 0 {
-        assert_eq!(
-            shown(&listed.unwrap(), &folder),
-            [
-                row("workspaces/10", "mount", "-", &ten),
-                row("workspaces/2", "mount", "-", &two),
-            ]
-        );
-    } else {
-        let (code, message) = listed.unwrap_err();
-        assert_eq!(code, "Unsupported", "{message}");
-        println!("NOT_RUN a forwarded Sandbox's root listing: {message}");
-    }
     std::fs::remove_dir_all(scratch).unwrap();
 }
 

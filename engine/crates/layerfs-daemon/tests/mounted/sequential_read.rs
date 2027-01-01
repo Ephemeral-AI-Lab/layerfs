@@ -1,4 +1,4 @@
-//! Real kernel mount, layerfs-project #97: `cat` of a committed 64 MiB
+//! Real kernel mount, layerfs-project #97: `cat` of a committed 48 MiB
 //! non-repeating file (fs-bench-quick C17) reaches the Store in read-ahead
 //! windows, not one demand per kernel read. Each kernel request gets its own
 //! operation client, so the stream a sequential read continues must outlive
@@ -12,20 +12,23 @@
 #![cfg(target_os = "linux")]
 use crate::installed;
 use crate::mounted;
+use crate::reclaim::kept;
 use layerfs_persistence::SqlWork;
 use layerfs_store_service::store::open::{open_store_observed, OpenedStore};
 use mounted::Harness;
 use std::io::Read;
 use std::path::Path;
 
-const BIG: usize = 64 * 1024 * 1024;
+/// Past the 33 MiB after which a stream's read-ahead step changes
+/// (`SHORT_SERVED` in `layerfs-vfs/src/base/streams.rs`).
+const BIG: usize = 48 * 1024 * 1024;
 /// The daemon's Store object cache (`install_types.rs`).
 const CACHE: usize = 64 * 1024 * 1024;
 /// `cat`'s buffer.
 const BUFFER: usize = 128 * 1024;
-/// Store demands per 64 MiB above which the read was not read ahead: one
-/// kernel read is 128 KiB, so without read-ahead it is about 512.
-const MOST_DEMANDS: u64 = 64;
+/// Store demands above which the read was not read ahead: one kernel read is
+/// 128 KiB, so without read-ahead it is about 384.
+const MOST_DEMANDS: u64 = 48;
 
 /// `length` non-repeating bytes from a fixed xorshift64* stream.
 fn random(length: usize) -> Vec<u8> {
@@ -114,6 +117,7 @@ fn read_mounted(
 
 #[test]
 fn a_mounted_sequential_read_reads_ahead_on_sqlite() {
+    let _kept = kept();
     let big = random(BIG);
     let fixture = installed::Fixture::built("sequential-read", |source| {
         std::fs::write(source.join("rand"), &big).unwrap();
@@ -131,7 +135,7 @@ fn a_mounted_sequential_read_reads_ahead_on_sqlite() {
     let demands = read_mounted("sqlite", &opened, &fixture.directory, fixture.branch, &big);
     assert!(
         demands <= MOST_DEMANDS,
-        "{demands} Store demands for 64 MiB"
+        "{demands} Store demands for {BIG} bytes"
     );
     drop(opened);
     fixture.cleanup();
@@ -139,6 +143,7 @@ fn a_mounted_sequential_read_reads_ahead_on_sqlite() {
 
 #[test]
 fn a_mounted_sequential_read_reads_ahead_on_postgresql() {
+    let _kept = kept();
     use layerfs_history::{
         BranchId, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig, HistoryName,
         LayerStackId,
@@ -213,6 +218,6 @@ fn a_mounted_sequential_read_reads_ahead_on_postgresql() {
     std::fs::remove_dir_all(&directory).unwrap();
     assert!(
         demands <= MOST_DEMANDS,
-        "{demands} Store demands for 64 MiB"
+        "{demands} Store demands for {BIG} bytes"
     );
 }

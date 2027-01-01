@@ -66,6 +66,13 @@ pub struct GroupRead {
     pub pack: PackInfo,
     /// Requested extents; empty asks for the whole pack.
     pub ranges: Vec<PackRange>,
+    /// The reader takes what is there, for it also asks for groups it does not
+    /// need: [`PackPersistence::read_groups`] answers a range that reaches past
+    /// the end of the stored body as far as it goes, where it otherwise fails
+    /// as `Malformed`, and the reader compares the lengths. A whole pack is
+    /// complete or fails all the same, and so is each pack of a classified
+    /// reply.
+    pub short: bool,
 }
 
 /// One [`GroupRead`]'s bytes.
@@ -73,9 +80,35 @@ pub struct GroupRead {
 pub enum GroupReadAnswer {
     /// The complete pack, length and SHA-256 checked.
     Whole(PersistedPack),
-    /// The bytes of each requested range, in request order. Unauthenticated
-    /// until the objects rebuilt from them pass their id hash.
+    /// The bytes of each requested range, in request order, short only as
+    /// [`GroupRead::short`] says. Unauthenticated until the objects rebuilt
+    /// from them pass their id hash.
     Ranges(Vec<Vec<u8>>),
+}
+
+/// The groups of one chunk pack that a read's locate reply carries
+/// ([`PackPersistence::locate_chains_with_all_packs`]).
+#[derive(Clone, Debug)]
+pub struct LocatedGroups {
+    /// The pack, as its rows name it.
+    pub pack: PackInfo,
+    /// The pack's header and group directory.
+    pub directory: Vec<u8>,
+    /// Where `bytes` starts in the pack.
+    pub offset: usize,
+    /// Whole encoded groups, one after another. Unauthenticated until the
+    /// objects rebuilt from them pass their id hash.
+    pub bytes: Vec<u8>,
+}
+
+/// A read that takes the chunk groups its locate can carry.
+pub struct GroupTaker<'a> {
+    /// The chunk groups the read's cache holds, as (pack, group) in order:
+    /// none of them is sent.
+    pub held: &'a [(i64, usize)],
+    /// The groups that came, one entry a pack; nothing in it counts when the
+    /// call fails.
+    pub groups: &'a mut Vec<LocatedGroups>,
 }
 
 /// One atomic batch, closed under direct references before this call.
@@ -195,8 +228,11 @@ pub trait PackPersistence: Send + Sync {
         self.locate_chains(roots, rows, chains)
     }
     /// A chain locate for ordinary reads (#274 WS4B) that may also return
-    /// whole bounded metadata or payload packs (<= PACK_LIMIT), omitting
-    /// resident pack IDs. Default delegates to `locate_chains`.
+    /// whole bounded metadata packs (<= PACK_LIMIT) and, for a read that
+    /// takes them, the groups the located FULL chunks lie in (`groups`), at
+    /// most one run of groups a pack and `located_group_bytes` in all. It
+    /// omits resident pack IDs and the groups the read holds. Default
+    /// delegates to `locate_chains`.
     fn locate_chains_with_all_packs(
         &self,
         roots: &[ObjectId],
@@ -204,6 +240,7 @@ pub trait PackPersistence: Send + Sync {
         rows: &mut Vec<LocatedObject>,
         chains: &mut LocatedChains,
         bodies: &mut Vec<PersistedPack>,
+        _groups: Option<GroupTaker<'_>>,
     ) -> Result<(), PersistenceError> {
         bodies.clear();
         self.locate_chains(roots, rows, chains)

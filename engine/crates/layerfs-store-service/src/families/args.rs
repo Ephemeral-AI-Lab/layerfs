@@ -14,7 +14,8 @@ use crate::lookup;
 use crate::store::{Store, StorePorts};
 use crate::StoreService;
 use layerfs_content::AuthenticatedObjects;
-use layerfs_history::{ContextTarget, HistoryName, LayerStackRecord, NodeId};
+use layerfs_history::{ContextTarget, HistoryName, LayerStackRecord, NodeId, ReadContext};
+use layerfs_persistence::FirstRead;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
 
@@ -44,14 +45,7 @@ pub fn snapshot_target(
     args: &SdkValue,
 ) -> Result<(LayerStackRecord, Arc<StorePorts>, Named), SdkRefusal> {
     if let Some((project, name, target)) = context_target(args) {
-        let context = service
-            .store
-            .published(|history| history.read_context(&project, &target))
-            .map_err(crate::lookup::published)?;
-        let stack = context
-            .stack
-            .clone()
-            .ok_or_else(|| crate::lookup::no_project(project.as_str()))?;
+        let (stack, context) = context(service, &project, &target)?;
         let reader = crate::filesystem::root::reader(&service.store, &stack);
         let named = Named {
             name,
@@ -75,6 +69,47 @@ pub fn snapshot_target(
     ))
 }
 
+/// The history context of `target` in `project`, with the project's stack.
+pub fn context(
+    service: &StoreService,
+    project: &HistoryName,
+    target: &ContextTarget,
+) -> Result<(LayerStackRecord, ReadContext), SdkRefusal> {
+    let context = service
+        .store
+        .published(|history| history.read_context(project, target))
+        .map_err(lookup::published)?;
+    let stack = context.stack.clone();
+    let stack = stack.ok_or_else(|| lookup::no_project(project.as_str()))?;
+    Ok((stack, context))
+}
+
+/// What `method` with `args` reads first, for a session's check to bring
+/// along: its history context, else its project.
+pub fn first_read(method: &str, args: &SdkValue) -> Option<FirstRead> {
+    let context = match method {
+        "file.read" | "file.list" | "file.stat" | "file.glob" | "file.grep" | "file.blame" => {
+            context_target(args).map(|(project, _, target)| (project, target))
+        }
+        "branch.list" => named_branch(args),
+        "commit.get" | "commit.list" | "commit.diff" | "file.history" => None,
+        _ => return None,
+    };
+    let project = |name| HistoryName::new(name).map(FirstRead::Project).ok();
+    match context {
+        Some((project, target)) => Some(FirstRead::Context(project, target)),
+        None => args.get_text("project").and_then(project),
+    }
+}
+
+/// The project and target of a list of the one Branch `name`: valid names,
+/// and not `main`, which is a line of Layers.
+pub fn named_branch(args: &SdkValue) -> Option<(HistoryName, ContextTarget)> {
+    let name = (args.get_text("name")).filter(|name| *name != crate::history::MAIN)?;
+    let target = ContextTarget::Branch(HistoryName::new(name).ok()?);
+    Some((HistoryName::new(args.get_text("project")?).ok()?, target))
+}
+
 /// The project and target of a read whose history context one call reads
 /// (#818 R5): a valid project name with `main`, a valid Branch name or a
 /// full node identity, named as [`snapshot_target`] reads them. `None` for
@@ -84,12 +119,7 @@ fn context_target(args: &SdkValue) -> Option<(HistoryName, String, ContextTarget
     use crate::history::resolve::FULL;
     let project = HistoryName::new(args.get_text("project")?).ok()?;
     let name = match args.get_text("commit") {
-        Some(text)
-            if text.len() == FULL
-                && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            text
-        }
+        Some(text) if text.len() == FULL && text.bytes().all(|c| c.is_ascii_hexdigit()) => text,
         Some(_) => return None,
         None => args.get_text("branch")?,
     };
@@ -137,12 +167,7 @@ pub fn pinned(
     use crate::history::resolve::{commit, FULL};
     match args.get_text("commit") {
         // a full id opens by itself, a Commit or a publication of main
-        Some(text)
-            if text.len() == FULL
-                && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            Ok(None)
-        }
+        Some(text) if text.len() == FULL && text.bytes().all(|c| c.is_ascii_hexdigit()) => Ok(None),
         Some(text) => Ok(Some(commit(&service.store, stack, text)?.text())),
         None => Ok(None),
     }
@@ -159,12 +184,12 @@ pub fn flag(args: &SdkValue, name: &str, default: bool) -> Result<bool, SdkRefus
 
 /// The required absolute path argument `name`, checked.
 pub fn path(args: &SdkValue, name: &str) -> Result<String, SdkRefusal> {
-    run::path(text(args, name)?)
+    crate::filesystem::path::path(text(args, name)?)
 }
 
 /// The `path` argument, checked; `/` when absent.
 pub fn optional_path(args: &SdkValue) -> Result<String, SdkRefusal> {
-    run::path(args.get_text("path").unwrap_or("/"))
+    crate::filesystem::path::path(args.get_text("path").unwrap_or("/"))
 }
 
 /// A positive line number argument; `default` when absent or null.
@@ -193,7 +218,21 @@ fn mode(change: &SdkValue) -> Result<Option<u32>, SdkRefusal> {
 /// streamed source; without one it is refused where it is applied. A
 /// declared byte length (`streamed: n`) is refused: no route sends one.
 pub fn change(change: &SdkValue) -> Arg<Change<'_>> {
-    let kind = text(change, "op")?;
+    parse_change(change, text(change, "op")?)
+}
+
+/// The old single-change map appended the method after all supplied fields.
+/// An explicit first op, even a malformed one, still wins. Keep parse failures
+/// inside Listed so the engine preserves project and branch refusal order.
+pub(super) fn commit_single(service: &StoreService, args: &SdkValue, kind: &str) -> Answer {
+    let one = match args.get("op") {
+        None => parse_change(args, kind),
+        Some(_) => change(args),
+    };
+    commit_from(service, args, run::Changes::Listed(&[one]))
+}
+
+fn parse_change<'a>(change: &'a SdkValue, kind: &str) -> Arg<Change<'a>> {
     let p = |name| path(change, name);
     Ok(match kind {
         "write" => match (
@@ -308,6 +347,16 @@ fn commit_from(service: &StoreService, args: &SdkValue, changes: run::Changes<'_
         text(args, "branch"),
         changes,
         run::WriteOptions {
+            // Only the host worker supplies this private field. An invalid
+            // identity must not silently publish under another attempt.
+            attempt: match args.get("_host_attempt") {
+                None => None,
+                Some(SdkValue::Bytes(bytes)) => Some(
+                    layerfs_history::CommitAttempt::from_slice(bytes)
+                        .map_err(|_| invalid("host attempt must be 16 bytes"))?,
+                ),
+                Some(_) => return Err(invalid("host attempt must be 16 bytes")),
+            },
             message: args.get_text("message"),
             caller: args.get_text("caller"),
             expected: args.get_text("expected"),

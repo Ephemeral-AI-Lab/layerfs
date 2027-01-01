@@ -1,12 +1,12 @@
-//! The machine calls: create, start, stop, remove, status, reach
-//! and forward, each dispatched to the platform's adapter (`crate::adapter`).
-//! Setup steps 1 to 4 (VM and disk, bundle, worker, forward and readiness)
+//! The machine calls: create, start, stop, remove, status and reach,
+//! each dispatched to the platform's adapter (`crate::adapter`).
+//! Setup steps 1 to 4 (VM and disk, bundle, worker and readiness)
 //! end in a [`Running`]; writing `worker.json` and `record.json` is the
 //! caller's step 5.
 use crate::platform::adapter::{adapter, refused};
 use crate::platform::error::{Code, MachineError};
 use crate::setup::guest::Guest;
-use crate::setup::spec::{Bundle, Forward, NameLimit, Running, Spec, Volume};
+use crate::setup::spec::{Bundle, NameLimit, Running, Spec, Volume};
 use crate::setup::worker;
 use crate::table::profile::{HostOs, Platform, Route};
 use std::path::Path;
@@ -301,36 +301,6 @@ pub fn shares_loopback(spec: &Spec) -> bool {
 /// machine.
 pub fn loopback_hint(spec: &Spec, store: &str, url: &str) -> Option<String> {
     crate::table::reach::hint(spec, (store, url), adapter(spec.kind).loopback(spec))
-}
-
-/// The host loopback address at which this process reaches a Sandbox
-/// daemon listening on `127.0.0.1:<guest_port>` in `spec`'s machine (#535
-/// G4, §7.2): Workspace calls dial it, not the worker. `host` answers
-/// `127.0.0.1:<guest_port>` with nothing to close; `lima` starts a
-/// detached `ssh -N -L 127.0.0.1:<free port>:127.0.0.1:<guest_port>` (lima
-/// through its own `ssh.config`, as its template forwards no other guest
-/// port) and answer its pid, which [`forward_close`] ends. `docker` (its
-/// worker container's ports are published only at start, D-8),
-/// `apple-container` (ports are published only at create) refuse
-/// `Unsupported`; their Workspace calls stay on the worker. One attempt: a forward that ends at once is `Failed`.
-pub fn forward(spec: &Spec, guest_port: u16) -> Result<Forward, MachineError> {
-    spec.validate()?;
-    if guest_port == 0 {
-        return Err(MachineError::new(
-            Code::InvalidInput,
-            "port 0 is no Sandbox daemon's port",
-        ));
-    }
-    adapter(spec.kind).forward(spec, guest_port)
-}
-
-/// Ends the `ssh -L` a [`forward`] started, if it still runs and is still
-/// that forward (a reused pid is never ended); a forward without one has
-/// nothing to end. Bounded: SIGTERM, then SIGKILL after 3 s.
-pub fn forward_close(spec: &Spec, forward: &Forward) {
-    if let Some(pid) = forward.pid {
-        crate::setup::forward::end(spec, pid, forward.address.port());
-    }
 }
 
 /// Streams `entry` of the host folder `dir` (or all of it) into the guest

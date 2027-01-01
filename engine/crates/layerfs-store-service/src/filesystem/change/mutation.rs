@@ -71,6 +71,10 @@ pub fn failure(e: WorkspaceError) -> SdkRefusal {
         }
         _ => match store_refusal(&e) {
             Some(refusal) => refusal,
+            None if overlay_full(&e) => (
+                "Capacity",
+                "there is no disk space left for this change. Nothing was changed",
+            ),
             None => return args::refuse("Unknown", e.to_string(), SdkValue::Null),
         },
     };
@@ -93,17 +97,26 @@ pub fn not_folder(at: &str) -> SdkRefusal {
         SdkValue::Null,
     )
 }
-/// A refused view read. A read changes nothing in the overlay, so an engine
-/// error is a known `Failed`, never the uncertain `Unknown` that keeps the
-/// call's Workspace.
-pub fn read_failure(e: WorkspaceError) -> SdkRefusal {
-    let mut refusal = failure(e);
-    if refusal.code == "Unknown" {
-        refusal.code = "Failed".to_owned();
-    }
-    refusal
+/// A refusal met before the call's Commit. Nothing is published there, so a
+/// failure whose own outcome is `Unknown` is a known `Failed` to the caller:
+/// `Unknown` is only for a Commit that may exist.
+pub fn unpublished(refusal: SdkRefusal) -> SdkRefusal {
+    args::before("Commit", refusal)
 }
-/// Only a definite port refusal lets the call close its private Workspace.
+/// A refused view read. A read changes nothing in the overlay, so an engine
+/// error is a known `Failed`, never the uncertain `Unknown`.
+pub fn read_failure(e: WorkspaceError) -> SdkRefusal {
+    unpublished(failure(e))
+}
+/// Whether the private overlay refused a change for lack of space. The first
+/// overlay error of the chain decides: one that is itself uncertain is not
+/// classified by its cause.
+fn overlay_full(error: &WorkspaceError) -> bool {
+    std::iter::successors(std::error::Error::source(error), |cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<layerfs_overlay::OverlayError>())
+        .is_some_and(layerfs_overlay::OverlayError::is_no_space)
+}
+/// A definite port refusal's code; any other port failure is `Unknown`.
 fn store_refusal(error: &WorkspaceError) -> Option<(&'static str, &'static str)> {
     use crate::store::PortError;
     use layerfs_history::HistoryError;
@@ -285,27 +298,35 @@ impl<'a> Mutation<'a> {
             .map_err(read_failure)?;
         Ok(bytes)
     }
-    pub fn write_at(&mut self, serial: u64, offset: u64, bytes: &[u8]) -> Result<()> {
-        self.apply(Operation::Write {
-            serial,
-            position: layerfs_vfs::Position::At(offset),
-            data: bytes.into(),
-        })?;
-        Ok(())
+    /// Writes `bytes` at `offset` one write window at a time, as one write
+    /// takes no more; an empty write still checks the file.
+    pub fn write_at(&mut self, serial: u64, mut offset: u64, bytes: &[u8]) -> Result<()> {
+        let mut rest = bytes;
+        loop {
+            let (piece, tail) = rest.split_at(rest.len().min(layerfs_overlay::WRITE_WINDOW));
+            self.apply(Operation::Write {
+                serial,
+                position: layerfs_vfs::Position::At(offset),
+                data: piece.into(),
+            })?;
+            if tail.is_empty() {
+                return Ok(());
+            }
+            offset = offset
+                .checked_add(piece.len() as u64)
+                .ok_or_else(|| args::invalid("the write ends past the largest offset"))?;
+            rest = tail;
+        }
     }
     pub fn write(&mut self, path: &str, bytes: &[u8], mode: Option<u32>) -> Result<()> {
         let (serial, existing) = self.target(path, mode)?;
         let same = existing == Some(bytes.len() as u64);
-        let mut changed = !same;
         let mut offset = 0;
         for piece in bytes.chunks(layerfs_protocol::duplex::MAX_PLAINTEXT_BYTES) {
-            changed |= self.put(serial, same, offset, piece)?;
+            self.put(serial, same, offset, piece)?;
             offset += piece.len() as u64;
         }
-        if changed {
-            self.truncate(serial, bytes.len() as u64)?;
-        }
-        Ok(())
+        self.cut(serial, existing, offset)
     }
     /// Writes the file at `path` from `next`'s pieces, read one at a time as
     /// they are needed, so only one piece is held whatever the file's size.
@@ -328,10 +349,7 @@ impl<'a> Mutation<'a> {
                 offset = end;
             }
         }
-        if changed || existing != Some(offset) {
-            self.truncate(serial, offset)?;
-        }
-        Ok(())
+        self.cut(serial, existing, offset)
     }
     /// Writes `piece` at `offset` unless the file, of the same length, holds
     /// it already; true when written. Pieces are at most one record, so a
@@ -347,17 +365,18 @@ impl<'a> Mutation<'a> {
     /// `read` answers from an offset, a window at a time, and gives it
     /// `mode`. Like [`Self::write_stream`], a piece is compared while every
     /// byte before it was the same and only what differs is written.
-    pub(super) fn refill(
+    pub(super) fn refill<B: AsRef<[u8]>>(
         &mut self,
         target: &ViewStat,
         mode: u32,
         length: u64,
-        mut read: impl FnMut(&Self, u64) -> Result<Vec<u8>>,
+        mut read: impl FnMut(&Self, u64) -> Result<B>,
     ) -> Result<()> {
         let existing = target.logical_len;
         let (mut changed, mut offset) = (false, 0u64);
         while offset < length {
             let piece = read(self, offset)?;
+            let piece = piece.as_ref();
             if piece.is_empty() {
                 return Err(args::failed("copy shortened"));
             }
@@ -368,9 +387,7 @@ impl<'a> Mutation<'a> {
                 offset = end;
             }
         }
-        if changed || existing != offset {
-            self.truncate(target.serial, offset)?;
-        }
+        self.cut(target.serial, Some(existing), offset)?;
         if target.metadata.mode != mode {
             self.set_mode(target.serial, mode)?;
         }
@@ -391,7 +408,12 @@ impl<'a> Mutation<'a> {
         let mode = permitted(path, stat.kind, mode)?;
         self.set_mode(stat.serial, mode)
     }
-    fn truncate(&mut self, serial: u64, size: u64) -> Result<()> {
+    /// Cuts the file to the `size` its writes gave it, when it was longer
+    /// before them; `existing` is `None` for a file they made.
+    pub(super) fn cut(&mut self, serial: u64, existing: Option<u64>, size: u64) -> Result<()> {
+        if existing.is_none_or(|existing| existing <= size) {
+            return Ok(());
+        }
         self.apply(Operation::SetAttributes {
             serial,
             mode: None,

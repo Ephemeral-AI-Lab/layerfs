@@ -3,7 +3,8 @@
 // Branch, three writes (text, bytes, a batch), the history and a diff, then
 // the Branch published to `main`. From the repository, after building the
 // addon (`node api/scripts/native-addon.mjs`):
-//   node api/node/examples/file-history.mjs
+//   LAYERFS_CALLER=demo node api/node/examples/file-history.mjs
+// Every call needs a caller: LAYERFS_CALLER, or a `caller` option on the call.
 // The temporary directory must be on a local filesystem (ext4, xfs or btrfs
 // on Linux; apfs on macOS); set TMPDIR to such a directory if it is not. Installed, import
 // from "@layerfs/node" instead of "../src/index.js".

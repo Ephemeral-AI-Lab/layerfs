@@ -8,7 +8,7 @@ use layerfs_api::home::{paths, write_entity};
 use layerfs_protocol::sdk::SdkValue;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn t(s: &str) -> SdkValue {
     SdkValue::text(s)
@@ -41,10 +41,15 @@ fn silent_server() -> u16 {
     port
 }
 
+/// The Stores' dial limit (`connect_timeout`), in seconds: shorter than the
+/// 5 s of a URL that names none, which `doctors/targets.rs` waits out.
+const LIMIT: u64 = 2;
+
 /// A PostgreSQL Store record `name` at `port` on this computer, its
 /// password saved (`store connect` refuses a server that does not answer).
 fn postgresql_store(home: &Path, name: &str, port: u16) {
-    let url = format!("postgresql://127.0.0.1:{port}/{name}?sslmode=disable");
+    let url =
+        format!("postgresql://127.0.0.1:{port}/{name}?sslmode=disable&connect_timeout={LIMIT}");
     layerfs_store::backend::postgresql::login::save(home, name, "pw").unwrap();
     write_entity(
         &paths::store_record(home, name),
@@ -72,7 +77,7 @@ fn home(tag: &str) -> PathBuf {
 
 #[test]
 fn stores_on_silent_servers_cost_one_dial_limit_per_server() {
-    let handshake = layerfs_store::backend::sqlite::diagnostic::POSTGRESQL_HANDSHAKE;
+    let limit = Duration::from_secs(LIMIT);
     let home = home("silent");
     let (first, second) = (silent_server(), silent_server());
     for name in ["a1", "a2", "a3"] {
@@ -94,8 +99,8 @@ fn stores_on_silent_servers_cost_one_dial_limit_per_server() {
     let took = started.elapsed();
     // one dial limit for both servers together: one after another, or
     // once per Store, would be two or five
-    assert!(took >= handshake, "no server was waited on: {took:?}");
-    assert!(took < handshake * 3 / 2, "{took:?}");
+    assert!(took >= limit, "no server was waited on: {took:?}");
+    assert!(took < limit * 2, "{took:?}");
     let Some(SdkValue::List(items)) = listed.get("items") else {
         panic!("{listed:?}")
     };

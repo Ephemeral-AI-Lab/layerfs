@@ -17,4 +17,5 @@ mod perturbed;
 mod producer;
 mod rebound;
 mod replaced;
+mod small_files;
 mod states;

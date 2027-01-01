@@ -2,7 +2,7 @@
 //! once. Operator names are absent from this table.
 use crate::families::args::{self, Answer};
 use crate::families::{branch, commit, file, project, store};
-use crate::filesystem::change::run::Source;
+use crate::filesystem::change::{ahead::Ahead, run::Source};
 use crate::StoreService;
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 
@@ -25,6 +25,9 @@ pub fn call_streamed(service: &StoreService, call: &SdkCall, source: &mut dyn So
                     source,
                 };
                 args::commit_streamed(service, &call.args, &mut one)
+            }
+            "file.apply" if service.store.batched_reads() => {
+                args::commit_streamed(service, &call.args, &mut Ahead::new(source))
             }
             "file.apply" => args::commit_streamed(service, &call.args, source),
             _ => call_once(service, call),

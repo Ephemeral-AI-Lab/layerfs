@@ -7,8 +7,6 @@ use crate::setup::spec::Tools;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use std::ffi::OsStr;
-use std::fmt::Write as _;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::process::CommandExt;
@@ -359,47 +357,7 @@ fn wait_for(child: &mut Child, deadline: Instant, group: bool) -> io::Result<Opt
 }
 
 /// One argument for a remote POSIX shell: never left to its word splitting.
-pub(crate) fn shell_escape(arg: &str) -> String {
-    let plain = !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-./=:@%+,".contains(c));
-    if plain {
-        arg.to_owned()
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
-    }
-}
-
-/// Starts `program args` detached: in its own process group, its stdin and
-/// stdout closed, its stderr appended to `log`, and reparented to init once
-/// the starting shell exits, so it outlives this process and leaves no child
-/// here. Returns its pid.
-pub(crate) fn detach(
-    tools: &Tools,
-    program: &Path,
-    args: &[String],
-    log: &Path,
-) -> Result<u32, MachineError> {
-    let sh = find(tools, "sh")?;
-    let mut command = self::command(tools, &sh, ["-c"]);
-    command
-        .arg("log=$1; shift; \"$@\" </dev/null >/dev/null 2>>\"$log\" & echo $!")
-        .arg("sh")
-        .arg(log)
-        .arg(program)
-        .args(args)
-        .process_group(0);
-    let out = run(
-        command,
-        None,
-        Duration::from_secs(10),
-        "starting a detached helper",
-    )?
-    .answer("starting a detached helper")?;
-    out.parse()
-        .map_err(|_| MachineError::new(Code::Failed, format!("a detached helper's pid {out:?}")))
-}
+pub(crate) use layerfs_home::reply::outcome::shell_word as shell_escape;
 
 /// How much of a log's end [`tail`] reads.
 const TAIL: u64 = 16 << 10;
@@ -428,40 +386,6 @@ pub(crate) fn tail(log: &Path, lines: usize) -> String {
     }
 }
 
-/// Whether `pid` runs and its command line holds `marker` (a recorded pid
-/// may since have been reused by another process).
-pub(crate) fn alive(tools: &Tools, pid: u32, marker: &str) -> bool {
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
-    };
-    if kill(Pid::from_raw(raw), None).is_err() {
-        return false;
-    }
-    let Ok(ps) = find(tools, "ps") else {
-        return true;
-    };
-    let mut command = self::command(tools, &ps, ["-o", "command=", "-p"]);
-    command.arg(pid.to_string());
-    run(command, None, Duration::from_secs(10), "ps")
-        .is_ok_and(|out| out.ok() && out.stdout.contains(marker))
-}
-
-/// Ends a detached helper, bounded: SIGTERM, up to 3 s, then SIGKILL.
-pub(crate) fn end(tools: &Tools, pid: u32, marker: &str) {
-    if !alive(tools, pid, marker) {
-        return;
-    }
-    let target = Pid::from_raw(pid as i32);
-    let _ = kill(target, Signal::SIGTERM);
-    let until = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < until && kill(target, None).is_ok() {
-        thread::sleep(Duration::from_millis(50));
-    }
-    if kill(target, None).is_ok() {
-        let _ = kill(target, Signal::SIGKILL);
-    }
-}
-
 /// A host loopback port that was free a moment ago.
 pub(crate) fn free_port() -> Result<u16, MachineError> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -475,13 +399,9 @@ pub(crate) fn free_port() -> Result<u16, MachineError> {
 /// A new 256-bit secret, as 64 hex digits.
 pub(crate) fn secret() -> Result<String, MachineError> {
     let mut bytes = [0u8; 32];
-    File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut bytes))
+    layerfs_os::random::fill(&mut bytes)
         .map_err(|e| MachineError::new(Code::Failed, format!("no random bytes: {e}")))?;
-    Ok(bytes.iter().fold(String::with_capacity(64), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    }))
+    Ok(layerfs_protocol::sdk::hex(&bytes))
 }
 
 /// `program args...` as a command, run with the tools' search path as its

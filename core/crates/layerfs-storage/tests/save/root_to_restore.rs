@@ -3,9 +3,9 @@
 //! root is on itself until it is stored again (`publish/unsettled.rs`). A
 //! later object is declared on the top of the other writer's chain, which is
 //! at the depth cap: it is re-based to that root.
-use crate::overlapped_waves::{payloads, Peered, Step};
+use crate::overlapped_waves::{payloads, Peered};
 use crate::unsettled_bases::{
-    all_read_back, cap, chunk, chunk_cap, empty, on, other_stores, unlike_chunks, version,
+    all_read_back, cap, chunk, chunk_cap, empty, on, unlike_chunks, version,
 };
 use layerfs_content::{FinalizedConsumer, FinalizedObject};
 use layerfs_storage::Storage;
@@ -40,15 +40,9 @@ fn ends(
     objects.push(late.clone());
 
     let (handle, script) = Peered::new(store.clone());
-    let (gate, other, stores) = (script.clone(), store.clone(), theirs.clone());
-    script
-        .steps
-        .lock()
-        .unwrap()
-        .push_back(Step::Other(Box::new(move || {
-            gate.wait();
-            other_stores(&other, &stores);
-        })));
+    // A later wave can reach the peer first. Race the one carrying the base.
+    *script.gated.lock().unwrap() = Some(base.id());
+    script.rivals.lock().unwrap().insert(base.id(), theirs);
     let opener = script.clone();
     let opened = thread::spawn(move || {
         let started = Instant::now();
@@ -87,6 +81,7 @@ fn ends(
         save.finish().unwrap();
         all_read_back(&store, &objects);
     })?;
+    assert!(script.rivals.lock().unwrap().is_empty(), "base never sent");
     all_read_back(&store, &objects);
     let state = store.state.lock().unwrap();
     let based = |object: &FinalizedObject| match state.objects[&object.id()].base {
@@ -177,17 +172,11 @@ fn reads_its_own(
     objects.push(own.clone());
     objects.extend(open);
     let (handle, script) = Peered::new(store.clone());
-    let (gate, other) = (script.clone(), store.clone());
-    script
-        .steps
-        .lock()
-        .unwrap()
-        .push_back(Step::Other(Box::new(move || {
-            gate.wait();
-            if raced {
-                other_stores(&other, &theirs);
-            }
-        })));
+    let base = objects[0].id();
+    *script.gated.lock().unwrap() = Some(base);
+    if raced {
+        script.rivals.lock().unwrap().insert(base, theirs);
+    }
     let opener = script.clone();
     let opened = thread::spawn(move || {
         let started = Instant::now();
@@ -226,6 +215,7 @@ fn reads_its_own(
     let read = read.expect("a read of the Save's own object");
     assert_eq!(read[0], own.canonical());
     save.finish().unwrap();
+    assert!(script.rivals.lock().unwrap().is_empty(), "base never sent");
     all_read_back(&store, &objects);
     let state = store.state.lock().unwrap();
     println!(
@@ -278,15 +268,10 @@ fn restored_just_before() -> impl Iterator<Item = (String, Result<String, String
     })
 }
 
-/// The later chunk is judged after that, whatever was prepared before it.
-#[test]
-fn a_chunk_is_not_refused_for_what_its_root_was_before_it_was_stored_again() {
-    all(restored_just_before());
-}
-
-/// And on the root as it then is, whole: what the walk of a trial ahead
-/// counted before that is forgotten too, so the same is stored with workers
-/// and without.
+/// The later chunk is judged after that, whatever was prepared before it, and
+/// on the root as it then is, whole: what the walk of a trial ahead counted
+/// before that is forgotten too, so the same is stored with workers and
+/// without.
 #[test]
 fn a_chunk_is_rebased_to_the_root_stored_again_with_workers_and_without() {
     for (case, ended) in restored_just_before() {

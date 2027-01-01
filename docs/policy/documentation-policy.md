@@ -5,6 +5,8 @@
 ## Documentation classes
 
 - `docs/README.md` is the documentation entry point.
+- `HISTORY.md` archives the pre-condensation root `AGENTS.md` and collects a
+  short patch entry for every new feature (`feat`) change.
 - `docs/versioned/<release>/` is the immutable user and operator manual for a
   release.
 - `docs/roadmap/` was removed from `main` by #398 (2026-10-22); its plans,
@@ -50,6 +52,9 @@
   its `scripts/evidence.py` writes from the call log, and checking it.
   It requires `skills/develop-in-layerfs/`. Informative, not a product
   contract.
+- `skills/maintain-layerfs/` is the skill for reviewing and landing pull
+  requests on a LayerFS repository. It requires the two above. Informative,
+  not a product contract.
 - `skills/ephemeral-ai-lab-optimization-skill/` is the skill for optimizing
   and reviewing performance claims, distilled from LayerFS. Informative, not a
   product contract.

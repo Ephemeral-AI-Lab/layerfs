@@ -465,3 +465,18 @@ fn identities_order_as_their_bytes() {
         }
     }
 }
+
+#[test]
+fn hex_round_trips_all_bytes_and_rejects_invalid_pairs() {
+    use layerfs_content::object::hex::{hex, unhex};
+    let bytes: Vec<_> = (0..=255).collect();
+    let text = hex(&bytes);
+    assert_eq!(text.len(), 512);
+    assert!(text.starts_with("00010203") && text.ends_with("fcfdfeff"));
+    assert_eq!(unhex(&text).unwrap(), bytes);
+    assert_eq!(unhex(&text.to_uppercase()).unwrap(), bytes);
+    assert_eq!(unhex(""), Some(Vec::new()));
+    for bad in ["f", "ff0", "zz", "é", "0é0"] {
+        assert_eq!(unhex(bad), None);
+    }
+}

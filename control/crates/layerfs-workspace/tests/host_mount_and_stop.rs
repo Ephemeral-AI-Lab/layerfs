@@ -88,7 +88,7 @@ fn a_starting_host_mount_of_a_postgresql_store_holds_a_stop_and_a_stopped_host_t
         &parse(r#"{"v":1,"name":"api"}"#).unwrap(),
     )
     .unwrap();
-    let environment = r#"{"v":1,"layout":4,"name":"host","id":"host","machine":"HOST_MACHINE"}"#;
+    let environment = r#"{"v":1,"layout":5,"name":"host","id":"host","machine":"HOST_MACHINE"}"#;
     write_record(
         &paths::sandbox_record(&home, HOST_ENVIRONMENT),
         &parse(&environment.replace("HOST_MACHINE", HOST_MACHINE)).unwrap(),

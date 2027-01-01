@@ -135,9 +135,9 @@ fn resume(cursor: &str, given: &Filters) -> Result<(String, Filters)> {
 }
 
 /// One page of the Sandbox records, each with its state from records: its
-/// own record and its machine's, each machine read once. A Sandbox on
-/// `native` or reached directly lists the Workspaces the home records; one
-/// reached through its machine's worker says they are not listed.
+/// own record and its machine's, each machine read once. A Sandbox whose
+/// calls run locally lists the Workspaces the home records; one reached
+/// through its machine's worker says they are not listed.
 pub fn list(home: &Path, request: &ListRequest) -> Result<Listed> {
     let limit = request.limit.unwrap_or(LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
@@ -184,8 +184,7 @@ pub fn list(home: &Path, request: &ListRequest) -> Result<Listed> {
 /// Sandbox `record` in state `state` as a page lists it.
 fn listed(home: &Path, record: SandboxRecord, state: State) -> Result<ListedSandbox> {
     let message = record.message(&state);
-    let kept_here = layerfs_machine::runs_here(home, record.machine()).unwrap_or(false)
-        || super::super::route::direct::forwarded(&record);
+    let kept_here = layerfs_machine::runs_here(home, record.machine()).unwrap_or(false);
     let (workspaces, not_listed) = match (&state, kept_here) {
         (State::Blocked(_), _) => (None, false),
         (_, true) => (Some(recorded(home, &record)?), false),

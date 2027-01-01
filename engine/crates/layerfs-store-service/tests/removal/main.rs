@@ -14,6 +14,7 @@ mod path_reads;
 mod path_removal;
 mod path_whiteouts;
 mod project_delete;
+mod refused_change;
 #[allow(dead_code)]
 #[path = "../support/sdk.rs"]
 mod support;

@@ -209,6 +209,38 @@ fn branch_pages_match_their_ids(storage: &Storage, root: ObjectId) -> usize {
     read
 }
 
+/// Rows on each side of a changed one that hold the rest of its leaf, which
+/// has at most `MAXIMUM_INODE_LEAF_ROWS` (100).
+const AROUND: u64 = 100;
+
+/// Every table of `tables`, old and new, reads back from a fresh reader each,
+/// so chains at every depth are rebuilt from the Store: its branch pages byte
+/// for byte, and value for value the leaves any round changed. Every other leaf
+/// is one page all of them share: the first and the last are read whole.
+fn tables_read_back(storage: &Storage, tables: &[(ObjectId, Vec<u64>)]) {
+    let last = tables.len() - 1;
+    let mut near = vec![false; INODES as usize + 1];
+    for serial in (1..=INODES).filter(|serial| tables[last].1[*serial as usize] > 0) {
+        let around = serial.saturating_sub(AROUND).max(1)..=(serial + AROUND).min(INODES);
+        around.for_each(|serial| near[serial as usize] = true);
+    }
+    let near: Vec<u64> = (1..=INODES)
+        .filter(|serial| near[*serial as usize])
+        .collect();
+    for (at, (root, versions)) in tables.iter().enumerate() {
+        assert!(branch_pages_match_their_ids(storage, *root) >= 2);
+        if at == 0 || at == last {
+            assert_eq!(read_all(storage, *root), expected(versions));
+            continue;
+        }
+        let reader = storage.reader().unwrap();
+        let mut work = InodeReadWork::default();
+        let found = lookup_many(&reader, table(*root), &near, &mut work).unwrap();
+        let wanted = |serial: &u64| Some(value(*serial, versions[*serial as usize]));
+        assert_eq!(found, near.iter().map(wanted).collect::<Vec<_>>());
+    }
+}
+
 fn initial(storage: &Storage) -> (ObjectId, Vec<u64>) {
     let versions = vec![0_u64; INODES as usize + 1];
     let rows = (1..=INODES)
@@ -276,11 +308,7 @@ fn branch_chains_grow_to_the_cap_re_base_onto_their_root_and_read_back() {
         assert!(total.depths[depth] >= 2, "depth {depth}: {total:?}");
     }
     assert_eq!(total.depths[9..].iter().sum::<u64>(), 0, "{total:?}");
-    // Every table, old and new, reads back value for value, from a fresh
-    // reader each, so chains at every depth are rebuilt from the Store.
-    for (root, versions) in &roots {
-        assert_eq!(read_all(&storage, *root), expected(versions));
-    }
+    tables_read_back(&storage, &roots);
 }
 
 #[test]
@@ -343,12 +371,7 @@ fn re_based_branch_programs_over_half_the_whole_are_stored_whole_and_read_back()
     // most three times) 1..3. The histogram of this input, exactly.
     assert_eq!(total.depths[..9], [2, 18, 7, 3, 2, 2, 2, 2, 2], "{total:?}");
     assert_eq!(total.depths[9..].iter().sum::<u64>(), 0, "{total:?}");
-    // Every table, old and new, reads back value for value, and every branch
-    // page byte for byte, from a fresh reader each.
-    for (root, versions) in &roots {
-        assert_eq!(read_all(&storage, *root), expected(versions));
-        assert!(branch_pages_match_their_ids(&storage, *root) >= 2);
-    }
+    tables_read_back(&storage, &roots);
 }
 
 #[test]

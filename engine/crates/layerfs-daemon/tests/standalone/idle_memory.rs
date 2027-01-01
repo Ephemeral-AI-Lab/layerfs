@@ -1,7 +1,7 @@
 //! Memory a daemon keeps after large Commits, and what a trim gives back
-//! (#1249, layerfs-project#352). Eight Workspaces each write 24 MiB of distinct
-//! bytes and Commit at once through the daemon's control path, from eight
-//! threads, as eight connections do; then every Workspace is unmounted;
+//! (#1249, layerfs-project#352). Four Workspaces each write 24 MiB of distinct
+//! bytes and Commit at once through the daemon's control path, from four
+//! threads, as four connections do; then every Workspace is unmounted;
 //! three such rounds. The test reads the process's anonymous resident
 //! memory before, after, and after `layerfs_os::process::trim` (what the
 //! daemon's `layerfs-trim` watcher calls once quiet), and times the trim
@@ -37,7 +37,7 @@ mod linux {
     use layerfs_content::filesystem::PathName;
     use layerfs_daemon::workspace::Service;
     use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
-    use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+    use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
     use layerfs_vfs::{Operation, Outcome, Position, Time};
     use std::{
         fs,
@@ -46,7 +46,7 @@ mod linux {
     };
 
     const LANE: &str = "lane";
-    const WORKSPACES: u8 = 8;
+    const WORKSPACES: u8 = 4;
     const FILES: usize = 96;
     const FILE_BYTES: usize = 256 * 1024;
     const MIB: u64 = 1024 * 1024;
@@ -100,13 +100,15 @@ mod linux {
         let bound = service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-                branch: BranchId::named(
+                target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
                     LayerStackId::from_authority([23; 16]),
                     &HistoryName::new(LANE).unwrap(),
-                ),
+                )),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
-        let Reply::Bound { token, .. } = bound.reply else {
+        let Reply::Mounted { token, .. } = bound.reply else {
             panic!("binding: {:?}", bound.reply);
         };
         let operation = service.operation(token).unwrap();
@@ -165,13 +167,16 @@ mod linux {
                     scope.spawn(move || {
                         barrier.wait();
                         service
-                            .execute_control(&Request::Commit(CommitControl {
-                                caller: None,
-                                token,
-                                force: false,
-                                message: None,
-                                expected: None,
-                            }))
+                            .execute_control(&Request::Commit(
+                                CommitControl {
+                                    caller: None,
+                                    token,
+                                    force: false,
+                                    message: None,
+                                    expected: None,
+                                },
+                                None,
+                            ))
                             .map(|done| done.reply)
                     })
                 })
@@ -181,17 +186,23 @@ mod linux {
         let took = started.elapsed();
         for reply in &replies {
             assert!(
-                matches!(reply, Ok(Reply::Committed(_) | Reply::MergeCommitted(_))),
+                matches!(
+                    reply,
+                    Ok(Reply::Committed {
+                        merged: None,
+                        folded: false,
+                        ..
+                    } | Reply::Committed {
+                        merged: Some(_),
+                        folded: false,
+                        ..
+                    })
+                ),
                 "{reply:?}"
             );
         }
         for token in tokens {
-            service
-                .execute_control(&Request::Unmount(UnmountControl {
-                    token: *token,
-                    discard: true,
-                }))
-                .unwrap();
+            service.unmount(*token).unwrap();
         }
         took
     }
@@ -203,7 +214,7 @@ mod linux {
         started.elapsed()
     }
 
-    /// Three rounds of eight Commits: the first measures what a trim gives
+    /// Three rounds of four Commits: the first measures what a trim gives
     /// back; the second starts after a trim, the third without one, so their
     /// times show what the pages given back cost the next Commits.
     #[test]

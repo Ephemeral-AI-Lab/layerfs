@@ -86,33 +86,15 @@ pub(super) enum Entries {
 
 impl Entries {
     /// A stored page's entries, each child with its own totals.
-    pub(super) fn stored(node: ExtentNode) -> ContentResult<Self> {
-        let (level, children) = match node {
-            ExtentNode::Leaf { extents, .. } => return Ok(Self::Extents(extents)),
-            ExtentNode::Branch {
-                level, children, ..
-            } => (level, children),
-        };
-        let mut bytes = 0_u64;
-        let mut extents = 0_u64;
-        let mut entries = Vec::with_capacity(children.len());
-        for child in children {
-            entries.push(Tree::Stored(NodeSummary {
-                id: child.child_object_id,
-                bytes: child
-                    .cumulative_logical_end
-                    .checked_sub(bytes)
-                    .ok_or(ContentError::NonCanonicalOrdering)?,
-                extents: child
-                    .cumulative_extent_end
-                    .checked_sub(extents)
-                    .ok_or(ContentError::NonCanonicalOrdering)?,
-                level: level - 1,
-            }));
-            bytes = child.cumulative_logical_end;
-            extents = child.cumulative_extent_end;
+    pub(super) fn stored(node: ExtentNode) -> Self {
+        if let ExtentNode::Leaf { extents, .. } = node {
+            return Self::Extents(extents);
         }
-        Ok(Self::Children(entries))
+        Self::Children(
+            node.children_from(0)
+                .map(|(_, child)| Tree::Stored(child))
+                .collect(),
+        )
     }
 
     /// Bytes and extents the entries cover.
@@ -242,13 +224,7 @@ impl<'a> Pages<'a> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let pages = self.reader.read_canonical_shared_batch(&ids)?;
-        if pages.len() != ids.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: ids.len(),
-                returned: pages.len(),
-            });
-        }
+        let pages = crate::object::checked_shared_batch(self.reader, &ids)?;
         let read = ids.len() as u64;
         self.counters.nodes_read = self.counters.nodes_read.saturating_add(read);
         Ok(ids.into_iter().zip(pages).collect())
@@ -266,7 +242,7 @@ impl<'a> Pages<'a> {
                 {
                     return Err(ContentError::InvalidRecord("extent summary"));
                 }
-                Entries::stored(node)
+                Ok(Entries::stored(node))
             }
             Tree::Held(page) => {
                 self.counters.nodes_read = self.counters.nodes_read.saturating_add(1);

@@ -1,6 +1,7 @@
 //! Host worker on the real home, with separate admission for management
 //! and for streamed writes.
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use crate::Result;
+use layerfs_home::reply::outcome::{failed, unavailable, unsupported, Outcome};
 use layerfs_machine::route::{record_worker_start_failure, HostHello, HostPaths, HOST_HELD_WRITES};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use nix::poll::{poll, PollFd, PollFlags};
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+pub use super::connection::INGRESS;
 pub(super) use super::write_queue::Held;
 
 /// Whether this worker was built with its test fault switches.
@@ -22,8 +24,12 @@ const FAULTS: bool = true;
 #[cfg(not(feature = "worker-fault"))]
 const FAULTS: bool = false;
 
-const IDLE: Duration = Duration::from_secs(60);
-const IDLE_CHECK: Duration = Duration::from_secs(5);
+/// How long a worker stays with no call before it ends itself: 60 s.
+/// `LAYERFS_TEST_HOST_WORKER_IDLE_MS` (hidden, for tests only) shortens it.
+pub const IDLE: Duration = Duration::from_secs(60);
+/// How often a quiet worker looks at its idle time: 5 s, and at least
+/// twelve times in a shortened one.
+pub const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// How long an idle worker keeps listening after it removed its socket
 /// names, so a `connect` that already resolved a name lands in a listen
 /// queue that is still read.
@@ -288,6 +294,8 @@ impl HostServer {
         // only once quiet with every listen queue empty. A caller after the removal
         // finds no endpoint and starts the next worker once this one exits.
         let mut unpublished: Option<Instant> = None;
+        let idle = layerfs_machine::test_wait("LAYERFS_TEST_HOST_WORKER_IDLE_MS", IDLE);
+        let idle_check = IDLE_CHECK.min(idle / 12).max(Duration::from_millis(1));
         loop {
             let mut activity = self.lock();
             if activity.draining {
@@ -295,7 +303,7 @@ impl HostServer {
             }
             if activity.quiet() {
                 match unpublished {
-                    None if activity.last_call.elapsed() >= IDLE => {
+                    None if activity.last_call.elapsed() >= idle => {
                         drop(activity);
                         unpublish();
                         unpublished = Some(Instant::now());
@@ -315,7 +323,7 @@ impl HostServer {
             }
             // a full write endpoint accepts again once a waiting writer
             // that went away is dropped: checked here, at least every
-            // `IDLE_CHECK`
+            // `idle_check`
             if !activity.accepts(WRITES) {
                 activity.writes.purge_gone();
             }
@@ -336,7 +344,7 @@ impl HostServer {
             let check = if unpublished.is_some() {
                 UNPUBLISHED
             } else {
-                IDLE_CHECK
+                idle_check
             };
             match poll(&mut ready, check.as_millis() as u16) {
                 Ok(_) => {}
@@ -374,13 +382,10 @@ impl HostServer {
     /// The one admission step of every call and write: refused before any
     /// effect while draining, otherwise counted as admitted under the
     /// returned lock.
-    pub(crate) fn admit(
-        &self,
-        admitted: &mut bool,
-    ) -> Result<MutexGuard<'_, Activity>, SdkRefusal> {
+    pub(crate) fn admit(&self, admitted: &mut bool) -> Result<MutexGuard<'_, Activity>> {
         let mut activity = self.lock();
         if activity.draining {
-            let mut error = refused("Unavailable", "the host worker is draining");
+            let mut error = unavailable("the host worker is draining");
             error.detail = SdkValue::map([("state", SdkValue::text("draining"))]);
             return Err(error);
         }
@@ -418,8 +423,7 @@ impl HostServer {
             (false, crate::admin::host_worker::postgresql::OP) => Operation::PostgresRead,
             (true, crate::admin::host_worker::postgresql::RETIRE) => Operation::PostgresRetire,
             _ => {
-                return Err(refused(
-                    "Unsupported",
+                return Err(unsupported(
                     "the operation is unavailable on this host worker endpoint",
                 ))
             }
@@ -541,7 +545,7 @@ impl HostServer {
         &self,
         store: &str,
         reason: &str,
-        report: &Result<crate::admin::open::close::CloseReport, SdkRefusal>,
+        report: &Result<crate::admin::open::close::CloseReport>,
     ) {
         // Do not put an arbitrary request value into the worker log or ping.
         if layerfs_home::names::StoreName::parse(store).is_err() {
@@ -760,7 +764,7 @@ fn record_startup_panics(home: &Path) -> Arc<AtomicBool> {
 
 /// Runs the host worker with the real home and its lifetime lock.
 /// This entry runs in its own process, above the Store and machine crates.
-pub fn serve_host(home: &Path) -> Result<layerfs_machine::route::accept::Served, SdkRefusal> {
+pub fn serve_host(home: &Path) -> Result<layerfs_machine::route::accept::Served> {
     // before any request, which may carry a PostgreSQL password, is read
     crate::admin::host_worker::postgresql::limit_core_dumps();
     let started = record_startup_panics(home);
@@ -769,12 +773,7 @@ pub fn serve_host(home: &Path) -> Result<layerfs_machine::route::accept::Served,
     let guard = paths
         .try_hold()
         .inspect_err(|error| paths.record_start_failure(&error.message))?
-        .ok_or_else(|| {
-            refused(
-                "Unavailable",
-                "another host worker owns the endpoint for this home",
-            )
-        })?;
+        .ok_or_else(|| unavailable("another host worker owns the endpoint for this home"))?;
     let run = (|| {
         let published = (|| {
             let hello = HostHello::own(&paths)?;

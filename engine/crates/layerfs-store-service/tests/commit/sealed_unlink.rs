@@ -112,7 +112,7 @@ fn case(id: u8, name: &'static str, change: Change<'_>, remove: Change<'static>,
         let operation = window.operation().unwrap();
         operation
             .overlay()
-            .kernel_forget(operation.workspace().route(), mount, serial, 1)
+            .kernel_forget_owner(operation.workspace().route(), mount, serial, 1, None)
             .unwrap();
         // Time for the reclaim thread to take what the release left ready:
         // it makes the loss larger where there is one.

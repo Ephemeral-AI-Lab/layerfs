@@ -106,9 +106,13 @@ claim that S8 or S10 is qualified.
 - **FUSE owns lifetimes:** exact request, open, lookup, capture and Commit
   lifetimes and complete filesystem and daemon-work drain. Zero registered
   commands or shell exit never proves released descriptors, mappings, kernel
-  references or daemon jobs. Forced teardown kills no caller-owned process.
-  Normal unmount uses a reversible kernel busy probe while service stays
-  usable; force refuses active namespace control producers before any effect.
+  references or daemon jobs.
+- **Unmount has one path, and it is destructive:** the daemon revokes the
+  generation, ends the kernel mount without draining dirty pages, and closes
+  once the last worker exits. A failed detach stays revoked. The daemon kills
+  no caller-owned process; once a detach was tried, Control ends the
+  Workspace's `workspace.exec` commands
+  ([Unmount](../docs/architecture/engine/daemon/control-calls.md#unmount)).
 - **Commit** consumes the published frontier through the shared Content,
   Storage and Persistence pipeline whatever the launch route. stdout/stderr are
   not filesystem state unless written to a file in the Workspace. The old
@@ -187,14 +191,21 @@ is the working procedure. A docs-only change needs no campaign.
   drivers, test-only public APIs, benchmark-selected algorithms and executable
   rustdoc test blocks. Platform cfgs, real features, production validation and
   actual telemetry are legitimate.
+- **One exception, in control: a test may shorten a wait** (owner, 2026-12-26)
+  with a hidden `LAYERFS_TEST_<WHAT>_MS` variable. The product reads it through
+  `layerfs_machine::test_wait`, which ignores every value longer than the
+  shipped wait; with no variable set the wait is the shipped one. The functions
+  of that module and the constants of those waits may be public so that tests
+  can check them. (`LAYERFS_TEST_HOST_IDLE_MS` is older and is read by itself.)
 - **Where things go:** public-API tests and their fixtures in package `tests/`,
   examples in `examples/`, benchmarks in `benches/`, product-wide harnesses in
   [layerfs-benchmark](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark),
   development checks in `tools/`. Scaffold no empty placeholder directories.
 - **Tests use the real library.** Do not include or recompile private source,
   redirect target paths into test directories, import helpers into production
-  or expose an API only for a test. Test-only dependencies are
-  dev-dependencies; keep component restrictions such as std-only telemetry.
+  or expose an API only for a test, the waits above excepted. Test-only
+  dependencies are dev-dependencies; keep component restrictions such as
+  std-only telemetry.
 - **Deterministic observations.** Prefer public behaviour; telemetry tests use
   completed reports and structural ordering, with no product fake clock or
   narrow sleep-based thresholds. Verify disabled behaviour through its real
@@ -231,7 +242,7 @@ is the working procedure. A docs-only change needs no campaign.
   explicitly, never as a silent no-op or fallback.
 - **Every SQLite Store opens Normal/WAL/NORMAL**, on macOS and Linux, tests
   and diagnostics included
-  ([profile](../AGENTS.md#active-persistence-profile--owner-direction-2026-11-17));
+  ([profile](../AGENTS.md#active-persistence-profile));
   the Disposable/WAL/OFF profile was removed (owner, 2026-11-23). Select the
   profile explicitly, never by default argument. Claim process-crash survival
   only until Normal's safety gate is run. Open verifies WAL and never converts an existing
@@ -283,8 +294,13 @@ root with the root manifest:
 
 ```sh
 cargo +1.85.1 test --locked --workspace --tests --no-run
-# Run the compiled test executables the change reaches, each under an explicit
-# timeout <=120 s (docs/develop/test-speed.md).
+# after each edit `quick`; once, on the final version, both of these, the second
+# as root in a Linux container of its own:
+python3 tools/run_tests.py default
+python3 tools/run_tests.py default --mount
+# with Docker, this runs both, and the fault switches when the change reaches them, and
+# sets up the container and the PostgreSQL. It must end in PASS, not in INCOMPLETE:
+python3 tools/test_container.py default
 cargo +1.85.1 clippy --locked --workspace --all-targets -- -D warnings
 cargo +1.85.1 fmt --all -- --check
 python3 -B tools/check_product_boundary.py
@@ -292,16 +308,18 @@ python3 -B tools/check_product_boundary.py --retired-names  # must PASS
 python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 
-- **One build shape, scoped runs.** Build exactly the two commands above
-  (clippy checks `--all-targets`, examples and benches too; the test build
-  needs only `--tests`; the two build apart and both stay fixed), never
-  narrowed by `-p` or `--test` and with the repository profile
-  (`Cargo.toml`): a narrowed build resolves features differently, recompiles
-  over a hundred crates and leaves a second variant of them in the target
-  (#1344). Scope what you *run* to the change. Inside LayerFS the build
-  starts from the warm build of `main`
-  ([Rust example](../skills/develop-in-layerfs/examples/rust-layerfs.md)).
-  Tests that need a Linux Store or mount run on Linux.
+- **One build shape, scoped builds.** Clippy runs exactly as above, on the
+  whole workspace (`--all-targets`: examples and benches too). `quick` builds only
+  the test programs it runs (`--workspace` with `--test <target>`). Say which
+  tests did not run: nobody runs them before the merge. The tests that need a
+  kernel mount or root run with `--mount`, those that need PostgreSQL with a server
+  ([how](../tools/run_tests.py)). Both use the
+  repository profile (`Cargo.toml`) and never `-p` or `--exclude`: those
+  resolve features differently and leave a second variant of crates in the
+  target (#1344). Inside LayerFS the build starts from the warm build of
+  `main` ([Rust
+  example](../skills/develop-in-layerfs/examples/rust-layerfs.md)). Tests that
+  need a Linux Store or mount run on Linux.
 - **A bug fix** adds a test that fails on the parent commit and passes on the
   fix; run it once against the parent's source and report the result.
 - **Run once, at final identity:** the required covering checks; diagnose a
@@ -315,10 +333,11 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
   semantics or runtime. Review macros, helpers, dependency and target
   declarations and generated inputs; extend scanners for new shipped formats.
   A package left out of the workspace is not exercised by passing tests.
-- **Test lanes:** [tools/ci_tests.py](../tools/ci_tests.py). Update its `SLOW`
-  list when a test target is renamed, moved or measured at 5 s or more;
-  Linux-only daemon targets and the named API mount targets go to the nightly
-  mount lane. Do not disable discovery. Report exact checks, failures and
+- **Test tiers:** [tools/run_tests.py](../tools/run_tests.py): `quick` after
+  each edit, `default` once before a merge, `load` before a release
+  ([when](../docs/develop/test-speed.md#1-three-tiers)). A new test of
+  0.5 s or more gets a line in `tools/test_seconds.tsv`; Linux-only daemon
+  targets and the named API mount targets run with `--mount`. Do not disable discovery. Report exact checks, failures and
   gaps; a scan or proposal alone establishes no implementation.
 - **Build flags are part of the check.** aarch64 binaries keep the repository
   ARMv8 AEAD inputs (`--cfg aes_armv8 --cfg polyval_armv8 --cfg
@@ -374,4 +393,4 @@ dependency change is authorized.
 | `layerfs-os` | `src/process/darwin.rs`, macOS only | `proc_pidinfo`, `proc_listallpids` and the `sysctl` boot id, each with its SAFETY comment; moved below the drivers by layerfs-project#112 (finding R10, accepted 2026-11-06, #101 M-3), into `layerfs-bridge` (now `layerfs-os`, #828) |
 | `layerfs-os` | `src/process/inherit.rs`, Unix | `Command::pre_exec` marking every descriptor above stderr close-on-exec in a spawned host worker (Linux `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`, else `fcntl` over the descriptors listed before the fork), each with its SAFETY comment; #833 review finding 1, owner approved 2026-11-27 ("Approve it") |
 | `layerfs-os` | `src/process/exit_on.rs`, Unix | `sigaction` setting a handler for `SIGINT`/`SIGTERM` once the CLI's signal wait failed, and the handler's `_exit` with the CLI's outcome-unknown code (3) unless its answer is written, each with its SAFETY comment; the handler does only atomic loads and `_exit`; layerfs-project#373 review 7, owner approved 2026-12-08 ("Approve it") |
-| `layerfs-os` | `src/process/trim.rs`, Linux with glibc | `malloc_trim(0)`, giving every arena's whole free pages back to the kernel once the daemon goes quiet after a Commit or an unmount, with its SAFETY comment; elsewhere a no-op; layerfs-project#352, owner approved 2026-12-14 ("Approve it") |
+| `layerfs-os` | `src/process/trim.rs`, Linux with glibc | `malloc_trim(0)`, giving every arena's whole free pages back to the kernel once the daemon goes quiet after a Commit or an unmount, with its SAFETY comment; elsewhere a no-op; layerfs-project#352, owner approved 2026-12-14 ("Approve it"); and `mallopt`, giving the `layerfs` command the heap limits a launcher gives its children, first in `main`; layerfs-project#544, owner approved 2027-01-01 ("Yes, I confirm") |

@@ -8,6 +8,7 @@
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
 
 use crate::fixture;
+use crate::writes;
 #[path = "../support/postgresql.rs"]
 mod pg;
 
@@ -24,6 +25,36 @@ fn forked(db: &Db) -> Fixture {
     let home = connected(db, db.at());
     ok(&home.paths.home, &["branch", "fork", "pg/p", "work"]);
     home
+}
+
+#[test]
+fn a_postgresql_file_attempt_resolves_after_the_head_moves() {
+    let Some(server) = server() else { return };
+    let db = Db::new(&server, "attempt");
+    let home = forked(&db);
+    let path = &home.paths.home;
+    let write = ["file", "write", "pg/p", "work", "/attempt"];
+    writes::ok(path, &write, b"warm");
+    if !home.ping().get_bool("faults") {
+        eprintln!("NOT_RUN: worker-fault required");
+        writes::drain(&home);
+        return;
+    }
+    let switch = path
+        .join("machine")
+        .join(HOST_MACHINE)
+        .join("fault-write-unknown");
+    std::fs::write(&switch, b"").unwrap();
+    let lost = writes::refused(path, &write, b"first", "Unknown");
+    std::fs::remove_file(switch).unwrap();
+    let id = lost.get("detail").unwrap().get_text("request_id").unwrap();
+    let later = writes::ok(path, &write, b"second");
+    let found = writes::ok(path, &["commit", "get", "pg/p", "--attempt", id], b"");
+    assert_eq!(
+        found.get_text("commit"),
+        Some(later.get_text("parent").unwrap())
+    );
+    writes::drain(&home);
 }
 
 /// The Commits of Branch `work` of `pg/p`.
@@ -117,11 +148,8 @@ fn postgresql_writes_commit_once_each_on_held_sessions() {
     );
 
     // the first streamed file write initializes the session's lazy file-change owner
-    let written = answered(
-        path,
-        &["file", "write", "pg/p", "work", "/w.txt"],
-        Some("one\n"),
-    );
+    let large = writes::patterned(1 << 20);
+    let written = writes::ok(path, &["file", "write", "pg/p", "work", "/w.txt"], &large);
     committed(&written);
     std::thread::sleep(Duration::from_millis(300));
     let backends = db.backends();
@@ -131,17 +159,21 @@ fn postgresql_writes_commit_once_each_on_held_sessions() {
     );
 
     // later writes of every kind (including metadata writes) and reads reuse them: no new login
-    let changes = r#"[{"op":"mkdir","path":"/d"},{"op":"write","path":"/d/f","content":"x\n"}]"#;
-    let later: [(&[&str], Option<&str>); 4] = [
-        (&["file", "mkdir", "pg/p", "work", "/e"], None),
-        (&["file", "write", "pg/p", "work", "/w.txt"], Some("two\n")),
-        (&["file", "apply", "pg/p", "work"], Some(changes)),
-        (&["file", "rm", "pg/p", "work", "/a.txt"], None),
+    let stat = ok(path, &["file", "stat", "pg/p", "work", "/w.txt"]);
+    assert_eq!(stat.get_int("size"), Some(1 << 20));
+    let changes = br#"[{"op":"mkdir","path":"/d"},{"op":"write","path":"/d/f","content":"x\n"}]"#;
+    let later: [(&[&str], &[u8]); 4] = [
+        (&["file", "mkdir", "pg/p", "work", "/e"], b""),
+        (&["file", "write", "pg/p", "work", "/w.txt"], b"two\n"),
+        (&["file", "apply", "pg/p", "work"], changes),
+        (&["file", "rm", "pg/p", "work", "/a.txt"], b""),
     ];
     for (words, stdin) in later {
-        let answer = answered(path, words, stdin);
+        let answer = writes::ok(path, words, stdin);
         committed(&answer);
     }
+    // each went to the worker, once
+    assert_eq!(writes::routed(path), 5);
     ok(path, &["branch", "fork", "pg/p", "work2"]);
     ok(path, &["branch", "remove", "pg/p", "work2"]);
     assert_eq!(commits(path), before + 5, "one Commit per write");
@@ -272,14 +304,27 @@ fn a_server_drop_is_unknown_only_for_writes_in_flight() {
         terminated,
         "only the writes in flight were lost"
     );
-    assert!(lost.iter().all(|code| *code == "Unknown"), "{lost:?}");
-    // each uncertain outcome was recorded before its answer
+    // one cut before its Commit is `Failed` and never landed; one cut in its
+    // Commit is `Unknown`, recorded before its answer
+    let mut uncertain = 0;
+    for (n, outcome) in outcomes.iter().enumerate() {
+        match outcome.as_ref().map_err(String::as_str) {
+            Ok(_) => {}
+            Err("Unknown") => uncertain += 1,
+            Err(code) => {
+                assert_eq!(code, "Failed", "{outcomes:?}");
+                let target = format!("/s{n}.txt");
+                let read = call(&path, &["file", "read", "pg/p", "work", &target], None);
+                assert_eq!(read.unwrap_err(), "NotFound", "{target} landed");
+            }
+        }
+    }
     let kept = retained(&path);
-    assert_eq!(kept.len(), lost.len(), "{kept:?}");
+    assert_eq!(kept.len(), uncertain, "{kept:?}");
     assert!(kept.iter().all(|r| r.get_text("kind") == Some("uncertain")));
     // nothing was resent: the served ones once, a lost one at most once
     let after = commits(&path);
-    assert!(after >= before + served && after <= before + served + lost.len());
+    assert!(after >= before + served && after <= before + served + uncertain);
     let answer = call(&path, &["file", "mkdir", "pg/p", "work", "/later"], None);
     committed(&answer.unwrap());
     drain(&home);

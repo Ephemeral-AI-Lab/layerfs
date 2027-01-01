@@ -68,10 +68,24 @@ pub trait StreamedRowSource {
     ) -> ContentResult<DirectoryChangeLookup>;
     /// Opens an ordered pass over the typed inode values.
     fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>>;
+    /// The final indexed update has finished all value and fresh-rank reads
+    /// through this serial, inclusive. Only a private, single-use source may
+    /// reclaim that prefix. The cursor can already hold later values.
+    fn retire_inodes_through(&self, _serial: u64) -> ContentResult<()> {
+        Ok(())
+    }
     /// Opens an ordered pass over the fresh serials.
     fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>>;
     /// The exact typed value supplied for this serial, when one was supplied.
     fn value_for(&self, serial: u64) -> ContentResult<Option<InodeValue>>;
+    /// The typed values of at most 64 serials, in the order asked. A source may
+    /// answer them as one job; the default asks one at a time.
+    fn values_for(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
+        serials
+            .iter()
+            .map(|serial| self.value_for(*serial))
+            .collect()
+    }
     /// This serial's exact position in the fresh sequence, when it is present.
     fn new_position(&self, serial: u64) -> ContentResult<Option<usize>>;
     /// True when the caller's allocator just created this serial.

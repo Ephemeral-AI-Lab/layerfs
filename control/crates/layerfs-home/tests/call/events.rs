@@ -253,3 +253,51 @@ fn phase_thread_spawn_failure_refuses_without_running_work() {
         "expected verify progress event on subsequent call, got {seen_after:?}"
     );
 }
+
+#[test]
+fn byte_progress_is_deduplicated_only_within_the_current_phase() {
+    let mut seen = Vec::new();
+    let mut entered = Vec::new();
+    let mut sink = |event: SdkValue| {
+        let progress = event.get("progress").unwrap();
+        seen.push(progress.get_text("phase").unwrap().to_owned());
+    };
+    Events::new(&mut sink)
+        .run_phased_with(
+            None,
+            |tx| {
+                let bytes = |phase: &str| PhaseUpdate::Bytes {
+                    phase: phase.to_owned(),
+                    done: 1,
+                    total: Some(2),
+                };
+                tx.send(bytes("build")).unwrap();
+                tx.send(bytes("build")).unwrap();
+                tx.send(bytes("copy")).unwrap();
+                let remote = SdkValue::map([
+                    ("phase", SdkValue::text("remote")),
+                    ("done", SdkValue::Int(1)),
+                ]);
+                tx.send(PhaseUpdate::Event(SdkValue::map([("progress", remote)])))
+                    .unwrap();
+                tx.send(bytes("copy")).unwrap();
+            },
+            &mut |phase| entered.push(phase.to_owned()),
+        )
+        .unwrap();
+    assert_eq!(entered, ["build", "copy", "copy"]);
+    assert_eq!(seen, ["build", "copy", "remote", "copy"]);
+}
+
+#[test]
+fn cancellation_from_phase_sink_reaches_work_before_acknowledgement_returns() {
+    let stop = layerfs_home::reply::events::Stop::new();
+    let mut sink = |_: SdkValue| stop.request();
+    let stopped = Events::with_stop(&mut sink, stop.clone())
+        .run_phased(None, |tx| {
+            tx.send(PhaseUpdate::Phase("check".to_owned())).unwrap();
+            stop.requested()
+        })
+        .unwrap();
+    assert!(stopped);
+}

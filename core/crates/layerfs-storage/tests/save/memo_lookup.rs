@@ -67,7 +67,7 @@ impl PackPersistence for Gated {
 
 /// `len` bytes of page `nth`, `edits` places of it changed.
 fn page(nth: usize, edits: usize, len: usize) -> FinalizedObject {
-    let mut bytes = support::noise(7_900 * (nth + 1)).split_off(7_900 * nth);
+    let mut bytes = support::noise_at(7_900 * nth, 7_900);
     for edit in 0..edits {
         bytes[100 + edit * 90..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
     }
@@ -82,10 +82,9 @@ fn on(object: FinalizedObject, base: &FinalizedObject) -> FinalizedObject {
 
 /// Files unlike any other, which fill waves and share no lane with a page.
 fn files(count: usize, skip: usize) -> impl Iterator<Item = FinalizedObject> {
-    let bytes = support::noise(128 * 1024 * (count + skip));
-    (skip..skip + count).map(move |nth| {
-        let raw = &bytes[128 * 1024 * nth..][..128 * 1024 - 1];
-        let canonical = support::assembled_small_object(raw);
+    (skip..skip + count).map(|nth| {
+        let raw = support::noise_at(128 * 1024 * nth, 128 * 1024 - 1);
+        let canonical = support::assembled_small_object(&raw);
         FinalizedObject::new(ObjectRole::WholeFile, canonical).unwrap()
     })
 }

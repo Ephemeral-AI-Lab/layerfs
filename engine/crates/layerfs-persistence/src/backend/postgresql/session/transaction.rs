@@ -38,12 +38,12 @@ pub(crate) enum Mode {
     /// A second statement is refused before it is sent.
     Statement,
     /// A write that never waits for the lane row: a mount's GC registration
-    /// (#768), a reservation and a plain publication (#389). `READ
-    /// COMMITTED` with `synchronous_commit` and `lock_timeout`, fenced in its
-    /// `BEGIN` batch like every transaction. Its rows are its own (reserved
-    /// pack ids, `gc_intent`) or kept one per id by schema 7's unique
-    /// `object_id` key, and a registration's conflicts are excluded by the
-    /// advisory keys taken before it.
+    /// (#768, whose conflicts the advisory keys taken before it exclude), a
+    /// reservation, a plain publication (#389), binding hints and file digests.
+    /// `READ COMMITTED` with `synchronous_commit` and `lock_timeout`, fenced in
+    /// `BEGIN` like every transaction. Its rows are its own (reserved pack ids,
+    /// `gc_intent`), one per id by schema 7's unique `object_id` key, or shared
+    /// `file_digest` rows, taken by every statement in `(digest, length)` order.
     Admit,
     /// Exactly one statement on its own (autocommit) that may write, sent as
     /// written: no generation column is joined around it, because its text
@@ -82,7 +82,7 @@ impl TypedQuery<'_> {
 }
 
 pub(crate) struct Transaction<'a> {
-    state: RefCell<&'a mut State>,
+    pub(super) state: RefCell<&'a mut State>,
     uncertain: Cell<bool>,
     /// The first statement the server refused with a SQLSTATE: what a
     /// `COMMIT` of the aborted transaction it left reports (#768).
@@ -95,7 +95,7 @@ pub(crate) struct Transaction<'a> {
     /// one statement joins it as a trailing column, so the check costs no extra
     /// round trip. `None` inside a transaction (its `BEGIN` batch checks) and on
     /// a session whose open has not set a generation yet (the open check).
-    fence: Option<u64>,
+    pub(super) fence: Option<u64>,
     /// The Store's checked schema, for statements that name it.
     pub(crate) schema: &'a str,
     /// Pack rows held for the scoped reads a caller announced
@@ -107,6 +107,8 @@ pub(crate) struct Transaction<'a> {
     /// Locators this transaction was told to expect lookups of
     /// (`metadata::locations::expect_locations`).
     pub(crate) located: RefCell<super::super::metadata::locations::HeldLocations>,
+    /// Replies to statements sent before the body asks for them.
+    pub(super) ahead: RefCell<super::ahead::Ahead>,
 }
 
 impl Transaction<'_> {
@@ -139,6 +141,7 @@ impl Transaction<'_> {
                 packs: RefCell::default(),
                 values: RefCell::default(),
                 located: RefCell::default(),
+                ahead: RefCell::default(),
             };
             body(&tx)
         });
@@ -183,7 +186,7 @@ impl Transaction<'_> {
         oid: i64,
         corrupt: &mut bool,
     ) -> Result<Vec<Record>, BackendError> {
-        self.admit()?;
+        self.apart()?;
         let start = Instant::now();
         let mut state = self.state.borrow_mut();
         self.checked(state.client.batch_execute("SAVEPOINT verify_relation"))?;
@@ -216,7 +219,10 @@ impl Transaction<'_> {
         )?;
         self.checked(result)?.iter().map(rows::record).collect()
     }
-    fn checked<T>(&self, result: Result<T, super::driver::Error>) -> Result<T, BackendError> {
+    pub(super) fn checked<T>(
+        &self,
+        result: Result<T, super::driver::Error>,
+    ) -> Result<T, BackendError> {
         result.map_err(|e| {
             let error = if self.diagnostic && e.code().is_some_and(|c| c.code() == "42501") {
                 BackendError::ReadOnly
@@ -240,12 +246,29 @@ impl Transaction<'_> {
         }
     }
 
+    /// Whether this is a transaction of this session, with its `BEGIN`.
+    pub(super) fn in_transaction(&self) -> bool {
+        self.unfenced() && self.single.is_none() && !self.diagnostic
+    }
+
+    /// [`Self::admit`] for a statement that [`Self::query`] does not send:
+    /// no reply sent ahead is used after it.
+    pub(super) fn apart(&self) -> Result<(), BackendError> {
+        self.ahead.borrow_mut().end()?;
+        self.admit()
+    }
+
     /// One statement with engine-neutral parameters and owned results.
     pub(crate) fn query(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Record>, BackendError> {
         self.admit()?;
         let start = Instant::now();
         let mut state = self.state.borrow_mut();
         let text = self.fenced(sql);
+        let answered = match self.ahead.borrow_mut().next(&text, &params)? {
+            None => state.client.answered(&text, &params),
+            reply => reply,
+        };
+        let round_trips = u64::from(answered.is_none());
         let statement = state.statement(&text);
         let statement = self.checked(statement)?;
         if statement.params().len() != params.len() {
@@ -259,7 +282,7 @@ impl Transaction<'_> {
             bytes += size;
         }
         let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(|b| b.as_ref()).collect();
-        let result = state.client.query(&statement, &refs);
+        let result = answered.unwrap_or_else(|| state.client.query(&statement, &refs));
         let mut returned_bytes = 0u64;
         let result = self.checked(result).and_then(|rows| {
             returned_bytes = rows.iter().map(rows::row_bytes).sum();
@@ -272,7 +295,7 @@ impl Transaction<'_> {
         });
         let work = &mut state.work;
         work.statements += 1;
-        work.round_trips += 1;
+        work.round_trips += round_trips;
         work.bound_bytes += bytes;
         work.statement_ns += start.elapsed().as_nanos() as u64;
         if let Ok(rows) = &result {
@@ -289,7 +312,7 @@ impl Transaction<'_> {
         params: &[&(dyn ToSql + Sync)],
         bytes: u64,
     ) -> Result<Vec<Row>, BackendError> {
-        self.admit()?;
+        self.apart()?;
         let start = Instant::now();
         let mut state = self.state.borrow_mut();
         let text = self.fenced(sql);
@@ -363,6 +386,7 @@ impl Transaction<'_> {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
+        self.ahead.borrow_mut().end()?;
         let flight_bytes = queries
             .iter()
             .map(TypedQuery::flight_bytes)
@@ -436,7 +460,7 @@ impl Transaction<'_> {
         types: &[Type],
         rows: impl FnOnce(&mut super::driver::CopyRows<'_>) -> Result<(), postgres::Error>,
     ) -> Result<u64, BackendError> {
-        self.admit()?;
+        self.apart()?;
         let start = Instant::now();
         let mut state = self.state.borrow_mut();
         let result = (|| {
@@ -456,7 +480,7 @@ impl Transaction<'_> {
 
     /// A script of statements without parameters (schema creation).
     pub(crate) fn batch(&self, sql: &str) -> Result<(), BackendError> {
-        self.admit()?;
+        self.apart()?;
         let mut state = self.state.borrow_mut();
         let result = state.client.batch_execute(sql);
         state.work.statements += 1;
@@ -473,20 +497,44 @@ impl Session {
         body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         let mode = if writable { Mode::Write } else { Mode::Read };
-        self.run_mode(mode, true, body)
+        self.run_as(mode, body)
     }
 
     /// [`Self::run`] without the generation fence: the Store diagnostic is an
     /// observation of a Store whose authority may have changed, and reports the
     /// change itself instead of refusing with `Stale` (spec 5.2). It is
     /// read-only on a read-only session exactly like [`Self::run`].
-    pub(crate) fn run_observed<T, E: From<BackendError> + OutcomeError>(
+    pub(crate) fn run_observed<T>(
         &self,
-        writable: bool,
-        body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        let mode = if writable { Mode::Write } else { Mode::Read };
-        self.run_mode(mode, false, body)
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        released: &mut Option<bool>,
+        body: impl FnOnce(&Transaction<'_>) -> Result<T, BackendError>,
+    ) -> Result<T, layerfs_storage::port::PersistenceError> {
+        // Capture the cleanup outcome before admitting another check on this
+        // handle. No waiting caller may signal the operation ahead of it.
+        let start = Instant::now();
+        let wait = if self.writable {
+            Wait::Writer
+        } else {
+            Wait::Reader
+        };
+        let turn = self.admission.enter(wait)?;
+        let mut state = self.state.lock().map_err(|_| BackendError::Unknown)?;
+        let target = state.client.cancellation();
+        let result = crate::diagnostic::with_cancellation(cancelled, target, || {
+            // Keep admission and quarantine precedence. An already stopped
+            // caller must not race its relay to the first poll of BEGIN.
+            if !state.quarantined && cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(BackendError::Cancelled);
+            }
+            let unfenced = (Mode::Read, false, None);
+            self.turn(&mut state, turn.nested, unfenced, start, body)
+        })?;
+        *released = state.client.released();
+        if !state.client.finish_observation() {
+            state.quarantine();
+        }
+        result.map_err(Into::into)
     }
 
     /// One writable repeatable-read snapshot without the publication lane.
@@ -559,16 +607,7 @@ impl Session {
         mode: Mode,
         body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.run_mode(mode, true, body)
-    }
-
-    fn run_mode<T, E: From<BackendError> + OutcomeError>(
-        &self,
-        mode: Mode,
-        fenced: bool,
-        body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        self.run_turn_fenced(mode, fenced, None, body, |_, _| {})
+        self.run_turn(mode, None, body, |_, _| {})
     }
 
     /// One fenced turn of `mode`, pinned to the connection of epoch `pin`
@@ -578,17 +617,6 @@ impl Session {
     pub(crate) fn run_turn<T, E: From<BackendError> + OutcomeError>(
         &self,
         mode: Mode,
-        pin: Option<u64>,
-        body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
-        after: impl FnOnce(&mut State, &Result<T, E>),
-    ) -> Result<T, E> {
-        self.run_turn_fenced(mode, true, pin, body, after)
-    }
-
-    fn run_turn_fenced<T, E: From<BackendError> + OutcomeError>(
-        &self,
-        mode: Mode,
-        fenced: bool,
         pin: Option<u64>,
         body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
         after: impl FnOnce(&mut State, &Result<T, E>),
@@ -608,7 +636,7 @@ impl Session {
             .lock()
             .map_err(|_| E::from(BackendError::Unknown))?;
         let state: &mut State = &mut guard;
-        let result = self.turn(state, turn.nested, (mode, fenced, pin), start, body);
+        let result = self.turn(state, turn.nested, (mode, true, pin), start, body);
         after(state, &result);
         result
     }
@@ -751,8 +779,10 @@ impl Session {
                     packs: RefCell::default(),
                     values: RefCell::default(),
                     located: RefCell::default(),
+                    ahead: RefCell::default(),
                 };
-                let result = body(&tx);
+                let result = body(&tx)
+                    .and_then(|value| tx.ahead.borrow_mut().end().map(|()| value).map_err(E::from));
                 let uncertain = tx.uncertain.get()
                     || result.as_ref().err().is_some_and(OutcomeError::uncertain);
                 (result, uncertain, tx.refused.get())
@@ -853,7 +883,7 @@ impl Transaction<'_> {
     /// reads no rows returns no rows: the swap retains exactly the live set
     /// (`live_heads_digest` is unchanged), so an absence at `G` is an absence
     /// at `G + 1` and needs no generation to be answered.
-    fn fenced<'a>(&self, sql: &'a str) -> std::borrow::Cow<'a, str> {
+    pub(super) fn fenced<'a>(&self, sql: &'a str) -> std::borrow::Cow<'a, str> {
         match self.fence {
             None => std::borrow::Cow::Borrowed(sql),
             Some(_) => std::borrow::Cow::Owned(super::prepare::fenced(sql, self.schema)),
@@ -882,7 +912,7 @@ impl Transaction<'_> {
 
 /// The same check for a fenced `typed` read, whose raw rows keep the trailing
 /// column (its callers read the leading ones by index).
-fn check_typed_fence(rows: &[Row], fence: Option<u64>) -> Result<(), BackendError> {
+pub(super) fn check_typed_fence(rows: &[Row], fence: Option<u64>) -> Result<(), BackendError> {
     let Some(expected) = fence else {
         return Ok(());
     };
@@ -920,6 +950,7 @@ pub(super) fn immutable<T, E: From<BackendError> + OutcomeError>(
             packs: RefCell::default(),
             values: RefCell::default(),
             located: RefCell::default(),
+            ahead: RefCell::default(),
         };
         let result = body(&tx);
         let uncertain = tx.uncertain.get();
@@ -965,6 +996,15 @@ fn lost_lane<T, E: From<BackendError>>(state: &mut State, leftover: &str) -> Res
 }
 
 fn rollback(state: &mut State, leftover: &str) -> Result<(), super::driver::Error> {
+    // The diagnostic driver may already have drained ROLLBACK during
+    // cancellation. Never send it twice or quarantine a confirmed release.
+    if state.client.released() == Some(true) {
+        return Ok(());
+    }
     state.work.round_trips += 1;
-    state.client.batch_execute(&format!("ROLLBACK{leftover}"))
+    let result = state.client.batch_execute(&format!("ROLLBACK{leftover}"));
+    if result.is_err() && state.client.released() == Some(true) {
+        return Ok(());
+    }
+    result
 }

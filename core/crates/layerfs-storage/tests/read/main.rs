@@ -1,3 +1,4 @@
+mod carried_groups;
 mod chain_hints;
 #[path = "../support/chain_provider.rs"]
 mod chains;
@@ -11,5 +12,7 @@ mod merge_prelocate;
 mod metadata;
 mod pack_locality;
 mod per_object;
+mod read_on;
 mod selected_cache_bounds;
 mod selected_group_reads;
+mod shared_places;

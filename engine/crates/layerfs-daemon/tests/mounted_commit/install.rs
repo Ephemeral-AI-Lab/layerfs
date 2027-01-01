@@ -384,13 +384,16 @@ impl Kept {
 /// Any stored root, the Branch's current one or not, walked completely
 /// through the client of a short bind that is closed again.
 fn stored(rig: &Rig, tag: u8, root: ObjectId) -> Flat {
-    let token = rig.harness.bind(tag);
+    let token = rig.harness.mount(tag).token;
     let operation = rig.harness.service.operation(token).unwrap();
     let flat = model::canonical(operation.client(), root);
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
-    let closed = rig.harness.try_unmount(token).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    let closed = rig.harness.release(token).unwrap();
+    assert!(matches!(
+        closed.reply,
+        Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     flat
 }
 
@@ -806,7 +809,7 @@ fn wait_logged(mount: &Path, least: usize) -> io::Result<usize> {
     }
 }
 /// The live mount stopped answering. Prints what the daemon reports about
-/// it, reaps the writer, makes the one normal unmount attempt for its
+/// it, reaps the writer, makes the one unmount attempt for its
 /// receipt, and fails the test. Nothing here is retried or settled.
 fn stopped(
     rig: &Rig,
@@ -815,11 +818,7 @@ fn stopped(
     when: &str,
     error: &dyn std::fmt::Display,
 ) -> ! {
-    let work = rig
-        .harness
-        .status(ready.token)
-        .kernel
-        .and_then(|kernel| kernel.work);
+    let work = crate::mounted::mount_work(&rig.harness.service, ready.token);
     println!("MOUNT STOPPED {when}: {error}");
     println!("MOUNT STOPPED work={work:?}");
     if let Some(mut writer) = writer {
@@ -832,10 +831,6 @@ fn stopped(
             done.reply, done.kernel
         ),
         Err(failure) => println!("MOUNT STOPPED unmount refused: {failure:?}"),
-    }
-    match rig.harness.service.retained_kernel(ready.token) {
-        Ok(kept) => println!("MOUNT STOPPED retained owner: {kept:?}"),
-        Err(failure) => println!("MOUNT STOPPED retained owner unavailable: {failure:?}"),
     }
     panic!("{when}: the live mount stopped serving: {error}");
 }
@@ -1019,11 +1014,11 @@ fn prefix(
     // holds exactly k numbered files, so every number above k was renamed
     // into place after the capture, and the sample read them before the
     // call returned.
-    // A Commit that returned within one writer iteration (at most one number
-    // logged between its call and its return) leaves no iteration for a
-    // sample to follow: its `during` is printed above and not required.
+    // A Commit that returned before a second number was logged after its
+    // capture leaves no iteration for a sample to follow the first one: its
+    // `during` is printed above and not required.
     assert!(
-        under.during > k || under.at_return <= under.before_call + 1,
+        under.during > k || under.at_return <= k + 1,
         "{what}: no write was seen between the capture and the return: {k} captured, {} logged while committing in {} samples",
         under.during,
         under.samples
@@ -1063,9 +1058,9 @@ fn prefix(
 /// sample to follow it. The first Commit constructs the 300 prepared files
 /// and must show it: the first root is required to have seen a write. The
 /// second constructs only what was written during the first and can return
-/// within one iteration; then it is excused from the sample, its counts are
-/// printed, and the later assertions still require a write after its capture
-/// and that write in the next root.
+/// before the writer has logged two numbers after its capture; then it is
+/// excused from the sample, its counts are printed, and the later assertions
+/// still require a write after its capture and that write in the next root.
 ///
 /// Limits. Every capture observed so far landed between two iterations of
 /// the writer (log lines equal to k, no pending file): the oracle allows a
@@ -1359,7 +1354,14 @@ fn an_open_append_descriptor_writes_at_the_merged_end() {
     rig.committed(b.token, "B publishes L2");
     let done = rig.commit(a.token).expect("A commits");
     assert!(
-        matches!(done.reply, Reply::MergeCommitted(_)),
+        matches!(
+            done.reply,
+            Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            }
+        ),
         "A's Commit merges: {:?}",
         done.reply
     );

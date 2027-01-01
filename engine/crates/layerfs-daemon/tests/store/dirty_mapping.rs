@@ -146,7 +146,7 @@ fn r5_9_a_still_dirty_mapped_page_is_outside_the_commit_and_in_the_next_after_ms
 
     // Raised before the record below, so anything it might cause is counted
     // there and not between the record and the Commit's return.
-    let held = hold_dirty_pages(mount);
+    let held = hold_dirty_pages(mount).expect("dirty-page setup");
 
     // A read through the kept descriptor of pages the kernel already holds
     // sends the daemon nothing: the cached-view check below is itself
@@ -184,8 +184,8 @@ fn r5_9_a_still_dirty_mapped_page_is_outside_the_commit_and_in_the_next_after_ms
     let done = rig.commit(ready.token);
     let returned = frames(&rig.harness, ready.token);
     let hold = match &held {
-        Ok(_) => "held".to_owned(),
-        Err(why) => format!("not held: {why}"),
+        Some(_) => "held",
+        None => "min_ratio refused",
     };
     println!(
         "R5-9-DIRTY frames recorded={recorded} after_first_commit={returned} dirty_pages={hold} stored_pages=3 stored_bytes={}",
@@ -200,10 +200,11 @@ fn r5_9_a_still_dirty_mapped_page_is_outside_the_commit_and_in_the_next_after_ms
     let done = done.unwrap_or_else(|failure| panic!("first Commit: {failure:?}"));
     rig::receipt(&done, "R5-9-DIRTY first");
     let first = match &done.reply {
-        layerfs_protocol::daemon::Reply::Committed(layerfs_history::CommitOutcome::Committed {
-            record,
-            ..
-        }) => (**record).clone(),
+        layerfs_protocol::daemon::Reply::Committed {
+            outcome: layerfs_history::CommitOutcome::Committed { record, .. },
+            merged: None,
+            folded: false,
+        } => (**record).clone(),
         other => panic!("first Commit: {other:?}"),
     };
     assert_eq!(first.parent, bound.branch.head_commit);

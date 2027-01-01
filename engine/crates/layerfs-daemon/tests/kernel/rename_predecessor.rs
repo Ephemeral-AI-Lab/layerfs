@@ -7,7 +7,8 @@
 //! base, and a fresh file written where the base held a file, with no rename
 //! (`rm f` then writing `f`, as `git checkout` does), is offered that file.
 use crate::installed as support;
-use layerfs_content::filesystem::{FilesystemRead, FilesystemRootId, PathName};
+use layerfs_content::filesystem::tree::entries::TreeTable;
+use layerfs_content::filesystem::{FilesystemRootId, PathName};
 use layerfs_content::object::inode_leaf::InodeValue;
 use layerfs_history::{CommitOutcome, WorkspaceId};
 use layerfs_overlay::ProfileConfig;
@@ -139,15 +140,12 @@ fn committed(store: &Store, workspace: &BoundWorkspace, path: &str) -> (u64, Ino
     let storage = store.producer().unwrap();
     let reader = storage.reader().unwrap();
     let snapshot = workspace.snapshot().unwrap();
-    let mut read = FilesystemRead::new(&reader, FilesystemRootId(snapshot.effective_root)).unwrap();
-    let mut serial = read.root().root_inode().serial();
-    let mut value = None;
-    for step in path.split('/') {
-        let resolved = read.resolve_child(serial, &name(step)).unwrap();
-        serial = resolved.serial;
-        value = Some(resolved.value);
-    }
-    (serial, value.unwrap())
+    let tree = TreeTable::open(&reader, FilesystemRootId(snapshot.effective_root)).unwrap();
+    let serial = tree.at(&reader, path).unwrap().expect("a bound path");
+    (
+        serial,
+        tree.value(&reader, serial).unwrap().expect("its inode"),
+    )
 }
 fn commit(workspace: &BoundWorkspace) -> (CommitSuccess, CapturedNamespaceWork) {
     let done = workspace.commit_captured(&Default::default()).unwrap();

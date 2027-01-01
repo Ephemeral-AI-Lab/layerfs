@@ -37,7 +37,7 @@ impl SynchronousCommit {
 pub enum PostgresCheck {
     /// The whole contract: the exact table set and the live column
     /// definition against the recorded source and definition, read from
-    /// `information_schema` in one REPEATABLE READ snapshot. Init, Store
+    /// the server's catalog in one REPEATABLE READ snapshot. Init, Store
     /// connect and the host's Store service open with it.
     #[default]
     Full,
@@ -45,8 +45,8 @@ pub enum PostgresCheck {
     /// the schema was fully checked once (a Sandbox daemon's writer, every
     /// Workspace and control reader, the host's Sandbox reach check): the
     /// `history_meta` and policy rows, the recorded source's length and the
-    /// acquisition tables' presence by name. It does not scan
-    /// `information_schema`, so a column changed by hand after Store
+    /// acquisition tables' presence by name. It does not read the
+    /// columns, so one changed by hand after Store
     /// connect is found by the statement that uses it, not at open.
     Light,
 }
@@ -60,8 +60,9 @@ pub struct PostgresSelection {
     pub schema: String,
     /// `synchronous_commit` of every write transaction.
     pub synchronous_commit: SynchronousCommit,
-    /// `lock_timeout` while a write waits for the publication lane, in
-    /// milliseconds; a wait that reaches it fails `Busy`, never retried.
+    /// `lock_timeout` while a write waits for the publication lane or an
+    /// off-lane row lock, including during nested writes, in milliseconds; a
+    /// wait that reaches it fails `Busy`, never retried.
     pub lock_timeout_ms: u32,
     /// What an open checks; see [`PostgresCheck`].
     pub check: PostgresCheck,
@@ -75,10 +76,10 @@ pub struct PostgresSelection {
     /// to the mount admission peer that `prepare_mounts` opens at once,
     /// instead of making a throwaway connection for it (#274 WS5C).
     pub mounts: bool,
-    /// How long each ordinary connection may stay open, its dial included; at
-    /// that time it closes, and a statement still waiting for the server
-    /// fails as one on a closed connection. `None` (the default): no limit.
-    pub closes_after: Option<std::time::Duration>,
+    /// When each ordinary connection closes, one still being dialled included:
+    /// a statement waiting for the server then fails as one on a closed
+    /// connection. `None` (the default): at no set time.
+    pub closes_at: Option<std::time::Instant>,
 }
 /// The default silence after which a pooled Workspace reader is checked
 /// with an empty query (answer within [`READER_CHECK_TIMEOUT`]) before a
@@ -105,7 +106,7 @@ impl PostgresSelection {
             check: PostgresCheck::Full,
             reader_idle_check_ms: READER_IDLE_CHECK_MS,
             mounts: false,
-            closes_after: None,
+            closes_at: None,
         }
     }
     /// Selects a service that mounts ([`Self::mounts`]).

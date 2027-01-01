@@ -56,6 +56,7 @@ pub(super) fn session_lock(
     session: &Arc<Session>,
     catalog: CatalogId,
     keys: &[(u8, Vec<u8>, bool)],
+    branch: Option<&str>,
 ) -> HistoryResult<(Vec<SessionKey>, u64)> {
     let held: Vec<SessionKey> = (keys.iter())
         .map(|(kind, id, shared)| (advisory_key(catalog, *kind, id), *shared))
@@ -136,6 +137,7 @@ pub(super) fn session_lock(
             id,
             held[index].0,
             *shared,
+            branch,
         )?);
     }
     Ok((held, epoch.get()))
@@ -150,6 +152,7 @@ fn session_lock_refusal(
     id: &[u8],
     key: i64,
     shared: bool,
+    branch: Option<&str>,
 ) -> HistoryResult<HistoryError> {
     // A read transaction, not `Mode::Statement`: the intent queries are the
     // search-path ones the write path uses.
@@ -165,33 +168,10 @@ fn session_lock_refusal(
     if !found.is_empty() {
         return Ok(classify(&found));
     }
-    let scope = match kind {
-        2 => GcScopeKind::Project,
-        3 => GcScopeKind::Branch,
-        _ => GcScopeKind::Store,
-    };
-    let mut conflict = OpConflict::new(
-        if kind == 1 {
-            GcIntentKind::Compaction
-        } else {
-            GcIntentKind::Removal
-        },
-        scope,
-        if kind == 1 {
-            "store".to_owned()
-        } else {
-            hex(id)
-        },
-        None,
-        String::new(),
-        false,
-    );
-    if let Some((pid, client_addr, backend_start)) = session.run(false, |statements| {
+    let holder = session.run(false, |statements| {
         advisory_holder(&Transaction::new(statements), key)
-    })? {
-        conflict = conflict.with_backend(Some(pid), client_addr, backend_start);
-    }
-    Ok(HistoryError::BusyOp(Box::new(conflict)))
+    })?;
+    Ok(key_conflict(kind, id, branch, holder))
 }
 /// Gives back one level of each of `keys` in one statement, which attempts
 /// every key: one not held does not stop the ones after it. It runs whatever

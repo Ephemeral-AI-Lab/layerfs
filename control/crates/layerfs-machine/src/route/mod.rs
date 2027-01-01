@@ -23,8 +23,8 @@ pub(crate) mod host;
 pub(crate) mod runs_here;
 
 pub use guest::client::{
-    call, hello, hello_within, ping, request, send, send_observed, send_within, Budget, Endpoint,
-    EventSink, Unreached, HELLO_WAIT, PING_WAIT,
+    attempt, call, hello, hello_within, ping, request, send, send_observed, send_within, Budget,
+    Endpoint, EventSink, Unreached, HELLO_WAIT, PING_WAIT,
 };
 pub use guest::diagnostic::{diagnostic_connect, DiagnosticOperation, DiagnosticWorker};
 pub use guest::frame::{
@@ -36,7 +36,7 @@ pub use guest::hello::{is_mismatch, other_build, replace_with, Hello, PROTOCOL};
 pub use guest::observation::{ReadCause, ReadFailure};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use host::client::HOST_HELD_WRITES;
+pub use host::client::{CALL_HELLO_WAIT, HOST_HELD_WRITES, READY_WAIT};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use host::diagnostic::{HostObservation, HostProbe};
 #[cfg(any(target_os = "macos", target_os = "linux"))]

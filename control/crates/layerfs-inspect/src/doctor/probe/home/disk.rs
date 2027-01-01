@@ -52,16 +52,14 @@ fn measure(path: &Path, wait: Duration) -> Result<(String, u64), Reason> {
         .spawn();
     let mut child = child.map_err(|_| Reason::Lost)?;
     // a readiness wait on the one `df`, never a second one
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < wait => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Reason::Timeout);
-            }
-        }
+    if !matches!(
+        layerfs_os::process::wait(started + wait, Duration::from_millis(5), || child
+            .try_wait()),
+        Ok(Some(_))
+    ) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Reason::Timeout);
     }
     let output = child.wait_with_output().map_err(|_| Reason::Lost)?;
     if !output.status.success() {

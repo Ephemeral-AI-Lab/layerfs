@@ -33,10 +33,6 @@ impl Writeouts {
             .into_iter()
             .collect()
     }
-    /// The recorded serials in order, the record left as it is.
-    pub fn pending(&self) -> Vec<u64> {
-        self.record().pending.iter().copied().collect()
-    }
     /// A drain's `fsync` of `serial` succeeded: every write-out of it was
     /// answered, so its mark ends.
     pub fn flushed(&self, serial: u64) {

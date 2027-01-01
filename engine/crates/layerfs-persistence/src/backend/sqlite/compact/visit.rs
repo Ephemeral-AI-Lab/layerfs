@@ -1,10 +1,10 @@
 //! §6.3 visited scratch: a SQLite compaction's visited set is a temp-file
 //! table the build attaches.
 //!
-//! The path is chosen after the walk, and a `none` decision drops the sink
-//! without creating a file. A `rebuild` calls [`VisitSink::finish`], which
-//! writes `<store>.compact-visited` (journal off, no sidecars) in one
-//! transaction: the `visited` rows as the mark lists them, in identity
+//! The path is chosen per run (`.lfs-rebuild-*.visited`), and a `none`
+//! decision drops the sink without creating a file. A `rebuild` calls
+//! [`VisitSink::finish`], which creates that path exclusively (`create_new`,
+//! journal off, no sidecars) in one transaction: the `visited` rows as the mark lists them, in identity
 //! order, and the retained packs (`live_pack`) in pack order, so both tables
 //! are filled by appending and neither needs a sort or a second pass in SQL.
 //! A `visited` row is the object's whole locator, as the mark read it from
@@ -16,10 +16,12 @@
 //! written as they are listed; the sink holds one statement's worth of them.
 //! The build attaches the file as `scratch`, and the abort paths delete it
 //! with the rest of the artifact set.
+use super::op::{open_scratch, reserve_scratch, sidecars};
+use super::types::io_error;
 use layerfs_history::error::{HistoryError, HistoryResult};
 use layerfs_storage::location::ObjectLocation;
 use rusqlite::types::{ToSqlOutput, ValueRef};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
 /// Rows one `INSERT` writes; seven bound values each.
@@ -28,29 +30,12 @@ const ROWS_PER_INSERT: usize = 128;
 /// The scratch a rebuilding mark writes its reached objects to.
 pub(crate) struct VisitSink {
     path: PathBuf,
-    /// Whether [`Self::finish`] started the scratch file.
-    created: bool,
-    finished: bool,
-}
-
-fn sidecars(path: &Path) -> [PathBuf; 3] {
-    let with = |suffix: &str| {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    [with("-journal"), with("-wal"), with("-shm")]
+    /// Set after successful exclusive creation until we hand off to build.
+    unfinished: bool,
 }
 
 fn db_error(_error: rusqlite::Error) -> HistoryError {
     HistoryError::Integrity("visited scratch")
-}
-
-fn io_error(error: std::io::Error) -> HistoryError {
-    match error.raw_os_error() {
-        Some(28) | Some(122) | Some(27) | Some(69) => HistoryError::Capacity("disk space"),
-        _ => HistoryError::Integrity("visited scratch I/O"),
-    }
 }
 
 impl VisitSink {
@@ -63,8 +48,7 @@ impl VisitSink {
         }
         Ok(Self {
             path: path.to_path_buf(),
-            created: false,
-            finished: false,
+            unfinished: false,
         })
     }
 
@@ -80,20 +64,9 @@ impl VisitSink {
             &mut dyn FnMut(&ObjectLocation, bool) -> HistoryResult<()>,
         ) -> HistoryResult<()>,
     ) -> HistoryResult<u64> {
-        if std::fs::symlink_metadata(&self.path).is_ok() {
-            return Err(HistoryError::Exists("staged compaction artifact"));
-        }
-        self.created = true;
-        let connection = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(db_error)?;
-        connection
-            .busy_timeout(std::time::Duration::ZERO)
-            .map_err(db_error)?;
+        drop(reserve_scratch(&self.path)?);
+        self.unfinished = true;
+        let connection = open_scratch(&self.path)?;
         // The scratch is disposable: `journal_mode=OFF` leaves no journal of
         // its own, so the artifact set has no sidecars to judge.
         connection
@@ -175,8 +148,8 @@ group_number,record_number,base_only) VALUES",
                 return Err(HistoryError::Integrity("visited scratch sidecar"));
             }
         }
-        self.finished = true;
         let bytes = std::fs::metadata(&self.path).map_err(io_error)?.len();
+        self.unfinished = false;
         Ok(bytes)
     }
 }
@@ -221,7 +194,7 @@ impl Drop for VisitSink {
     fn drop(&mut self) {
         // A sink that never started its file has nothing to remove, and a
         // finished one leaves its scratch to the build.
-        if self.finished || !self.created {
+        if !self.unfinished {
             return;
         }
         let _ = std::fs::remove_file(&self.path);

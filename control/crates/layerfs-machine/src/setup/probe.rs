@@ -22,7 +22,9 @@ pub struct Probe {
     pub version: Option<String>,
 }
 
-const ANSWER: Duration = Duration::from_secs(10);
+/// How long a version query may take: 10 s. `LAYERFS_TEST_TOOL_ANSWER_MS`
+/// (hidden, for tests only) shortens it.
+pub const ANSWER: Duration = Duration::from_secs(10);
 
 /// Probes `kind` on this host.
 pub fn probe(kind: Platform, tools: &Tools) -> Probe {
@@ -85,7 +87,8 @@ pub(crate) fn tool_version(
 
 /// The first line a command prints (on stderr when `stderr`), if it succeeds.
 pub(crate) fn first_line(command: Command, stderr: bool) -> Option<String> {
-    let out = tool::run(command, None, ANSWER, "a version query").ok()?;
+    let within = crate::test_wait("LAYERFS_TEST_TOOL_ANSWER_MS", ANSWER);
+    let out = tool::run(command, None, within, "a version query").ok()?;
     let text = if stderr { &out.stderr } else { &out.stdout };
     let line = text.lines().next()?.trim();
     (out.ok() && !line.is_empty()).then(|| line.to_owned())

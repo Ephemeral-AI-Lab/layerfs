@@ -163,16 +163,79 @@ impl ExtentNode {
         }
     }
 
-    /// Checks the page partition, entry arithmetic and ordering.
-    ///
-    /// `root` pages may be short and may be a single-child summary; non-root
-    /// pages must hold at least [`MIN_ENTRIES`] entries so the canonical
-    /// partition is unique.
-    pub fn validate(&self, root: bool) -> ContentResult<()> {
-        let count = self.entry_count();
-        if count > MAX_ENTRIES || (!root && count < MIN_ENTRIES) {
+    /// Inline bytes of the decoded entries.
+    pub(crate) fn entry_bytes(&self) -> usize {
+        match self {
+            Self::Leaf { extents, .. } => std::mem::size_of_val(extents.as_slice()),
+            Self::Branch { children, .. } => std::mem::size_of_val(children.as_slice()),
+        }
+    }
+
+    /// The extents of a leaf; a branch has none.
+    pub(crate) fn extents(&self) -> &[ExtentSlice] {
+        match self {
+            Self::Leaf { extents, .. } => extents,
+            Self::Branch { .. } => &[],
+        }
+    }
+
+    /// Children of a decoded branch ending past the page-relative offset,
+    /// with their own starts and totals. Decoding checked the positive
+    /// level and strictly increasing cumulative totals before any use.
+    pub(crate) fn children_from(
+        &self,
+        offset: u64,
+    ) -> impl DoubleEndedIterator<Item = (u64, NodeSummary)> + ExactSizeIterator + '_ {
+        let (children, level) = match self {
+            Self::Leaf { .. } => (&[][..], 0),
+            Self::Branch {
+                level, children, ..
+            } => (children.as_slice(), level - 1),
+        };
+        let first = if offset == 0 {
+            0
+        } else {
+            children.partition_point(|child| child.cumulative_logical_end <= offset)
+        };
+        (first..children.len()).map(move |index| {
+            let (bytes, extents) = if index == 0 {
+                (0, 0)
+            } else {
+                let prior = &children[index - 1];
+                (prior.cumulative_logical_end, prior.cumulative_extent_end)
+            };
+            let child = &children[index];
+            let summary = NodeSummary {
+                id: child.child_object_id,
+                bytes: child.cumulative_logical_end - bytes,
+                extents: child.cumulative_extent_end - extents,
+                level,
+            };
+            (bytes, summary)
+        })
+    }
+
+    /// Checks the page's entry count where it stands: a `root` page may be
+    /// short, any other holds at least [`MIN_ENTRIES`] entries, so the
+    /// canonical partition is unique. It is the only check of
+    /// [`Self::validate`] that depends on the place: a page decoded in one
+    /// place and used in another passes it again there.
+    pub(crate) fn check_count(&self, root: bool) -> ContentResult<()> {
+        let least = match self {
+            _ if !root => MIN_ENTRIES,
+            Self::Leaf { .. } => MINIMUM_ROOT_LEAF_ENTRIES,
+            Self::Branch { .. } => MINIMUM_ROOT_ENTRIES,
+        };
+        if !(least..=MAX_ENTRIES).contains(&self.entry_count()) {
             return Err(ContentError::NonCanonicalPagePartition);
         }
+        Ok(())
+    }
+
+    /// Checks the page partition ([`Self::check_count`]), entry arithmetic
+    /// and ordering.
+    pub fn validate(&self, root: bool) -> ContentResult<()> {
+        self.check_count(root)?;
         match self {
             Self::Leaf {
                 subtree_logical_bytes,
@@ -211,10 +274,7 @@ impl ExtentNode {
                 subtree_extent_count,
                 children,
             } => {
-                if *level == 0
-                    || *level > MAX_LEVEL
-                    || (root && children.len() < MINIMUM_ROOT_ENTRIES)
-                {
+                if *level == 0 || *level > MAX_LEVEL {
                     return Err(ContentError::NonCanonicalPagePartition);
                 }
                 let mut bytes = 0;

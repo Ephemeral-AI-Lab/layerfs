@@ -49,6 +49,9 @@ impl StreamedRowSource for StreamedFilesystemInput<'_> {
     fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>> {
         self.rows.inodes()
     }
+    fn retire_inodes_through(&self, serial: u64) -> ContentResult<()> {
+        self.rows.retire_inodes_through(serial)
+    }
     fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>> {
         self.rows.new_inodes()
     }
@@ -57,6 +60,9 @@ impl StreamedRowSource for StreamedFilesystemInput<'_> {
     }
     fn new_position(&self, serial: u64) -> ContentResult<Option<usize>> {
         self.rows.new_position(serial)
+    }
+    fn values_for(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
+        self.rows.values_for(serials)
     }
     fn are_new(&self, serials: &[u64]) -> ContentResult<Vec<bool>> {
         self.rows.are_new(serials)

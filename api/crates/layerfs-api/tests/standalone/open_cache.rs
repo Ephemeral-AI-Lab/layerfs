@@ -184,7 +184,7 @@ fn a_running_call_keeps_its_store_open_against_a_move_or_remove() {
         let home = home.clone();
         std::thread::spawn(move || write(&home, "slow\n"))
     };
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(500));
     assert!(
         !running.is_finished(),
         "the write waits for the writer lock"
@@ -232,7 +232,7 @@ fn a_running_call_holds_the_host_stop_and_an_idle_copy_does_not() {
         let home = home.clone();
         std::thread::spawn(move || write(&home, "slow\n"))
     };
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(500));
     assert!(
         !running.is_finished(),
         "the write waits for the writer lock"

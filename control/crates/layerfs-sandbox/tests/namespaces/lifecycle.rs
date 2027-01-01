@@ -58,7 +58,7 @@ const PROGRAMS: [&str; 13] = [
 /// One test's private directories: the runtime root, the Store's directory,
 /// the stub daemon, a copy of the helper beside it, and the image archive.
 pub(crate) struct Fixture {
-    base: PathBuf,
+    pub(crate) base: PathBuf,
     pub(crate) root: PathBuf,
     store: PathBuf,
     pub(crate) daemon: PathBuf,
@@ -268,7 +268,23 @@ pub(crate) fn unavailable() -> Option<String> {
     }
     match fs::read_to_string("/proc/sys/user/max_user_namespaces") {
         Ok(value) if value.trim() == "0" => {}
-        Ok(value) => return Some(format!("user.max_user_namespaces is {}", value.trim())),
+        Ok(value) => {
+            // Production also blocks user namespaces with the command's
+            // seccomp filter. Run when this kernel offers every action that
+            // filter uses; skip only when neither enforcement is available.
+            let actions =
+                fs::read_to_string("/proc/sys/kernel/seccomp/actions_avail").unwrap_or_default();
+            let offered = actions.split_whitespace().collect::<Vec<_>>();
+            if !["allow", "errno", "kill_process"]
+                .iter()
+                .all(|action| offered.contains(action))
+            {
+                return Some(format!(
+                    "user.max_user_namespaces is {} and the command seccomp filter is unavailable",
+                    value.trim()
+                ));
+            }
+        }
         Err(error) => return Some(format!("user.max_user_namespaces: {error}")),
     }
     if !Path::new("/dev/fuse").exists() {
@@ -892,6 +908,21 @@ pub(crate) fn started(
             .map_err(|failure| format!("{:?}", failure.cause))
     });
     let stop = told.recv_timeout(Duration::from_secs(10)).unwrap();
+    // told while its process, still the helper's, waits for what to run
+    let Stop::Cgroup { path } = &stop else {
+        panic!("{stop:?}")
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let waits = || {
+        let procs = fs::read_to_string(path.join("cgroup.procs")).expect("its group is gone");
+        let first = procs.lines().next().expect("its group is empty");
+        let program = fs::read(format!("/proc/{first}/cmdline")).expect("it ended");
+        String::from_utf8_lossy(&program).contains("layerfs-sandbox-helper")
+    };
+    while waits() {
+        assert!(std::time::Instant::now() < until, "it never ran");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     (stop, thread)
 }
 
@@ -915,7 +946,6 @@ fn a_cancelled_command_and_what_it_started_leave_its_own_group_empty() {
             path: group.clone()
         }
     );
-    assert_eq!(sandbox.exec_stop("ws1", "e1"), Some(stop.clone()));
     std::thread::sleep(Duration::from_millis(300));
     // the same exec id is refused while it runs
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -955,7 +985,7 @@ fn a_cancelled_command_and_what_it_started_leave_its_own_group_empty() {
         Cancelled::Ended
     );
     // and goes with the Workspace
-    sandbox.forget_workspace("ws1");
+    sandbox.forget_workspace("ws1").unwrap();
     assert!(!sandbox_group.join("ws-ws1").exists());
     let mut sandbox = Arc::try_unwrap(sandbox).unwrap();
     sandbox.stop(5).unwrap();
@@ -1117,7 +1147,7 @@ fn commands_of_one_workspace_that_overlap_all_run() {
     let left = fs::read_dir(sandbox_group.join("ws-ws1")).unwrap();
     let left = left.filter(|entry| entry.as_ref().unwrap().path().is_dir());
     assert_eq!(left.count(), 0);
-    sandbox.forget_workspace("ws1");
+    sandbox.forget_workspace("ws1").unwrap();
     assert!(!sandbox_group.join("ws-ws1").exists());
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();
@@ -1427,18 +1457,19 @@ fn each_sandbox_s_commands_have_a_network_of_their_own() {
             host,
             "the daemon's side left the machine's network"
         );
-        // a command sees only its own loopback and guest end
+        // a command sees only its own loopback and guest end, and what this
+        // kernel puts in every new network (`tunl0` and others on Docker Desktop)
         let (code, out, _) = run(sandbox, &["/bin/cat", "/proc/net/dev"], &[]);
         assert_eq!(code, 0);
-        let names: Vec<&str> = (out.lines().skip(2))
-            .filter_map(|line| line.split(':').next())
-            .map(str::trim)
-            .collect();
-        assert_eq!(
-            names.iter().copied().collect::<BTreeSet<_>>(),
-            BTreeSet::from(["eth0", "lo"]),
-            "{out}"
-        );
+        let new = std::process::Command::new("unshare")
+            .args(["-n", "cat", "/proc/net/dev"])
+            .output()
+            .unwrap();
+        assert!(new.status.success(), "{new:?}");
+        let new = String::from_utf8(new.stdout).unwrap();
+        let mut expected = devices(&new);
+        assert!(expected.contains("lo") && expected.insert("eth0"), "{new}");
+        assert_eq!(devices(&out), expected, "{out}");
         let (code, out, _) = run(sandbox, &["/bin/ls", "-l", "/proc/self/ns/net"], &[]);
         assert_eq!(code, 0);
         assert!(out.trim_end().ends_with(&netns(&init)), "{out}");
@@ -2112,6 +2143,14 @@ fn a_commands_view_that_cannot_be_made_ends_the_sandbox_before_its_daemon() {
     assert!(link_gone(link), "{link} outlived its Sandbox");
 }
 
+/// The names of the devices in the text of `/proc/net/dev`.
+fn devices(text: &str) -> BTreeSet<&str> {
+    (text.lines().skip(2))
+        .filter_map(|line| line.split(':').next())
+        .map(str::trim)
+        .collect()
+}
+
 /// Whether a command that only relies on `host_checks::require_user_namespaces_blocked`
 /// (`user.max_user_namespaces=0` or seccomp filter actions) can run here.
 pub(crate) fn namespaces_available() -> Option<String> {
@@ -2348,7 +2387,7 @@ fn an_orphan_a_real_time_signal_ends_leaves_the_sandbox_alive() {
     let script = "/bin/sh -c '/bin/sleep 0.2; kill -34 $$' & exit 0";
     let (code, out, err) = run(&sandbox, &["/bin/sh", "-c", script], &[]);
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
-    std::thread::sleep(Duration::from_millis(1000));
+    std::thread::sleep(Duration::from_millis(600));
     assert_eq!(
         sandbox.inner().map(|process| process.pid),
         Some(inner),
@@ -2411,8 +2450,8 @@ fn a_command_inherits_none_of_its_creator_s_open_descriptors() {
 }
 
 /// Output the root process wrote before it exited is returned even when the
-/// answer reaches the drain limit first: a lock held by another call or by an
-/// unmount delays the run past `POST_EXIT_DRAIN` after the root's end, and a
+/// answer reaches the drain limit first: a slow reader of its first output
+/// delays the run past `POST_EXIT_DRAIN` after the root's end, and a
 /// background descendant still holds the pipe (no `POLLHUP`, data waiting).
 #[test]
 fn output_written_before_a_late_answer_is_not_lost() {
@@ -2424,7 +2463,11 @@ fn output_written_before_a_late_answer_is_not_lost() {
     let provider = fixture.provider().unwrap();
     let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
     let sleep_secs = layerfs_sandbox::spawn::POST_EXIT_DRAIN.as_secs() + 6;
-    let script = format!("setsid /bin/sleep {sleep_secs} & /bin/echo started");
+    // the rest is more than one read takes, and written once the first is read
+    let script = format!(
+        "/bin/echo first; until [ -e read ]; do /bin/sleep 0.01; done; \
+         setsid /bin/sleep {sleep_secs} & printf %040000d 7"
+    );
     let request = ExecRequest {
         identity: CommandIdentity { uid: 501, gid: 20 },
         arguments: vec!["/bin/sh".into(), "-c".into(), script],
@@ -2432,26 +2475,37 @@ fn output_written_before_a_late_answer_is_not_lost() {
         directory: SANDBOX_HOME.into(),
         stdin: None,
     };
-    // what `ExecRecord::spawned` does under the Sandbox's record lock: here
-    // the lock is held for longer than the drain limit after the root exits
-    let mut told = |_: &Stop| {
-        std::thread::sleep(layerfs_sandbox::spawn::POST_EXIT_DRAIN + Duration::from_millis(200));
-        Ok(())
-    };
+    struct Late(PathBuf, Vec<u8>);
+    impl std::io::Write for Late {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.1.is_empty() {
+                fs::write(&self.0, "")?;
+                std::thread::sleep(layerfs_sandbox::spawn::POST_EXIT_DRAIN * 5);
+            }
+            self.1.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut told = |_: &Stop| Ok(());
     let slot = ExecSlot {
         workspace: "ws1",
         exec: "late1",
         spawned: &mut told,
     };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let read = sandbox.directory().join("tmp/read");
+    let (mut out, mut err) = (Late(read, Vec::new()), Vec::new());
     let exit = sandbox
         .run_in(&request, Some(slot), &mut out, &mut err)
         .unwrap();
     assert_eq!((exit.code, err.len()), (0, 0));
     assert!(exit.output_held, "the background child holds the pipe");
-    assert_eq!(
-        out, b"started\n",
-        "output written before the root exited was lost"
+    assert!(
+        out.1 == format!("first\n{:040000}", 7).into_bytes(),
+        "output written before the root exited was lost: {} of 40006 bytes came",
+        out.1.len()
     );
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();

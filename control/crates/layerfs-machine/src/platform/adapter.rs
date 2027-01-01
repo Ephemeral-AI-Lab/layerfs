@@ -6,7 +6,7 @@
 use crate::platform::error::{Code, MachineError};
 use crate::platform::{apple_container, docker, host, lima};
 use crate::setup::guest::Guest;
-use crate::setup::spec::{Bundle, Forward, NameLimit, Running, Spec, Tools};
+use crate::setup::spec::{Bundle, NameLimit, Running, Spec, Tools};
 use crate::setup::{State, Status};
 use crate::table::profile::{HostOs, Platform};
 
@@ -41,11 +41,6 @@ pub(crate) trait Adapter: Sync {
     /// `crate::reach` checks every PostgreSQL Store URL against. Reads
     /// nothing from the machine.
     fn loopback(&self, spec: &Spec) -> crate::table::reach::Loopback;
-    /// The host loopback address at which this process reaches a Sandbox
-    /// daemon listening on `127.0.0.1:<guest_port>` in the machine (the
-    /// worker's network namespace), or why the machine forwards none
-    /// (`setup::forward::refuse`). One attempt; nothing is retried.
-    fn forward(&self, spec: &Spec, guest_port: u16) -> Result<Forward, MachineError>;
 }
 
 /// The platform's adapter: the one match over platforms for what they do.

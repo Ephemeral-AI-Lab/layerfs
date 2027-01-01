@@ -24,31 +24,6 @@ fn near(a: &IndexedOperationRecordKey, b: &IndexedOperationRecordKey) -> bool {
 }
 
 impl Overlay {
-    /// Membership projects no value BLOB. Existing owner custody stays readable
-    /// after logical close; a released or foreign owner is refused.
-    pub fn indexed_operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> OverlayResult<bool> {
-        self.fence_operation(scope.owner, false)?;
-        let file = scope.file_scope.to_be_bytes();
-        Ok(!self
-            .query(
-                StatementKind::OperationRecord,
-                sql::INDEXED_OPERATION_RECORD_CONTAINS,
-                &[
-                    &integer(scope.owner.owner)?,
-                    &file.as_slice(),
-                    &i64::from(key.kind),
-                    &key.key.as_slice(),
-                ],
-                64,
-                |_| Ok(()),
-            )?
-            .is_empty())
-    }
-
     /// Reads at most one bounded raw value without Content interpretation.
     pub fn indexed_operation_record_get(
         &self,
@@ -237,25 +212,14 @@ impl Overlay {
         Ok(())
     }
 
-    /// First eligible keys only, excluding exactly one retained root. Deleting
-    /// a candidate may insert lower keys; the next window starts from the first
-    /// eligible key again. No continuation cursor skips such children.
-    pub fn indexed_operation_record_first_keys(
+    /// Non-destructive complete-key enumeration within one retained operation
+    /// scope. None includes every identity; Some is an exclusive full-key seek.
+    /// Membership must be sealed by the owning caller for a complete pass.
+    pub fn indexed_operation_record_keys_after(
         &self,
         scope: IndexedOperationRecordScope,
         kind: u32,
-        excluded_root: [u8; 32],
-    ) -> OverlayResult<Vec<[u8; 32]>> {
-        self.indexed_operation_record_keys(scope, kind, Some(excluded_root))
-    }
-
-    /// First keys with an optional exact exclusion. None excludes nothing;
-    /// every 32-byte identity, including all-zero bytes, is representable.
-    pub fn indexed_operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded_root: Option<[u8; 32]>,
+        after: Option<[u8; 32]>,
     ) -> OverlayResult<Vec<[u8; 32]>> {
         self.fence_operation(scope.owner, false)?;
         let file = scope.file_scope.to_be_bytes();
@@ -266,11 +230,11 @@ impl Overlay {
             let key: Vec<u8> = r.get(0)?;
             key.try_into().map_err(|_| rusqlite::Error::InvalidQuery)
         };
-        match excluded_root {
-            Some(root) => self.query(
+        match after {
+            Some(after) => self.query(
                 StatementKind::OperationRecord,
-                sql::INDEXED_OPERATION_RECORD_KEYS,
-                &[prefix[0], prefix[1], prefix[2], &root.as_slice()],
+                sql::INDEXED_OPERATION_RECORD_KEYS_AFTER,
+                &[prefix[0], prefix[1], prefix[2], &after.as_slice()],
                 64,
                 decode,
             ),
@@ -282,37 +246,6 @@ impl Overlay {
                 decode,
             ),
         }
-    }
-
-    /// Non-destructive complete-key enumeration within one retained operation
-    /// scope. None includes every identity; Some is an exclusive full-key seek.
-    /// Membership must be sealed by the owning caller for a complete pass.
-    pub fn indexed_operation_record_keys_after(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        after: Option<[u8; 32]>,
-    ) -> OverlayResult<Vec<[u8; 32]>> {
-        let Some(after) = after else {
-            return self.indexed_operation_record_keys(scope, kind, None);
-        };
-        self.fence_operation(scope.owner, false)?;
-        let file = scope.file_scope.to_be_bytes();
-        self.query(
-            StatementKind::OperationRecord,
-            sql::INDEXED_OPERATION_RECORD_KEYS_AFTER,
-            &[
-                &integer(scope.owner.owner)?,
-                &file.as_slice(),
-                &i64::from(kind),
-                &after.as_slice(),
-            ],
-            64,
-            |r| {
-                let key: Vec<u8> = r.get(0)?;
-                key.try_into().map_err(|_| rusqlite::Error::InvalidQuery)
-            },
-        )
     }
 
     /// Keys after `after` (None: from the first) with their values, in key

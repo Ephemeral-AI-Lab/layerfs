@@ -23,17 +23,24 @@ fn noise(length: usize) -> Vec<u8> {
 
 #[test]
 fn scattered_edits_of_a_large_file_share_their_jobs() {
+    // Whole cells, whose units start where the edit does, and a few bytes, which
+    // lie inside the unit of their cell.
+    for (shift, length) in [(0, BLOCK), (1_000, 100)] {
+        scattered(shift, length);
+    }
+}
+fn scattered(shift: usize, length: usize) {
     const EDITS: usize = 96;
     let base = noise(16 * 1024 * 1024);
     let case = Case::over(common::fixture_with(base.clone()));
     let mut expected = base;
     let mut edits = Vec::new();
     for index in 0..EDITS {
-        let at = 11 * BLOCK + index * 41 * BLOCK;
-        let block = vec![index as u8; BLOCK];
+        let at = 11 * BLOCK + index * 41 * BLOCK + shift;
+        let block = vec![index as u8; length];
         case.write(8, at as u64, &block);
-        expected[at..at + BLOCK].copy_from_slice(&block);
-        edits.push(Edit::overwrite(at as u64, (at + BLOCK) as u64));
+        expected[at..at + length].copy_from_slice(&block);
+        edits.push(Edit::overwrite(at as u64, (at + length) as u64));
     }
     let (reader, scope) = case.captured(93);
     let attempt = case.construct(reader, scope, 8);
@@ -51,13 +58,15 @@ fn scattered_edits_of_a_large_file_share_their_jobs() {
     let work = attempt.custody.work;
     assert_eq!(work.normalized_edits, EDITS as u64);
     // One pass finds the runs, 64 rows to a job; the other reads their bytes
-    // until a job's 128 KiB have no room for one more row of 32 KiB.
+    // until a job's 128 KiB have no room for one more row of 32 KiB. The first
+    // one reads the bytes of a partly written cell too, with its mask.
     println!("run jobs: {work:?}");
+    let blocks = (96 * 1024 / BLOCK) as u64;
+    let rows = if length == BLOCK { 64 } else { blocks };
     assert!(
-        work.normalization_steps <= EDITS as u64 / 64 + 2,
+        work.normalization_steps <= EDITS as u64 / rows + 2,
         "{work:?}"
     );
-    let blocks = (96 * 1024 / BLOCK) as u64;
     assert!(work.source_steps <= EDITS as u64 / blocks + 2, "{work:?}");
     // Every record job is the plan's: its context and its numbered edits, 64 to
     // a job, written once and read once. The edit itself has none.

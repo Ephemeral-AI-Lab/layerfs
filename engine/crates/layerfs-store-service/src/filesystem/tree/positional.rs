@@ -12,8 +12,9 @@ use super::{
 };
 use crate::lookup::{self as args, invalid, Answer, Arg};
 use layerfs_content::{
-    compare::{memo::Memo, EntryFacts},
+    compare::memo::Memo,
     filesystem::name::path::PathName,
+    filesystem::tree::entries::EntryFacts,
     filesystem::tree::{
         attribute::{read_portable, AttributeReadWork},
         directory::read::{list_after, DirectoryReadWork},
@@ -60,6 +61,15 @@ pub fn grep_room(mut skeleton: Vec<(&'static str, SdkValue)>) -> usize {
     ]);
     skeleton.push(("nextResume", cursor));
     room(skeleton)
+}
+
+/// List and glob resume at the last admitted row, only when another row exists.
+fn next_text(items: &[SdkValue], field: &str, more: bool) -> SdkValue {
+    if more {
+        SdkValue::opt_text(items.last().and_then(|row| row.get_text(field)))
+    } else {
+        SdkValue::Null
+    }
 }
 
 /// A listing's paging fields at their largest, for [`room`].
@@ -248,8 +258,10 @@ pub fn list(
         let mut taken = Vec::new();
         for (name, serial) in &page.entries {
             if seen.is_some_and(|seen| {
-                seen.hidden(&layerfs_content::compare::tree::join(path, name))
-                    .is_some()
+                seen.hidden(&layerfs_content::filesystem::tree::entries::join(
+                    path, name,
+                ))
+                .is_some()
             }) {
                 continue;
             }
@@ -259,14 +271,14 @@ pub fn list(
             }
             // Charged as answered, the type at its longest name, with the
             // cursor (`nextAfterName`) it would end the page with.
-            let joined = layerfs_content::compare::tree::join(path, name);
+            let joined = layerfs_content::filesystem::tree::entries::join(path, name);
             let cost = facts::value_bytes(&SdkValue::map([
                 ("name", SdkValue::text(name.as_str())),
                 ("path", SdkValue::text(&joined)),
                 ("type", SdkValue::text("symlink")),
                 ("inode", SdkValue::Int(*serial as i64)),
             ])) + 1;
-            let cursor = facts::value_bytes(&SdkValue::text(name.as_str()));
+            let cursor = facts::text_bytes(name.as_str());
             if !args::admit(
                 items.len() + taken.len(),
                 limit,
@@ -302,14 +314,7 @@ pub fn list(
         }
     }
     let next = args::next_page(pos, items.len(), more && !keyed);
-    let next_after_name = if more {
-        items
-            .last()
-            .and_then(|row| row.get_text("name"))
-            .map_or(SdkValue::Null, SdkValue::text)
-    } else {
-        SdkValue::Null
-    };
+    let next_after_name = next_text(&items, "name", more);
     let mut fields = header(snap, path);
     fields.extend([
         ("items", SdkValue::List(items)),
@@ -334,12 +339,13 @@ pub struct GrepResume<'a> {
     pub done: bool,
 }
 
-struct InFileResume {
-    root: Option<String>,
-    path: String,
-    offset: u64,
-    line: u64,
-    following: usize,
+/// Byte offset, line number and remaining context within a file.
+type Position = (u64, u64, usize);
+
+struct InFileResume<'a> {
+    root: Option<&'a str>,
+    path: &'a str,
+    position: Position,
 }
 
 /// One page of the lines under `path` that contain `pattern`, a nonempty
@@ -370,13 +376,10 @@ pub fn grep<'a>(
         if r.done {
             return None;
         }
-        let (offset, line) = (r.offset?, r.line?);
         Some(InFileResume {
-            root: r.root.map(str::to_owned),
-            path: r.path.to_owned(),
-            offset,
-            line,
-            following: r.following,
+            root: r.root,
+            path: r.path,
+            position: (r.offset?, r.line?, r.following),
         })
     });
     let mut page = Page {
@@ -394,15 +397,8 @@ pub fn grep<'a>(
         options,
         in_file_resume,
         active_root: String::new(),
-        active_file: String::new(),
-        active_file_seen: 0,
-        last_root: None,
-        last_file: None,
-        last_file_emitted: 0,
-        last_offset: None,
-        last_line: None,
-        last_following: 0,
-        last_file_done: false,
+        last_match: None,
+        last_position: None,
         last_emitted_skipped: resume.map_or(0, |r| r.skipped),
     };
     let mut reuse = search::Reuse::default();
@@ -410,13 +406,8 @@ pub fn grep<'a>(
     // scanned in walk order, a window of them at a time.
     let mut window = Vec::new();
     let excluded = |file: &str| filters.excluded(file);
-    // Wide windows where a demand costs a round trip (#818 R6).
     let wide = cached.wide();
-    let files = if wide {
-        cache::WIDE_ROOTS
-    } else {
-        cache::ROOTS
-    };
+    let mut files = cache::ROOTS;
     let mut walked = BTreeSet::new();
     let mut first_memo = Some(memo);
     let mut pending_resume = resume;
@@ -473,13 +464,16 @@ pub fn grep<'a>(
                     window.push((file.to_owned(), entry));
                 }
                 if window.len() == files {
-                    page.scan(cached, &mut reuse, &mut window, files)?;
+                    page.scan(cached, &mut reuse, &mut window)?;
+                    if wide {
+                        files = (4 * files).min(cache::GATHERED);
+                    }
                 }
                 Ok(!page.more)
             },
         )?;
         if !page.more {
-            page.scan(cached, &mut reuse, &mut window, files)?;
+            page.scan(cached, &mut reuse, &mut window)?;
         }
         walked.insert(root);
     }
@@ -490,37 +484,28 @@ pub fn grep<'a>(
         items,
         more,
         skipped,
-        last_root,
-        last_file,
-        last_file_emitted,
-        last_offset,
-        last_line,
-        last_following,
-        last_file_done,
+        last_match,
+        last_position,
         last_emitted_skipped,
         ..
     } = page;
     let next = args::next_page(pos, items.len(), more);
     let next_resume = if more {
-        last_file.map(|file| {
+        last_match.map(|(file, root)| {
             let mut m = vec![
                 ("path".to_owned(), SdkValue::text(file)),
                 ("skipped".to_owned(), SdkValue::Int(last_emitted_skipped)),
             ];
-            if last_file_done {
-                m.push(("done".to_owned(), SdkValue::Bool(true)));
-            } else if let (Some(offset), Some(line)) = (last_offset, last_line) {
+            if let Some((offset, line, following)) = last_position {
                 m.push(("offset".to_owned(), SdkValue::Int(offset as i64)));
                 m.push(("line".to_owned(), SdkValue::Int(line as i64)));
-                if last_following > 0 {
-                    m.push(("following".to_owned(), SdkValue::Int(last_following as i64)));
+                if following > 0 {
+                    m.push(("following".to_owned(), SdkValue::Int(following as i64)));
                 }
             } else {
-                m.push(("skip".to_owned(), SdkValue::Int(last_file_emitted as i64)));
+                m.push(("done".to_owned(), SdkValue::Bool(true)));
             }
-            if let Some(root) = last_root {
-                m.push(("root".to_owned(), SdkValue::text(root)));
-            }
+            m.push(("root".to_owned(), SdkValue::text(root)));
             SdkValue::Map(m)
         })
     } else {
@@ -553,58 +538,63 @@ struct Page<'p> {
     skipped: i64,
     fold: bool,
     options: &'p grep::Options,
-    in_file_resume: Option<InFileResume>,
+    in_file_resume: Option<InFileResume<'p>>,
     active_root: String,
-    active_file: String,
-    active_file_seen: u64,
-    last_root: Option<String>,
-    last_file: Option<String>,
-    last_file_emitted: u64,
-    last_offset: Option<u64>,
-    last_line: Option<u64>,
-    last_following: usize,
-    last_file_done: bool,
+    /// The last file that contributed a row, and its search root.
+    last_match: Option<(String, String)>,
+    /// None means that file is finished, including a whole-file summary.
+    last_position: Option<Position>,
     last_emitted_skipped: i64,
 }
 
 impl Page<'_> {
     /// Scans `window`'s files in order until the page is full, their roots
-    /// read together; contents already scanned in this call are not read.
+    /// read a batch at a time as the scan comes to it, the batch before
+    /// dropped; contents already scanned in this call are not read.
     fn scan(
         &mut self,
         cached: &Cached,
         reuse: &mut search::Reuse,
         window: &mut Vec<(String, EntryFacts)>,
-        files: usize,
     ) -> Result<(), SdkRefusal> {
-        let mut ids: Vec<_> = window
+        let mut named = BTreeSet::new();
+        let ids: Vec<_> = window
             .iter()
             .map(|(_, entry)| entry.value.content_root)
-            .filter(|id| !reuse.kept(id))
+            .filter(|id| !reuse.kept(id) && named.insert(*id))
             .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut views = cached.roots(&ids, files)?;
+        let mut batches = cached.batched(&ids)?.into_iter();
+        // The contents not yet scanned, and the views read of the first.
+        let (mut unread, mut views) = (ids.iter().peekable(), Vec::new().into_iter());
         let (pattern, fold) = (self.pattern, self.fold);
         for (file, entry) in window.drain(..) {
             if self.more {
                 continue;
             }
-            self.active_file.clear();
-            self.active_file.push_str(&file);
-            self.active_file_seen = 0;
             let file_resume = self.in_file_resume.as_ref().and_then(|r| {
-                let root_ok = r
-                    .root
-                    .as_deref()
-                    .is_none_or(|root| root == self.active_root);
-                (root_ok && r.path == file).then_some((r.offset, r.line, r.following))
+                let root_ok = r.root.is_none_or(|root| root == self.active_root);
+                (root_ok && r.path == file).then_some(r.position)
             });
             if file_resume.is_some() {
                 self.in_file_resume = None;
             }
-            let view = views.remove(&entry.value.content_root);
-            let scan = if self.options.uses_literal_scan() {
+            let content = entry.value.content_root;
+            let mut view = None;
+            if unread.next_if_eq(&&content).is_some() {
+                if views.len() == 0 {
+                    let batch = batches.next().unwrap_or_default();
+                    views = cached.open(&ids[batch])?.into_iter();
+                }
+                view = views.next();
+            }
+            let absent = file_resume.is_none() && self.options.absent(view.as_ref());
+            if absent {
+                reuse.none(content);
+            }
+            let before = self.items.len();
+            let scan = if absent {
+                Ok(())
+            } else if self.options.uses_literal_scan() {
                 if let Some((start_offset, start_line, _)) = file_resume {
                     search::matches_from(
                         cached,
@@ -622,6 +612,8 @@ impl Page<'_> {
                         Ok(self.line(&file, n, line, 0))
                     })
                 }
+            } else if reuse.kept(&content) {
+                Ok(())
             } else {
                 let (start_offset, start_line, start_following) = file_resume.unwrap_or((0, 1, 0));
                 let mut count = 0;
@@ -644,12 +636,14 @@ impl Page<'_> {
                         }
                     },
                 );
-                if result.is_ok() && count > 0 {
+                if count > 0 && (result.is_ok() || matches!(&result, Err(e) if e.code == "Binary"))
+                {
                     let mut item = vec![("path", SdkValue::text(&file))];
                     if options.count {
                         item.push(("count", SdkValue::Int(count)));
                     }
                     self.push(
+                        &file,
                         SdkValue::Map(
                             item.into_iter()
                                 .map(|(key, value)| (key.to_owned(), value))
@@ -664,12 +658,14 @@ impl Page<'_> {
                 Err(e) if e.code == "Binary" => self.skipped += 1,
                 other => other?,
             }
-            if !self.more
-                && self.last_file.as_deref() == Some(file.as_str())
-                && self.last_root.as_deref() == Some(self.active_root.as_str())
-            {
-                self.last_file_done = true;
-                self.last_emitted_skipped = self.skipped;
+            // Lookahead can finish other files without admitting a row.
+            // Keep the position and skip count of the last admitted row.
+            if self.items.len() != before {
+                self.last_match = Some((file, self.active_root.clone()));
+                if !self.more {
+                    self.last_position = None;
+                    self.last_emitted_skipped = self.skipped;
+                }
             }
         }
         Ok(())
@@ -687,20 +683,21 @@ impl Page<'_> {
         if !line.matched {
             fields.push(("context".to_owned(), SdkValue::Bool(true)));
         }
-        self.push(SdkValue::Map(fields), Some((end_offset, n + 1, following)))
+        self.push(
+            file,
+            SdkValue::Map(fields),
+            Some((end_offset, n + 1, following)),
+        )
     }
 
-    fn push(&mut self, item: SdkValue, resume_pos: Option<(u64, u64, usize)>) -> bool {
+    fn push(&mut self, file: &str, item: SdkValue, position: Option<Position>) -> bool {
         if self.found < self.pos {
             self.found += 1;
-            self.active_file_seen += 1;
             return true;
         }
         let cost = facts::value_bytes(&item) + 1;
-        let (file, root) = (&self.active_file, &self.active_root);
         // The cursor this item would end the page with names its file and root.
-        let cursor = facts::value_bytes(&SdkValue::text(file.as_str()))
-            + facts::value_bytes(&SdkValue::text(root.as_str()));
+        let cursor = facts::text_bytes(file) + facts::text_bytes(&self.active_root);
         match args::admit(
             self.items.len(),
             self.limit,
@@ -720,25 +717,8 @@ impl Page<'_> {
             }
         }
         self.spent += cost;
-        self.active_file_seen += 1;
-        self.last_root = Some(self.active_root.clone());
-        self.last_file = Some(self.active_file.clone());
-        self.last_file_emitted = self.active_file_seen;
+        self.last_position = position;
         self.last_emitted_skipped = self.skipped;
-        match resume_pos {
-            Some((offset, line, following)) => {
-                self.last_offset = Some(offset);
-                self.last_line = Some(line);
-                self.last_following = following;
-                self.last_file_done = false;
-            }
-            None => {
-                self.last_offset = None;
-                self.last_line = None;
-                self.last_following = 0;
-                self.last_file_done = true;
-            }
-        }
         self.items.push(item);
         true
     }
@@ -767,7 +747,6 @@ pub fn glob<'a>(
     skeleton.extend(paging_fields());
     let room = room(skeleton);
     let (mut items, mut found, mut spent, mut more) = (Vec::new(), 0u64, 0, false);
-    let mut last_path: Option<String> = None;
     // Only the folders the pattern's literal leading folders allow.
     let top = super::super::root::found(snap, path, entry)?;
     let within = globs.leading();
@@ -797,7 +776,7 @@ pub fn glob<'a>(
             // The path answers twice on a page it ends: in its item and as
             // the cursor.
             let cost = facts::value_bytes(&item) + 1;
-            let cursor = facts::value_bytes(&SdkValue::text(file));
+            let cursor = facts::text_bytes(file);
             if !args::admit(items.len(), limit, spent, cost + cursor, room, || {
                 format!("path {file}")
             })? {
@@ -805,17 +784,12 @@ pub fn glob<'a>(
                 return Ok(false);
             }
             spent += cost;
-            last_path = Some(file.to_owned());
             items.push(item);
             Ok(true)
         },
     )?;
     let next = args::next_page(pos, items.len(), more);
-    let next_after = if more {
-        last_path.map(SdkValue::text).unwrap_or(SdkValue::Null)
-    } else {
-        SdkValue::Null
-    };
+    let next_after = next_text(&items, "path", more);
     let mut fields = header(snap, path);
     fields.extend([
         ("items", SdkValue::List(items)),

@@ -18,7 +18,7 @@ use crate::installed;
 use crate::support;
 use crate::view;
 
-use layerfs_content::compare::tree::{join, list_directory, TreeTable};
+use layerfs_content::filesystem::tree::entries::{join, list_directory, TreeTable};
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::inode_leaf::InodeKind;
 use layerfs_content::merge::ConflictKind;

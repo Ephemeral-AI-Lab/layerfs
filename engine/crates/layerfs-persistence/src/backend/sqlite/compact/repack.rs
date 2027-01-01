@@ -15,8 +15,8 @@
 //!
 //! Two files are written, both artifacts of this run that a failed or crashed
 //! run leaves for the next call to remove. The new packs and the moved
-//! locators go to the fresh `<store>.compact` file. The working set goes to
-//! the mark's visited scratch, `<store>.compact-visited`: [`plan`] adds the
+//! locators go to the run's fresh `.lfs-rebuild-*.db` file. The working set goes
+//! to the mark's `.lfs-rebuild-*.visited` scratch: [`plan`] adds the
 //! tables `repack`, `repack_kept` and `rewritten` there and deletes the
 //! planned packs from its `live_pack`; [`apply`] notes each pack it wrote in
 //! `rewritten`, where the verification reads them back in pack order. No

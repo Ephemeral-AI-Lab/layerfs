@@ -7,20 +7,21 @@
 //! Workspace control requests the daemon's control connection answers:
 //! Mount and Attach (`BOUND`, `READY <port> <dir>`); the client mount, flush
 //! and unmount are the helpers named by `LAYERFS_NFS_MOUNT`,
-//! `LAYERFS_NFS_FLUSH`, `LAYERFS_NFS_UNMOUNT` and `LAYERFS_NFS_FORCE`
-//! (`{port}`, `{dir}` replaced), as in the daemon. `LAYERFS_NFS_LOOKUPS` sets
-//! the export's reference bound. Then, whenever a trigger file appears:
+//! `LAYERFS_NFS_FLUSH` and `LAYERFS_NFS_FORCE`
+//! (`{port}`, `{export}`, `{dir}` replaced), as in the daemon; the mount
+//! helper must mount `127.0.0.1:{export}`, the only path the export accepts.
+//! `LAYERFS_NFS_LOOKUPS` sets the export's reference bound. Then, whenever a trigger file appears:
 //! `<work-dir>.status` prints the Status kernel block and the export's
 //! holdings (`STATUS …`); `<work-dir>.commit` runs a control Commit
 //! (`COMMITTED …`) and serves an independent view of the committed Branch
 //! read-only on `<view-port>` (`VIEW …`); `<work-dir>.unmount` runs a
-//! control Unmount without discard (`UNMOUNT …`), and on success stops.
+//! ticketed unmount that discards uncommitted changes, then stops on success.
 #[allow(dead_code)]
 #[path = "../tests/support/rig.rs"]
 mod rig;
 use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Helper, Mounter};
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request};
 use std::{net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
 
 fn main() {
@@ -47,9 +48,6 @@ fn main() {
     if let Some(mount) = helper("LAYERFS_NFS_MOUNT") {
         mounter.mount = mount;
     }
-    if let Some(unmount) = helper("LAYERFS_NFS_UNMOUNT") {
-        mounter.unmount = unmount;
-    }
     if let Some(force) = helper("LAYERFS_NFS_FORCE") {
         mounter.force = force;
     }
@@ -63,21 +61,18 @@ fn main() {
     }
     let service = rig.service(Arc::new(ExportServing::start(config)));
     let workspace = WorkspaceId::from_authority([41; 32]).unwrap();
-    let token = match service
-        .execute_control(&Request::Mount {
-            workspace,
-            branch: rig.branch,
-        })
-        .expect("Mount")
-        .reply
-    {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    println!("BOUND {token:?}");
-    let ready = match service.execute_control(&Request::Attach(token)) {
+    let (token, ready) = match service.execute_control(&Request::Mount {
+        workspace,
+        target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
+    }) {
         Ok(success) => match success.reply {
-            Reply::Ready(ready) => *ready,
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => (token, *ready),
             other => panic!("{other:?}"),
         },
         Err(failure) => {
@@ -94,9 +89,9 @@ fn main() {
                 .map(|s| s.reply)
             {
                 Ok(Reply::Status(status)) => println!(
-                    "STATUS phase={:?} work={:?} dirty_inodes={:?} held={:?}",
-                    status.kernel.as_ref().map(|k| k.phase),
-                    status.kernel.as_ref().and_then(|k| k.work),
+                    "STATUS mounted={:?} work={:?} dirty_inodes={:?} held={:?}",
+                    status.kernel.as_ref().map(|k| k.mounted),
+                    service.export_activity(token),
                     status.local.as_ref().map(|l| l.dirty_inodes),
                     service.export_held(token)
                 ),
@@ -106,19 +101,30 @@ fn main() {
         }
         if trigger("commit").exists() {
             let at = std::time::Instant::now();
-            let done = service.execute_control(&Request::Commit(CommitControl {
-                caller: None,
-                token,
-                force: false,
-                message: Some("a3 over nfs".into()),
-                expected: None,
-            }));
+            let done = service.execute_control(&Request::Commit(
+                CommitControl {
+                    caller: None,
+                    token,
+                    force: false,
+                    message: Some("a3 over nfs".into()),
+                    expected: None,
+                },
+                None,
+            ));
             let ms = at.elapsed().as_millis();
             match done {
                 Ok(success) => {
                     let kind = match &success.reply {
-                        Reply::Committed(_) => "Committed",
-                        Reply::MergeCommitted(_) => "MergeCommitted",
+                        Reply::Committed {
+                            merged: None,
+                            folded: false,
+                            ..
+                        } => "Committed",
+                        Reply::Committed {
+                            merged: Some(_),
+                            folded: false,
+                            ..
+                        } => "MergeCommitted",
                         Reply::Conflict(_) => "Conflict",
                         _ => "Other",
                     };
@@ -143,13 +149,10 @@ fn main() {
         if trigger("unmount").exists() {
             drop(std::fs::remove_file(trigger("unmount")));
             let held = service.export_held(token);
-            match service.execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: false,
-            })) {
+            match service.unmount(token) {
                 Ok(success) => {
                     println!("UNMOUNT {:?} held_before={held:?}", success.reply);
-                    if matches!(success.reply, Reply::Unmounted(_)) {
+                    if matches!(success.reply, Reply::ForceUnmounted(_)) {
                         break;
                     }
                 }

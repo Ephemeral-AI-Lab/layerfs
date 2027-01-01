@@ -1,10 +1,10 @@
 //! `lima`'s adapter.
-use super::{create, daemon_forward, guest, remove, start, status, stop};
+use super::{create, guest, remove, start, status, stop};
 use crate::platform::adapter::Adapter;
 use crate::platform::error::MachineError;
 use crate::setup::guest::Guest;
 use crate::setup::probe::{macos_missing, tool_version};
-use crate::setup::spec::{Bundle, Forward, NameLimit, Running, Spec, Tools};
+use crate::setup::spec::{Bundle, NameLimit, Running, Spec, Tools};
 use crate::setup::Status;
 use crate::table::profile::HostOs;
 use crate::table::reach::Loopback;
@@ -52,8 +52,5 @@ impl Adapter for Lima {
     }
     fn loopback(&self, _spec: &Spec) -> Loopback {
         Loopback::Apart(HOST_NAME.to_owned())
-    }
-    fn forward(&self, spec: &Spec, guest_port: u16) -> Result<Forward, MachineError> {
-        daemon_forward(spec, guest_port)
     }
 }

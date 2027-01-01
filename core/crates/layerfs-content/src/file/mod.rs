@@ -19,13 +19,13 @@ pub use content::{
     ConstructedFile, FileContent,
 };
 pub use edit::{
-    apply_edits, apply_indexed_edits_view, Edit, EditCounters, EditRecordApply, EditRecordChange,
-    EditRecordExpected, EditRecordKey, EditRequest, EditSequence, EditSource, IndexedEditBacking,
-    IndexedEditRequest, IndexedEditSource, IndexedRecordPage,
+    apply_indexed_edits_view, Edit, EditCounters, EditSequence, IndexedEditRequest,
+    IndexedEditSource,
 };
 pub use mapping::{Extent, ExtentBuilder, ExtentCursor, PredecessorBase, ReadCounters};
 pub use read::{content_digest, read_all, read_all_bounded, read_range};
 pub use runs::{
-    construct_runs, construct_runs_with_predecessor, FileRun, FileRuns, RunConstruction,
+    construct_next_whole, construct_runs, construct_runs_with_predecessor, FileRun, FileRuns,
+    RunConstruction,
 };
 pub use view::FileView;

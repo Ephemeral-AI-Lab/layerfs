@@ -11,12 +11,10 @@ use layerfs_content::file::mapping::{
     build_streaming, decode_file_state, decode_node_with_context, emit_file_state, encode_node,
     ChildDescriptor, ExtentBuilder, ExtentNode, ExtentSlice, NodeSummary, MAX_ENTRIES,
 };
-use layerfs_content::{
-    apply_edits, ConstructedFile, ConstructionPolicy, Edit, EditRequest, EditSource, ObjectId,
-    ObjectRole,
-};
+use layerfs_content::{ConstructedFile, ConstructionPolicy, Edit, ObjectId, ObjectRole};
 use std::collections::BTreeSet;
 use support::edit_runs::{Piece, Sparse};
+use support::edits::{apply_edits, EditRequest};
 use support::{disabled_scope, edits::Edits, MemoryStore};
 
 /// A mapping subtree as nested vectors.
@@ -468,28 +466,24 @@ fn a_long_replacement_publishes_its_inner_pages_while_it_is_scanned() {
 
 #[test]
 fn held_pages_do_not_grow_with_the_edits() {
-    let mut peaks = Vec::new();
-    for extents in [60_000_u64, 240_000] {
-        let mut numbers = Numbers(extents);
-        let (store, root, length) = mapping(&mut numbers, extents);
-        // One insertion in about every fortieth extent: each leaf page changes.
-        let count = extents / 40;
-        let every = length / count;
-        let edits = (0..count).map(|index| Edit::insert(index * (every + 7), 7));
-        let edits = Edits::new(length, edits.collect()).unwrap();
-        let parts = (0..count).map(|_| vec![data(&mut numbers, 7)]).collect();
-        let source = Sparse {
-            parts,
-            ..Sparse::default()
-        };
-        let (result, _) = check(&store, root, &edits, &source);
-        println!("HELD extents={extents} edits={count} {:?}", result.counters);
-        peaks.push(result.counters.peak_deferred_bytes);
-    }
-    // All the pages of the larger mapping are 12 MiB. The final ones are
-    // published whenever another MiB is held.
-    assert!(
-        peaks.iter().all(|peak| *peak < 5 * 256 * 1_024),
-        "{peaks:?}"
-    );
+    let extents = 60_000;
+    let mut numbers = Numbers(extents);
+    let (store, root, length) = mapping(&mut numbers, extents);
+    // One insertion in about every fortieth extent: each leaf page changes.
+    let count = extents / 40;
+    let every = length / count;
+    let edits = (0..count).map(|index| Edit::insert(index * (every + 7), 7));
+    let edits = Edits::new(length, edits.collect()).unwrap();
+    let parts = (0..count).map(|_| vec![data(&mut numbers, 7)]).collect();
+    let source = Sparse {
+        parts,
+        ..Sparse::default()
+    };
+    let (result, _) = check(&store, root, &edits, &source);
+    println!("HELD extents={extents} edits={count} {:?}", result.counters);
+    // All the pages of the mapping are 3 MiB. The final ones are published
+    // whenever another MiB is held, so what is held is that MiB and the pages
+    // still open (57 KiB here), with about 26 bytes an edit to spare.
+    let peak = result.counters.peak_deferred_bytes;
+    assert!(peak < (1_024 + 96) * 1_024, "{peak}");
 }

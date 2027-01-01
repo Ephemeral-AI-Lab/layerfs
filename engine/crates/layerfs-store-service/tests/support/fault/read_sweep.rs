@@ -1,7 +1,9 @@
 //! The fault sweep the `sdk_read_fault_rh_*` binaries run (#818 lane RH):
 //! one SDK read call on PostgreSQL through [`FaultProxy`], first clean (to
-//! count the `K` server messages it causes), then once per message `N` in
-//! `0..K` with one fault injected at `N`. The call is `file.stat` of a visible
+//! count the `K` server messages it causes), then once per message `N` that
+//! `fault_proxy::steps` picks of them, with one fault injected at `N`; every
+//! faulted run is checked to send the clean run's messages up to `N`. The
+//! call is `file.stat` of a visible
 //! path on Branch `work` of a project that holds a `project.hide_path`
 //! marker, on a newly opened Store service (cold: the control reader
 //! connects and prepares inside the window), so the window holds every
@@ -27,7 +29,7 @@
 //!
 //! At the end no backend of the Store is left idle in a transaction.
 use super::adversary::{self, Service, TestStore};
-use super::fault_proxy::{Fault, FaultProxy};
+use super::fault_proxy::{assert_reached, steps, Fault, FaultProxy, Take};
 use layerfs_persistence::StoreSelection;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
@@ -59,8 +61,8 @@ fn outcome(result: &Result<SdkValue, SdkRefusal>) -> String {
     }
 }
 
-/// The sweep: `fault` at every server message of the cold `file.stat`.
-pub fn sweep(tag: &str, fault: Fault) {
+/// The sweep: `fault` at every step of the cold `file.stat`.
+pub fn sweep(tag: &str, fault: Fault, take: Take) {
     let Some(store) = TestStore::postgres(tag, SEED) else {
         return;
     };
@@ -92,7 +94,8 @@ pub fn sweep(tag: &str, fault: Fault) {
     ] {
         let tag = format!("{tag}_{shape}");
         let call = |service: &Service| stat(service, named);
-        sweep_one(&tag, fault, &store, &proxy, &selection, &call, expected);
+        let faults = (fault, take);
+        sweep_one(&tag, faults, &store, &proxy, &selection, &call, expected);
     }
     let _ = adversary::tmp;
 }
@@ -111,7 +114,7 @@ fn blame(service: &Service) -> Result<SdkValue, SdkRefusal> {
 }
 
 /// The sweep over a cold `file.blame` whose walk reads windows (#818 H4).
-pub fn sweep_blame(tag: &str, fault: Fault) {
+pub fn sweep_blame(tag: &str, fault: Fault, take: Take) {
     let Some(store) = TestStore::postgres(tag, SEED) else {
         return;
     };
@@ -138,14 +141,16 @@ pub fn sweep_blame(tag: &str, fault: Fault) {
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, proxied) = FaultProxy::start(&url);
     let selection = store.selection_via(&proxied);
-    sweep_one(tag, fault, &store, &proxy, &selection, &blame, expected);
+    let faults = (fault, take);
+    sweep_one(tag, faults, &store, &proxy, &selection, &blame, expected);
     let _ = adversary::tmp;
 }
 
-/// One call shape's sweep: the clean run, then `fault` at every message.
+/// One call shape's sweep: the clean run, then `fault` at the steps that `take`
+/// takes.
 fn sweep_one(
     tag: &str,
-    fault: Fault,
+    (fault, take): (Fault, Take),
     store: &TestStore,
     proxy: &FaultProxy,
     selection: &StoreSelection,
@@ -156,24 +161,25 @@ fn sweep_one(
     let service = Service::open(store, selection.clone());
     proxy.arm(None);
     let clean = call(&service);
-    let window = proxy.disarm();
+    let flight = proxy.disarm();
     assert_eq!(clean.as_ref().ok(), Some(&expected), "the clean answer");
     service.stop();
-    let k = window.seen;
-    let kinds: String = window.log.iter().map(|(_, kind)| *kind).collect();
+    let k = flight.seen;
+    let kinds: String = flight.log.iter().map(|(_, kind)| *kind).collect();
     println!(
         "READ_FAULT_FLIGHT {{\"tag\":\"{tag}\",\"fault\":\"{fault:?}\",\"K\":{k},\"kinds\":\"{kinds}\"}}"
     );
     assert!(k > 0, "the call sends something");
 
-    let mut states = std::collections::BTreeMap::<String, u64>::new();
-    for n in 0..k {
+    let mut states = std::collections::BTreeMap::<String, Vec<u64>>::new();
+    for n in take.of(tag, steps(&flight.log, fault)) {
         let name = format!("n{n}");
         let service = Service::open(store, selection.clone());
         proxy.arm(Some((n, fault)));
         let armed = call(&service);
         let window = proxy.disarm();
         assert!(window.fired.is_some(), "{name}: the fault fired");
+        assert_reached(&flight.log, &window.log, n, &name);
         match &armed {
             Ok(answer) => assert_eq!(answer, &expected, "{name}: an answer is the clean one"),
             Err(refusal) => assert!(
@@ -191,7 +197,7 @@ fn sweep_one(
             outcome(&again)
         );
         service.abandon();
-        *states.entry(outcome(&armed)).or_default() += 1;
+        states.entry(outcome(&armed)).or_default().push(n);
     }
     let fresh = store.open();
     assert_eq!(call(&fresh).ok(), Some(expected), "a fresh service answers");

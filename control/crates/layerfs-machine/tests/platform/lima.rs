@@ -73,6 +73,7 @@ fn create_writes_a_vz_template_with_the_data_disk_and_no_home_mount() {
 #[test]
 fn a_create_that_fails_before_the_vm_exists_removes_its_disk() {
     if HostOs::current() != HostOs::Macos {
+        eprintln!("NOT_RUN: a Lima machine needs a macOS host");
         return;
     }
     let scratch = lima("lima-fail");
@@ -120,6 +121,7 @@ fn a_restarted_guest_ends_only_the_bundle_s_worker() {
     // launch script's own shell, whose text holds "layerfs", and it killed
     // itself (exit 143)
     if HostOs::current() != HostOs::Macos {
+        eprintln!("NOT_RUN: a Lima machine needs a macOS host");
         return;
     }
     let scratch = Scratch::new("lima-relaunch");
@@ -155,6 +157,7 @@ exit 0"#,
 #[test]
 fn an_image_url_or_path_replaces_the_default_image() {
     if HostOs::current() != HostOs::Macos {
+        eprintln!("NOT_RUN: a Lima machine needs a macOS host");
         return;
     }
     let scratch = lima("lima-image");

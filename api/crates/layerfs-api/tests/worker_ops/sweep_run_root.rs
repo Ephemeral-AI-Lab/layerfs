@@ -98,7 +98,7 @@ fn started(root: &Path, id: &str, folder: &Path, pid: u32) {
         &SdkValue::map([
             ("v", SdkValue::Int(disk::RECORD_VERSION)),
             ("name", t(id)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t(id)),
             ("runtime", t("process")),
@@ -170,7 +170,7 @@ fn the_run_root_sweep_removes_orphans_and_keeps_what_is_owned() {
         &SdkValue::map([
             ("v", SdkValue::Int(disk::RECORD_VERSION)),
             ("name", t("soon")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ]),
     )

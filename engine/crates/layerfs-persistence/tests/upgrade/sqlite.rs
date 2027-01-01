@@ -1,8 +1,10 @@
-//! `store upgrade` on SQLite (#804 §5.1), engine level, on copies of the
-//! frozen fixtures old builds captured (schema 2 and 3, each variant): the golden upgrade (A),
-//! a working Store afterwards (B), the exact schema (D), refusals that
-//! change nothing (F), cancel in each phase (H), the counts (J, in-process
-//! part) and the two SQLite behaviours the run rests on (L).
+//! `store upgrade` on SQLite (#804 §5.1), engine level. This release ships
+//! no SQLite step, so the run is tested through the small step of
+//! `support/small_step.rs`: the golden upgrade (A), refusals that change
+//! nothing (F), cancel in each phase (H), the counts (J, in-process part) and
+//! the two SQLite behaviours the run rests on (L). On the frozen format 5
+//! fixtures, Stores an earlier release upgraded: a working Store (B) and the
+//! exact schema (D). A Store written before LayerFS 2.0.0 is refused as it is.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::support;
 
@@ -18,12 +20,70 @@ use layerfs_persistence::{read_heads, PersistenceConfig, SqliteHandles, SqlitePe
 use rusqlite::Connection;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use support::small_step::{self, NEW, OLD, STATEMENTS, VARIANT};
 use support::upgrade::{
-    fixtures, manifest_branches, sqlite_fixture_copy, sqlite_v2_copy, steps, store_state, unhex,
-    SQLITE_FIXTURES, SQLITE_V2,
+    fixtures, manifest_branches, sqlite_fixture_copy, store_state, unhex, SQLITE_FIXTURES,
 };
 use support::Temp;
 
+/// A Store of the small step's made-up format 4.
+fn old_copy(dir: &Path) -> std::path::PathBuf {
+    small_step::old_copy(dir, SQLITE_FIXTURES[0])
+}
+
+/// Closing a raw descriptor must not release the upgrade's POSIX locks.
+#[test]
+fn format_read_preserves_upgrade_lock() {
+    const PROBE: &str = "LAYERFS_TEST_UPGRADE_PROBE";
+    if let Some(path) = std::env::var_os(PROBE) {
+        let db =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let err = db
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        return;
+    }
+    let temp = Temp::new("format-upgrade-lock");
+    let path = old_copy(temp.path());
+    let alias = temp.path().join("alias");
+    std::fs::hard_link(&path, &alias).unwrap();
+    let other = Temp::new("independent-format");
+    let independent = old_copy(other.path());
+    let locked = || {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("format_read_preserves_upgrade_lock")
+            .env(PROBE, &path)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let request = UpgradeRequest {
+        cancel: &AtomicBool::new(false),
+        failpoint: None,
+    };
+    let mut checked = false;
+    small_step::upgrade(&path, &request, &mut |phase| {
+        if phase == "convert" {
+            locked();
+            let evidence = sqlite_format(&path);
+            assert!(matches!(sqlite_format(&alias), Err(UpgradeError::Busy(_))));
+            sqlite_format(&independent).unwrap();
+            locked();
+            assert!(matches!(evidence, Err(UpgradeError::Busy(_))));
+            checked = true;
+        }
+    })
+    .unwrap();
+    assert!(checked);
+    sqlite_format(&path).unwrap();
+}
+
+/// The upgrade through the small step.
 fn run(
     path: &Path,
     cancel: &AtomicBool,
@@ -34,7 +94,7 @@ fn run(
 ) {
     let mut phases = Vec::new();
     let request = UpgradeRequest { cancel, failpoint };
-    let answer = upgrade_sqlite(path, &request, &mut |p| phases.push(p));
+    let answer = small_step::upgrade(path, &request, &mut |p| phases.push(p));
     (answer, phases)
 }
 
@@ -76,17 +136,17 @@ fn ids(path: &Path) -> Vec<Vec<u8>> {
 
 #[test]
 fn golden_upgrade_keeps_every_head_and_commit() {
-    for (variant, folder, from) in SQLITE_FIXTURES {
-        golden(variant, folder, from);
+    for folder in SQLITE_FIXTURES {
+        golden(folder);
     }
 }
 
-fn golden(variant: &str, folder: &str, from: i64) {
+fn golden(folder: &str) {
     let temp = Temp::new("upgrade-golden");
-    let path = sqlite_fixture_copy(temp.path(), folder);
-    let evidence = sqlite_format_evidence(&path).unwrap();
-    assert_eq!(evidence.variant.as_deref(), Some(variant));
-    assert_eq!(sqlite_format(&path).unwrap().status, FormatStatus::Outdated);
+    let path = small_step::old_copy(temp.path(), folder);
+    let evidence = small_step::evidence(&path).unwrap();
+    assert_eq!(evidence.variant.as_deref(), Some(VARIANT));
+    assert_eq!(evidence.format.status, FormatStatus::Outdated);
     let heads = read_heads(&path).unwrap();
     let before_ids = ids(&path);
     let started = std::time::Instant::now();
@@ -94,8 +154,8 @@ fn golden(variant: &str, folder: &str, from: i64) {
     let report = answer.expect("upgraded");
     eprintln!("upgrade took {:?}", started.elapsed());
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
-    assert_eq!((report.format_before, report.format_after), (from, 5));
-    assert_eq!(report.steps, steps(from, 5));
+    assert_eq!((report.format_before, report.format_after), (4, 5));
+    assert_eq!(report.steps, ["4->5"]);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
     assert_eq!(report.work.write_transactions, 1);
     assert_eq!(phases, SQLITE_PHASES.to_vec());
@@ -110,11 +170,81 @@ fn golden(variant: &str, folder: &str, from: i64) {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(raw_version, 102);
+    assert_eq!(raw_version, NEW);
+    answers_manifest(&path, folder);
+    changes_nothing_again(&path, |path| run(path, &AtomicBool::new(false), None));
+}
 
-    // The current build opens it and answers every head and Commit the old
-    // build named at capture.
-    let handles = SqliteHandles::open_read_only(config(&path), &binding(&path), [1; 32]).unwrap();
+/// A format 5 Store an earlier release upgraded or wrote is current: `store
+/// upgrade` changes nothing, and every head and Commit the old build named is
+/// there.
+#[test]
+fn a_store_an_earlier_release_upgraded_is_current_and_keeps_everything() {
+    for folder in SQLITE_FIXTURES {
+        let temp = Temp::new("upgrade-current");
+        let path = sqlite_fixture_copy(temp.path(), folder);
+        let format = sqlite_format(&path).unwrap();
+        assert_eq!(
+            (format.version, format.status),
+            (Some(5), FormatStatus::Current)
+        );
+        answers_manifest(&path, folder);
+        changes_nothing_again(&path, shipped);
+    }
+}
+
+/// `upgrade_sqlite` itself, with the phases it sent.
+fn shipped(
+    path: &Path,
+) -> (
+    Result<layerfs_persistence::upgrade::UpgradeReport, UpgradeError>,
+    Vec<&'static str>,
+) {
+    let mut phases = Vec::new();
+    let request = UpgradeRequest {
+        cancel: &AtomicBool::new(false),
+        failpoint: None,
+    };
+    let answer = upgrade_sqlite(path, &request, &mut |p| phases.push(p));
+    (answer, phases)
+}
+
+/// A Store written before LayerFS 2.0.0 (SQLite 2 to 4) is refused by
+/// `store upgrade` with the words its open is refused with: which release
+/// upgrades it. Its format still reads, and the file is as it was.
+#[test]
+fn a_store_written_before_2_0_is_refused_with_the_release_that_upgrades_it() {
+    for (user_version, schema) in [(36, 2), (44, 2), (56, 3), (64, 3), (76, 4), (84, 4)] {
+        let temp = Temp::new("upgrade-before-2-0");
+        let path = sqlite_fixture_copy(temp.path(), SQLITE_FIXTURES[0]);
+        raw(&path, &format!("PRAGMA user_version={user_version}"));
+        let state = store_state(&path);
+        let format = sqlite_format(&path).unwrap();
+        assert_eq!(
+            (format.version, format.status),
+            (Some(schema), FormatStatus::Unsupported)
+        );
+        let (answer, phases) = shipped(&path);
+        let Err(UpgradeError::Unsupported(text)) = answer else {
+            panic!("{user_version}: {answer:?}")
+        };
+        assert!(
+            text.starts_with(&format!("SQLite Store schema version {schema} ("))
+                && text.contains(layerfs_persistence::OLD_STORE_UPGRADER)
+                && text.contains(layerfs_persistence::GC_INTENT_COMMIT) == (schema == 2)
+                && layerfs_persistence::outdated_store(&text) == Some(&text)
+                && layerfs_persistence::store_before_2_0(&text),
+            "{text}"
+        );
+        assert_eq!(phases, ["check"]);
+        assert_eq!(store_state(&path), state, "{user_version}: changed");
+    }
+}
+
+/// The current build opens the Store at `path` and answers every head and
+/// Commit the old build named when it captured `folder`.
+fn answers_manifest(path: &Path, folder: &str) {
+    let handles = SqliteHandles::open_read_only(config(path), &binding(path), [1; 32]).unwrap();
     let manifest = manifest_branches(&fixtures().join(folder).join("manifest.json"));
     assert!(!manifest.is_empty());
     for (project, branch, head, commits) in manifest {
@@ -160,25 +290,34 @@ fn golden(variant: &str, folder: &str, from: i64) {
             assert!(present, "{project}/{branch} {id}");
         }
     }
-    drop(handles);
+}
 
-    // A second upgrade changes nothing. (The read-only open above left its
-    // empty `-wal` and `-shm`, which a last close may remove: the Store file
-    // is what must not change.)
-    let state = support::upgrade::sha256_file(&path);
-    let (again, phases) = run(&path, &AtomicBool::new(false), None);
+/// `upgrade` of a current Store changes nothing. (An earlier read-only open
+/// leaves its empty `-wal` and `-shm`, which a last close may remove: the
+/// Store file is what must not change.)
+fn changes_nothing_again(
+    path: &Path,
+    upgrade: impl Fn(
+        &Path,
+    ) -> (
+        Result<layerfs_persistence::upgrade::UpgradeReport, UpgradeError>,
+        Vec<&'static str>,
+    ),
+) {
+    let state = support::upgrade::sha256_file(path);
+    let (again, phases) = upgrade(path);
     let again = again.unwrap();
     assert_eq!(again.outcome, UpgradeOutcome::Current);
     assert_eq!((again.format_before, again.format_after), (5, 5));
     assert!(again.steps.is_empty());
     assert_eq!(again.work.write_transactions, 0);
     assert_eq!(phases, vec!["check"]);
-    assert_eq!(support::upgrade::sha256_file(&path), state);
+    assert_eq!(support::upgrade::sha256_file(path), state);
 }
 
 #[test]
 fn upgraded_store_takes_commits_with_an_attempt_and_a_caller_and_passes_the_doctor() {
-    for (_, folder, _) in SQLITE_FIXTURES {
+    for folder in SQLITE_FIXTURES {
         works(folder);
     }
 }
@@ -186,7 +325,6 @@ fn upgraded_store_takes_commits_with_an_attempt_and_a_caller_and_passes_the_doct
 fn works(folder: &str) {
     let temp = Temp::new("upgrade-works");
     let path = sqlite_fixture_copy(temp.path(), folder);
-    run(&path, &AtomicBool::new(false), None).0.unwrap();
     let binding = binding(&path);
     let doctor = SqliteHandles::open_diagnostic(&path, &binding, [1; 32])
         .expect("the doctor's open admits it");
@@ -254,40 +392,36 @@ fn works(folder: &str) {
 
 #[test]
 fn the_upgraded_schema_is_the_frozen_target() {
-    for (variant, folder, _) in SQLITE_FIXTURES {
-        exact_schema(variant, folder);
+    for folder in SQLITE_FIXTURES {
+        let temp = Temp::new("upgrade-schema");
+        exact_schema(folder, &sqlite_fixture_copy(temp.path(), folder));
+        // and what the run leaves
+        let temp = Temp::new("upgrade-schema");
+        let path = small_step::old_copy(temp.path(), folder);
+        run(&path, &AtomicBool::new(false), None).0.unwrap();
+        exact_schema(folder, &path);
     }
 }
 
-fn exact_schema(variant: &str, folder: &str) {
-    let temp = Temp::new("upgrade-schema");
-    let path = sqlite_fixture_copy(temp.path(), folder);
-    run(&path, &AtomicBool::new(false), None).0.unwrap();
-    let c = Connection::open(&path).unwrap();
+fn exact_schema(folder: &str, path: &Path) {
+    let c = Connection::open(path).unwrap();
     let sql = |name: &str| -> String {
         c.query_row("SELECT sql FROM sqlite_schema WHERE name=?1", [name], |r| {
             r.get(0)
         })
         .unwrap()
     };
-    // Step 3 -> 4 appends `author` as the last column, after whichever
-    // order schema 3 had: a fresh schema-3 Store's `attempt, history_serial`
-    // (variant `3`) or the `history_serial, attempt` step 2 -> 3 appended.
-    // Step 4 -> 5 renames it in place, so `caller` ends the table the same
-    // way. On a schema-4 fixture the rename leaves it where schema 4 had
-    // `author`: before the foreign keys, after `history_serial` (variant
-    // `4`) or after the appended `attempt` (variant `4-upgraded`).
+    // the upgrade from format 2 appended `attempt` and then `author`, which
+    // format 5 renamed `caller` in place; a new Store (`sqlite/v5` itself) has
+    // `attempt` before `history_serial`
     let caller = "caller TEXT CHECK(caller IS NULL OR length(CAST(caller AS BLOB)) BETWEEN 1 AND 255),\n    FOREIGN KEY";
-    let before = match variant {
-        "3" => "attempt BLOB CHECK(attempt IS NULL OR length(attempt)=16),\n    history_serial INTEGER NOT NULL DEFAULT 0, ",
-        "4" => "history_serial INTEGER NOT NULL DEFAULT 0,\n    ",
-        _ => "history_serial INTEGER NOT NULL DEFAULT 0, attempt BLOB CHECK(attempt IS NULL OR length(attempt)=16), ",
-    };
+    let before = "history_serial INTEGER NOT NULL DEFAULT 0, attempt BLOB CHECK(attempt IS NULL OR length(attempt)=16), ";
     let commit = sql("commit");
-    assert!(
-        commit.contains(&format!("{before}{caller}")),
-        "{folder}: {commit}"
-    );
+    let upgraded = commit.contains(&format!("{before}{caller}"));
+    assert_eq!(upgraded, folder != "sqlite/v5", "{folder}: {commit}");
+    let attempt = commit.find("attempt BLOB").unwrap();
+    let serial = commit.find("history_serial INTEGER").unwrap();
+    assert_eq!(attempt > serial, upgraded, "{folder}: {commit}");
     assert_eq!(
         sql("commit_attempt"),
         "CREATE UNIQUE INDEX commit_attempt ON \"commit\"(attempt) WHERE attempt IS NOT NULL"
@@ -295,10 +429,7 @@ fn exact_schema(variant: &str, folder: &str) {
     for table in ["store_policy", "history_meta"] {
         let text = sql(table);
         assert!(
-            text.contains("CHECK(schema_version=102)")
-                && !text.contains("=42)")
-                && !text.contains("=62)")
-                && !text.contains("=82)"),
+            text.contains("CHECK(schema_version=102)") && !text.contains("=82)"),
             "{text}"
         );
     }
@@ -343,7 +474,7 @@ fn exact_schema(variant: &str, folder: &str) {
 /// `matches` says, leaving the file and sidecars byte-identical.
 fn refused(tag: &str, edit: &str, matches: impl Fn(&UpgradeError) -> bool) -> UpgradeError {
     let temp = Temp::new(tag);
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     if !edit.is_empty() {
         raw(&path, edit);
     }
@@ -382,8 +513,15 @@ fn refusals_change_nothing() {
         };
         assert!(text.contains(word), "{tag}: {text}");
         assert!(!text.contains("outdated"), "{tag}: {text}");
+        // a newer Store is opened by a newer build; the others are kept (#1706)
+        let kept = text.ends_with("; keep its file for a LayerFS version that reads it");
+        assert_eq!(kept, version != 122, "{tag}: {text}");
     }
-    refused("upgrade-foreign", "PRAGMA application_id=7", unsupported);
+    let foreign = refused("upgrade-foreign", "PRAGMA application_id=7", unsupported);
+    let UpgradeError::Unsupported(text) = foreign else {
+        unreachable!()
+    };
+    assert!(!text.contains("keep"), "{text}");
     refused(
         "upgrade-intent",
         "INSERT INTO gc_intent(op_id,kind,scope_kind,scope_id,state,uncertain,updated_ms) \
@@ -395,7 +533,7 @@ fn refusals_change_nothing() {
 #[test]
 fn another_open_connection_is_in_use_and_a_held_lane_is_busy() {
     let temp = Temp::new("upgrade-holders");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     let state = store_state(&path);
     {
         let other = Connection::open(&path).unwrap();
@@ -488,14 +626,14 @@ fn live_intents(path: &Path) -> Vec<(String, Option<String>, i64)> {
 #[test]
 fn provably_dead_intents_are_settled_and_the_upgrade_proceeds() {
     let temp = Temp::new("upgrade-settle-dead");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     let stale = format!("pid:1@0@ns:{}", namespace());
     insert_intent(&path, &stale, "boot:1:settled", 0);
     let report = run(&path, &AtomicBool::new(false), None)
         .0
         .expect("the upgrade proceeds over a provably dead intent");
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
-    assert_eq!(report.format_before, 2);
+    assert_eq!(report.format_before, 4);
     assert_eq!(
         report.format_after,
         layerfs_persistence::upgrade::SQLITE_LATEST
@@ -519,7 +657,7 @@ fn provably_dead_intents_are_settled_and_the_upgrade_proceeds() {
 #[test]
 fn a_vanished_or_reused_pid_on_this_boot_is_settled() {
     let temp = Temp::new("upgrade-settle-pid");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     let mut child = std::process::Command::new("true").spawn().unwrap();
     let gone = child.id();
     child.wait().unwrap();
@@ -557,7 +695,7 @@ fn a_vanished_or_reused_pid_on_this_boot_is_settled() {
 #[test]
 fn a_live_owner_intent_still_refuses_and_nothing_is_settled() {
     let temp = Temp::new("upgrade-live-owner");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     insert_intent(
         &path,
         &format!("pid:1@0@ns:{}", namespace()),
@@ -587,7 +725,7 @@ fn a_live_owner_intent_still_refuses_and_nothing_is_settled() {
 #[test]
 fn an_uncertain_intent_is_never_settled_by_the_upgrade() {
     let temp = Temp::new("upgrade-uncertain");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     insert_intent(
         &path,
         &format!("pid:1@0@ns:{}", namespace()),
@@ -610,7 +748,7 @@ fn an_uncertain_intent_is_never_settled_by_the_upgrade() {
 #[test]
 fn an_unreadable_intent_refuses_busy_and_is_named() {
     let temp = Temp::new("upgrade-unreadable");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     let c = Connection::open(&path).unwrap();
     c.execute(
         "INSERT INTO gc_intent(op_id,kind,scope_kind,scope_id,workspace,state,uncertain,updated_ms) \
@@ -631,19 +769,19 @@ fn an_unreadable_intent_refuses_busy_and_is_named() {
 
 #[test]
 fn a_cancel_in_each_phase_before_commit_changes_nothing_and_at_commit_is_too_late() {
-    for ((_, folder), at) in SQLITE_V2
+    for (folder, at) in SQLITE_FIXTURES
         .iter()
-        .flat_map(|fixture| SQLITE_PHASES.iter().map(move |at| (*fixture, *at)))
+        .flat_map(|folder| SQLITE_PHASES.iter().map(move |at| (*folder, *at)))
     {
         let temp = Temp::new("upgrade-cancel");
-        let path = sqlite_fixture_copy(temp.path(), folder);
+        let path = small_step::old_copy(temp.path(), folder);
         let state = store_state(&path);
         let cancel = AtomicBool::new(false);
         let request = UpgradeRequest {
             cancel: &cancel,
             failpoint: None,
         };
-        let answer = upgrade_sqlite(&path, &request, &mut |p| {
+        let answer = small_step::upgrade(&path, &request, &mut |p| {
             if p == at {
                 cancel.store(true, Ordering::SeqCst);
             }
@@ -659,19 +797,19 @@ fn a_cancel_in_each_phase_before_commit_changes_nothing_and_at_commit_is_too_lat
 
 #[test]
 fn a_failpoint_after_each_statement_before_commit_rolls_back() {
-    // Statements: BEGIN, step 2 -> 3's eleven, step 3 -> 4's ten, step
-    // 4 -> 5's ten, COMMIT (33).
-    for (n, (_, folder)) in (1..=32).flat_map(|n| SQLITE_V2.map(|f| (n, f))) {
+    for (n, folder) in (1..STATEMENTS).flat_map(|n| SQLITE_FIXTURES.map(|f| (n, f))) {
         let temp = Temp::new("upgrade-failpoint");
-        let path = sqlite_fixture_copy(temp.path(), folder);
+        let path = small_step::old_copy(temp.path(), folder);
         let state = store_state(&path);
         let error = run(&path, &AtomicBool::new(false), Some(n)).0.unwrap_err();
         assert_eq!(error, UpgradeError::Failed(format!("failpoint {n}")));
         assert_eq!(store_state(&path), state, "failpoint {n}");
     }
     let temp = Temp::new("upgrade-failpoint");
-    let path = sqlite_v2_copy(temp.path());
-    let error = run(&path, &AtomicBool::new(false), Some(33)).0.unwrap_err();
+    let path = old_copy(temp.path());
+    let error = run(&path, &AtomicBool::new(false), Some(STATEMENTS))
+        .0
+        .unwrap_err();
     assert!(matches!(error, UpgradeError::Unknown(_)), "{error:?}");
     assert_eq!(sqlite_format(&path).unwrap().version, Some(5));
 }
@@ -679,10 +817,17 @@ fn a_failpoint_after_each_statement_before_commit_rolls_back() {
 #[test]
 fn format_evidence_names_the_variant() {
     let temp = Temp::new("upgrade-evidence");
-    let path = sqlite_v2_copy(temp.path());
-    let evidence = sqlite_format_evidence(&path).unwrap();
-    assert_eq!((evidence.raw, evidence.variant.as_deref()), (42, Some("d")));
+    let path = old_copy(temp.path());
+    let evidence = small_step::evidence(&path).unwrap();
+    assert_eq!(
+        (evidence.raw, evidence.variant.as_deref()),
+        (OLD, Some(VARIANT))
+    );
     assert_eq!(evidence.format.status, FormatStatus::Outdated);
+    // this release has no step from it
+    let evidence = sqlite_format_evidence(&path).unwrap();
+    assert_eq!((evidence.raw, evidence.variant), (OLD, None));
+    assert_eq!(evidence.format.status, FormatStatus::Unsupported);
     raw(&path, "PRAGMA user_version=122");
     let newer = sqlite_format(&path).unwrap();
     assert_eq!(
@@ -715,7 +860,7 @@ fn format_evidence_names_the_variant() {
 #[test]
 fn sqlite_exclusive_mode_fails_while_another_connection_is_open() {
     let temp = Temp::new("upgrade-l1");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     let other = Connection::open(&path).unwrap();
     let _: i64 = other
         .query_row("SELECT count(*) FROM layer", [], |r| r.get(0))
@@ -775,11 +920,12 @@ fn sqlite_checks_skip_check_constraints_while_they_are_ignored() {
 
 /// The doctor's variant reads what the upgrade would see: a committed WAL
 /// frame that changed the recorded source (not yet checkpointed) makes the
-/// Store no longer variant (d), though the main file alone still says so.
+/// Store no longer the step's variant, though the main file alone still says
+/// so.
 #[test]
 fn format_evidence_reads_through_the_wal() {
     let temp = Temp::new("upgrade-evidence-wal");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     let writer = Connection::open(&path).unwrap();
     writer
         .execute_batch(
@@ -787,16 +933,13 @@ fn format_evidence_reads_through_the_wal() {
              UPDATE history_meta SET schema_source=schema_source||' '",
         )
         .unwrap();
-    let evidence = sqlite_format_evidence(&path).unwrap();
-    assert_eq!((evidence.raw, evidence.variant), (42, None));
+    let evidence = small_step::evidence(&path).unwrap();
+    assert_eq!((evidence.raw, evidence.variant), (OLD, None));
     drop(writer);
-    let reverted = sqlite_v2_copy(temp.path());
+    let reverted = old_copy(temp.path());
     assert_eq!(
-        sqlite_format_evidence(&reverted)
-            .unwrap()
-            .variant
-            .as_deref(),
-        Some("d")
+        small_step::evidence(&reverted).unwrap().variant.as_deref(),
+        Some(VARIANT)
     );
 }
 
@@ -808,7 +951,7 @@ fn format_evidence_reads_through_the_wal() {
 #[test]
 fn a_shm_a_read_only_session_left_is_not_the_upgrades_leftover() {
     let temp = Temp::new("upgrade-shm-before");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     let side = |suffix: &str| path.with_file_name(format!("store.sqlite{suffix}"));
     let reader =
         Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -827,14 +970,14 @@ fn a_shm_a_read_only_session_left_is_not_the_upgrades_leftover() {
 #[test]
 fn a_panicking_phase_callback_unwinds_and_releases_the_writer_lane() {
     let temp = Temp::new("upgrade-phase-panic");
-    let path = sqlite_v2_copy(temp.path());
+    let path = old_copy(temp.path());
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let cancel = AtomicBool::new(false);
         let request = UpgradeRequest {
             cancel: &cancel,
             failpoint: None,
         };
-        upgrade_sqlite(&path, &request, &mut |step| {
+        small_step::upgrade(&path, &request, &mut |step| {
             if step == "convert" {
                 panic!("phase callback panicked");
             }

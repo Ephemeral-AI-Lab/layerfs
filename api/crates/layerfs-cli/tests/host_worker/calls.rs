@@ -721,7 +721,7 @@ fn idle_host_worker_yields_to_overwrite_backup_restore_and_foreign_lease_blocks(
         assert_eq!(out.get_text("outcome"), Some("replaced"), "{out:?}");
     } else {
         assert!(!restored.status.success());
-        let err = json::parse(text(&restored.stderr).trim()).unwrap();
+        let err = json::parse(text(&restored.stderr).lines().last().unwrap()).unwrap();
         assert_eq!(
             err.get_text("error"),
             Some("Failed"),
@@ -756,7 +756,7 @@ fn idle_host_worker_yields_to_overwrite_backup_restore_and_foreign_lease_blocks(
         &["backup", "restore", "b1", "shop", "shop"],
     ));
     assert!(!blocked.status.success(), "expected InUse refusal");
-    let err = json::parse(text(&blocked.stderr).trim()).unwrap();
+    let err = json::parse(text(&blocked.stderr).lines().last().unwrap()).unwrap();
     assert_eq!(err.get_text("error"), Some("InUse"), "{err:?}");
     drop(foreign);
 

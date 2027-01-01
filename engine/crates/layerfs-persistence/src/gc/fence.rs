@@ -24,8 +24,9 @@
 //! a removal that committed first is seen as a changed value, and one still in
 //! flight is serialized after this writer.
 
+use super::super::history::params;
 use super::super::history::statement::rows::{cell, one};
-use super::super::history::statement::transaction::Transaction;
+use super::super::history::statement::transaction::{Asked, Transaction};
 use layerfs_history::error::{HistoryError, HistoryResult};
 use layerfs_history::identity::LayerStackId;
 
@@ -34,8 +35,15 @@ const READ: &str = "gc_epoch_read";
 /// Re-read before `COMMIT`; `FOR SHARE` on PostgreSQL, a plain read on SQLite.
 const SHARE: &str = "gc_epoch_share";
 
+/// A writer's own label, one row while it is live. The epoch fences a removal;
+/// this fences the writer: each write of a held catalog reads it first
+/// ([`Transaction::held`]).
+pub(crate) const LABEL_LIVE: &str = "gc_intent_live";
+/// The refusal of a writer whose own label is no longer live.
+pub(crate) const HOLDER_GONE: HistoryError = HistoryError::Conflict("holder label is gone");
+
 /// The epoch one writer observed when its write transaction opened.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Fence {
     stack: LayerStackId,
     epoch: i64,
@@ -59,7 +67,16 @@ pub(crate) fn observed(stack: LayerStackId, epoch: Option<i64>) -> HistoryResult
     Ok(Fence { stack, epoch })
 }
 
+/// [`open`]'s read, for [`Transaction::ahead`].
+pub(crate) fn ask_open(stack: LayerStackId) -> Asked {
+    (READ, params![stack.as_slice()])
+}
+
 impl Fence {
+    /// [`Self::confirm`]'s read, for [`Transaction::ahead`].
+    pub(crate) fn ask_confirm(&self) -> Asked {
+        (SHARE, params![self.stack.as_slice()])
+    }
     /// Re-checks the epoch as the last statement before `COMMIT`; a changed or
     /// removed row is `Conflict` and the caller's transaction writes nothing.
     pub(crate) fn confirm(&self, tx: &Transaction<'_>) -> HistoryResult<()> {

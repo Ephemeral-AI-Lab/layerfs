@@ -49,6 +49,23 @@ fn routing_netlink_creates_the_nested_veth_pair_and_reads_the_assigned_address()
             }]
         )]
     );
+    network::pool::pool(&facts).unwrap();
+    // the same pair under a name that is no Sandbox's is another network
+    let foreign = Wiring {
+        link: "foreign0".to_owned(),
+        host: Ipv4Addr::new(10, 213, 9, 0),
+        ..wiring
+    };
+    unshare(CloneFlags::CLONE_NEWNET).unwrap();
+    let guest = File::open("/proc/thread-self/ns/net").unwrap();
+    network::connect(&mut machine, &foreign, guest.as_fd()).unwrap();
+    let (facts, _) = machine.facts().unwrap();
+    let other = Ipv4Net::parse("10.213.9.0/31").unwrap();
+    assert_eq!(
+        (facts.routes.as_slice(), facts.addresses.as_slice()),
+        (&[other][..], &[other][..])
+    );
+    network::pool::pool(&facts).unwrap_err();
 }
 
 fn nft(args: &[&str], input: Option<&str>) -> String {

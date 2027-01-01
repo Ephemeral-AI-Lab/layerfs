@@ -68,22 +68,23 @@ fn a_postgresql_store_opens_through_the_store_open_path() {
         opened.store.producer().unwrap();
         assert!(opened.file().is_none());
         assert!(opened.diagnostics().unwrap().writer.transactions > 0);
-        // Merges spill to a local folder, as the product's do: two sizes
-        // 10x apart past the resident bound cost the Store's writer no
-        // transaction and no statement.
+        // Two sizes 10x apart, both fully private to the caller.
         opened
             .store
             .set_merge_scratch(layerfs_persistence::MergeScratch::local(dir.clone()));
         for batches in [160, 1_600] {
             let before = opened.diagnostics().unwrap().writer;
-            let work = merge_records_past_resident(&opened.store, batches);
+            let work = exercise_private_records(&opened.store, batches);
             let after = opened.diagnostics().unwrap().writer;
             assert_eq!(
                 (after.transactions, after.statements),
                 (before.transactions, before.statements),
                 "{batches} batches: {work:?}"
             );
-            assert!(work.spills == 1 && work.flushes > 0, "{work:?}");
+            assert!(
+                work.peak_allocated_bytes > 8 << 20 && work.peak_allocated_bytes <= 100 << 20,
+                "{work:?}"
+            );
         }
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert!(names.is_empty(), "no spill file is left: {names:?}");
@@ -109,11 +110,8 @@ fn a_postgresql_store_opens_through_the_store_open_path() {
     }
 }
 
-/// A merge's records on a PostgreSQL Store, driven past the resident bound
-/// so they spill to the local file: guarded writes, buffered and stored
-/// reads, key windows, deletions, and the file's end with the merge.
-/// `batches` of 60 records of 1000 bytes; 160 pass the 8 MiB bound.
-fn merge_records_past_resident(
+/// Large private indexes must never reach the PostgreSQL writer.
+fn exercise_private_records(
     store: &layerfs_store_service::store::Store,
     batches: u32,
 ) -> layerfs_persistence::MergeRecordsWork {
@@ -188,7 +186,7 @@ fn merge_records_past_resident(
                 after = window.last().copied();
             }
             assert_eq!(seen as u32, total - 1);
-            let first = records.first_keys(7, Some(key(1).key)).unwrap();
+            let first = records.keys_after(7, Some(key(1).key)).unwrap();
             assert_eq!(first.first(), Some(&key(2).key));
             assert!(records.keys_after(8, None).unwrap().is_empty());
             records.work()

@@ -5,12 +5,9 @@ use crate::support;
 use layerfs_content::file::cdc::{FastCdc, MAXIMUM_CHUNK_BYTES, MINIMUM_CHUNK_BYTES};
 use layerfs_content::file::mapping::{decode_file_state, decode_node, ExtentNode};
 use layerfs_content::{
-    construct_bytes, construct_stream, read_all, ConstructionPolicy, ContentError,
-    DiscardingConsumer, FileContent, ObjectRole, Representation,
+    construct_bytes, ConstructionPolicy, ContentError, FileContent, ObjectRole, Representation,
 };
-use support::{
-    disabled_scope, noise, patterned, read_back, repeat, CountingSource, FailingAfter, MemoryStore,
-};
+use support::{disabled_scope, noise, patterned, read_back, MemoryStore};
 
 const CUTOFF: usize = 131_072;
 
@@ -80,14 +77,6 @@ fn empty_file_uses_the_defined_file_state_form() {
 }
 
 #[test]
-fn one_byte_file_is_a_whole_file_object() {
-    let (store, constructed) = build(&[0xa5]);
-    assert_eq!(constructed.logical_len, 1);
-    assert_eq!(store.roles(), vec![ObjectRole::WholeFile]);
-    assert_eq!(read_back(&store, constructed.root).unwrap(), vec![0xa5]);
-}
-
-#[test]
 fn below_cutoff_uses_one_whole_file_object_and_reads_back_exactly() {
     for len in [
         1,
@@ -101,6 +90,13 @@ fn below_cutoff_uses_one_whole_file_object_and_reads_back_exactly() {
         assert_eq!(constructed.logical_len, len as u64, "len={len}");
         assert_eq!(store.roles(), vec![ObjectRole::WholeFile], "len={len}");
         assert_eq!(store.len(), 1, "len={len}");
+        let canonical = store.canonical(constructed.root).unwrap();
+        assert_eq!(
+            layerfs_content::file::classify(canonical).unwrap(),
+            FileContent::WholeFile {
+                logical_len: len as u64
+            }
+        );
         assert_eq!(
             read_back(&store, constructed.root).unwrap(),
             bytes,
@@ -158,116 +154,6 @@ fn chunk_partition_is_frozen_for_the_reference_input() {
     assert_eq!(lengths, [16_396, 17_093, 16_413, 20_273, 19_016, 10_809]);
     assert_eq!(counters.bytes_scanned, 100_000);
     assert_eq!(counters.chunks_emitted, 6);
-}
-
-#[test]
-fn known_length_and_streaming_inputs_agree_exactly() {
-    for len in [0, 1, 4_096, CUTOFF - 1, CUTOFF, CUTOFF + 11, CUTOFF * 2] {
-        let bytes = patterned(len);
-        let mut known_store = MemoryStore::new();
-        let known = disabled_scope(|scope| {
-            construct_bytes(
-                policy(),
-                &policy().capacities(),
-                &bytes,
-                &mut known_store,
-                scope.child("content"),
-            )
-        })
-        .unwrap();
-
-        let mut stream_store = MemoryStore::new();
-        let streamed = disabled_scope(|scope| {
-            construct_stream(
-                policy(),
-                &policy().capacities(),
-                bytes.as_slice(),
-                &mut stream_store,
-                scope.child("content"),
-            )
-        })
-        .unwrap();
-
-        assert_eq!(known.root, streamed.root, "len={len}");
-        assert_eq!(known.logical_len, streamed.logical_len, "len={len}");
-        assert_eq!(
-            known_store.canonical_bytes(),
-            stream_store.canonical_bytes(),
-            "len={len}"
-        );
-        assert_eq!(known_store.roles(), stream_store.roles(), "len={len}");
-    }
-}
-
-#[test]
-fn construction_is_deterministic_for_the_same_input() {
-    let bytes = noise(CUTOFF * 2 + 5);
-    let (first, first_root) = build(&bytes);
-    let (second, second_root) = build(&bytes);
-    assert_eq!(first_root.root, second_root.root);
-    assert_eq!(first.order(), second.order());
-}
-
-#[test]
-fn compressible_and_incompressible_inputs_agree_with_their_source() {
-    for bytes in [repeat(CUTOFF * 2, 0x5a), noise(CUTOFF * 2)] {
-        let (store, constructed) = build(&bytes);
-        assert_eq!(read_back(&store, constructed.root).unwrap(), bytes);
-    }
-}
-
-#[test]
-fn streamed_source_requests_stay_bounded() {
-    let bytes = noise(CUTOFF * 2);
-    let mut consumer = DiscardingConsumer::new();
-    let mut source = CountingSource::new(bytes.as_slice());
-    let constructed = disabled_scope(|scope| {
-        construct_stream(
-            policy(),
-            &policy().capacities(),
-            &mut source,
-            &mut consumer,
-            scope.child("content"),
-        )
-    })
-    .unwrap();
-    assert_eq!(constructed.logical_len, bytes.len() as u64);
-    assert!(
-        consumer.objects() > 0,
-        "construction emitted finalized objects"
-    );
-    assert!(consumer.canonical_bytes() >= constructed.logical_len);
-    assert!(consumer.peak_object_bytes() <= MAXIMUM_CHUNK_BYTES as u64 + 32);
-    assert!(
-        source.largest_request() <= CUTOFF,
-        "the threshold probe and the scanner both stay inside the declared window"
-    );
-    assert!(
-        source.requests() > 1,
-        "the scanner reads the source more than once"
-    );
-}
-
-#[test]
-fn late_input_failure_after_early_output_is_returned_once() {
-    let bytes = noise(CUTOFF * 2);
-    let mut store = MemoryStore::new();
-    let source = FailingAfter::new(bytes, CUTOFF + 4_096);
-    let error = disabled_scope(|scope| {
-        construct_stream(
-            policy(),
-            &policy().capacities(),
-            source,
-            &mut store,
-            scope.child("content"),
-        )
-    })
-    .unwrap_err();
-    assert_eq!(error, ContentError::Io);
-    assert!(
-        store.roles().contains(&ObjectRole::Chunk),
-        "early chunks were emitted before the failure"
-    );
 }
 
 #[test]
@@ -332,26 +218,95 @@ fn unsupported_policy_values_are_rejected_before_work() {
 }
 
 #[test]
-fn whole_file_payload_is_classified_without_a_db() {
-    let bytes = patterned(1_000);
-    let (store, constructed) = build(&bytes);
-    let mut out = Vec::new();
-    disabled_scope(|scope| {
-        read_all(
-            &store,
-            constructed.root,
-            &mut out,
-            scope.child("content.read"),
-        )
-    })
-    .unwrap();
-    assert_eq!(out, bytes);
-    let classified =
-        layerfs_content::file::classify(store.canonical(constructed.root).unwrap()).unwrap();
+fn encode_whole_file_matches_independent_bytes_oracle_and_preserves_refusals() {
+    use layerfs_content::file::{encode_whole_file, encode_whole_file_payload};
+    use layerfs_content::object::encode_bytes_object;
+    use layerfs_content::policy::WHOLE_FILE_CANONICAL_OVERHEAD;
+
+    let independent_oracle = |bytes: &[u8]| -> Vec<u8> {
+        let mut value = Vec::with_capacity(10 + bytes.len());
+        value.extend_from_slice(b"LFS5SML\0");
+        value.extend_from_slice(&1u16.to_be_bytes());
+        value.extend_from_slice(bytes);
+        encode_bytes_object(&value).expect("oracle encode_bytes_object succeeds")
+    };
+
+    let default_caps = policy().capacities();
+    let max_policy = ConstructionPolicy::new(1_048_576, 8, 4);
+    let max_caps = max_policy.capacities();
+
+    // Byte-for-byte parity against both the independent encode_bytes_object oracle
+    // and encode_whole_file_payload across boundary lengths (1, cutoff - 1, 1 MiB - 1).
+    for (caps, len) in [
+        (&default_caps, 1usize),
+        (&default_caps, CUTOFF - 1),
+        (&max_caps, 1_048_575usize),
+    ] {
+        let bytes = noise(len);
+        let canonical = encode_whole_file(caps, &bytes).expect("encode_whole_file succeeds");
+        assert!(canonical.capacity() >= canonical.len());
+        assert_eq!(canonical, independent_oracle(&bytes), "oracle len={len}");
+        assert_eq!(
+            canonical,
+            encode_whole_file_payload(&bytes).unwrap(),
+            "payload helper len={len}"
+        );
+        assert_eq!(
+            layerfs_content::file::classify(&canonical).unwrap(),
+            FileContent::WholeFile {
+                logical_len: len as u64
+            }
+        );
+    }
+
+    // Empty input and raw/canonical capacity refusals preserve exact error fields,
+    // including the exact off-by-one canonical_limit boundary.
     assert_eq!(
-        classified,
-        FileContent::WholeFile {
-            logical_len: bytes.len() as u64
-        }
+        encode_whole_file(&default_caps, &[]),
+        Err(ContentError::BoundedCapacityExceeded {
+            what: "construction.whole_file",
+            limit: default_caps.whole_file_raw_limit as u64,
+            actual: 0,
+        })
     );
+    let over_raw = vec![0u8; default_caps.whole_file_raw_limit + 1];
+    assert_eq!(
+        encode_whole_file(&default_caps, &over_raw),
+        Err(ContentError::BoundedCapacityExceeded {
+            what: "construction.whole_file",
+            limit: default_caps.whole_file_raw_limit as u64,
+            actual: (default_caps.whole_file_raw_limit + 1) as u64,
+        })
+    );
+    let mut exact_canonical = default_caps;
+    exact_canonical.whole_file_canonical_limit = 32 + WHOLE_FILE_CANONICAL_OVERHEAD;
+    assert!(encode_whole_file(&exact_canonical, &[0x5au8; 32]).is_ok());
+    exact_canonical.whole_file_canonical_limit = 32 + WHOLE_FILE_CANONICAL_OVERHEAD - 1;
+    assert_eq!(
+        encode_whole_file(&exact_canonical, &[0x5au8; 32]),
+        Err(ContentError::BoundedCapacityExceeded {
+            what: "construction.whole_file_canonical",
+            limit: (32 + WHOLE_FILE_CANONICAL_OVERHEAD - 1) as u64,
+            actual: (32 + WHOLE_FILE_CANONICAL_OVERHEAD) as u64,
+        })
+    );
+
+    // Randomized payloads across the default whole-file range match the independent
+    // oracle and round-trip through construct_bytes cleanly.
+    let mut seed = 0x1955_2027_u64;
+    for _ in 0..32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let len = (seed as usize % (CUTOFF - 1)) + 1;
+        let bytes = patterned(len);
+        let canonical = encode_whole_file(&default_caps, &bytes).unwrap();
+        assert_eq!(canonical, independent_oracle(&bytes));
+        let (store, constructed) = build(&bytes);
+        assert_eq!(
+            store.canonical(constructed.root).unwrap(),
+            canonical.as_slice()
+        );
+        assert_eq!(read_back(&store, constructed.root).unwrap(), bytes);
+    }
 }

@@ -28,6 +28,11 @@ tree per directory, with attributes, symlinks and hard links.
  caller (Project Init, Commit, merge): sorted bindings + inode values
    --> update: validate --> directories --> references --> inodes --> root
    reads via caller's AuthenticatedObjects; pages to caller's consumer
+
+ directory read-ahead
+   listing: demand one leaf, warm neighbours --+
+   full scan: demand a group of leaves --------+--> check each summary
+                                                    --> visit in name order
 ```
 
 An operation never opens a store: one
@@ -56,8 +61,8 @@ value carries the caller's provider and consumer.
 | Inode kinds | `RegularFile`, `Directory`, `Symlink`; any other kind code is refused | same |
 | No filter | Every supplied binding is stored, including `.git`, ignored files and dependencies; no ignore rule is read | [`resident.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/resident.rs) |
 | Byte order | Names compare as raw bytes (`PathName::cmp`), so uppercase sorts first; serials as `u64`; attributes by domain then key | [`path.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/path.rs) |
-| Resolution | `FilesystemRead` loads the checked root once and resolves one component at a time; never the whole inode table. An unbound name is `PathNotFound`. Lookups of several names share ancestor reads; a provider may keep decoded pages in a bounded LRU, where a lookup searches the decoded rows | [`read.rs`](../../../../core/crates/layerfs-content/src/filesystem/read.rs), [`decoded.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/decoded.rs) |
-| Listing | Paged by entry count and bytes; resumes after the last delivered name | [`directory/read.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/directory/read.rs) |
+| Resolution | `TreeTable` decodes the checked root once and resolves one component at a time; never the whole inode table. An unbound name is `None`. Lookups of several names share ancestor reads; a provider may keep decoded pages in a bounded LRU, where a lookup searches the decoded rows | [`entries.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/entries.rs), [`decoded.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/decoded.rs) |
+| Listing | Paged by entry count and bytes; resumes after the last delivered name. Sequential multi-leaf pagination (`list_after_bytes_ahead`) serves already-cached leaves and short windows (`< 8` entries or `< 4 KiB`) alone; on a leaf miss with a reader supporting grouped read-ahead (`batches_read_ahead`) and decoded-page cache, it warms up to 32 neighbouring leaves (at most 256 KiB) in one per-object demand while isolating speculative leaf errors without retry. Full scans (`visit_serials` and binding walks) demand their leaf groups together. Both paths validate each page against its queued parent summary and use the same cursor and callback order. When the next leaf is cached, each path visits it alone without a group buffer | [`directory/read.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/directory/read.rs) |
 
 ### Pages and the root
 
@@ -86,8 +91,9 @@ the ID of the frozen `layerfs/namespace-profile/scoped-inline/v1` description;
 
 One sorted B+tree engine mutates every page format through the `Format` trait.
 A merge reads only the children its changes reach, the neighbour an underfull
-page joins, and the other children of a branch that splits or joins, at most
-256 per batch; every unread child keeps its ID
+page joins, and, at most 256 per batch, the other children of a branch that
+splits or that does not fit into one page with its neighbour; every unread
+child keeps its ID
 ([`pages/page.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/page.rs)).
 
 ### Attributes

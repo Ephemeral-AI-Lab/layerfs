@@ -24,10 +24,12 @@
 //!   cgroup), prints its host process id and exits; the daemon's parent is
 //!   inside the Sandbox's PID namespace, so the inner stage adopts and reaps
 //!   it.
-//! - `clear --inner <pid>:<start> <point>...`: lazily detaches the
+//! - `clear --inner <pid>:<start> <point>...`: forces off the
 //!   Workspace mounts a dead daemon left in a running Sandbox, in its inner
 //!   stage's mount namespace (the commands' view follows), and removes
 //!   their folders.
+//! - `free <cgroup folder>`: forces off the Workspace mounts of killed
+//!   processes that do not end because they wait on them.
 #![deny(unsafe_code)]
 
 #[cfg(target_os = "linux")]
@@ -36,6 +38,8 @@ mod clear;
 mod commands;
 #[cfg(target_os = "linux")]
 mod daemon;
+#[cfg(target_os = "linux")]
+mod free;
 #[cfg(target_os = "linux")]
 mod init;
 #[cfg(target_os = "linux")]
@@ -73,6 +77,7 @@ fn run() -> Result<i32, String> {
         Some("init-inner") => init::inner(spec(rest)?),
         Some("daemon") => daemon::run(rest),
         Some("clear") => clear::run(rest),
+        Some("free") => free::run(rest),
         _ => Err(USAGE.to_owned()),
     }
 }
@@ -89,4 +94,4 @@ fn spec(arguments: &[std::ffi::OsString]) -> Result<&std::path::Path, String> {
 #[cfg(target_os = "linux")]
 const USAGE: &str = "usage: layerfs-sandbox-helper init|init-inner --spec <file> | daemon \
                      --spec <file> --inner <pid>:<start> --config <file> --log <file> | clear \
-                     --inner <pid>:<start> <point>…";
+                     --inner <pid>:<start> <point>… | free <cgroup folder>";

@@ -10,8 +10,8 @@ use std::{
 pub(super) fn read_link(path: &Path, scanned: &Metadata) -> Result<Vec<u8>, ProjectError> {
     // read_link never follows the target, including dangling, external or cyclic
     // links. A replaced/changed source is refused without a second read/retry.
-    let target = fs::read_link(path)?;
-    let after = fs::symlink_metadata(path)?;
+    let target = fs::read_link(path).map_err(ProjectError::unreadable(path))?;
+    let after = fs::symlink_metadata(path).map_err(ProjectError::unreadable(path))?;
     if !after.file_type().is_symlink()
         || after.dev() != scanned.dev()
         || after.ino() != scanned.ino()

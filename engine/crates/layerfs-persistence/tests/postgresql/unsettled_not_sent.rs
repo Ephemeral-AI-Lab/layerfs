@@ -36,7 +36,8 @@ fn a_file_not_sent_yet(provider: &Arc<dyn PackPersistence>, edited: usize, refus
     checks(&mine, refusal.is_none());
     let save = mine.begin_save().unwrap();
     let mut objects = vec![hinted(version(edited), &version(0))];
-    objects.extend((0..1600).map(|seed| {
+    // Three waves of 4 MiB: what comes before the last ones is handled.
+    objects.extend((0..400).map(|seed| {
         let bytes = encode_chunk_object(&noise(seed + 31, 32 * 1024)).unwrap();
         FinalizedObject::new(ObjectRole::Chunk, bytes).unwrap()
     }));

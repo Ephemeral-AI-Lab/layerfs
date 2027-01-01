@@ -93,7 +93,7 @@ layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> -
 layerfs workspace exec --caller <caller> <sandbox>:<task> '<command> > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
 layerfs workspace commit --caller <caller> <sandbox>:<task> -m '<what it made>' || rc=$?    # only when a later step starts from it
-layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
+layerfs workspace unmount --caller <caller> <sandbox>:<task>
 exit $rc
 ```
 
@@ -104,7 +104,7 @@ exit $rc
   a Branch"). To build or test `main`, fork a check Branch from it
   (`branch fork <project> check-<n>`) and mount that.
 - **A mount is committed whole.** `.gitignore` keeps nothing out of a
-  `workspace commit`; end with `--discard` to drop build and test output.
+  `workspace commit`; unmount to drop build and test output.
 - **Logs:** `workspace exec` answers up to 1 MiB of output. Write a long
   log to `$HOME` in the Sandbox and read more of it with another
   `workspace exec` (`grep`, `sed -n`), while the Workspace is still mounted
@@ -128,8 +128,9 @@ exit $rc
   set from the run's own timeout; at the deadline, `workspace cancel` and
   report. Never wait on a watcher, a notification or a background job you
   do not poll: it may never fire.
-- `workspace unmount` is refused `Busy` while a command runs, and while a
-  process it started is left running. Stop everything in the same command.
+- `workspace unmount` does not ask: it stops the Workspace's commands and
+  drops uncommitted work. Commit what you keep, and let a command end first
+  when you need its result.
 - **A server smoke test** starts, checks and stops the server in one `exec`:
   `'timeout 30 node server.js & pid=$!; sleep 1; curl -fsS localhost:3000/ >/dev/null; rc=$?; kill $pid; wait; exit $rc'`.
 - **The Commit you tested** is the `commit` of `workspace mount --detail`,
@@ -143,20 +144,18 @@ exit $rc
 | Profile (from the record) | What to do |
 | --- | --- |
 | committed dependencies | after a merge that changed the lockfile, install again in the Sandbox and commit the install |
-| build output kept | mount the main build Branch under fixed mount names, build, and discard; only the main build's writer saves ([Rust example](../examples/rust-layerfs.md)) |
+| build output kept | mount the saved build under fixed mount names, build, and discard; the builder saves ([Rust example](../examples/rust-layerfs.md)) |
 
 - **Fixed names keep a build warm.** A compiler's records include absolute
   paths. A Workspace's path follows its name alone,
   `/layerfs/workspaces/<name>` in every Sandbox: the same name lands on the
   same path in any Sandbox; a new name rebuilds everything. Name the
-  mounts after the build Branch (`<build>-src`, `<build>-target`), never
-  after a task or a session.
+  mounts after what they hold (`build-src`, `build-target`), never after a
+  task or a session.
 - **`--writeback` on build output only.** It caches writes in the kernel and
-  speeds a write-heavy build; commit, status and unmount write the cache out
-  first. Use it on a build output mount with one writer. Leave it off for
+  speeds a write-heavy build; commit and status write the cache out first. Unmount discards dirty pages. Use it on a build output mount with one writer. Leave it off for
   source and for any mount that several processes or agents share.
-- **Commit output only when a later step starts from it.** Otherwise unmount
-  with `--discard`.
+- **Commit output only when a later step starts from it.** Otherwise unmount.
 - **Prune before the Commit.** Ask the build tool which artifacts the next
   build reuses, delete the rest, then commit.
 - **One main build Branch that tasks mount and discard.** Builds along one
@@ -197,23 +196,18 @@ File times: every build on reused output starts with this step, not only
 the first after a merge.
 
 1. `<built>` is the source Commit the output was last built from (record it
-   in the output's Commit message, as the
-   [Rust example](../examples/rust-layerfs.md#the-main-build) does).
+   in the output's Commit message).
 2. In the source mount, `touch` every path
    `commit diff <project> <source commit> --from <built>` lists. Past 1000
    paths, page with `--cursor`, or clean the output.
 3. Never `workspace commit` the source mount after touching it: the Commit
-   can record time-only changes. Unmount it `--discard`.
-4. Output kept mounted from round to round (a task's build): `<built>` is
-   the source of the build that mount came from, not the build Branch's
-   current head, and each round also touches every path that differs from
-   any earlier round's source. `commit diff` lists time-only changes
-   (`mtime`) too, so a file that `file` calls change back to `<built>`'s
-   bytes is listed from `<built>` already; the earlier rounds catch a file a
-   merge restored to `<built>`'s bytes and time (not reproduced), whose kept
-   output was built from the task's version. Every file the task changed
-   then rebuilds each round: the cost of staying correct
-   ([Rust example](../examples/rust-layerfs.md#a-tasks-build)).
+   can record time-only changes. Unmount it.
+4. Output used for more than one build: comparing with the last build is not
+   enough. It keeps parts that build did not compile again (a failed or
+   narrowed build, another set of features), and they may be older. Give each
+   file the time its *content* last changed since the oldest part, and every
+   other file one old time. The [Rust script](../examples/rust-layerfs.md)
+   does this and keeps those times with the output.
 
 ## Test
 
@@ -237,7 +231,7 @@ the first after a merge.
 
   ```bash
   layerfs branch fork --caller <caller> <project> check-<n> main
-  # mount check-<n>, run the one test, unmount --discard
+  # mount check-<n>, run the one test, unmount
   ```
 
   A failure that also happens on `main`, or comes from the environment (a
@@ -265,7 +259,7 @@ exit $fail'
   `exit 0`, and the test total equal to the last full run's (2031/2031). Far
   fewer tests means stale output: run the freshness step and gate again.
 - **On a failure, publish nothing.** Fix it on `<task>` with `file` calls
-  and gate again, or report it if it also fails on `main`.
+  and gate again. Does it also fail on `main`? Then report it and go on.
 
 ## Run on this computer
 
@@ -354,7 +348,7 @@ changed a path your mount changed too (often `/package.json` and the
 lockfile, after another agent's install). Nothing was committed. "Markers"
 means the mount now holds an unfinished merge: the new Commits are in its
 files, and each path in `conflicts` holds `<<<<<<<`/`>>>>>>>` blocks. Never
-build from it or edit the markers out (rule 8): unmount it `--discard`,
+build from it or edit the markers out (rule 8): unmount it,
 mount again (at the new head), redo the step, and commit.
 
 ## Resume a task
@@ -367,7 +361,7 @@ one for the same work.
    which caller.
 3. `layerfs workspace list --project <project>`: a mount left by the old
    session. Unmount it only if it was that session's and its work is
-   committed; otherwise ask. A task's `<build>-target` is mounted from
+   committed; otherwise ask. A task's `build-target` is mounted from
    the build Store: find it with `layerfs workspace list --project
    <build-store>/<name> --by <old caller>`; it holds only build output:
    discard it.

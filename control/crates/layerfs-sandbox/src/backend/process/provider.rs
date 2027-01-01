@@ -4,10 +4,7 @@
 use super::instance::handle::Sandbox;
 use crate::spawn::{Local, LocalPhase};
 use crate::{ContainerId, RuntimeError, WireFailure};
-use crate::{
-    LaunchFailure, LaunchPhase, LaunchRequest, LocalRecord, ProviderLaunchOptions, SandboxRecord,
-};
-use layerfs_os::process::LocalProcess;
+use crate::{LaunchFailure, LaunchPhase, LaunchRequest, ProviderLaunchOptions, SandboxRecord};
 use std::path::Path;
 
 /// Process macOS processes with loopback NFS and the caller's identity.
@@ -121,7 +118,7 @@ impl ProcessProvider {
         Sandbox::reopen(
             paths.directory,
             id,
-            process(record),
+            record.process(),
             record.port,
             record.labels.clone(),
         )
@@ -140,7 +137,7 @@ impl ProcessProvider {
         Ok(Sandbox::stopped(
             paths.directory,
             id,
-            process(record),
+            record.process(),
             record.port,
             record.labels.clone(),
         ))
@@ -168,11 +165,4 @@ fn launch_failure(failure: Box<crate::spawn::LocalCreateFailure>) -> Box<LaunchF
             .map(|sandbox| Box::new(crate::Sandbox::Process(sandbox))),
         cause: failure.cause,
     })
-}
-fn process(record: &LocalRecord) -> LocalProcess {
-    LocalProcess {
-        pid: record.pid,
-        start: record.start_time,
-        boot: record.boot,
-    }
 }
