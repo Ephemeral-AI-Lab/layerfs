@@ -1,0 +1,159 @@
+# Symbolic control-flow contracts for layerfs-storage (read source, pack
+# cache, publish, encoding pool memo). One crate per FlowLean config:
+# run via tools/verification/run_flowlean.py --scope storage.
+# `--features trial-fault` is enabled so the feature-gated
+# `handle::set_trial_gate` is extracted too: bind-check has no feature
+# filter, and the default (feature-off) extraction would leave it
+# unmodeled. The feature is test-only and adds no other function.
+[flowlean]
+cargo_args = ["--locked", "-p", "layerfs-storage", "--lib", "--features", "trial-fault"]
+project_root = "../.."
+work_dir = ".flowlean"
+
+# 100% code binding: every production function in the crate must be
+# covered by the freshly extracted ULLBC (default-on in `flowlean check`).
+# Charon records sources relative to the repository root, so the root is
+# the `core/` parent that reproduces that spelling exactly; sibling
+# crates and integration tests (separate targets, not in the --lib
+# extraction) are excluded.
+[bind]
+target_os = "linux"
+target_arch = "x86_64"
+roots = ["../../core"]
+exclude_paths = [
+  "core/crates/layerfs-content/**",
+  "core/crates/layerfs-history/**",
+  "core/crates/layerfs-telemetry/**",
+  "core/crates/layerfs-storage/tests/**",
+]
+
+# Pack cache insert consults the current entry before keeping a body.
+[[rule]]
+name = "pack_cache_insert_lookup_before_keep"
+kind = "requires"
+fn = "layerfs_storage::pack::cache::insert"
+before = "layerfs_storage::pack::cache::get"
+target = "layerfs_storage::pack::cache::keep"
+
+# Carried packs are descriptor-checked before any unit is admitted.
+[[rule]]
+name = "keep_carried_check_descriptor_before_admit_unit"
+kind = "requires"
+fn = "layerfs_storage::pack::cache::keep_carried"
+before = "layerfs_storage::pack::cache::check_descriptor"
+target = "layerfs_storage::pack::cache::admit_unit"
+
+# A unit's length is measured before it is kept.
+[[rule]]
+name = "admit_unit_length_before_keep"
+kind = "requires"
+fn = "layerfs_storage::pack::cache::admit_unit"
+before = "alloc::vec::len"
+target = "layerfs_storage::pack::cache::keep"
+
+# Memo insert measures the entry charge before admitting it.
+[[rule]]
+name = "memo_insert_byte_len_before_admit"
+kind = "requires"
+fn = "layerfs_storage::encoding::pool::memo::insert"
+before = "layerfs_storage::encoding::pool::memo::byte_len"
+target = "layerfs_storage::encoding::pool::memo::admit"
+
+# A memo hit promoted from the old generation leaves the old generation
+# before re-admission.
+[[rule]]
+name = "memo_get_leave_old_before_admit"
+kind = "requires"
+fn = "layerfs_storage::encoding::pool::memo::get"
+before = "layerfs_storage::encoding::pool::memo::leave_old"
+target = "layerfs_storage::encoding::pool::memo::admit"
+
+# Admission measures the entry before inserting it into the young map.
+[[rule]]
+name = "memo_admit_byte_len_before_insert"
+kind = "requires"
+fn = "layerfs_storage::encoding::pool::memo::admit"
+before = "layerfs_storage::encoding::pool::memo::byte_len"
+target = "std::collections::hash::map::insert"
+
+# Publishing verifies seal membership and seals pending packs before registering them ready.
+[[rule]]
+name = "store_first_holds_before_register_ready"
+kind = "requires"
+fn = "layerfs_storage::save::publish::unsettled::store_first"
+before = "layerfs_storage::save::publish::seal::holds"
+target = "layerfs_storage::save::publish::register::register_ready"
+
+[[rule]]
+name = "store_first_seal_before_register_ready"
+kind = "requires"
+fn = "layerfs_storage::save::publish::unsettled::store_first"
+before = "layerfs_storage::save::publish::seal::seal_pending"
+target = "layerfs_storage::save::publish::register::register_ready"
+
+# Restoring a sealed pack bounds the pack before reserving, and reserves before sealing.
+[[rule]]
+name = "seal_restored_finish_bound_before_reserve"
+kind = "requires"
+fn = "layerfs_storage::save::publish::unsettled::seal_restored"
+before = "layerfs_storage::save::publish::seal::finish_pack_bound"
+target = "layerfs_storage::save::prepare::wave::reserve_packs"
+
+[[rule]]
+name = "seal_restored_reserve_before_seal"
+kind = "requires"
+fn = "layerfs_storage::save::publish::unsettled::seal_restored"
+before = "layerfs_storage::save::prepare::wave::reserve_packs"
+target = "layerfs_storage::save::publish::seal::seal_pending"
+
+# A cached pack is remembered (validated) before the call returns.
+[[rule]]
+name = "validate_cached_pack_remember_before_return"
+kind = "requires"
+fn = "layerfs_storage::read::source::fetch::validate_cached_pack"
+before = "layerfs_storage::read::source::fetch::remember_pack"
+target = "Return"
+
+# A frame is information-checked before the call returns.
+[[rule]]
+name = "validate_frame_check_info_before_return"
+kind = "requires"
+fn = "layerfs_storage::read::source::fetch::validate_frame"
+before = "layerfs_storage::read::source::fetch::check_info"
+target = "Return"
+
+# Locators are remembered before they are inserted into the locator cache.
+[[rule]]
+name = "locate_inner_remember_before_insert_locator"
+kind = "requires"
+fn = "layerfs_storage::read::source::fetch::locate_inner"
+before = "layerfs_storage::read::source::fetch::remember_pack"
+target = "layerfs_storage::read::source::fetch::insert_locator"
+
+# Locator insertion checks cache capacity before inserting a locator.
+[[rule]]
+name = "insert_locator_capacity_before_insert"
+kind = "requires"
+fn = "layerfs_storage::read::source::fetch::insert_locator"
+before = "layerfs_storage::read::source::locator_cache::len"
+target = "layerfs_storage::read::source::locator_cache::insert_as"
+
+# Hot read / publish paths never panic or take a blocking mutex.
+[[rule]]
+name = "store_first_no_panic"
+kind = "excludes"
+fn = "layerfs_storage::save::publish::unsettled::store_first"
+forbidden = "core::panicking::panic"
+
+# Charon names the std mutex lock `std::sync::poison::mutex::lock`.
+[[rule]]
+name = "pack_cache_insert_no_blocking_lock"
+kind = "excludes"
+fn = "layerfs_storage::pack::cache::insert"
+forbidden = "std::sync::poison::mutex::lock"
+
+[[rule]]
+name = "memo_insert_no_panic"
+kind = "excludes"
+fn = "layerfs_storage::encoding::pool::memo::insert"
+forbidden = "core::panicking::panic"

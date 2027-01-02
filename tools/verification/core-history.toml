@@ -1,0 +1,76 @@
+# Symbolic control-flow contracts for layerfs-history (admission / identity / records).
+# One crate per FlowLean config: run via tools/verification/run_flowlean.py --scope history.
+[flowlean]
+cargo_args = ["--locked", "-p", "layerfs-history", "--lib"]
+project_root = "../.."
+work_dir = ".flowlean"
+
+# 100% code binding: every production function in the crate must be
+# covered by the freshly extracted ULLBC (default-on in `flowlean check`).
+[bind]
+target_os = "linux"
+target_arch = "x86_64"
+roots = ["../../core"]
+exclude_paths = [
+  "core/crates/layerfs-content/**",
+  "core/crates/layerfs-storage/**",
+  "core/crates/layerfs-telemetry/**",
+  # Integration tests are separate targets, not part of the --lib extraction.
+  "core/crates/layerfs-history/tests/**",
+]
+
+# Authority: an equality decision precedes ordered-token parsing, so a
+# recorded place is never parsed as ordered when it already matches.
+[[rule]]
+name = "compare_place_equality_before_token_parse"
+kind = "requires"
+fn = "layerfs_history::admission::authority::compare_place"
+before = "core::cmp::impls::eq"
+target = "layerfs_history::admission::authority::ordered_token_parts"
+
+# Place comparison parses each token at most twice (recorded and current).
+[[rule]]
+name = "compare_place_token_parse_bounded"
+kind = "bounded_loop"
+fn = "layerfs_history::admission::authority::compare_place"
+item = "layerfs_history::admission::authority::ordered_token_parts"
+limit = 2
+
+# Exclusive operation intents are built through the single checked constructor.
+[[rule]]
+name = "intent_operation_through_new"
+kind = "requires"
+fn = "layerfs_history::admission::intent::operation"
+before = "layerfs_history::admission::intent::new"
+target = "Return"
+
+# Record lookup always resolves the place through and_then before returning.
+[[rule]]
+name = "authority_record_lookup_before_return"
+kind = "requires"
+fn = "layerfs_history::admission::authority::record"
+before = "core::option::and_then"
+target = "Return"
+
+# Read-only holder view and authority liveness checks never panic or block on a mutex.
+[[rule]]
+name = "holder_of_no_panic"
+kind = "excludes"
+fn = "layerfs_history::admission::holder::of"
+forbidden = "core::panicking::panic"
+
+[[rule]]
+name = "holder_legacy_no_panic"
+kind = "excludes"
+fn = "layerfs_history::admission::holder::legacy"
+forbidden = "core::panicking::panic"
+
+# Charon names the std mutex lock `std::sync::poison::mutex::lock`; the
+# crate takes no mutex at all, so the canonical name is absent from the
+# extracted program and the absence assertion is explicit.
+[[rule]]
+name = "liveness_no_blocking_lock"
+kind = "excludes"
+fn = "layerfs_history::admission::authority::liveness"
+forbidden = "std::sync::poison::mutex::lock"
+allow_unknown_symbol = true
