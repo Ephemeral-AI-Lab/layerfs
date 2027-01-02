@@ -734,6 +734,92 @@ class EnsureDiskTmpdir(unittest.TestCase):
         del os.environ["HOME"]
         self.unchanged()
 
+    def test_rmtree_fd_cleans_unwritable_nested_directories(self):
+        root = Path(tempfile.mkdtemp(dir=self.home))
+        for permissions in (0o500, 0o444, 0):
+            sub = root / f"d{permissions:o}" / "nested"
+            sub.mkdir(parents=True)
+            (sub / "file").write_text("x")
+            (sub / "file").chmod(0o444)
+            sub.chmod(permissions)
+            sub.parent.chmod(permissions)
+        for i in range(60):
+            (root / f"sub{i}").mkdir()
+        root.chmod(0o500)
+        before = len(os.listdir("/proc/self/fd"))
+        run_tests._rmtree_fd(str(root))
+        after = len(os.listdir("/proc/self/fd"))
+        self.assertFalse(root.exists())
+        self.assertEqual(before, after)
+
+    def test_rmtree_fd_raises_if_proc_fd_missing(self):
+        import errno
+
+        for fail_op in ("chmod", "open"):
+            with self.subTest(fail_op=fail_op):
+                top = Path(tempfile.mkdtemp(dir=self.home))
+                (top / "leaf").write_text("x")
+                real_open = os.open
+                before_fds = len(os.listdir("/proc/self/fd"))
+
+                def fake_open(path, flags, *args, **kwargs):
+                    if path == top.name and (flags & getattr(os, "O_PATH", 0)) == 0:
+                        raise PermissionError(errno.EACCES, "denied")
+                    if fail_op == "open" and isinstance(path, str) and path.startswith("/proc/self/fd/"):
+                        raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+                    return real_open(path, flags, *args, **kwargs)
+
+                try:
+                    if fail_op == "chmod":
+                        with (
+                            mock.patch.object(os, "open", side_effect=fake_open),
+                            mock.patch.object(
+                                os,
+                                "chmod",
+                                side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory"),
+                            ),
+                            self.assertRaises(FileNotFoundError),
+                        ):
+                            run_tests._rmtree_fd(str(top))
+                    else:
+                        with (
+                            mock.patch.object(os, "open", side_effect=fake_open),
+                            self.assertRaises(FileNotFoundError),
+                        ):
+                            run_tests._rmtree_fd(str(top))
+                    self.assertTrue(top.exists())
+                    self.assertEqual(len(os.listdir("/proc/self/fd")), before_fds)
+                finally:
+                    run_tests._rmtree_fd(str(top))
+                self.assertFalse(top.exists())
+
+    def test_long_home_skips_non_traversable_tmp_realpath(self):
+        home = self.home / ("h" * 55)
+        home.mkdir()
+        home.chmod(0o711)
+        os.environ["HOME"] = str(home)
+        self.fs[str(home)] = "ext4"
+        private_tmp = self.home / "private_tmp"
+        private_tmp.mkdir()
+        private_tmp.chmod(0o700)
+        long_tmp = self.home / ("l" * (run_tests.MAX_TMPDIR_BYTES + 1))
+        long_tmp.mkdir()
+        long_tmp.chmod(0o711)
+        real = os.path.realpath
+
+        for mode, target in (("private", str(private_tmp)), ("long", str(long_tmp)), ("missing", None)):
+            with self.subTest(mode=mode):
+                def fake_realpath(path, strict=False, _target=target):
+                    if str(path) == "/tmp":
+                        if _target is None:
+                            raise FileNotFoundError("missing /tmp")
+                        return _target
+                    return real(path, strict=strict)
+
+                with mock.patch.object(os.path, "realpath", side_effect=fake_realpath):
+                    self.unchanged()
+                self.assertEqual(list(home.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
