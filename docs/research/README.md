@@ -9,6 +9,7 @@ here is supporting context.
 
 ## Collections
 
+- [Layered zero-Mathlib formal verification design (#2044)](formal-verification/README.md): draft four-layer verification architecture for core, storage, overlay, and GC
 - [FUSE Exec redesign specification (#49)](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/0.1/0.1.3/fuse-exec-rewrite-spec.md)
 - [FUSE Exec redesign requirements checklist](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/0.1/0.1.3/fuse-exec-redesign-requirements.md)
 
