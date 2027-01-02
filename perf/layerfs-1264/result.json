@@ -1,0 +1,465 @@
+{
+  "cases": {
+    "save_declared_preflight": {
+      "goal": "time_ms",
+      "env": {
+        "os": "Linux-6.18.60-instabox-x86_64-with-glibc2.41",
+        "cpu": "x86_64",
+        "store": "sqlite"
+      },
+      "small": {
+        "files": 100,
+        "time_ms": [
+          36.9,
+          33.8
+        ],
+        "cpu_ms": [
+          27.0,
+          26.3
+        ],
+        "peak_memory_mb": [
+          30.6,
+          30.7
+        ],
+        "idle_memory_mb": [
+          24.5,
+          24.6
+        ],
+        "disk_kb": [
+          0.0,
+          0.0
+        ],
+        "pairs": {
+          "time_ms": [
+            [
+              36.9,
+              30.6
+            ],
+            [
+              45.1,
+              38.7
+            ],
+            [
+              34.5,
+              33.8
+            ]
+          ],
+          "cpu_ms": [
+            [
+              27.0,
+              26.2
+            ],
+            [
+              37.9,
+              36.5
+            ],
+            [
+              26.3,
+              26.3
+            ]
+          ],
+          "peak_memory_mb": [
+            [
+              30.6,
+              30.7
+            ],
+            [
+              30.6,
+              30.7
+            ],
+            [
+              30.6,
+              30.7
+            ]
+          ],
+          "idle_memory_mb": [
+            [
+              24.5,
+              24.5
+            ],
+            [
+              24.5,
+              24.6
+            ],
+            [
+              24.5,
+              24.6
+            ]
+          ],
+          "disk_kb": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ]
+          ]
+        },
+        "counts": {
+          "kernel_requests": [
+            1103,
+            1103
+          ],
+          "kernel_requests_by_type": [
+            {
+              "lookup": 100,
+              "getattr": 101,
+              "setattr": 100,
+              "open": 200,
+              "read": 100,
+              "write": 100,
+              "flush": 1,
+              "release": 200,
+              "getxattr": 1,
+              "ioctl": 200
+            },
+            {
+              "lookup": 100,
+              "getattr": 101,
+              "setattr": 100,
+              "open": 200,
+              "read": 100,
+              "write": 100,
+              "flush": 1,
+              "release": 200,
+              "getxattr": 1,
+              "ioctl": 200
+            }
+          ],
+          "store_sqlite_statements": [
+            70,
+            70
+          ],
+          "store_sqlite_write_commits": [
+            2,
+            2
+          ],
+          "store_sqlite_full_scan_steps": [
+            1,
+            1
+          ],
+          "overlay_sqlite_statements": [
+            810,
+            810
+          ],
+          "overlay_sqlite_commits": [
+            113,
+            113
+          ],
+          "overlay_sqlite_full_scan_steps": [
+            0,
+            0
+          ]
+        }
+      },
+      "large": {
+        "files": 1000,
+        "time_ms": [
+          262.7,
+          270.6
+        ],
+        "cpu_ms": [
+          177.2,
+          176.7
+        ],
+        "peak_memory_mb": [
+          32.0,
+          32.2
+        ],
+        "idle_memory_mb": [
+          31.9,
+          32.1
+        ],
+        "disk_kb": [
+          163.8,
+          163.8
+        ],
+        "pairs": {
+          "time_ms": [
+            [
+              314.7,
+              270.6
+            ],
+            [
+              262.7,
+              628.2
+            ],
+            [
+              226.3,
+              247.5
+            ]
+          ],
+          "cpu_ms": [
+            [
+              198.1,
+              176.7
+            ],
+            [
+              177.2,
+              358.4
+            ],
+            [
+              156.7,
+              167.5
+            ]
+          ],
+          "peak_memory_mb": [
+            [
+              32.0,
+              32.2
+            ],
+            [
+              32.3,
+              32.3
+            ],
+            [
+              31.8,
+              32.1
+            ]
+          ],
+          "idle_memory_mb": [
+            [
+              31.9,
+              32.1
+            ],
+            [
+              32.3,
+              32.1
+            ],
+            [
+              31.9,
+              32.0
+            ]
+          ],
+          "disk_kb": [
+            [
+              163.8,
+              163.8
+            ],
+            [
+              163.8,
+              159.7
+            ],
+            [
+              163.8,
+              163.8
+            ]
+          ]
+        },
+        "counts": {
+          "kernel_requests": [
+            11003,
+            11003
+          ],
+          "kernel_requests_by_type": [
+            {
+              "lookup": 1000,
+              "getattr": 1001,
+              "setattr": 1000,
+              "open": 2000,
+              "read": 1000,
+              "write": 1000,
+              "flush": 1,
+              "release": 2000,
+              "getxattr": 1,
+              "ioctl": 2000
+            },
+            {
+              "lookup": 1000,
+              "getattr": 1001,
+              "setattr": 1000,
+              "open": 2000,
+              "read": 1000,
+              "write": 1000,
+              "flush": 1,
+              "release": 2000,
+              "getxattr": 1,
+              "ioctl": 2000
+            }
+          ],
+          "store_sqlite_statements": [
+            327,
+            327
+          ],
+          "store_sqlite_write_commits": [
+            2,
+            2
+          ],
+          "store_sqlite_full_scan_steps": [
+            0,
+            0
+          ],
+          "overlay_sqlite_statements": [
+            8195,
+            8195
+          ],
+          "overlay_sqlite_commits": [
+            1028,
+            1028
+          ],
+          "overlay_sqlite_full_scan_steps": [
+            0,
+            0
+          ]
+        }
+      },
+      "opposite": {
+        "files": 101,
+        "time_ms": [
+          42.2,
+          35.6
+        ],
+        "cpu_ms": [
+          37.1,
+          26.8
+        ],
+        "peak_memory_mb": [
+          30.7,
+          30.7
+        ],
+        "idle_memory_mb": [
+          24.5,
+          24.5
+        ],
+        "disk_kb": [
+          0.0,
+          0.0
+        ],
+        "pairs": {
+          "time_ms": [
+            [
+              34.5,
+              35.6
+            ],
+            [
+              50.3,
+              35.4
+            ],
+            [
+              42.2,
+              57.7
+            ]
+          ],
+          "cpu_ms": [
+            [
+              28.2,
+              17.4
+            ],
+            [
+              38.6,
+              26.8
+            ],
+            [
+              37.1,
+              36.7
+            ]
+          ],
+          "peak_memory_mb": [
+            [
+              30.7,
+              30.7
+            ],
+            [
+              30.6,
+              30.7
+            ],
+            [
+              30.7,
+              30.7
+            ]
+          ],
+          "idle_memory_mb": [
+            [
+              24.6,
+              24.5
+            ],
+            [
+              24.5,
+              24.5
+            ],
+            [
+              24.5,
+              24.4
+            ]
+          ],
+          "disk_kb": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0
+            ]
+          ]
+        },
+        "counts": {
+          "kernel_requests": [
+            1114,
+            1114
+          ],
+          "kernel_requests_by_type": [
+            {
+              "lookup": 101,
+              "getattr": 203,
+              "open": 101,
+              "read": 101,
+              "write": 101,
+              "flush": 1,
+              "release": 202,
+              "getxattr": 1,
+              "create": 101,
+              "ioctl": 202
+            },
+            {
+              "lookup": 101,
+              "getattr": 203,
+              "open": 101,
+              "read": 101,
+              "write": 101,
+              "flush": 1,
+              "release": 202,
+              "getxattr": 1,
+              "create": 101,
+              "ioctl": 202
+            }
+          ],
+          "store_sqlite_statements": [
+            51,
+            51
+          ],
+          "store_sqlite_write_commits": [
+            2,
+            2
+          ],
+          "store_sqlite_full_scan_steps": [
+            0,
+            0
+          ],
+          "overlay_sqlite_statements": [
+            1083,
+            1083
+          ],
+          "overlay_sqlite_commits": [
+            223,
+            223
+          ],
+          "overlay_sqlite_full_scan_steps": [
+            0,
+            0
+          ]
+        }
+      }
+    }
+  }
+}
