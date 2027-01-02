@@ -158,7 +158,9 @@ fn unreadable(request: &layerfs_protocol::daemon::Request) -> SdkRefusal {
 /// The refusal of a daemon whose Hello this build could not read (a daemon
 /// of another LayerFS build, one-root §3.4): [`unreadable`]'s for a read.
 pub(crate) fn unreadable_hello() -> SdkRefusal {
-    let said = "the Sandbox's daemon closed or answered in a form this LayerFS build cannot read: it runs another build with a different control protocol, which `layerfs home doctor` names";
+    let said = "the Sandbox's daemon closed or sent an unreadable Hello reply. It may run \
+                another build with a different control protocol. Use the build that started the \
+                daemon to commit and unmount its Workspaces before switching builds.";
     layerfs_home::reply::outcome::with_fix(
         layerfs_home::reply::outcome::refused("Failed", said),
         "layerfs home doctor",

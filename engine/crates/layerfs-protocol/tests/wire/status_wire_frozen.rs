@@ -1,5 +1,5 @@
 //! The Status record keeps its bytes within one control protocol version
-//! (`LFSA\x05`, caller-identified Commit requests, #470). A CLI and a
+//! (`LFSA\x06`, caller-identified Commit requests, #470). A CLI and a
 //! Sandbox daemon of different builds meet whenever a home switches runtime
 //! while Sandboxes run: a field added in the middle of this record made
 //! every Status exchange with an older daemon unreadable (RF re-check N-A).
@@ -64,11 +64,11 @@ fn the_status_record_keeps_its_bytes_within_the_protocol_version() {
 /// Status with and without a local observation.
 const FROZEN: [(&str, usize); 2] = [
     (
-        "763fb5576ae5d40e6f57eb5b54b85be946fb1b39588cb79e02104aed5e6a3851",
+        "b464201423cca8025e89126926c9196568c4740e9254359b9c3defd40d19b124",
         377,
     ),
     (
-        "43d4ef6ffe0bdcb2ce1318319bc97c080c8e500c9e2ae686d1fe73d11413612b",
+        "06e0a90f64d2e3aed9635818447ad321dcb470d27514de1fad4699519e21fb12",
         329,
     ),
 ];

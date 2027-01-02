@@ -270,19 +270,30 @@ notice). It is refused `InvalidInput` without `--host` and `Unsupported`
 on macOS, each before any effect; a daemon that does not serve the
 `fuse-user` route refuses it `Unsupported` too. The worker frame carries
 `allow_other` only when true, and the daemon client then sends
-`Request::Mount { allow_other: true, .. }` (flag bit 3). A daemon of an
-earlier build cannot read this build's control records at all (`LFSC\x04`):
-it answers the version refusal and mounts nothing. This CLI never sends them to one (below).
+`Request::Mount { allow_other: true, .. }` (flag bit 3).
 Nothing records it: the mount's options (`/proc/self/mountinfo`) show it.
 
-**An older daemon.** A daemon's record says which Mount request it serves
-(`mount_protocol`). One that does not serve this build's, on the host or in a
-Sandbox, is sent none: one that says it holds no Workspace is ended and this
-build's starts; else the mount is refused `Unavailable`
-(`detail.older_daemon`): its Workspaces still commit and unmount, and
-`--force` ends it and closes them. Either way this side must first reach the
-server of a PostgreSQL Store. A SQLite Store of an older format refuses the
-mount after that, until `layerfs store upgrade`.
+**An older daemon.** Two versions matter for a running daemon.
+
+- The daemon record's `mount_protocol` (currently 2) describes the Mount
+  request. If it differs, the client sends no Mount. If the daemon reports
+  no Workspaces, the client replaces it. Otherwise the mount is refused
+  with `Unavailable` (`detail.older_daemon`). With a compatible control
+  protocol, existing Workspaces can still commit and unmount.
+- The control protocol applies to every exchange with the daemon. Even
+  with `mount_protocol: 2`, a daemon using `LFSC\x04` / `LFSA\x05` cannot
+  serve this client's `LFSC\x05` / `LFSA\x06` calls. They stop at Hello,
+  before the requested operation, including Commit or unmount, reaches it.
+
+Use the build that started the daemon to commit work you want to keep
+and unmount its Workspaces before switching builds. Replacing a daemon
+with `--force` closes its Workspaces and loses uncommitted changes.
+For PostgreSQL, replacement checks server reachability when the Mount
+protocol differs or the daemon answers with a different login. If the Mount
+protocol matches but Hello fails, `--force` can close the Workspaces **before**
+the new mount discovers it cannot reach PostgreSQL. A failed mount can
+therefore still lose unsaved work. An older SQLite Store format still
+needs `layerfs store upgrade` before mounting.
 
 Leftovers of earlier layouts (folders in the run root, Sandbox folders with
 no record, Sandbox or Workspace records this build cannot read) are
@@ -344,12 +355,12 @@ uncommitted changes.
 | `Busy` | an earlier mount at this `--path` folder gave no answer and may be mounted there | `fix`: `layerfs workspace unmount host:<name>` |
 | `Unsupported` | `--host` on Windows or as root, and `--host --writeback` or `--allow-other` on macOS (NFS), each before any effect; `--allow-other` when `/etc/fuse.conf` lacks `user_allow_other` (the daemon's refusal at `attach:allow-other`, before any kernel effect: add the line, then mount again); `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
-| `Unavailable` | the Store's daemon there is an older one (above) that holds a Workspace or did not say; nothing is sent or ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `older_daemon`) | `fix`: `layerfs workspace list --sandbox <sandbox>`; the message names `--force`, which ends it with them |
+| `Unavailable` | the daemon's Mount protocol differs (above) and it holds a Workspace or did not say. No Mount is sent and the daemon stays running ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `older_daemon`) | `fix`: `layerfs workspace list --sandbox <sandbox>`; the message names `--force`, which ends it with them |
 | `Busy` | the Store's daemon in that Sandbox is busy ([daemon liveness](../../control/sandboxes/README.md): no answer in time, or its connection closed before a Hello answered); nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `no_answer`, `detail.unanswered`) | next `workspaces` names the Workspaces it serves; `fix`: the same mount again; the message names `--force`, which ends it and closes them |
 | `Unavailable` | the PostgreSQL Store's daemon in that Sandbox was started with another address or login than this mount's, and holds Workspaces; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `other_login`, `detail.other_login`) | next `workspaces` names them; `fix`: `layerfs workspace list --sandbox <sandbox>`; the message names `--force`, which ends it with them |
 | `Unavailable` | `--host`, and the host machine is stopped, whatever the Store's kind; nothing is recorded ([`lifecycle/host_mount.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/host_mount.rs)) | `fix`: `layerfs machine start <host machine>` |
-| `Unavailable` | that daemon was to be replaced (it holds none, or `--force`), but the side that runs the Sandbox cannot reach the server this mount names; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `reaches`) | the message names the host; correct it with `layerfs store connect` |
-| `Unavailable` | the Store's daemon could make no session to its PostgreSQL server; nothing was mounted ([`mount_failure.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount_failure.rs)) | `fix`: `layerfs store get <store> --with live` |
+| `Unavailable` | the pre-replacement PostgreSQL check failed for an older Mount protocol or a different login. The daemon stays running. A failed Hello with a matching Mount protocol and `--force` skips this check (above) ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `reaches`) | the message names the host; correct it with `layerfs store connect` |
+| `Unavailable` | the Store's daemon could make no session to its PostgreSQL server. Nothing was mounted. A forced replacement may already have closed the previous Workspaces ([`mount_failure.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount_failure.rs)) | `fix`: `layerfs store get <store> --with live` |
 
 Run on macOS (`macos-host`) with a debug build (before records layout 4,
 which adds the project positional and `--sandbox`):
@@ -548,7 +559,10 @@ The Workspace stays mounted.
 
 When the Branch moved since the mount the changes are merged first
 (`merged: true`; `overwritten` lists the paths a newer-write-wins rule
-decided, the first 20, then `overwritten_count`); `--force` commits over the
+decided, up to 20). When either the daemon or SDK cuts the list,
+`overwritten_count` gives the total before both limits, even with
+`--detail`. Complete lists have no count in the short form and a null
+count in the long form. `--force` commits over the
 moved head instead, and `displaced`, in both forms, is the head it replaced.
 Keep that id: the displaced Commit is no longer in this Branch's history, so
 the Branch's lists do not show it and `branch fork` from this Branch refuses it
@@ -604,7 +618,7 @@ Commit's time goes, not on every Commit. The short form is not traced.
 
 | Refusal | When |
 | --- | --- |
-| `Conflict` | a path conflicts, or the head is not `--expected`; nothing is committed. It carries `commit` (the head), `conflicts` (the first 20 paths) and `conflicts_count`. A conflicted merge is installed in the Workspace, which then follows the new head: the message says so and names both ways on, for example "the head moved and 2 file(s) conflict with this Workspace; nothing was committed. The Workspace now holds the merge with the new head (commit): the head's changes, and conflict markers in 2 of them. Fix those files and commit again, or unmount and mount again at the head to redo the change there". `detail.merged` is true then and `detail.markersWritten` counts the files given marker blocks (a binary, too-large, type or mode conflict keeps one side's version unmarked); `detail.markers` is true only for a Commit refused because marker blocks an earlier merge left remain ("1 file(s) still contain conflict markers from an earlier merge; nothing was committed. Remove every marker block and commit again, or unmount and mount again at the head to redo the change there"), when no merge ran |
+| `Conflict` | a path conflicts, or the head is not `--expected`; nothing is committed. It carries `commit` (the head), `conflicts` (up to 20 paths) and, for a shortened list, `conflicts_count` (all conflicting paths, including those omitted by the daemon). A file with several conflict kinds appears once in that path list. The detail keeps each kind that fits. The message and marker counts use the full result even if hunks or paths were omitted. A conflicted merge is installed in the Workspace, which then follows the new head: the message says so and names both ways on, for example "the head moved and 2 file(s) conflict with this Workspace; nothing was committed. The Workspace now holds the merge with the new head (commit): the head's changes, and conflict markers in 2 of them. Fix those files and commit again, or unmount and mount again at the head to redo the change there". `detail.merged` is true then and `detail.markersWritten` counts the files given marker blocks (a binary, too-large, type or mode conflict keeps one side's version unmarked); `detail.markers` is true only for a Commit refused because marker blocks an earlier merge left remain ("1 file(s) still contain conflict markers from an earlier merge; nothing was committed. Remove every marker block and commit again, or unmount and mount again at the head to redo the change there"), when no merge ran |
 | `InvalidInput` | an `--expected` prefix several Commits start with (`matches`) |
 | `Busy` | another control operation runs on the Workspace ([`workspace/registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs)); or, `--writeback`, a file open for writing was renamed or linked while the Commit wrote out cached data: nothing was published, commit again; or the head moved again during the Commit and changed a file this Commit changed too, one of whose versions is past the 1 MiB the publication lane merges and within the 8 MiB the merge before it merges, and whose first 8,000 bytes are text (`LaneText`, #1265): nothing was published, commit again and the merge before the lane decides it |
 | `Unknown` | Publication could not be confirmed. Look up the attempt ID. An absent result remains inconclusive. No subsequent Commit or unmount repairs this attempt. |

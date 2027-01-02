@@ -55,6 +55,10 @@ fn assert_readable_hello_refusal(refusal: layerfs_protocol::sdk::SdkRefusal, cas
         "{case}: message should explain build mismatch: {refusal:?}"
     );
     assert!(
+        refusal.message.contains("commit and unmount"),
+        "{case}: no guidance for existing Workspaces: {refusal:?}"
+    );
+    assert!(
         !refusal.message.contains("ControlFailure") && !refusal.message.contains("Protocol("),
         "{case}: raw internal error leaked: {refusal:?}"
     );
@@ -66,7 +70,13 @@ fn assert_readable_hello_refusal(refusal: layerfs_protocol::sdk::SdkRefusal, cas
 }
 
 #[test]
-fn a_pre_attempt_daemon_gets_only_hello() {
+fn incompatible_daemons_get_only_hello() {
+    for version in [4, 5] {
+        check_hello_only(version);
+    }
+}
+
+fn check_hello_only(version: u8) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let peer = std::thread::spawn(move || {
@@ -81,7 +91,7 @@ fn a_pre_attempt_daemon_gets_only_hello() {
         )
         .unwrap();
         let hello = channel.receive.receive().unwrap();
-        assert_eq!(&hello[..5], b"LFSC\x04");
+        assert_eq!(&hello[..5], b"LFSC\x05");
         assert_eq!(hello[13], 7);
         let mut refusal = layerfs_protocol::daemon::Answer {
             id: u64::from_be_bytes(hello[5..13].try_into().unwrap()),
@@ -97,28 +107,28 @@ fn a_pre_attempt_daemon_gets_only_hello() {
         }
         .encode()
         .unwrap();
-        refusal[4] = 4;
+        refusal[4] = version;
         channel.send.send(&refusal).unwrap();
         assert!(channel.receive.receive().is_err());
     });
     let refusal = dial(endpoint).open().err().expect("version skew");
-    assert_readable_hello_refusal(refusal, "attempt protocol");
+    assert_readable_hello_refusal(refusal, &format!("LFSA v{version}"));
     peer.join().unwrap();
 }
 
 #[test]
 fn dial_open_and_open_within_return_readable_failed_refusal_for_unreadable_hello() {
-    let mut old_magic_hello = b"LFSA\x04".to_vec();
+    let mut old_magic_hello = b"LFSA\x05".to_vec();
     old_magic_hello.extend_from_slice(&1u64.to_be_bytes());
     old_magic_hello.push(8);
     old_magic_hello.extend_from_slice(&DAEMON_INSTANCE);
 
-    let mut malformed_current_magic = b"LFSA\x05".to_vec();
+    let mut malformed_current_magic = b"LFSA\x06".to_vec();
     malformed_current_magic.extend_from_slice(&1u64.to_be_bytes());
     malformed_current_magic.push(0xfe);
 
     for (label, bytes) in [
-        ("previous-magic-LFSA-v4", old_magic_hello),
+        ("previous-magic-LFSA-v5", old_magic_hello),
         ("malformed-current-reply", malformed_current_magic),
     ] {
         let endpoint = spawn_unreadable_hello_server(bytes);

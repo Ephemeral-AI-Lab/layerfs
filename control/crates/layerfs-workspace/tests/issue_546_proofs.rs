@@ -7,7 +7,7 @@
 //!   stalled mount; racing exec against a close leaves zero surviving commands.
 //! - Part 3: single Request::Mount (no Attach/ReleaseUnattached); lost mount
 //!   reply leaves pending Workspace record resolved via sandbox.doctor_workspaces
-//!   on unmount; older daemon (mount_protocol absent/1) refuses Mount before
+//!   on unmount; older Mount format with compatible control refuses Mount before
 //!   sending anything while status, commit, exec, and unmount still succeed.
 use layerfs_content::ObjectId;
 use layerfs_history::{
@@ -928,7 +928,8 @@ fn part3_a_mount_refused_unknown_leaves_the_next_call_a_live_connection() {
     assert_eq!(state.mount_calls.load(Ordering::SeqCst), 2);
 }
 
-/// Part 3 proof: an older daemon (`mount_protocol` absent / 1) is refused BEFORE
+/// Part 3 proof: with compatible control but an old Mount format (absent / 1),
+/// the new Mount is refused BEFORE
 /// sending Request::Mount (0 mount requests sent, no record written), while
 /// `status`, `commit`, `exec`, and `unmount` still succeed against it.
 #[test]
@@ -961,6 +962,8 @@ fn part3_older_daemon_refuses_mount_before_send_but_allows_other_ops() {
     .unwrap_err();
     assert_eq!(refused.code, "Unavailable", "{refused:?}");
     assert!(refused.detail.get_bool("older_daemon"), "{refused:?}");
+    assert!(refused.message.contains("build that started the daemon"));
+    assert!(refused.message.contains("loses their uncommitted changes"));
     assert_eq!(
         state.mount_calls.load(Ordering::SeqCst),
         0,

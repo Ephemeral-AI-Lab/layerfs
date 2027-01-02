@@ -287,6 +287,7 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
         Reply::Committed {
             outcome: outcome.clone(),
             merged: Some(Box::new(layerfs_protocol::daemon::MergedCommit {
+                lww_count: 0,
                 from: None,
                 head: binding.branch.head_commit,
                 lww: Vec::new(),
@@ -296,6 +297,7 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
         Reply::Committed {
             outcome: outcome.clone(),
             merged: Some(Box::new(layerfs_protocol::daemon::MergedCommit {
+                lww_count: 0,
                 from: binding.branch.head_commit,
                 head: None,
                 lww: Vec::new(),
