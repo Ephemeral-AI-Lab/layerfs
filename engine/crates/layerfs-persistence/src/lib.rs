@@ -11,12 +11,17 @@ mod history;
 /// Test-only re-exports for unit checks that live outside product source.
 #[doc(hidden)]
 pub mod internals;
+pub mod plugin;
 mod storage;
 pub mod upgrade;
 pub use backend::error::{
     outdated_store, store_before_2_0, upgradable_store, GC_INTENT_COMMIT, OLD_STORE_UPGRADER,
 };
 pub use backend::postgresql::compact::PostgresCompactError;
+pub use backend::postgresql::hybrid_schema::{
+    AtomicCommitResult, AtomicOutboxEvent, CatalogOutboxEntry, HybridPostgresConfig,
+    PostgresHybridCatalog,
+};
 pub use backend::postgresql::server::access::{
     access as postgresql_access, access_before as postgresql_access_before, PostgresAccess,
 };

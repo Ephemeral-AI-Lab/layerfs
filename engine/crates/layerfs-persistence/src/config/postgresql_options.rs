@@ -224,6 +224,31 @@ impl PersistenceConfig {
             sqlite_acquisition: SqliteAcquisitionSchema::Absent,
         }
     }
+    /// Rejects any external endpoint/object-store configuration for a SQLite
+    /// Store before credential lookup, network access or file mutation (#525).
+    pub fn reject_sqlite_external_endpoint(
+        external_endpoint: Option<&str>,
+    ) -> Result<(), layerfs_storage::port::PersistenceError> {
+        if let Some(endpoint) = external_endpoint {
+            if !endpoint.trim().is_empty() {
+                return Err(layerfs_storage::port::PersistenceError::Refused {
+                    status: "SQLite Stores are local and inline only; external object endpoints are refused (#525)".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+    /// Selects a local SQLite Store after refusing any external endpoint.
+    ///
+    /// Inherits `Self::sqlite`'s default profile (`Durable`, currently disabled);
+    /// chain `.with_sqlite_profile(SqlitePersistenceProfile::Normal)` to open.
+    pub fn sqlite_with_external_check(
+        path: impl Into<PathBuf>,
+        external_endpoint: Option<&str>,
+    ) -> Result<Self, layerfs_storage::port::PersistenceError> {
+        Self::reject_sqlite_external_endpoint(external_endpoint)?;
+        Ok(Self::sqlite(path))
+    }
     /// Selects the acquisition tables explicitly for creation; never added to an open Store.
     pub fn with_sqlite_acquisition(mut self, acquisition: SqliteAcquisitionSchema) -> Self {
         self.sqlite_acquisition = acquisition;

@@ -3,6 +3,9 @@
 pub(crate) mod compact;
 pub(crate) mod diagnostic;
 pub(crate) mod history;
+mod hybrid_helpers;
+mod hybrid_publish;
+pub mod hybrid_schema;
 #[allow(clippy::module_inception)]
 pub(crate) mod lane;
 mod mechanics;
