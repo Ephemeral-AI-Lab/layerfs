@@ -325,10 +325,10 @@ fn cancellation_interrupts_scratch_publication_analysis_and_joins() {
     }
 }
 
-/// A deadline that comes while a statement runs in scratch stops it. The graph
-/// is peeled there by scans of all its nodes, so that nearly all of the pass is
-/// spent in statements; between them the deadline is looked at once in 64
-/// nodes.
+/// A deadline that comes while a statement runs in scratch stops it. With
+/// O(V+E) indexed in-degree peeling the pass finishes much faster than full
+/// node scans, so this fixture holds 2,048 commits and starts 15 ms before the
+/// deadline.
 #[test]
 fn a_deadline_interrupts_a_running_scratch_statement() {
     use std::time::{Duration, Instant};
@@ -351,7 +351,7 @@ fn a_deadline_interrupts_a_running_scratch_statement() {
         tag: 0,
     };
     let branch = g.fork(1, ForkSource::Layer(s.head_layer));
-    for _ in 0..1024 {
+    for _ in 0..2048 {
         g.commit(branch, None);
     }
     let began = Instant::now();
@@ -366,7 +366,7 @@ fn a_deadline_interrupts_a_running_scratch_statement() {
         &mut |o| {
             // What comes before the pass takes as long as it takes.
             if o.id == "store.history.facts.summary" {
-                let start = deadline - Duration::from_millis(150);
+                let start = deadline - Duration::from_millis(15);
                 std::thread::sleep(start.saturating_duration_since(Instant::now()));
             }
             println!("SEEN {} at {:?}", o.id, began.elapsed());

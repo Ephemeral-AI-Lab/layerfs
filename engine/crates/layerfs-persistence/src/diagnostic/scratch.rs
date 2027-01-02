@@ -4,8 +4,20 @@ use layerfs_content::{
     EditRecordExpected as Expected, EditRecordKey as Key, IndexedEditBacking,
 };
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::BTreeMap;
+use std::ops::Bound;
 
-pub(crate) struct Scratch(pub Connection);
+const MEM_RECORD_LIMIT: usize = 512 * 1024;
+const MEM_ENTRY_OVERHEAD: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct MemRecords {
+    spilled: bool,
+    bytes: usize,
+    map: BTreeMap<(u32, [u8; 32]), Vec<u8>>,
+}
+
+pub(crate) struct Scratch(pub Connection, MemRecords);
 fn error(_: rusqlite::Error) -> ContentError {
     ContentError::ProviderFailure {
         what: "diagnostic scratch",
@@ -17,7 +29,28 @@ impl Scratch {
         // temporary database, removed by SQLite when this connection closes.
         let connection = Connection::open("").map_err(error)?;
         connection.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; CREATE TABLE records(kind INTEGER NOT NULL,k BLOB NOT NULL,v BLOB NOT NULL,PRIMARY KEY(kind,k)) WITHOUT ROWID;").map_err(error)?;
-        Ok(Self(connection))
+        Ok(Self(connection, MemRecords::default()))
+    }
+    fn spill_to_sql(&mut self) -> ContentResult<()> {
+        if self.1.spilled {
+            return Ok(());
+        }
+        let tx = self.0.transaction().map_err(error)?;
+        {
+            let mut insert = tx
+                .prepare_cached("INSERT INTO records(kind,k,v) VALUES(?1,?2,?3)")
+                .map_err(error)?;
+            for ((kind, key), value) in &self.1.map {
+                insert
+                    .execute(rusqlite::params![kind, key.as_slice(), value])
+                    .map_err(error)?;
+            }
+        }
+        tx.commit().map_err(error)?;
+        self.1.map.clear();
+        self.1.bytes = 0;
+        self.1.spilled = true;
+        Ok(())
     }
     /// Keep scratch SQL cancellable, including statements which emit no rows.
     /// The scoped watcher owns only SQLite's interruption handle and is joined
@@ -37,58 +70,151 @@ impl Scratch {
         options.check()?;
         result
     }
+    pub fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
+        self.0.get_interrupt_handle()
+    }
     pub fn clear(&mut self) -> ContentResult<()> {
-        self.0.execute("DELETE FROM records", []).map_err(error)?;
+        if self.1.spilled {
+            let mut stmt = self
+                .0
+                .prepare_cached("DELETE FROM records")
+                .map_err(error)?;
+            stmt.execute([]).map_err(error)?;
+        }
+        self.1.spilled = false;
+        self.1.bytes = 0;
+        self.1.map.clear();
         Ok(())
     }
 }
 impl IndexedEditBacking for Scratch {
     fn get(&mut self, key: Key) -> ContentResult<Option<Vec<u8>>> {
-        self.0
-            .query_row(
-                "SELECT v FROM records WHERE kind=?1 AND k=?2",
-                rusqlite::params![key.kind, key.key.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(error)
+        if !self.1.spilled {
+            return Ok(self.1.map.get(&(key.kind, key.key)).cloned());
+        }
+        let mut stmt = self
+            .0
+            .prepare_cached("SELECT v FROM records WHERE kind=?1 AND k=?2")
+            .map_err(error)?;
+        stmt.query_row(rusqlite::params![key.kind, key.key.as_slice()], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(error)
     }
     fn apply(&mut self, changes: Vec<Change>) -> ContentResult<Apply> {
-        let tx = self.0.transaction().map_err(error)?;
-        for (index, change) in changes.iter().enumerate() {
-            let actual: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT v FROM records WHERE kind=?1 AND k=?2",
-                    rusqlite::params![change.key.kind, change.key.key.as_slice()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(error)?;
-            let matches = match &change.expected {
-                Expected::Missing => actual.is_none(),
-                Expected::ExactBytes(bytes) => actual.as_ref() == Some(bytes),
-            };
-            if !matches {
-                return Ok(Apply::NotApplied {
-                    index,
-                    key: change.key,
-                    actual,
-                });
+        if !self.1.spilled {
+            for (index, change) in changes.iter().enumerate() {
+                let actual = self.1.map.get(&(change.key.kind, change.key.key));
+                let matches = match &change.expected {
+                    Expected::Missing => actual.is_none(),
+                    Expected::ExactBytes(bytes) => actual == Some(bytes),
+                };
+                if !matches {
+                    return Ok(Apply::NotApplied {
+                        index,
+                        key: change.key,
+                        actual: actual.cloned(),
+                    });
+                }
+            }
+            let added: usize = changes
+                .iter()
+                .filter_map(|change| {
+                    change
+                        .value
+                        .as_ref()
+                        .map(|value| MEM_ENTRY_OVERHEAD + value.len())
+                })
+                .sum();
+            if self.1.bytes.saturating_add(added) > MEM_RECORD_LIMIT {
+                self.spill_to_sql()?;
+            } else {
+                for change in changes {
+                    let k = (change.key.kind, change.key.key);
+                    if let Some(prev) = self.1.map.remove(&k) {
+                        self.1.bytes = self.1.bytes.saturating_sub(MEM_ENTRY_OVERHEAD + prev.len());
+                    }
+                    if let Some(value) = change.value {
+                        self.1.bytes = self
+                            .1
+                            .bytes
+                            .saturating_add(MEM_ENTRY_OVERHEAD + value.len());
+                        self.1.map.insert(k, value);
+                    }
+                }
+                return Ok(Apply::Applied);
             }
         }
-        for change in changes {
-            match change.value {
-                Some(value) => tx.execute("INSERT INTO records(kind,k,v) VALUES(?1,?2,?3) ON CONFLICT(kind,k) DO UPDATE SET v=excluded.v", rusqlite::params![change.key.kind, change.key.key.as_slice(), value]),
-                None => tx.execute("DELETE FROM records WHERE kind=?1 AND k=?2", rusqlite::params![change.key.kind, change.key.key.as_slice()]),
-            }.map_err(error)?;
+        let tx = self.0.transaction().map_err(error)?;
+        {
+            let mut select = tx
+                .prepare_cached("SELECT v FROM records WHERE kind=?1 AND k=?2")
+                .map_err(error)?;
+            for (index, change) in changes.iter().enumerate() {
+                let actual: Option<Vec<u8>> = select
+                    .query_row(
+                        rusqlite::params![change.key.kind, change.key.key.as_slice()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(error)?;
+                let matches = match &change.expected {
+                    Expected::Missing => actual.is_none(),
+                    Expected::ExactBytes(bytes) => actual.as_ref() == Some(bytes),
+                };
+                if !matches {
+                    return Ok(Apply::NotApplied {
+                        index,
+                        key: change.key,
+                        actual,
+                    });
+                }
+            }
+        }
+        {
+            let mut upsert = tx
+                .prepare_cached("INSERT INTO records(kind,k,v) VALUES(?1,?2,?3) ON CONFLICT(kind,k) DO UPDATE SET v=excluded.v")
+                .map_err(error)?;
+            let mut delete = tx
+                .prepare_cached("DELETE FROM records WHERE kind=?1 AND k=?2")
+                .map_err(error)?;
+            for change in changes {
+                match change.value {
+                    Some(value) => upsert.execute(rusqlite::params![
+                        change.key.kind,
+                        change.key.key.as_slice(),
+                        value
+                    ]),
+                    None => delete.execute(rusqlite::params![
+                        change.key.kind,
+                        change.key.key.as_slice()
+                    ]),
+                }
+                .map_err(error)?;
+            }
         }
         tx.commit().map_err(error)?;
         Ok(Apply::Applied)
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
+        if !self.1.spilled {
+            let start = match after {
+                Some(a) => Bound::Excluded((kind, a)),
+                None => Bound::Included((kind, [0u8; 32])),
+            };
+            return Ok(self
+                .1
+                .map
+                .range((start, Bound::Unbounded))
+                .take_while(|((k_kind, _), _)| *k_kind == kind)
+                .take(64)
+                .map(|((_, key), _)| *key)
+                .collect());
+        }
         let mut stmt = self
             .0
-            .prepare(
+            .prepare_cached(
                 "SELECT k FROM records WHERE kind=?1 AND (?2 IS NULL OR k>?2) ORDER BY k LIMIT 64",
             )
             .map_err(error)?;

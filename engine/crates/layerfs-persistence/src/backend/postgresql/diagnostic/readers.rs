@@ -1,28 +1,22 @@
-//! PostgreSQL checkers import the coordinator's snapshot before any read.
+//! Three connection-owning PostgreSQL peers import the coordinator's snapshot.
 use super::super::session::{driver::Driver, transaction::Transaction};
-use crate::{
-    backend::{error::BackendError, seam::Param, Mechanics},
-    diagnostic::{
-        pipeline::{self, Job, Pipeline},
-        view::{self, RunContent, View},
-        Options,
-    },
-};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
-};
+use crate::backend::{error::BackendError, seam::Param, Mechanics};
+use crate::diagnostic::pipeline::{FatalState, PeerJob, PeerState, Pipeline};
+use crate::diagnostic::view::{self, RunContent, View};
+use crate::diagnostic::{reader::Reader, shared::SharedContext, Options};
+use std::sync::{atomic::AtomicBool, mpsc, Arc};
 
-const READERS: usize = 3;
+const PG_READERS: usize = 3;
 
 pub(crate) fn with_readers(
     tx: &Transaction<'_>,
     ceiling: i64,
     options: Options<'_>,
+    shared: Option<SharedContext>,
     run: &mut RunContent<'_>,
 ) -> Result<(), BackendError> {
     let Some(dial) = tx.diagnostic_peer() else {
-        return view::local_pipeline(tx, ceiling, options, run);
+        return view::local_pipeline(tx, ceiling, options, shared, run);
     };
     options.check()?;
     let policy = tx.policy().map_err(|_| BackendError::Integrity)?;
@@ -31,8 +25,6 @@ pub(crate) fn with_readers(
         Vec::<Param>::new(),
     )?;
     let snapshot: String = rows.first().ok_or(BackendError::Integrity)?.get(0)?;
-    // PostgreSQL's exported identifiers are ASCII hex components joined by
-    // dashes. Check that grammar before using the literal in utility SQL.
     if snapshot.is_empty()
         || snapshot.len() > 64
         || !snapshot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
@@ -45,63 +37,108 @@ pub(crate) fn with_readers(
     );
     std::thread::scope(|scope| {
         let stopped = Arc::new(AtomicBool::new(false));
-        struct Stop(Arc<AtomicBool>);
-        impl Drop for Stop {
+        let fatal = FatalState::new(stopped.clone());
+        struct StopGuard<'a>(&'a FatalState);
+        impl Drop for StopGuard<'_> {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
+                self.0.stop();
             }
         }
-        let stop = Stop(stopped.clone());
-        let mut workers = Vec::with_capacity(READERS);
-        let mut senders = Vec::with_capacity(READERS);
-        for index in 0..READERS {
-            let (send, jobs) = mpsc::sync_channel::<Job>(1);
-            let dial = dial.clone();
-            let stopped = stopped.clone();
-            let begin = &begin;
-            let schema = tx.schema;
-            let worker = std::thread::Builder::new()
+        let _stop = StopGuard(&fatal);
+        let mut workers: Vec<std::thread::ScopedJoinHandle<'_, Result<(), BackendError>>> =
+            Vec::with_capacity(PG_READERS);
+        let mut inboxes = Vec::with_capacity(PG_READERS);
+        for index in 0..PG_READERS {
+            let (send, jobs) = mpsc::sync_channel::<PeerJob>(1);
+            let (dial, stopped, peer_fatal, peer_shared) = (
+                dial.clone(),
+                stopped.clone(),
+                Arc::clone(&fatal),
+                shared.clone(),
+            );
+            let (begin, schema) = (&begin, tx.schema);
+            let spawned = std::thread::Builder::new()
                 .name(format!("verify-pg-{index}"))
                 .spawn_scoped(scope, move || {
-                    options.check()?;
-                    let client = Driver::connect_peer(dial, options.deadline, stopped)?;
-                    Transaction::imported(client, schema, begin, |reader| {
-                        pipeline::worker(reader.content(), policy, ceiling, options, jobs, || {})
-                    })
-                })
-                .map_err(|_| BackendError::Capacity)?;
-            senders.push(send);
-            workers.push(worker);
-        }
-        let mut pipeline = Pipeline::remote(options, senders);
-        let result = run(&mut pipeline);
-        drop(pipeline);
-        // A coordinator or reader failure must also release any SQL its
-        // siblings were running. Normal completion closes the job queues.
-        if result.is_err() {
-            stopped.store(true, Ordering::Relaxed);
-        }
-        let mut failure = None;
-        for worker in workers {
-            let ended = worker.join().unwrap_or(Err(BackendError::Unknown));
-            if let Err(error) = ended {
-                if failure.is_none()
-                    || failure == Some(BackendError::Cancelled)
-                    || error == BackendError::Unknown
-                {
-                    failure = Some(error);
+                    struct PanicGuard<'f>(&'f FatalState, bool);
+                    impl Drop for PanicGuard<'_> {
+                        fn drop(&mut self) {
+                            if !self.1 {
+                                self.0.fail(BackendError::Unknown);
+                            }
+                        }
+                    }
+                    let mut guard = PanicGuard(&peer_fatal, false);
+                    let outcome = (|| {
+                        options.check()?;
+                        let client = Driver::connect_peer(dial, options.deadline, stopped)?;
+                        Transaction::imported(client, schema, begin, |tx| {
+                            let reader = Reader::with_shared(
+                                tx.content(),
+                                policy,
+                                ceiling,
+                                options,
+                                peer_shared,
+                            )
+                            .map_err(|_| BackendError::Integrity)?;
+                            let mut state = PeerState::new(&reader, Some(Arc::clone(&peer_fatal)));
+                            for job in jobs {
+                                if peer_fatal.is_failed() {
+                                    break;
+                                }
+                                options.check()?;
+                                job(&mut state, options);
+                            }
+                            Ok(())
+                        })
+                    })();
+                    if let Err(error) = outcome {
+                        peer_fatal.fail(error);
+                    }
+                    guard.1 = true;
+                    outcome
+                });
+            match spawned {
+                Ok(worker) => {
+                    inboxes.push(send);
+                    workers.push(worker);
+                }
+                Err(_) => {
+                    fatal.fail(BackendError::Capacity);
+                    drop(inboxes);
+                    workers.into_iter().for_each(|w| {
+                        let _ = w.join();
+                    });
+                    return Err(BackendError::Capacity);
                 }
             }
         }
-        drop(stop);
+        let mut pipeline = Pipeline::remote(options, inboxes, Arc::clone(&fatal));
+        let result = run(&mut pipeline);
+        drop(pipeline);
+        if result.is_err() || fatal.is_failed() {
+            fatal.stop();
+        }
+        let mut failure = fatal.error();
+        for worker in workers {
+            if let Err(err) = worker.join().unwrap_or(Err(BackendError::Unknown)) {
+                if failure.is_none()
+                    || failure == Some(BackendError::Cancelled)
+                    || err == BackendError::Unknown
+                {
+                    failure = Some(err);
+                }
+            }
+        }
         match (result, failure) {
             (_, Some(BackendError::Unknown)) => Err(BackendError::Unknown),
-            // A reader that failed admission closes its channels. Report
-            // that originating refusal instead of the channel symptom.
-            (Err(BackendError::Closed), Some(error)) if error != BackendError::Cancelled => {
-                Err(error)
+            // Preserve the originating peer refusal instead of a cancel symptom.
+            (Err(BackendError::Closed | BackendError::Cancelled), Some(err))
+                if err != BackendError::Cancelled =>
+            {
+                Err(err)
             }
-            (Err(error), _) | (Ok(()), Some(error)) => Err(error),
+            (Err(err), _) | (Ok(()), Some(err)) => Err(err),
             (Ok(()), None) => Ok(()),
         }
     })

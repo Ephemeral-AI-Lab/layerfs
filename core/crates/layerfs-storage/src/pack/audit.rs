@@ -2,6 +2,7 @@
 use super::layout::{self, GroupCodec, PackLane};
 use crate::{
     encoding::{framed_record, DecompressionWorkspace},
+    location::PackDomain,
     StorageError, StorageResult,
 };
 
@@ -11,26 +12,48 @@ use crate::{
 pub fn validate_records(body: &[u8], proceed: &mut dyn FnMut() -> bool) -> StorageResult<u64> {
     let header = layout::parse_header(body)?;
     let mut workspace = DecompressionWorkspace::new()?;
+    validate_pack_records(
+        PackDomain::for_lane(header.lane),
+        body,
+        &mut workspace,
+        &mut |_, _| Ok(()),
+        proceed,
+    )
+}
+
+/// Validates a sealed pack's domain, complete group directory, and every
+/// physical record once, reusing `workspace` and passing each decompressed
+/// ordinary-lane group body to `on_ordinary_group` before dropping it.
+pub fn validate_pack_records(
+    domain: PackDomain,
+    body: &[u8],
+    workspace: &mut DecompressionWorkspace,
+    on_ordinary_group: &mut dyn FnMut(usize, Vec<u8>) -> StorageResult<()>,
+    proceed: &mut dyn FnMut() -> bool,
+) -> StorageResult<u64> {
+    let header = layout::parse_header(body)?;
+    if domain != PackDomain::for_lane(header.lane) {
+        return Err(StorageError::Integrity("pack domain"));
+    }
+    let views = layout::directory_group_views(body, header)?;
     let mut records = 0u64;
-    for number in 0..header.group_count {
+    for (number, view) in views.into_iter().enumerate() {
         if !proceed() {
             return Err(StorageError::Aborted);
         }
-        let view = layout::group_view(body, header, number)?;
         let selected = body
             .get(view.start..view.end)
             .ok_or(StorageError::Integrity("audit group extent"))?;
-        let decoded;
-        let bytes = match view.codec {
-            GroupCodec::Raw => selected,
+        let decoded = match view.codec {
+            GroupCodec::Raw => None,
             GroupCodec::Zstandard => {
                 if header.lane != PackLane::Ordinary {
                     return Err(StorageError::Integrity("audit group codec"));
                 }
-                decoded = workspace.decompress_group(selected, view.decoded_length)?;
-                &decoded
+                Some(workspace.decompress_group(selected, view.decoded_length)?)
             }
         };
+        let bytes = decoded.as_deref().unwrap_or(selected);
         if bytes.len() != view.decoded_length {
             return Err(StorageError::Integrity("audit group decoded length"));
         }
@@ -81,6 +104,9 @@ pub fn validate_records(body: &[u8], proceed: &mut dyn FnMut() -> bool) -> Stora
             } else {
                 crate::encoding::delta::record::validate_framing(header.lane, record)?;
             }
+        }
+        if let Some(decoded) = decoded {
+            on_ordinary_group(number, decoded)?;
         }
         records = records
             .checked_add(u64::from(count))

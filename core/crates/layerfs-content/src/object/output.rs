@@ -149,6 +149,38 @@ impl FinalizedObject {
         })
     }
 
+    /// Derives direct references from an already-authenticated canonical object
+    /// without hashing its bytes a second time. Policy, envelope, role, grammar
+    /// and scope checks match [`Self::admit`].
+    pub fn admit_verified(
+        verified: crate::object::VerifiedObject,
+        role: ObjectRole,
+        policy: crate::policy::ConstructionPolicy,
+        inode_scope: crate::filesystem::InodeScope,
+        timing: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Self> {
+        let (id, references) = timing.run(|scope| {
+            let policy = policy.validated()?;
+            codec::decode_bytes_object(verified.as_bytes())?;
+            let references = scope.child("content.admission.decode").run(|_| {
+                crate::verify::decode::decode_references(
+                    role,
+                    verified.as_bytes(),
+                    policy,
+                    inode_scope,
+                )
+            })?;
+            Ok((verified.id(), references))
+        })?;
+        Ok(Self {
+            id,
+            role,
+            canonical: verified.into_bytes(),
+            references,
+            predecessors: AdvisoryPredecessors::new(),
+        })
+    }
+
     /// Validates direct child meanings in the expected filesystem context.
     ///
     /// Uses owning canonical decoders, the selected Store policy and an

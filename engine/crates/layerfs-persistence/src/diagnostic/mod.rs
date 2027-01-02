@@ -3,6 +3,7 @@ pub use check::project::{ProjectCoverage, CHECK as PROJECT_CHECK};
 pub(crate) mod pipeline;
 pub(crate) mod reader;
 mod scratch;
+pub(crate) mod shared;
 pub(crate) mod verify;
 pub use super::backend::postgresql::server::reach::ConnectionStep;
 pub use super::backend::sqlite::diagnostic::structure::{sqlite_copy_identity, sqlite_structure};

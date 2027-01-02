@@ -53,27 +53,97 @@ fn inspect(
         while let Some(row)=rows.next().map_err(sql)? {options.check()?;failures+=1;let entity:Vec<u8>=row.get(0).map_err(sql)?;emit(observer,id,Outcome::Fail,format!("{}: {message}",hex(&entity)));}
     }
     scratch.0.execute("INSERT OR IGNORE INTO edges(child,parent) SELECT id,parent FROM nodes WHERE parent IS NOT NULL",[]).map_err(sql)?;
-    // All semantic edges are already copied. Peel parents before children;
-    // bounded batches and indexed work avoid resident graph-sized sets.
+    // Cut 6: O(V + E) indexed in-degree peeling via parent_edges(parent, child).
+    scratch
+        .0
+        .execute_batch(
+            "CREATE TABLE indeg(id BLOB PRIMARY KEY, rem INTEGER NOT NULL) WITHOUT ROWID;
+             INSERT INTO indeg(id, rem)
+             SELECT n.id, count(p.id) FROM nodes n
+             LEFT JOIN edges e ON e.child=n.id
+             LEFT JOIN nodes p ON p.id=e.parent
+             GROUP BY n.id;
+             CREATE INDEX indeg_ready ON indeg(rem, id);",
+        )
+        .map_err(sql)?;
+    const READY_CAP: usize = 256;
+    let mut ready: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut topo_seq = 0i64;
     loop {
         options.check()?;
-        let batch = {
-            let mut stmt=scratch.0.prepare("SELECT n.id FROM nodes n WHERE done=0 AND NOT EXISTS(SELECT 1 FROM edges e JOIN nodes p ON p.id=e.parent WHERE e.child=n.id AND p.done=0) ORDER BY n.id LIMIT 64").map_err(sql)?;
+        if ready.is_empty() {
+            let mut stmt = scratch
+                .0
+                .prepare_cached("SELECT id FROM indeg WHERE rem=0 ORDER BY id LIMIT 256")
+                .map_err(sql)?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, Vec<u8>>(0))
                 .map_err(sql)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
-        };
-        if batch.is_empty() {
-            break;
+            let page = rows.collect::<Result<Vec<_>, _>>().map_err(sql)?;
+            ready.extend(page);
+            if ready.is_empty() {
+                break;
+            }
         }
-        for id in batch {
-            scratch
-                .0
-                .execute("UPDATE nodes SET done=1 WHERE id=?1", [id])
+        let tx = scratch.0.transaction().map_err(sql)?;
+        {
+            let mut mark_done = tx
+                .prepare_cached("UPDATE nodes SET done=?1 WHERE id=?2")
                 .map_err(sql)?;
+            let mut mark_indeg = tx
+                .prepare_cached("UPDATE indeg SET rem=-1 WHERE id=?1")
+                .map_err(sql)?;
+            let mut children = tx
+                .prepare_cached(
+                    "SELECT e.child FROM edges e JOIN indeg d ON d.id=e.child WHERE e.parent=?1 AND e.child>?2 AND d.rem>0 ORDER BY e.child LIMIT 256",
+                )
+                .map_err(sql)?;
+            let mut dec = tx
+                .prepare_cached("UPDATE indeg SET rem=rem-1 WHERE id=?1 RETURNING rem")
+                .map_err(sql)?;
+            for _ in 0..READY_CAP {
+                let Some(id) = ready.pop_front() else {
+                    break;
+                };
+                options.check()?;
+                topo_seq += 1;
+                mark_done
+                    .execute(params![topo_seq, id.as_slice()])
+                    .map_err(sql)?;
+                mark_indeg.execute([id.as_slice()]).map_err(sql)?;
+                let mut after_child = Vec::<u8>::new();
+                loop {
+                    options.check()?;
+                    let child_ids = children
+                        .query_map(params![id.as_slice(), after_child.as_slice()], |r| {
+                            r.get::<_, Vec<u8>>(0)
+                        })
+                        .map_err(sql)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(sql)?;
+                    let done_children = child_ids.len() < 256;
+                    if let Some(last) = child_ids.last() {
+                        after_child = last.clone();
+                    }
+                    for cid in child_ids {
+                        let rem: i64 =
+                            dec.query_row([cid.as_slice()], |r| r.get(0)).map_err(sql)?;
+                        if rem == 0 && ready.len() < READY_CAP {
+                            ready.push_back(cid);
+                        }
+                    }
+                    if done_children {
+                        break;
+                    }
+                }
+            }
         }
+        tx.commit().map_err(sql)?;
     }
+    scratch
+        .0
+        .execute("CREATE INDEX nodes_topo ON nodes(done) WHERE done>0", [])
+        .map_err(sql)?;
     let cyclic: i64 = scratch
         .0
         .query_row("SELECT count(*) FROM nodes WHERE done=0", [], |r| r.get(0))
@@ -166,50 +236,132 @@ fn inventory(
 }
 
 pub(super) fn qualify(
+    view: &dyn View,
     mut scratch: Scratch,
+    pipeline: &mut super::super::pipeline::Pipeline<'_>,
     reader: &Reader<'_>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     scratch.observe(options, |scratch| {
-        qualify_roots(scratch, reader, options, observer)?;
-        qualify_publications(scratch, reader, options, observer)
+        qualify_roots(scratch, pipeline, reader, options, observer)?;
+        qualify_publications(scratch, pipeline, reader, options, observer)?;
+        if pipeline.is_remote() {
+            if let Err(error) = view.query("SELECT 1", Vec::new()) {
+                emit(
+                    observer,
+                    "store.namespace",
+                    Outcome::Unknown,
+                    format!("snapshot connection lost during namespace qualification: {error:?}"),
+                );
+                return Err(error);
+            }
+        }
+        Ok(())
     })
 }
 
 fn qualify_publications(
     scratch: &Scratch,
+    pipeline: &mut super::super::pipeline::Pipeline<'_>,
     reader: &Reader<'_>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
-    let mut stmt = scratch
-        .0
-        .prepare(
-            "SELECT n.id, c.root, n.root FROM nodes n JOIN nodes c ON c.id=n.source
-         WHERE n.kind=2 AND c.kind=1 AND c.stack=n.stack AND c.root!=n.root",
+    let check_pub = |r: &Reader<'_>,
+                     source: &[u8],
+                     published: &[u8]|
+     -> Result<Result<(), String>, BackendError> {
+        let src =
+            FilesystemRootId(ObjectId::from_bytes(source).map_err(|_| BackendError::Integrity)?);
+        let dst =
+            FilesystemRootId(ObjectId::from_bytes(published).map_err(|_| BackendError::Integrity)?);
+        Ok(
+            layerfs_content::merge::verify_publication_times(r, src, dst)
+                .map_err(|e| e.to_string()),
         )
-        .map_err(sql)?;
-    let mut rows = stmt.query([]).map_err(sql)?;
-    while let Some(row) = rows.next().map_err(sql)? {
-        options.check()?;
-        let id: Vec<u8> = row.get(0).map_err(sql)?;
-        let source: Vec<u8> = row.get(1).map_err(sql)?;
-        let published: Vec<u8> = row.get(2).map_err(sql)?;
-        if let Err(error) = layerfs_content::merge::verify_publication_times(
-            reader,
-            FilesystemRootId(ObjectId::from_bytes(&source).map_err(|_| BackendError::Integrity)?),
-            FilesystemRootId(
-                ObjectId::from_bytes(&published).map_err(|_| BackendError::Integrity)?,
-            ),
-        ) {
-            options.check()?;
+    };
+    let mut emit_pub = |id: &[u8], res: Result<(), String>| {
+        if let Err(error) = res {
             emit(
                 observer,
                 "store.history.provenance",
                 Outcome::Fail,
-                format!("{}: {error}", hex(&id)),
+                format!("{}: {error}", hex(id)),
             );
+        }
+    };
+    type PubResult = (Vec<u8>, Result<(), String>);
+    let mut pending: std::collections::VecDeque<super::super::pipeline::Ticket<Vec<PubResult>>> =
+        std::collections::VecDeque::new();
+    let mut after_id = Vec::<u8>::new();
+    let mut stmt = scratch
+        .0
+        .prepare(
+            "SELECT n.id, c.root, n.root FROM nodes n JOIN nodes c ON c.id=n.source
+             WHERE n.id>?1 AND n.kind=2 AND c.kind=1 AND c.stack=n.stack AND c.root!=n.root
+             ORDER BY n.id LIMIT 64",
+        )
+        .map_err(sql)?;
+    loop {
+        options.check()?;
+        let page: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = stmt
+            .query_map([after_id.as_slice()], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql)?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after_id = last.0.clone();
+        let is_last = page.len() < 64;
+        if pipeline.is_remote() {
+            for chunk in page.chunks(4) {
+                options.check()?;
+                let window = super::super::pipeline::Window::default();
+                pipeline.poll_ready(&mut pending);
+                while !pending.is_empty()
+                    && (pending.len() >= super::super::pipeline::MAX_PENDING
+                        || !pipeline.can_fit(&window))
+                {
+                    let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
+                    for (id, res) in pipeline.receive(ticket)? {
+                        emit_pub(&id, res);
+                    }
+                }
+                let chunk = chunk.to_vec();
+                pending.push_back(pipeline.submit(window, move |state, _, options| {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (id, source, published) in chunk {
+                        options.check()?;
+                        let res = check_pub(state.reader, &source, &published)?;
+                        options.check()?;
+                        out.push((id, res));
+                    }
+                    Ok(out)
+                })?);
+            }
+        } else {
+            for (id, source, published) in page {
+                options.check()?;
+                let res = check_pub(reader, &source, &published)?;
+                options.check()?;
+                emit_pub(&id, res);
+            }
+        }
+        if is_last {
+            break;
+        }
+    }
+    for ticket in pending {
+        for (id, res) in pipeline.receive(ticket)? {
+            emit_pub(&id, res);
         }
     }
     Ok(())
@@ -217,70 +369,103 @@ fn qualify_publications(
 
 fn qualify_roots(
     scratch: &mut Scratch,
+    pipeline: &mut super::super::pipeline::Pipeline<'_>,
     reader: &Reader<'_>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
-    let (mut after, mut checked, mut failed) = (Vec::<u8>::new(), 0u64, 0u64);
-    let mut incomplete = false;
-    // A compound encoded continuation avoids deduplication by root alone.
+    let (mut after_root, mut after_scope, mut after_profile) =
+        (Vec::<u8>::new(), Vec::<u8>::new(), Vec::<u8>::new());
+    let (mut checked, mut failed, mut incomplete) = (0u64, 0u64, false);
+    let mut pending = std::collections::VecDeque::new();
+    let mut retire_root = |(root, scope, profile, result): (Vec<u8>, Vec<u8>, Vec<u8>, _)| {
+        checked += 1;
+        Observation::update(observer, super::super::Update::Trees(checked), None);
+        record_namespace_result(
+            result,
+            &root,
+            &scope,
+            &profile,
+            &mut failed,
+            &mut incomplete,
+            observer,
+        );
+    };
     loop {
         options.check()?;
         let contexts = {
-            let mut stmt=scratch.0.prepare("SELECT root,scope,profile FROM contexts WHERE CAST(root||scope||profile AS BLOB)>?1 ORDER BY CAST(root||scope||profile AS BLOB) LIMIT 32").map_err(sql)?;
+            let mut stmt = scratch
+                .0
+                .prepare_cached(
+                    "SELECT root,scope,profile FROM contexts WHERE (root,scope,profile)>(?1,?2,?3) ORDER BY root,scope,profile LIMIT 32",
+                )
+                .map_err(sql)?;
             let rows = stmt
-                .query_map([after.as_slice()], |r| {
-                    Ok((
-                        r.get::<_, Vec<u8>>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, Vec<u8>>(2)?,
-                    ))
-                })
+                .query_map(
+                    params![
+                        after_root.as_slice(),
+                        after_scope.as_slice(),
+                        after_profile.as_slice()
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, Vec<u8>>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, Vec<u8>>(2)?,
+                        ))
+                    },
+                )
                 .map_err(sql)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
         };
         if contexts.is_empty() {
             break;
         }
-        for (root, scope, profile) in contexts {
-            options.check()?;
-            after = [root.as_slice(), scope.as_slice(), profile.as_slice()].concat();
-            checked += 1;
-            Observation::update(observer, super::super::Update::Trees(checked), None);
-            scratch.clear().map_err(|_| BackendError::Capacity)?;
-            let result = (|| {
-                let context = RootContext {
-                    root: FilesystemRootId(ObjectId::from_bytes(&root)?),
-                    scope: InodeScope::from_object(ObjectId::from_bytes(&scope)?),
-                    profile: ObjectId::from_bytes(&profile)?,
-                    root_serial: None,
-                };
-                qualify_root(reader, scratch, &context, &mut QualificationWork::default())
-            })();
-            options.check()?;
-            if let Err(error) = result {
-                let outcome = super::super::observation::storage_outcome(
-                    &layerfs_storage::StorageError::Content(error.clone()),
-                );
-                if outcome == Outcome::Fail {
-                    failed += 1;
-                } else {
-                    incomplete = true;
+        if let Some((r, s, p)) = contexts.last() {
+            after_root = r.clone();
+            after_scope = s.clone();
+            after_profile = p.clone();
+        }
+        if pipeline.is_remote() {
+            for batch in contexts.chunks(4) {
+                options.check()?;
+                let window = super::super::pipeline::Window::default();
+                pipeline.poll_ready(&mut pending);
+                while !pending.is_empty()
+                    && (pending.len() >= super::super::pipeline::MAX_PENDING
+                        || !pipeline.can_fit(&window))
+                {
+                    let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
+                    for item in pipeline.receive(ticket)? {
+                        retire_root(item);
+                    }
                 }
-                observer(
-                    Observation::new(
-                        "store.namespace",
-                        outcome,
-                        format!(
-                            "root {} scope {} profile {}: {error}",
-                            hex(&root),
-                            hex(&scope),
-                            hex(&profile)
-                        ),
-                    )
-                    .for_object(&root, None),
-                );
+                let batch = batch.to_vec();
+                pending.push_back(pipeline.submit(window, move |state, _, options| {
+                    let mut out = Vec::with_capacity(batch.len());
+                    let reader = state.reader;
+                    let scratch = state.scratch()?;
+                    for (root, scope, profile) in batch {
+                        options.check()?;
+                        let result = qualify_one(reader, scratch, &root, &scope, &profile)?;
+                        options.check()?;
+                        out.push((root, scope, profile, result));
+                    }
+                    Ok(out)
+                })?);
             }
+        } else {
+            for (root, scope, profile) in contexts {
+                options.check()?;
+                let result = qualify_one(reader, scratch, &root, &scope, &profile)?;
+                options.check()?;
+                retire_root((root, scope, profile, result));
+            }
+        }
+    }
+    for ticket in pending {
+        for item in pipeline.receive(ticket)? {
+            retire_root(item);
         }
     }
     emit(
@@ -297,6 +482,61 @@ fn qualify_roots(
     );
     Ok(())
 }
+fn qualify_one(
+    reader: &Reader<'_>,
+    scratch: &mut Scratch,
+    root: &[u8],
+    scope: &[u8],
+    profile: &[u8],
+) -> Result<
+    layerfs_content::ContentResult<layerfs_content::filesystem::topology::QualifiedRoot>,
+    BackendError,
+> {
+    scratch.clear().map_err(|_| BackendError::Capacity)?;
+    Ok((|| {
+        let context = RootContext {
+            root: FilesystemRootId(ObjectId::from_bytes(root)?),
+            scope: InodeScope::from_object(ObjectId::from_bytes(scope)?),
+            profile: ObjectId::from_bytes(profile)?,
+            root_serial: None,
+        };
+        qualify_root(reader, scratch, &context, &mut QualificationWork::default())
+    })())
+}
+fn record_namespace_result(
+    result: layerfs_content::ContentResult<layerfs_content::filesystem::topology::QualifiedRoot>,
+    root: &[u8],
+    scope: &[u8],
+    profile: &[u8],
+    failed: &mut u64,
+    incomplete: &mut bool,
+    observer: &mut dyn FnMut(Observation),
+) {
+    if let Err(error) = result {
+        let outcome = super::super::observation::storage_outcome(
+            &layerfs_storage::StorageError::Content(error.clone()),
+        );
+        if outcome == Outcome::Fail {
+            *failed += 1;
+        } else {
+            *incomplete = true;
+        }
+        observer(
+            Observation::new(
+                "store.namespace",
+                outcome,
+                format!(
+                    "root {} scope {} profile {}: {error}",
+                    hex(root),
+                    hex(scope),
+                    hex(profile)
+                ),
+            )
+            .for_object(root, None),
+        );
+    }
+}
+
 fn sql(_: rusqlite::Error) -> BackendError {
     BackendError::Capacity
 }

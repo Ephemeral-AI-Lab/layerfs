@@ -543,3 +543,64 @@ fn oversized_monolithic_pack_body_is_rejected_before_body_acquisition() {
         "{result:?}"
     );
 }
+#[test]
+fn content_progress_reports_totals_and_scales_across_two_sizes() {
+    use layerfs_persistence::diagnostic::Update;
+    let mut totals = Vec::new();
+    for count in [8usize, 80usize] {
+        let temp = support::Temp::new(&format!("doctor-progress-{count}"));
+        let path = temp.join("store.sqlite");
+        let writer =
+            SqliteHandles::create(config(&path), StoragePolicy::frozen_default(), &authority())
+                .unwrap();
+        let storage = Storage::new(writer.storage.clone()).unwrap();
+        let save = storage.begin_save().unwrap();
+        for idx in 0..count {
+            let payload = format!("distinct progress payload {idx:04} ").repeat(16);
+            save.accept(
+                FinalizedObject::new(
+                    ObjectRole::WholeFile,
+                    encode_whole_file_payload(payload.as_bytes()).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        save.finish().unwrap();
+        let mut updates = Vec::new();
+        writer
+            .diagnose(Options::default(), &mut |o| {
+                if let Some(Update::ContentProgress {
+                    objects,
+                    objects_total,
+                    packs,
+                    packs_total,
+                    bytes,
+                    bytes_total,
+                }) = o.update
+                {
+                    updates.push((
+                        objects,
+                        objects_total,
+                        packs,
+                        packs_total,
+                        bytes,
+                        bytes_total,
+                    ));
+                }
+            })
+            .unwrap();
+        assert!(!updates.is_empty(), "expected ContentProgress for {count}");
+        let last = *updates.last().unwrap();
+        assert_eq!(last.0, count as u64);
+        assert_eq!(last.1, count as u64);
+        assert_eq!(last.2, last.3);
+        assert!(last.3 > 0);
+        assert_eq!(last.4, last.5);
+        assert!(last.5 > 0);
+        totals.push(last);
+    }
+    // 10x more objects should yield proportional pack bytes (within framing).
+    assert!(totals[1].5 > totals[0].5 * 5, "{totals:?}");
+    assert!(totals[1].5 < totals[0].5 * 15, "{totals:?}");
+}
