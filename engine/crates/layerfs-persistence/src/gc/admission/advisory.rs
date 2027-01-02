@@ -219,10 +219,10 @@ pub(super) fn session_unlock(
 }
 
 /// Takes `op` from the ops this session holds and gives back its keys, in
-/// one writer turn: a reopen takes the keys of every held op again, so
-/// taking the op and unlocking its keys never straddle one. A turn refused
-/// on a quarantined session takes the op too: its keys went with the
-/// connection and must not be taken again.
+/// one writer turn: a reopen keeps each held op with an empty key list (no
+/// keys retaken), so taking the op and unlocking its keys never straddle
+/// one. A turn refused on a quarantined session takes the op too: its keys
+/// went with the connection and are not taken again.
 pub(super) fn session_unlock_op(session: &Arc<Session>, op: &[u8; 16]) -> HistoryResult<()> {
     session.run_turn(
         Mode::Bare,

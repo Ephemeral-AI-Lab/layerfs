@@ -1,8 +1,10 @@
-//! Per-transaction settings: schema, `synchronous_commit` and the lane wait.
+//! Per-transaction settings and server TCP keepalive settings.
 //!
-//! Every setting is applied with `SET LOCAL` inside the transaction it
-//! governs, in the same round trip as `BEGIN`, so a transaction-pooling proxy
-//! never carries one session's settings to another.
+//! Per-transaction settings (`schema`, `synchronous_commit`, the lane wait) are
+//! applied with `SET LOCAL` inside the transaction they govern, in the same round
+//! trip as `BEGIN`, so a transaction-pooling proxy never carries them to another
+//! session. Server TCP keepalive GUCs use session `SET` piggybacked on the open and
+//! reopen messages (`schema.rs`, `reopen.rs`) and `SET LOCAL` on lane `BEGIN`.
 use crate::backend::error::BackendError;
 use crate::{PostgresSelection, SynchronousCommit};
 
@@ -13,6 +15,94 @@ pub(crate) struct Settings {
     pub(crate) synchronous_commit: SynchronousCommit,
     pub(crate) lock_timeout_ms: u32,
     pub(crate) reader_idle_check_ms: u32,
+    /// Session `SET`s for the server's TCP keepalive GUCs, appended to
+    /// messages already sent (or empty when URL/conninfo opts out).
+    pub(crate) keepalive: &'static str,
+    /// `SET LOCAL` twin of `keepalive` for the lane's `BEGIN` batch.
+    pub(crate) keepalive_local: &'static str,
+}
+
+const KEEPALIVE_SET: &str = "SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 3; SET tcp_keepalives_count = 3; SET tcp_user_timeout = 30000; ";
+pub(crate) const KEEPALIVE_SET_COUNT: usize = 4;
+const KEEPALIVE_SET_LOCAL: &str = "; SET LOCAL tcp_keepalives_idle = 10; SET LOCAL tcp_keepalives_interval = 3; SET LOCAL tcp_keepalives_count = 3; SET LOCAL tcp_user_timeout = 30000";
+
+fn scan_val(s: &str, kw: bool) -> (String, &str) {
+    let body = s.strip_prefix('\'').filter(|_| kw).unwrap_or(s);
+    let (q, mut it, mut out) = (body.len() != s.len(), body.chars(), String::new());
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            out.extend(it.next());
+        } else if (q && c == '\'') || (!q && c.is_whitespace()) {
+            return (out, it.as_str());
+        } else {
+            out.push(c);
+        }
+    }
+    (out, "")
+}
+
+fn unpercent(s: &str) -> String {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let (b, mut o, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        let pair = (b[i] == b'%').then(|| b.get(i + 1..i + 3)).flatten();
+        let dec = pair.and_then(|p| Some(hex(p[0])? * 16 + hex(p[1])?));
+        o.push(dec.unwrap_or(b[i]));
+        i += if dec.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&o).to_ascii_lowercase()
+}
+
+// `keepalives*` are driver keys; `tcp_keepalives_*` are server GUCs set via `options`.
+fn ka_guc(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "tcp_user_timeout" || n.starts_with("keepalives") || n.starts_with("tcp_keepalives_")
+}
+
+fn opts_has_ka(opts: &str) -> bool {
+    let (mut s, mut pc, mut hit) = (opts.trim_start(), false, false);
+    while !s.is_empty() {
+        let (w, next) = scan_val(s, false);
+        let b = w.strip_prefix("-c").or_else(|| w.strip_prefix("--"));
+        let a = pc.then_some(w.as_str()).or(b);
+        let g = a.and_then(|v| v.split_once('=')).map_or("", |p| p.0);
+        hit |= ka_guc(&g.replace('-', "_"));
+        pc = w == "-c";
+        s = next.trim_start();
+    }
+    hit
+}
+
+/// Whether a URL (`postgres://`/`postgresql://`) or keyword conninfo sets a
+/// keepalive parameter key or an `options` GUC (`-c`/`--` assignment of
+/// `tcp_user_timeout` or `tcp_keepalives_*`, unescaped per libpq and
+/// `pg_split_opts`). Values merely naming a GUC never opt out. A URL skips
+/// credentials before its first `@` and takes the query after the first `?`
+/// after that (no `#` fragment cut), split on `&`, matching the driver.
+pub(crate) fn has_keepalive_param(url: &str) -> bool {
+    let ka = |k: &str, v: &str| ka_guc(k) || (k == "options" && opts_has_ka(v));
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        let rest = url.split_once('@').map_or(url, |x| x.1);
+        let q = rest.split_once('?').map_or("", |x| x.1);
+        return q.split('&').any(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            ka(&unpercent(k), &unpercent(v))
+        });
+    }
+    let (mut s, mut hit) = (url.trim_start(), false);
+    while !s.is_empty() {
+        let stop = |c: char| c.is_whitespace() || c == '=';
+        let end = s.find(stop).unwrap_or(s.len());
+        let (key, after) = (&s[..end], s[end..].trim_start());
+        if let Some(rest) = after.strip_prefix('=').filter(|_| !key.is_empty()) {
+            let (val, next) = scan_val(rest.trim_start(), true);
+            hit |= ka(&key.to_ascii_lowercase(), &val);
+            s = next.trim_start();
+        } else {
+            break;
+        }
+    }
+    hit
 }
 
 impl Settings {
@@ -28,11 +118,14 @@ impl Settings {
         if !valid {
             return Err(BackendError::Integrity);
         }
+        let custom = has_keepalive_param(&selection.url);
         Ok(Self {
             schema: schema.clone(),
             synchronous_commit: selection.synchronous_commit,
             lock_timeout_ms: selection.lock_timeout_ms,
             reader_idle_check_ms: selection.reader_idle_check_ms,
+            keepalive: if custom { "" } else { KEEPALIVE_SET },
+            keepalive_local: if custom { "" } else { KEEPALIVE_SET_LOCAL },
         })
     }
 
@@ -145,8 +238,8 @@ impl Settings {
         let (sl_class, sl_key) = store_lane_key(&self.schema);
         let (br_class, br_key) = branch_key(&self.schema, branch);
         format!(
-            "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL search_path TO {}; SET LOCAL lock_timeout TO {}; SELECT pg_advisory_xact_lock_shared({sl_class}, {sl_key}); SELECT pg_advisory_xact_lock({br_class}, {br_key})",
-            self.schema, self.lock_timeout_ms
+            "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL search_path TO {}{}; SET LOCAL lock_timeout TO {}; SELECT pg_advisory_xact_lock_shared({sl_class}, {sl_key}); SELECT pg_advisory_xact_lock({br_class}, {br_key})",
+            self.schema, self.keepalive_local, self.lock_timeout_ms
         )
     }
 
@@ -165,10 +258,10 @@ impl Settings {
 
     /// The held publication lane: one open transaction owning the lane row.
     pub(crate) fn lane_begin(&self) -> String {
+        let lock = self.lane_lock();
         format!(
-            "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL search_path TO {}{}",
-            self.schema,
-            self.lane_lock()
+            "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL search_path TO {}{}{}",
+            self.schema, self.keepalive_local, lock
         )
     }
 

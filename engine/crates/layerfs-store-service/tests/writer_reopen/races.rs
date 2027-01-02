@@ -17,10 +17,10 @@ use testerwr::*;
 
 /// With the writer's connection gone and no call yet, every live mount's
 /// keys are gone with it; the rows alone must still refuse. After the
-/// reopen, two mounts of one Branch keep two levels of its key: one unmount
-/// still refuses the removal, the second admits it.
+/// reopen keys are not taken again, and two mounts of one Branch keep two
+/// label levels: one unmount still refuses the removal, the second admits it.
 #[test]
-fn rows_refuse_while_quarantined_and_key_levels_survive_the_reopen() {
+fn rows_refuse_while_quarantined_and_labels_survive_the_reopen() {
     let Some(rig) = rig("wr_levels") else {
         return;
     };
@@ -45,15 +45,13 @@ fn rows_refuse_while_quarantined_and_key_levels_survive_the_reopen() {
     assert_eq!(remove(&rig.store, "a"), "MountsActive", "rows refuse");
     assert_eq!(admission_call(&rig, b), Ok(true));
     assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
-    let holders = key_holders(&rig);
-    assert_eq!(holders.len(), 1, "{holders:?}");
-    assert_eq!(holders[0].1, 4, "Store, project, a, b");
+    assert_eq!(key_holders(&rig), vec![], "the reopen takes no keys");
     rig.service.unmount(a1);
     assert_eq!(rows(&rig.store, a), (1, 0));
-    assert_eq!(remove(&rig.store, "a"), "MountsActive", "one level left");
+    assert_eq!(remove(&rig.store, "a"), "MountsActive", "one label left");
     assert_eq!(compact(&rig.store), "MountsActive");
     rig.service.unmount(a2);
-    assert_eq!(remove(&rig.store, "a"), "Ok", "the last level released");
+    assert_eq!(remove(&rig.store, "a"), "Ok", "the last label released");
     assert_eq!(compact(&rig.store), "MountsActive", "b still mounted");
     rig.service.unmount(wb);
     assert_eq!(key_holders(&rig), vec![]);
@@ -65,8 +63,7 @@ fn rows_refuse_while_quarantined_and_key_levels_survive_the_reopen() {
 /// The mount admission session's reopen (it holds the mount keys, #862)
 /// paused at the server messages of its own settle steps (and the first
 /// messages of the mount snapshot after them): meanwhile a removal and a
-/// compaction from other sessions are refused, and the keys are either none
-/// or all of them, never a partial set.
+/// compaction from other sessions are refused, and no key is taken again.
 #[test]
 fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
     let Some(rig) = rig("wr_pause") else {
@@ -77,37 +74,25 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
     let workspace = rig.service.bind(b);
     write(&workspace, "/warm", b"warm\n");
     committed(&workspace, "warm-up");
-    // The Store, project, a and b keys, learned from the healthy writer;
-    // the holders are found by these keys from then on.
-    let keys = keys_of(&rig.store, writer_pid(&rig));
-    assert_eq!(keys.len(), 4);
-    let writer = |label: &str| -> i32 {
-        let mut holders = Vec::new();
-        wait_until(Duration::from_secs(10), || {
-            holders = holders_of(&rig.store, &keys);
-            holders.len() == 1
-        });
-        assert_eq!(holders.len(), 1, "{label}: one holder {holders:?}");
-        assert_eq!(holders[0].1, 4, "{label}: all four keys {holders:?}");
-        holders[0].0
-    };
-    // Ends this rig's backends only: the proxied ones and the key holder
-    // (a connection whose startup a `Pause` held is never parsed by the
-    // proxy). Every test's Store is a schema of the one test database, so
-    // ending every backend of the database ended the sessions of the tests
-    // running beside this one (layerfs-project#282).
+    // Ends this database's backends on proxied pids or running queries that
+    // contain `<schema>.` (found even when a startup `Pause` hid BackendKeyData).
+    // `position` requires no separator before `<schema>.`, so another schema
+    // whose name ends with `<schema>` would also match; schema names here are
+    // `<prefix>_<label>_<pid>[_<n>]` with distinct test labels. Waits up to
+    // 10 s per backend exit (layerfs-project#282).
+    let schema = rig.store.postgres.as_ref().unwrap().1.clone();
+    let kill_sql = "SELECT count(*) FROM (SELECT pg_terminate_backend(pid, 10000) AS ok FROM (
+        SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+        AND (pid = ANY($1) OR position($2 || '.' IN coalesce(query, '')) > 0)) t) u WHERE ok";
     let kill_all = |label: &str| {
-        let mut pids = live_proxied(&rig);
-        let holder = writer(label);
-        if !pids.contains(&holder) {
-            pids.push(holder);
-        }
-        for pid in pids {
-            let _ = rig
-                .store
-                .admin()
-                .query_one("SELECT pg_terminate_backend($1, 10000)", &[&pid]);
-        }
+        let proxied: Vec<i32> = rig.proxy.pids().into_iter().flatten().collect();
+        let ended: i64 = rig
+            .store
+            .admin()
+            .query_one(kill_sql, &[&proxied, &schema])
+            .unwrap()
+            .get(0);
+        assert!(ended > 0, "{label}: backends ended");
     };
     // Calibration: the admission session's reopen flight and its mount
     // snapshot (#862: it holds the mount keys; the writer's reopen does not
@@ -128,9 +113,11 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
         let first = std::thread::scope(|scope| {
             let committer = scope.spawn(|| admission_call(&rig, b));
             assert!(rig.proxy.wait_fired(Duration::from_secs(10)), "{label}");
-            let holders = holders_of(&rig.store, &keys);
-            let partial = holders.iter().any(|(_, held)| *held != 4) || holders.len() > 1;
-            assert!(!partial, "{label}: a partial key set {holders:?}");
+            assert_eq!(
+                key_holders(&rig),
+                vec![],
+                "{label}: no key taken during reopen"
+            );
             let removal = remove(&rig.store, "a");
             let compaction = compact(&rig.store);
             *answers
@@ -330,9 +317,11 @@ fn queued_calls_against_a_refusing_server_fail_cleanly() {
     assert_eq!(reopens(&rig.service), 1);
     assert_eq!(admission_call(&rig, branches[0]), Ok(true));
     assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
-    let holders = key_holders(&rig);
-    assert_eq!(holders.len(), 1);
-    assert_eq!(holders[0].1, 2 + 3);
+    assert_eq!(
+        key_holders(&rig),
+        vec![],
+        "the admission reopen takes no keys"
+    );
     for workspace in workspaces {
         rig.service.unmount(workspace);
     }
@@ -473,7 +462,7 @@ fn a_cut_commit_overtaken_on_the_same_branch_leaves_the_original_mount_broken() 
 /// Every backend of the service (writer and readers) ends and the server
 /// refuses connections: calls fail definitely, rows still refuse removals;
 /// once the server is back, the next Commit reopens the writer and the next
-/// mount-path call the admission session, which takes the keys again.
+/// mount-path call the admission session, which takes no keys again.
 #[test]
 fn the_server_going_away_entirely_and_coming_back() {
     let Some(rig) = rig("wr_down") else {
@@ -514,9 +503,13 @@ fn the_server_going_away_entirely_and_coming_back() {
     assert_eq!((chain[0].id, chain[0].parent), (id, Some(warm)));
     assert_eq!(admission_call(&rig, b), Ok(true));
     assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
-    let holders = key_holders(&rig);
-    assert_eq!(holders.len(), 1);
-    assert_eq!(holders[0].1, 4, "Store, project, a, b again");
+    assert_eq!(
+        key_holders(&rig),
+        vec![],
+        "the admission reopen takes no keys"
+    );
+    assert_eq!(remove(&rig.store, "a"), "MountsActive");
+    assert_eq!(compact(&rig.store), "MountsActive");
     rig.service.unmount(held);
     rig.service.unmount(workspace);
     assert_eq!(all_rows(&rig.store), 0);
@@ -600,11 +593,9 @@ fn an_unmount_whose_reopen_is_refused_leaves_no_live_mount_behind() {
 }
 
 /// Known limit (documented): an unmount's release whose reply is lost. (1)
-/// Lost after the server ran it: the row is gone and the reopen takes none
-/// of its keys. (2) Cut while its delete waits on a row lock, so it never
-/// runs: the row stays (live or uncertain), is never deleted a second
-/// time, none of its keys are taken again, and the service's other mount
-/// keeps its keys; another Branch can still be removed.
+/// Lost after the server ran it: the row is gone. (2) Cut while its delete
+/// waits on a row lock, so it never runs: the row stays (live or uncertain)
+/// and is never deleted a second time; another Branch is still removable.
 #[test]
 fn a_lost_unmount_reply_is_exactly_the_documented_limit() {
     let Some(rig) = rig_with("wr_unmount_lost", WAITED_OUT_MS) else {
@@ -637,13 +628,21 @@ fn a_lost_unmount_reply_is_exactly_the_documented_limit() {
     // writer; either way the next call serves on one.
     let probe = rig.service.bind(c);
     rig.service.unmount(probe);
-    let holders = key_holders(&rig);
-    assert_eq!(holders.len(), 1);
-    assert_eq!(holders[0].1, 3, "only b's keys: a's are not taken again");
+    assert_eq!(key_holders(&rig), vec![], "no keys taken again");
     assert_eq!(remove(&rig.store, "a"), "Ok");
-    // (2) The delete waits on the row, the connection is cut.
+    // (2) Fresh admission backend `old`, live on the proxy so `cut` finds it.
+    let old_pids = live_proxied(&rig);
+    for pid in &old_pids {
+        kill(&rig.store, *pid);
+    }
+    assert_eq!(admission_call(&rig, b), Ok(true));
+    let fresh: Vec<i32> = live_proxied(&rig)
+        .into_iter()
+        .filter(|p| !old_pids.contains(p))
+        .collect();
+    assert_eq!(fresh.len(), 1, "one new proxied backend: {fresh:?}");
+    let old = fresh[0];
     let lost = rig.service.bind(c);
-    let old = writer_pid(&rig);
     let (_, schema) = rig.store.postgres.clone().unwrap();
     let mut holder = rig.store.admin();
     holder
@@ -687,9 +686,7 @@ fn a_lost_unmount_reply_is_exactly_the_documented_limit() {
     let probe = rig.service.bind(d);
     rig.service.unmount(probe);
     assert_eq!(c_rows, rows(&rig.store, c), "not deleted a second time");
-    let holders = key_holders(&rig);
-    assert_eq!(holders.len(), 1);
-    assert_eq!(holders[0].1, 3, "only b's keys: c's are not taken again");
+    assert_eq!(key_holders(&rig), vec![], "no keys taken again");
     assert_eq!(remove(&rig.store, "d"), "Ok", "another Branch is removable");
     let removal = remove(&rig.store, "c");
     let compaction = compact(&rig.store);

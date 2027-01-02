@@ -1,7 +1,7 @@
 //! One PostgreSQL connection per session, with TLS and counted work.
 use super::{
     first::Ahead,
-    profile::Settings,
+    profile::{has_keepalive_param, Settings},
     rows,
     tls::{self, Tls},
 };
@@ -237,6 +237,16 @@ impl Connector {
         if writable && is_multihost(&config) {
             return Err(BackendError::MultiHost);
         }
+        // Client TCP keepalives (`keepalives` already defaults to true) and
+        // `TCP_USER_TIMEOUT` on the socket, never startup options; opt-out left alone.
+        if !has_keepalive_param(&selection.url) {
+            #[cfg(not(target_arch = "wasm32"))]
+            config
+                .keepalives_idle(Duration::from_secs(10))
+                .keepalives_interval(Duration::from_secs(3))
+                .keepalives_retries(3);
+            config.tcp_user_timeout(Duration::from_secs(30));
+        }
         if config.get_hostaddrs().is_empty() {
             if let [Host::Tcp(host)] = config.get_hosts() {
                 if host.eq_ignore_ascii_case("localhost") {
@@ -451,15 +461,13 @@ pub(crate) struct Session {
     pub(crate) incarnation: Arc<AtomicU64>,
     /// Pack rows chain locates returned (#758, `metadata::chains`).
     pub(crate) chain_packs: Mutex<super::super::metadata::chains::ChainPacks>,
-    /// The intents this session registered and still holds advisory keys
-    /// for, each with the keys it took (the key and whether it is shared). A
-    /// release unlocks an op's keys only when it takes the op from here, so a
-    /// repeated release, or a release of a row another session registered,
-    /// never drops a key level a live mount of this session holds
-    /// (PostgreSQL counts advisory locks per session), and a release whose
-    /// row is already gone still unlocks them.
-    /// Every change to it happens inside a writer turn, as does a reopen's
-    /// read of it, so the two never interleave (`session/reopen.rs`).
+    /// Ops this session still tracks (`op id` -> keys held now, with the key
+    /// and whether shared). After a reopen each op stays with an empty key
+    /// list: `holds_op` and `take_op` still find it to route release or note an
+    /// orphan, and an empty list sends no unlock. A non-empty list's keys are
+    /// unlocked only when the op is taken from here, so a repeated release
+    /// never drops another mount's level (PG counts advisory locks per
+    /// session). Changes happen inside a writer turn (`session/reopen.rs`).
     pub(crate) held_ops: Mutex<HashMap<[u8; 16], Vec<SessionKey>>>,
     /// Whether a quarantined session opens a new connection at its next
     /// top-level call (`Session::reopen`); the Store service enables it on
@@ -557,8 +565,7 @@ impl Session {
         }
         self.state
             .try_lock()
-            .map(|st| st.quarantined || st.client.is_closed())
-            .unwrap_or(true)
+            .map_or(true, |st| st.quarantined || st.client.is_closed())
     }
 
     pub(crate) fn connect_diagnostic_admitted(
@@ -711,10 +718,10 @@ impl Session {
         Ok(groups)
     }
 
-    /// Notes that this session holds `keys` for registered op `op`. Returns
-    /// the keys an earlier registration of the same op still held, which the
-    /// caller unlocks so the op keeps one level of each key. Called inside
-    /// the writer turn whose connection holds `keys`.
+    /// Notes that this session holds `keys` (possibly empty) for registered op `op`.
+    /// Returns the keys an earlier registration of the same op still held, which
+    /// the caller unlocks. Called inside a writer turn; `release_inner` also calls
+    /// it with empty `keys` to retain a keyless op in `held_ops` on a refused release.
     pub(crate) fn hold_op(&self, op: [u8; 16], keys: Vec<SessionKey>) -> Option<Vec<SessionKey>> {
         self.held_ops
             .lock()
@@ -796,15 +803,15 @@ impl Session {
         Ok(())
     }
 
-    /// Whether this session currently holds advisory keys for `op`.
+    /// Whether this session tracks `op` in `held_ops` (its release/custody record,
+    /// also when its key list was emptied by a reopen and holds no advisory keys).
     pub(crate) fn holds_op(&self, op: &[u8; 16]) -> bool {
-        self.held_ops
-            .lock()
-            .ok()
-            .is_some_and(|ops| ops.contains_key(op))
+        self.held_ops.lock().is_ok_and(|o| o.contains_key(op))
     }
 
-    /// Every op this session holds advisory keys for.
+    /// Every op tracked in `held_ops`: equals the ops holding advisory keys on
+    /// handles that never reopen (compaction's); after a reopen, also includes
+    /// ops kept with an empty key list.
     pub(crate) fn held_op_ids(&self) -> Result<Vec<Vec<u8>>, BackendError> {
         let held = self.held_ops.lock().map_err(|_| BackendError::Unknown)?;
         Ok(held.keys().map(|op| op.to_vec()).collect())
@@ -825,10 +832,7 @@ impl Session {
 
     /// Returns the dedicated mount admission peer if already opened.
     pub(crate) fn mount_session_if_open(&self) -> Option<Arc<Session>> {
-        self.admission_peer
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+        self.admission_peer.lock().ok().and_then(|g| g.clone())
     }
 
     /// Returns (opening lazily on first use) the dedicated writable session for

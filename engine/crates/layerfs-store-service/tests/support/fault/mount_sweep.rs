@@ -16,9 +16,10 @@
 //!
 //! * a mount answered `Ok` left its live intent row and its three session
 //!   keys on the writer's backend (unless the backend was terminated after
-//!   every reply arrived: the keys end with it, the row stays, and the
-//!   reopen takes the keys again on the new backend); an unmount answered
-//!   `Ok` left neither;
+//!   every reply arrived: the keys end with it and the row stays — after
+//!   the reopen a label without a lock, unless the mount itself reopened
+//!   and was re-admitted with its 3 keys; an unmount answered `Ok` left
+//!   neither;
 //! * a call that failed on a writer that needed no reopen (a definite
 //!   outcome) leaked nothing: a failed mount left no row and no key, a
 //!   failed unmount kept its row and its keys (marked uncertain or live,
@@ -66,7 +67,9 @@ struct Run {
     writer_alive: bool,
     /// Whether the same service could still mount the Branch afterwards.
     rebound: bool,
-    /// The writer's reopens by then.
+    /// The writer's reopens right before `rebound` (the extra mount/unmount).
+    reopens_before: u64,
+    /// The writer's reopens after `rebound`.
     reopens: u64,
     /// Live intent rows of the Branch, and session keys on every proxied
     /// backend, after that mount and its unmount.
@@ -216,11 +219,9 @@ fn check_now(
 ) -> Run {
     let before = rows(store, name);
     let held = keys(store, writer);
+    let reopens_before = reopens(service);
     let rebound = match service.try_bind(store.branch(name)) {
-        Ok(other) => {
-            let _ = service.try_unmount(other);
-            true
-        }
+        Ok(other) => service.try_unmount(other).is_ok(),
         Err(_) => false,
     };
     let reopens = reopens(service);
@@ -243,6 +244,7 @@ fn check_now(
         keys: held,
         writer_alive,
         rebound,
+        reopens_before,
         reopens,
         rows_after: rows(store, name),
         keys_after: proxied_keys(store, proxy),
@@ -253,7 +255,7 @@ fn check_now(
 fn check(store: &TestStore, name: &str, flight: Flight, run: &Run) -> &'static str {
     let label = format!(
         "{name} {flight:?}: fired {:?}, ok {}, error {:?}, rows {}, keys {}, writer alive {}, \
-         rebound {}, reopens {}, after: rows {} keys {}",
+         rebound {}, reopens before {}, reopens {}, after: rows {} keys {}",
         run.window.fired,
         run.ok,
         run.error,
@@ -261,6 +263,7 @@ fn check(store: &TestStore, name: &str, flight: Flight, run: &Run) -> &'static s
         run.keys,
         run.writer_alive,
         run.rebound,
+        run.reopens_before,
         run.reopens,
         run.rows_after,
         run.keys_after
@@ -294,8 +297,8 @@ fn check(store: &TestStore, name: &str, flight: Flight, run: &Run) -> &'static s
         }
         (Flight::Mount, true, true) => {
             // Every reply arrived, then the backend was terminated: the
-            // connection ended after the answer, with its keys; the next
-            // call reopened and took them again.
+            // connection ended after the answer, with its keys; a reopen
+            // takes no keys again, though a re-admitted mount holds its 3.
             let killed = run.window.fired.as_ref().and_then(|fired| fired.killed);
             assert_eq!(
                 killed,
@@ -303,12 +306,20 @@ fn check(store: &TestStore, name: &str, flight: Flight, run: &Run) -> &'static s
                 "{label}: only a later kill loses the keys"
             );
             assert_eq!((run.rows, run.keys), (1, 0), "{label}: the row stays");
+            // Reopened during the armed mount: mount re-admitted on the new backend
+            // holds its 3 keys. Killed after admission, reopened only during
+            // rebound: a label without a lock, with 0 keys after the second
+            // unmount released its own keys.
             assert_eq!(
                 (run.rows_after, run.keys_after),
-                (1, 3),
-                "{label}: the keys are taken again"
+                if run.reopens_before == 1 {
+                    (1, 3)
+                } else {
+                    (1, 0)
+                },
+                "{label}: exact rows and keys by reopens_before"
             );
-            "mounted, then killed, keys taken again"
+            "mounted, then killed"
         }
         (Flight::Unmount, true, reopened) => {
             assert_eq!((run.rows, run.keys), (0, 0), "{label}: neither row nor key");

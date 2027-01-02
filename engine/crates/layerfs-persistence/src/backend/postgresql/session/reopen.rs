@@ -20,14 +20,12 @@
 //!    the reopen proceeds.
 //! 2. The new backend is read with the Store's generation: a moved
 //!    generation is `Stale`, as the fence of every write would answer.
-//! 3. The keys of every intent this session still holds (`held_ops`) went
-//!    with the old connection: they are taken again, all or none, in the
-//!    statement a registration uses (`gc_lock_session`), which checks the
-//!    generation and names the backend. A refused key is `Busy`, a moved
-//!    generation `Stale`, a key on another backend (a transaction-pooling
-//!    proxy) `Integrity`: the new connection is closed and the writer stays
-//!    quarantined. The intent rows are not touched, so they refuse removals
-//!    and compaction throughout.
+//! 3. Every op this session still holds (`held_ops`) lost its advisory keys
+//!    with the old connection. It keeps its op id and its label row, with an
+//!    empty key list: after a reconnect a mount is a label without a lock. Its
+//!    live label row still refuses removals and compaction, and every
+//!    publishing write checks its own label; `gc_release` still finds the op
+//!    here, sends no unlock for an empty key list, and deletes the row.
 //! 4. Each orphaned intent (`Session::orphans`) has its row deleted by the
 //!    owner release's generation-checked statement, by op id: a mount whose
 //!    admission ended with an unknown outcome (it never reached its caller),
@@ -61,13 +59,13 @@
 //! budget is one per writer turn. Calls queued for the writer's turn see the
 //! new connection in turn. A call inside a held lane never reopens: its lane
 //! relies on the closed connection.
-use super::connection::{LostBackend, Session, SessionKey, State};
+use super::connection::{LostBackend, Session, State};
 use super::{driver::Driver, first::Ahead, rows};
 use crate::backend::error::BackendError;
-use crate::backend::postgresql::history::{mount, release, statements};
+use crate::backend::postgresql::history::{mount, release};
 use postgres::SimpleQueryMessage;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -278,7 +276,9 @@ impl Session {
     fn settle(&self, state: &mut State) -> Result<(), BackendError> {
         self.end_lost(state)?;
         self.read_backend(state)?;
-        self.retake_keys(state)?;
+        let mut ops = self.held_ops.lock().map_err(|_| BackendError::Unknown)?;
+        ops.values_mut().for_each(Vec::clear);
+        drop(ops);
         if state.lost.is_empty() {
             self.release_orphans(state)?;
         }
@@ -331,24 +331,11 @@ impl Session {
         pooler_probe: Option<(i64, &str)>,
         ahead: Ahead,
     ) -> Result<(), BackendError> {
-        let sql = if pooler_probe.is_some() {
-            format!(
-                "SELECT h.catalog_incarnation, pg_backend_pid(), \
-                 (SELECT (extract(epoch FROM a.backend_start) * 1000000)::bigint \
-                    FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_backend_pid()), \
-                 current_setting('layerfs.session_probe', true) \
-                 FROM {}.history_meta h WHERE h.id = 1",
-                self.settings.schema
-            )
-        } else {
-            format!(
-                "SELECT h.catalog_incarnation, pg_backend_pid(), \
-                 (SELECT (extract(epoch FROM a.backend_start) * 1000000)::bigint \
-                    FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_backend_pid()) \
-                 FROM {}.history_meta h WHERE h.id = 1",
-                self.settings.schema
-            )
-        };
+        let probe = pooler_probe.map_or("", |_| ", current_setting('layerfs.session_probe', true)");
+        let sql = format!(
+            "{}SELECT h.catalog_incarnation, pg_backend_pid(), (SELECT (extract(epoch FROM a.backend_start) * 1000000)::bigint FROM pg_catalog.pg_stat_activity a WHERE a.pid = pg_backend_pid()){} FROM {}.history_meta h WHERE h.id = 1",
+            self.settings.keepalive, probe, self.settings.schema
+        );
         state.work.round_trips += 1;
         state.work.statements += 1;
         let messages = state
@@ -364,11 +351,8 @@ impl Session {
         let int = |index| -> Option<i64> { row.get(index)?.parse().ok() };
         let generation = int(0).ok_or(BackendError::Integrity)?;
         let pid = int(1).ok_or(BackendError::Integrity)?;
-        if let Some((opened_pid, nonce)) = pooler_probe {
-            let seen_nonce = row.get(3);
-            if pid == opened_pid || seen_nonce == Some(nonce) {
-                return Err(BackendError::TransactionPooled);
-            }
+        if pooler_probe.is_some_and(|(opened, nonce)| pid == opened || row.get(3) == Some(nonce)) {
+            return Err(BackendError::TransactionPooled);
         }
         let expected = self.incarnation.load(Ordering::SeqCst);
         if expected != 0 && u64::try_from(generation).ok() != Some(expected) {
@@ -377,60 +361,6 @@ impl Session {
         state.backend = Some((pid, int(2)));
         if self.writable {
             self.backend_pid.store(pid, Ordering::SeqCst);
-        }
-        Ok(())
-    }
-
-    /// Step 3: every held intent's keys again, all or none.
-    fn retake_keys(&self, state: &mut State) -> Result<(), BackendError> {
-        let keys: Vec<SessionKey> = (self.held_ops.lock())
-            .map_err(|_| BackendError::Unknown)?
-            .values()
-            .flatten()
-            .copied()
-            .collect();
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let (ids, modes): (Vec<i64>, Vec<bool>) = keys.iter().copied().unzip();
-        let expected = i64::try_from(self.incarnation.load(Ordering::SeqCst))
-            .map_err(|_| BackendError::Integrity)?;
-        let expected_pid = self.backend_pid.load(Ordering::SeqCst);
-        let schema = self.settings.schema.as_str();
-        let sql = statements::bare("gc_lock_session")
-            .ok_or(BackendError::Integrity)?
-            .replace("{s}", schema);
-        let rows = super::transaction::immutable(
-            state,
-            schema,
-            Some(Cell::new(false)),
-            None,
-            |tx| -> Result<Vec<postgres::Row>, BackendError> {
-                tx.typed(
-                    &sql,
-                    &[&ids, &modes, &expected, &expected_pid],
-                    9 * ids.len() as u64 + 16,
-                )
-            },
-        )?;
-        if rows.len() != keys.len() {
-            return Err(BackendError::Unknown);
-        }
-        for row in &rows {
-            let read = || -> Result<(Option<bool>, i64, i64), postgres::Error> {
-                Ok((row.try_get(1)?, row.try_get(2)?, row.try_get(3)?))
-            };
-            let (granted, pid, generation) = read().map_err(|_| BackendError::Unknown)?;
-            if expected != 0 && generation != expected {
-                return Err(BackendError::Stale);
-            }
-            if !self.note_backend(pid) {
-                return Err(BackendError::TransactionPooled);
-            }
-            if granted != Some(true) {
-                // Closing the new connection gives back what it was granted.
-                return Err(BackendError::Busy);
-            }
         }
         Ok(())
     }

@@ -15,7 +15,7 @@
 //! and 7).
 //! A merge's records never reach the server: they stay in the merging
 //! process in a paged index that grows on demand (`storage/spill/merge_records.rs`).
-use super::session::{connection::Session, first::Ahead, transaction::Transaction};
+use super::session::{connection::Session, first::Ahead, profile, transaction::Transaction};
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
 use crate::PostgresCheck;
@@ -128,10 +128,9 @@ pub(crate) fn recorded_source(acquisition: bool) -> String {
 /// The recorded schema source: the Store tables, then the acquisition tables
 /// when the schema has them.
 fn source(acquisition: bool) -> String {
-    match acquisition {
-        true => format!("{SCHEMA}{ACQUISITION}"),
-        false => SCHEMA.to_owned(),
-    }
+    acquisition
+        .then(|| format!("{SCHEMA}{ACQUISITION}"))
+        .unwrap_or_else(|| SCHEMA.to_owned())
 }
 
 /// Creates the new schema `tx.schema` with the Store and acquisition tables,
@@ -222,10 +221,9 @@ const NO_START: &str = "NULL::bigint";
 /// `set_config('layerfs.session_probe', ..., false)` so a second short-lived
 /// probe connection can detect a transaction pooler (#813).
 fn meta_columns_probed(s: &str, probe: Option<&str>, start: &str) -> String {
-    let probe_col = match probe {
-        Some(nonce) => format!(",set_config('layerfs.session_probe','{nonce}',false)"),
-        None => String::new(),
-    };
+    let probe_col = probe.map_or_else(String::new, |nonce| {
+        format!(",set_config('layerfs.session_probe','{nonce}',false)")
+    });
     format!(
         "encode(h.catalog_id,'hex'),h.catalog_incarnation,encode(h.binding_key,'hex'),\
          h.identity_format,h.schema_version,p.format_profile,p.small_file_threshold_bytes,\
@@ -250,23 +248,21 @@ pub(crate) fn check(
     ahead: Ahead,
 ) -> Result<Checked, PersistenceError> {
     let s = &session.settings.schema;
-    let observational = session
-        .state
-        .lock()
-        .map_err(|_| BackendError::Unknown)
-        .map(|state| matches!(state.client, super::session::driver::Driver::Diagnostic(_)))?;
+    let guard = session.state.lock().map_err(|_| BackendError::Unknown)?;
+    let observational = matches!(guard.client, super::session::driver::Driver::Diagnostic(_));
+    drop(guard);
     let probe = (session.writable && !observational).then(super::session::attempt::nonce);
     let (row, acquisition) = match check {
         PostgresCheck::Full if observational => diagnostic::row(session)?,
         PostgresCheck::Full => {
             let sql = format!(
-                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path TO {s}; \
-                 {TABLE_NAMES}; {COLUMNS}; \
-                 SELECT h.schema_source,h.schema_definition,{} ; COMMIT",
-                meta_columns_probed("", probe.as_deref(), BACKEND_START)
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path TO {s}; {TABLE_NAMES}; {COLUMNS}; SELECT h.schema_source,h.schema_definition,{} ; {}COMMIT",
+                meta_columns_probed("", probe.as_deref(), BACKEND_START),
+                session.settings.keepalive
             );
             let mut groups = session.simple(&sql, true, ahead)?;
-            if groups.len() != 6 {
+            let ka = usize::from(!session.settings.keepalive.is_empty());
+            if groups.len() != 6 + ka * profile::KEEPALIVE_SET_COUNT {
                 return Err(BackendError::Integrity.into());
             }
             let rows = groups.swap_remove(4);
@@ -291,7 +287,8 @@ pub(crate) fn check(
             (row, acquisition)
         }
         PostgresCheck::Light => {
-            let sql = light_sql(s, probe.as_deref(), BACKEND_START);
+            let base = light_sql(s, probe.as_deref(), BACKEND_START);
+            let sql = format!("{}; {}", base, session.settings.keepalive);
             let groups = session.simple(&sql, false, ahead)?;
             light_row(single(groups.into_iter().next().unwrap_or_default())?)?
         }
@@ -449,12 +446,9 @@ pub(crate) const COLUMNS: &str = "SELECT c.relname::text,a.attname::text,\
      OR has_column_privilege(c.oid,a.attnum,'SELECT, INSERT, UPDATE, REFERENCES')) \
      ORDER BY c.relname,a.attnum";
 
-fn single(rows: Vec<SimpleQueryRow>) -> Result<SimpleQueryRow, BackendError> {
-    let mut rows = rows.into_iter();
-    match (rows.next(), rows.next()) {
-        (Some(row), None) => Ok(row),
-        _ => Err(BackendError::Integrity),
-    }
+fn single(mut rows: Vec<SimpleQueryRow>) -> Result<SimpleQueryRow, BackendError> {
+    let row = rows.pop().filter(|_| rows.is_empty());
+    row.ok_or(BackendError::Integrity)
 }
 fn text(row: &SimpleQueryRow, index: usize) -> Result<&str, BackendError> {
     row.try_get(index)
