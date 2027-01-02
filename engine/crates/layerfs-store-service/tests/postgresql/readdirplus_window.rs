@@ -416,7 +416,7 @@ impl Postgres {
                 &created.history,
                 InitRequest {
                     source: &self.directory.join("source"),
-                    acquisition: &created.acquisition,
+                    store_folder: None,
                     stack: self.stack,
                     name: HistoryName::new(PROJECT).unwrap(),
                     scope_seed: [75; 32],

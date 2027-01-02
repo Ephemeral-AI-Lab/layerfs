@@ -43,7 +43,12 @@ call log keeps the raised code.
 Control code attaches the two extras with `outcome::with_fix(refusal, "one
 shell line")` and `outcome::with_next(refusal, "commit", head)`; they travel
 in `detail` under the keys `fix` and `next`, so a refusal that crosses a
-worker frame keeps them, and `refusal::value` lifts them out.
+worker frame keeps them, and `refusal::value` lifts them out. Of a machine's
+worker the caller keeps only a `fix` with one of the lines a worker gives for that
+request, on the Store or Sandbox it is for, and only the `next` fields of
+`outcome::NEXT_FIELDS`
+([`client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs)
+`worker_refusal`).
 
 | Public code | Raised codes it holds (`FOLDS`) |
 | --- | --- |

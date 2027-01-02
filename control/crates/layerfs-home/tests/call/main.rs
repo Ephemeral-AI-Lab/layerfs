@@ -3,6 +3,7 @@ mod events;
 mod home_lock;
 mod json_codec;
 mod json_stream;
+mod next_fields;
 mod ordered_token;
 mod shell_word;
 mod shown;

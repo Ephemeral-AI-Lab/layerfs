@@ -21,16 +21,14 @@
 //! [`COPIES_BYTES`]: the copies on disk are bounded.
 //!
 //! An index grows with its repository, so none is held: it is copied as it is
-//! read to a file without a name, beside the backing of the import, and one
+//! read to a file without a name, in the Store's folder, and one
 //! that cannot be copied is an ordinary file. Until it is written, an entry's
 //! stat data in the copy is what finds the entry by its path and what Init
 //! learned of the file. In memory are the heads of the
 //! chains of entries, [`CHAINS`] of them (twice while an index is read), and
 //! one window of each stream.
-use super::sha1::Sha1;
-use crate::backing::Stamp;
+use super::{observe::ImportProgress, sha1::Sha1, stamp::Stamp};
 use crate::error::{content, storage, ProjectError as Failure};
-use crate::namespace::ImportProgress;
 use layerfs_content::filesystem::inode_number;
 use layerfs_content::{construct_stream, inode_leaf::InodeKind, ObjectId};
 use layerfs_persistence::unnamed_file;

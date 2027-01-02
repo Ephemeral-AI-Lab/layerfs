@@ -468,8 +468,7 @@ def dependency_violations(source):
                 if name == "layerfs-project" and dependency == "rusqlite":
                     guidance = (
                         "; keep concrete SQLite in layerfs-persistence and expose "
-                        "an owning backend-neutral port; SQLite-backed Project "
-                        "acquisition is allowed through that boundary"
+                        "an owning backend-neutral port"
                     )
                 found.append((1, f"engine dependency in domain {name} -> {dependency}{guidance}"))
             if dependency.startswith("layerfs-") and dependency not in ALLOWED_DEPENDENCIES[name]:
@@ -843,9 +842,10 @@ RUST_TOKEN = re.compile(
     | (?P<comment>//[^\n]*|/\*(?:[^*]|\*(?!/))*\*/)
     | (?P<raw>(?:br|cr|r)\#*")
     | (?P<string>(?:b|c)?"(?:[^"\\]|\\.)*")
-    | (?P<char>(?:b?'(?:[^'\\]|\\.|\\u\{[0-9a-fA-F]{1,6}\})'))
-    | (?P<lifetime>'[A-Za-z_]\w*)
-    | (?P<number>\d[\w.]*)
+    | (?P<char>(?:b?'(?:[^'\\]|\\x[0-9a-fA-F]{2}|\\u\{[0-9a-fA-F_]+\}|\\.)'))
+    | (?P<lifetime>'(?:r\#)?[A-Za-z_]\w*)
+    | (?P<number>0[xXbBoO][\da-fA-F_]+(?:[A-Za-z]\w*)?
+        |\d[\d_]*(?:\.(?!\.|[A-Za-z_])[\d_]*)?(?:[eE][+-]?[\d_]+)?(?:[A-Za-z]\w*)?)
     | (?P<ident>(?:r\#)?[A-Za-z_]\w*)
     | (?P<punct>::|->|=>|[{}()\[\],;:.#&|!?<>=+\-*/%^~@$\\])
     | (?P<other>.)
@@ -877,7 +877,9 @@ ITEM_KEYWORDS = frozenset(
     )
 )
 # A bar after any of these opens a closure, not a bitwise or.
-BEFORE_CLOSURE = frozenset(("as", "break", "const", "do", "else", "for", "in", "move", "return", "static", "yield"))
+BEFORE_CLOSURE = frozenset(
+    ("as", "async", "break", "const", "do", "else", "for", "in", "move", "return", "static", "yield")
+)
 NON_PATH_KEYWORDS = (
     ITEM_KEYWORDS
     | BEFORE_CLOSURE
@@ -918,10 +920,10 @@ def block_comment_end(source, start):
     return len(source)
 
 
-def rust_tokens(source, *, paths=False):
+def rust_tokens(source, *, paths=False, literals=False):
     """`([token, …], [offset, …])` of Rust code with comments, strings, characters, lifetimes and
     numbers left out: identifiers (a raw one without `r#`) and punctuation, each at the offset
-    where it starts."""
+    where it starts. When `literals=True`, string/raw/char/number literals emit `"0"`."""
     tokens, offsets = [], []
     position = 0
     while match := RUST_TOKEN.match(source, position):
@@ -934,11 +936,17 @@ def rust_tokens(source, *, paths=False):
             hashes = text.count("#")
             end = source.find('"' + "#" * hashes, position)
             position = len(source) if end == -1 else end + 1 + hashes
+            if literals:
+                tokens.append("0")
+                offsets.append(match.start())
         elif kind == "comment":
             if text.startswith("/*") and "/*" in text[2:]:
                 position = block_comment_end(source, match.start())
         elif kind in ("ident", "punct") or (paths and kind == "string" and text.startswith('"/')):
             tokens.append(text.removeprefix("r#"))
+            offsets.append(match.start())
+        elif literals and kind in ("string", "char", "number"):
+            tokens.append("0")
             offsets.append(match.start())
     return tokens, offsets
 
@@ -1080,7 +1088,7 @@ def use_paths(tokens, index):
     return paths, end + (tokens[end : end + 1] == [";"])
 
 
-def scope_tree(tokens):
+def scope_tree(tokens, raw_ident=None):
     """`(use_items, token_scope, scope_meta)`: parses every `use` once and builds the lexical
     brace-block hierarchy without confusing `use a::{b, c}` braces for blocks."""
     use_map = {}
@@ -1090,6 +1098,9 @@ def scope_tree(tokens):
             index = tokens.index("use", index)
         except ValueError:
             break
+        if raw_ident is not None and raw_ident[index]:
+            index += 1
+            continue
         start = index
         try:
             paths, end = use_paths(tokens, start)
@@ -1116,7 +1127,12 @@ def scope_tree(tokens):
         token = tokens[index]
         token_scope[index] = stack[-1]
         if token == "{":
-            is_mod = index >= 2 and tokens[index - 2] == "mod" and tokens[index - 1] not in PUNCTUATION
+            is_mod = (
+                index >= 2
+                and tokens[index - 2] == "mod"
+                and (raw_ident is None or not raw_ident[index - 2])
+                and tokens[index - 1] not in PUNCTUATION
+            )
             scope_id = len(scopes)
             scopes.append(
                 {
@@ -1370,15 +1386,20 @@ def thread_owned(tokens, at, env, cur_scope, scopes):
 
 
 def angle_end(tokens, at):
-    """Index past the `>` that closes the `<` at `at`."""
-    depth = 0
-    for index in range(at, len(tokens)):
-        if tokens[index] == "<":
+    """Index past the `>` that closes the `<` at `at`, skipping balanced `()`/`[]`/`{}`."""
+    depth, index = 0, at
+    while index < len(tokens):
+        tok = tokens[index]
+        if tok in OPENING:
+            index = matching(tokens, index) + 1
+            continue
+        if tok == "<":
             depth += 1
-        elif tokens[index] == ">":
+        elif tok == ">":
             depth -= 1
             if depth == 0:
                 return index + 1
+        index += 1
     return len(tokens)
 
 
@@ -1432,19 +1453,23 @@ def closure_body(tokens, limit, at):
 
 def block_start(tokens, at):
     """Index of the `{` of a closure's block, past the return type that starts at `at` (its `->`):
-    a comma inside the type's `<…>` does not end it. `at` when there is no such type or block."""
+    a comma or const-generic `{ … }` inside `<…>` / `[…]` / `(…)` does not end it."""
     if tokens[at : at + 1] != ["->"]:
         return at
-    depth = 0
-    for index in range(at + 1, len(tokens)):
-        if tokens[index] in "(<[":
-            depth += 1
-        elif tokens[index] in ")>]":
-            depth -= 1
-        elif tokens[index] == "{" and depth == 0:
+    index = at + 1
+    while index < len(tokens):
+        tok = tokens[index]
+        if tok == "<":
+            index = angle_end(tokens, index)
+            continue
+        if tok in ("(", "["):
+            index = matching(tokens, index) + 1
+            continue
+        if tok == "{":
             return index
-        elif depth < 0:
+        if tok in (")", "]", "}", ";", ","):
             break
+        index += 1
     return at
 
 
@@ -1477,14 +1502,14 @@ def pattern_binds_name(tokens, name, start, end):
     for index in range(start, end):
         if tokens[index] != name:
             continue
-        prev = tokens[index - 1 : index]
-        nxt = tokens[index + 1 : index + 2]
+        prev = tokens[max(start, index - 1) : index]
+        nxt = tokens[index + 1 : min(end, index + 2)]
         if prev != ["::"] and nxt not in (["::"], ["!"], [":"], ["{"], ["("]):
             return True
     return False
 
 
-def local_shadows(tokens, name, start, end, hide_nested_items=False):
+def local_shadows(tokens, name, start, end, hide_nested_items=False, *, raw_ident=None):
     """`(shadow_ranges, binding_positions)` where local `let`/`for`/`if let`/`while let`, closures,
     or function parameters bind `name` within `[start, end)`."""
     shadows, bindings = [], set()
@@ -1621,9 +1646,14 @@ def local_shadows(tokens, name, start, end, hide_nested_items=False):
                         break
                     scan += 1
         elif token == "|":
-            before = tokens[max(0, index - 1) : index]
-            if not before or not (
-                before[0] in CLOSING or (before[0] not in PUNCTUATION and before[0] not in BEFORE_CLOSURE)
+            before_idx = index - 1
+            is_before_kw = (
+                before_idx >= 0
+                and not (raw_ident and raw_ident[before_idx])
+                and tokens[before_idx] in BEFORE_CLOSURE
+            )
+            if before_idx < 0 or not (
+                tokens[before_idx] in CLOSING or (tokens[before_idx] not in PUNCTUATION and not is_before_kw)
             ):
                 names, after = closure_parameters(tokens, index)
                 if names and name in names:
@@ -1632,11 +1662,11 @@ def local_shadows(tokens, name, start, end, hide_nested_items=False):
     return shadows, bindings
 
 
-def scoped_spawns(tokens, masked, parameter, body):
+def scoped_spawns(tokens, masked, parameter, body, *, raw_ident=None):
     """Indexes of the `spawn`s that `parameter`, a `Scope`, starts in `body`; inner closures,
     nested items, or `let`/`for` bindings of the same name are left out."""
     start, end = body
-    shadowed, _ = local_shadows(tokens, parameter, start, end, hide_nested_items=True)
+    shadowed, _ = local_shadows(tokens, parameter, start, end, hide_nested_items=True, raw_ident=raw_ident)
     found, index = [], start
     while True:
         try:
@@ -1673,6 +1703,7 @@ def bare_thread_spawns(source):
     if "spawn" not in source:
         return []
     tokens, offsets = rust_tokens(source)
+    raw_ident = [source[off : off + 2] == "r#" for off in offsets]
     masked = bytearray(len(tokens))
     for start, end in test_only(tokens):
         masked[start:end] = b"\1" * (end - start)
@@ -1694,7 +1725,7 @@ def bare_thread_spawns(source):
     # by an imported name (bare or via `self::` / `super::`, called or taken as a value)
     imported_spawns = sorted({name for cur in env for name in cur["spawns"]})
     for name in imported_spawns:
-        shadows, bindings = local_shadows(tokens, name, 0, len(tokens))
+        shadows, bindings = local_shadows(tokens, name, 0, len(tokens), raw_ident=raw_ident)
         for at in positions(tokens, name, masked):
             target, allow_shadow = module_prefix_scope(tokens, at, token_scope[at], scopes)
             if target is None or name not in env[target]["spawns"]:
@@ -1721,7 +1752,7 @@ def bare_thread_spawns(source):
                         imported_scope = True
                     else:
                         if scope_shadows is None:
-                            scope_shadows = local_shadows(tokens, name, 0, len(tokens))
+                            scope_shadows = local_shadows(tokens, name, 0, len(tokens), raw_ident=raw_ident)
                         shadows, bindings = scope_shadows
                         imported_scope = at not in bindings and not any(
                             inside <= at < beyond for inside, beyond in shadows
@@ -1729,7 +1760,9 @@ def bare_thread_spawns(source):
             if threaded or imported_scope:
                 parameter, body = scope_closure(tokens, at)
                 if parameter:
-                    found.extend(offsets[index] for index in scoped_spawns(tokens, masked, parameter, body))
+                    found.extend(
+                        offsets[index] for index in scoped_spawns(tokens, masked, parameter, body, raw_ident=raw_ident)
+                    )
     return sorted({source.count("\n", 0, offset) + 1 for offset in found})
 
 
@@ -1805,18 +1838,20 @@ def body_brace(tokens, after_params):
 
     Stops at `;` or `}` at depth 0 so a bodiless declaration never binds a later block.
     """
-    depth = 0
-    for index in range(after_params, len(tokens)):
+    index = after_params
+    while index < len(tokens):
         token = tokens[index]
-        if token in "(<[":
-            depth += 1
-        elif token in ")>]":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            if token == "{":
-                return index
-            if token in (";", "}"):
-                return after_params
+        if token == "<":
+            index = angle_end(tokens, index)
+            continue
+        if token in ("(", "["):
+            index = matching(tokens, index) + 1
+            continue
+        if token == "{":
+            return index
+        if token in (";", "}"):
+            return after_params
+        index += 1
     return after_params
 
 
@@ -1836,11 +1871,1253 @@ def function_bodies(tokens, name, masked):
     return bodies
 
 
-def catch_unwind_arguments(tokens, masked, start, end):
+def _is_kw(tokens, raw_ident, idx, kw):
+    return 0 <= idx < len(tokens) and not raw_ident[idx] and tokens[idx] == kw
+
+
+def _is_kw_in(tokens, raw_ident, idx, kws):
+    return 0 <= idx < len(tokens) and not raw_ident[idx] and tokens[idx] in kws
+
+
+def _is_root_at(tokens, raw_ident, pos):
+    if pos < 0:
+        return True
+    if raw_ident[pos]:
+        return False
+    tok = tokens[pos]
+    return (tok in PUNCTUATION and tok not in ("::", ".")) or tok in NON_PATH_KEYWORDS
+
+
+def _direct_block_is_impl_or_trait(tokens, raw_ident, scopes, sc):
+    """True only when `sc` itself is directly opened by an `impl` or `trait` header."""
+    if sc == 0:
+        return False
+    brace = scopes[sc]["start"] - 1
+    parent_sc = scopes[sc]["parent"]
+    pos = scopes[parent_sc]["start"] if parent_sc is not None else 0
+    header = []
+    while pos < brace:
+        tok = tokens[pos]
+        if tok == "<" and any(t in ("impl", "trait") and not r for t, r in header):
+            after = angle_end(tokens, pos)
+            if after > brace:
+                return False
+            pos = after
+            continue
+        if tok in ("(", "["):
+            after = matching(tokens, pos) + 1
+            if after > brace:
+                return False
+            pos = after
+            continue
+        if tok == "{":
+            after = matching(tokens, pos) + 1
+            if after > brace:
+                return False
+            pos = after
+            header.clear()
+            continue
+        if tok == ";":
+            pos += 1
+            header.clear()
+            continue
+        header.append((tok, raw_ident[pos]))
+        pos += 1
+    i = 0
+    while i < len(header):
+        tok, is_raw = header[i]
+        if not is_raw and tok == "#":
+            i += 2 if i + 1 < len(header) and header[i + 1] == ("!", False) else 1
+            continue
+        if not is_raw and tok in ("pub", "unsafe", "async", "const", "default", "auto"):
+            i += 1
+            continue
+        return not is_raw and tok in ("impl", "trait")
+    return False
+
+
+def _direct_block_is_extern(tokens, raw_ident, scopes, sc):
+    """True when `sc` is a foreign-item `[unsafe] extern [abi] { ... }` block."""
+    if sc == 0:
+        return False
+    prev = scopes[sc]["start"] - 2
+    if prev >= 0 and tokens[prev] == "0":
+        prev -= 1
+    return _is_kw(tokens, raw_ident, prev, "extern")
+
+
+def _trim_type_annotation(part):
+    depth = 0
+    for i, tok in enumerate(part):
+        if tok in OPENING:
+            depth += 1
+        elif tok in CLOSING:
+            depth = max(0, depth - 1)
+        elif depth == 0 and tok == ":":
+            return part[:i]
+    return part
+
+
+def _panic_fn_param_patterns(tokens, masked, raw_ident=None):
+    """Map body-opening brace index -> list of parameter pattern token slices for every `fn`."""
+    params_by_brace = {}
+    for at, tok in enumerate(tokens):
+        if masked[at] or (raw_ident is not None and raw_ident[at]) or tok != "fn":
+            continue
+        pos = at + 1
+        if pos >= len(tokens) or tokens[pos] == "(":
+            continue
+        pos += 1
+        if tokens[pos : pos + 1] == ["<"]:
+            pos = angle_end(tokens, pos)
+        if tokens[pos : pos + 1] != ["("]:
+            continue
+        p_close = matching(tokens, pos)
+        brace = body_brace(tokens, p_close + 1)
+        if tokens[brace : brace + 1] != ["{"]:
+            continue
+        raw_params = [p for p in split_arguments(tokens[pos + 1 : p_close]) if p]
+        params_by_brace[brace] = [_trim_type_annotation(p) for p in raw_params]
+    return params_by_brace
+
+
+def _skip_pattern_to(tokens, raw_ident, pos, stop_kw=None, stop_punct=()):
+    """Advance from `pos` past a balanced pattern until a depth-0 `stop_punct` or `stop_kw`."""
+    n = len(tokens)
+    depth = 0
+    while pos < n:
+        t = tokens[pos]
+        if t in OPENING:
+            depth += 1
+        elif t in CLOSING:
+            if depth == 0:
+                return pos
+            depth -= 1
+        elif depth == 0 and (t in stop_punct or (stop_kw is not None and _is_kw(tokens, raw_ident, pos, stop_kw))):
+            return pos
+        pos += 1
+    return pos
+
+
+def _skip_type(tokens, raw_ident, pos):
+    """Advance past a Rust type expression after `as` without consuming a trailing `+`."""
+    n = len(tokens)
+    while pos < n:
+        tok = tokens[pos]
+        if tok in ("&", "*"):
+            pos += 1
+            if _is_kw_in(tokens, raw_ident, pos, ("mut", "const", "raw")):
+                pos += 1
+            continue
+        if _is_kw(tokens, raw_ident, pos, "for") and tokens[pos + 1 : pos + 2] == ["<"]:
+            pos = angle_end(tokens, pos + 1)
+            continue
+        if _is_kw_in(tokens, raw_ident, pos, ("dyn", "impl", "unsafe")):
+            pos += 1
+            continue
+        if _is_kw(tokens, raw_ident, pos, "extern"):
+            pos += 1
+            if pos < n and tokens[pos] == "0":
+                pos += 1
+            continue
+        break
+    if pos >= n:
+        return pos
+    tok = tokens[pos]
+    if _is_kw(tokens, raw_ident, pos, "fn"):
+        pos += 1
+        if tokens[pos : pos + 1] == ["("]:
+            pos = matching(tokens, pos) + 1
+        if tokens[pos : pos + 1] == ["->"]:
+            pos = _skip_type(tokens, raw_ident, pos + 1)
+        return pos
+    if tok == "!":
+        return pos + 1
+    if tok in ("(", "["):
+        return matching(tokens, pos) + 1
+    if tok == "?":
+        pos += 1
+    if pos < n and tokens[pos] == "<":
+        pos = angle_end(tokens, pos)
+    if pos < n and tokens[pos] == "::":
+        pos += 1
+    while pos < n:
+        tok = tokens[pos]
+        if tok in PUNCTUATION:
+            break
+        pos += 1
+        if tokens[pos : pos + 2] == ["::", "<"]:
+            pos = angle_end(tokens, pos + 1)
+        elif tokens[pos : pos + 1] == ["<"]:
+            pos = angle_end(tokens, pos)
+        elif tokens[pos : pos + 1] == ["("]:
+            pos = matching(tokens, pos) + 1
+            if tokens[pos : pos + 1] == ["->"]:
+                pos = _skip_type(tokens, raw_ident, pos + 1)
+        if tokens[pos : pos + 1] == ["::"]:
+            pos += 1
+            continue
+        break
+    return pos
+
+
+def _consume_block_expr(tokens, raw_ident, pos, offsets=None):
+    """If `pos` starts a block-headed Rust expression, return index past its closing `}`, else None."""
+    n = len(tokens)
+    while pos < n:
+        if tokens[pos] == "#" and tokens[pos + 1 : pos + 2] == ["["]:
+            pos = matching(tokens, pos + 1) + 1
+        elif tokens[pos] == ":":
+            pos += 1
+        else:
+            break
+    if pos >= n:
+        return None
+    if tokens[pos] == "{":
+        return matching(tokens, pos) + 1
+    if _is_kw(tokens, raw_ident, pos, "if"):
+        cur = pos
+        while True:
+            brace = _skip_head_expr(tokens, raw_ident, cur + 1, allow_let=True, offsets=offsets)
+            if brace >= n or tokens[brace] != "{":
+                return None
+            cur = matching(tokens, brace) + 1
+            if _is_kw(tokens, raw_ident, cur, "else"):
+                if _is_kw(tokens, raw_ident, cur + 1, "if"):
+                    cur += 1
+                    continue
+                if tokens[cur + 1 : cur + 2] == ["{"]:
+                    return matching(tokens, cur + 1) + 1
+                return cur
+            return cur
+    if _is_kw(tokens, raw_ident, pos, "match"):
+        brace = _skip_head_expr(tokens, raw_ident, pos + 1, allow_let=False, offsets=offsets)
+        return matching(tokens, brace) + 1 if brace < n and tokens[brace] == "{" else None
+    if _is_kw(tokens, raw_ident, pos, "while"):
+        brace = _skip_head_expr(tokens, raw_ident, pos + 1, allow_let=True, offsets=offsets)
+        return matching(tokens, brace) + 1 if brace < n and tokens[brace] == "{" else None
+    if _is_kw(tokens, raw_ident, pos, "for"):
+        p_end = _skip_pattern_to(tokens, raw_ident, pos + 1, stop_kw="in", stop_punct=(";",))
+        if not _is_kw(tokens, raw_ident, p_end, "in"):
+            return None
+        brace = _skip_head_expr(tokens, raw_ident, p_end + 1, allow_let=False, offsets=offsets)
+        return matching(tokens, brace) + 1 if brace < n and tokens[brace] == "{" else None
+    if _is_kw_in(tokens, raw_ident, pos, ("loop", "unsafe", "const", "try")):
+        return matching(tokens, pos + 1) + 1 if tokens[pos + 1 : pos + 2] == ["{"] else None
+    if _is_kw(tokens, raw_ident, pos, "async"):
+        nxt = pos + 1
+        if _is_kw(tokens, raw_ident, nxt, "move"):
+            nxt += 1
+        return matching(tokens, nxt) + 1 if tokens[nxt : nxt + 1] == ["{"] else None
+    return None
+
+
+def _tokens_adjacent(offsets, pos, count=2):
+    return (
+        offsets is None
+        or (pos + count <= len(offsets) and all(offsets[pos + k] == offsets[pos] + k for k in range(1, count)))
+    )
+
+
+def _skip_head_expr(tokens, raw_ident, pos, allow_let=False, stop_and_and=False, offsets=None):
+    """Advance across an `if`/`while`/`match`/`for` header expression (NO_STRUCT_LITERAL)
+    and return the index of its body-opening `{` (or stopping token)."""
+    n = len(tokens)
+    expect_operand = True
+    if allow_let and _is_kw(tokens, raw_ident, pos, "let"):
+        pos = _skip_pattern_to(tokens, raw_ident, pos + 1, stop_punct=("=", ";"))
+        if pos < n and tokens[pos] == "=":
+            pos += 1
+    while pos < n:
+        tok = tokens[pos]
+        if expect_operand:
+            if tok == "#" and tokens[pos + 1 : pos + 2] == ["["]:
+                pos = matching(tokens, pos + 1) + 1
+                continue
+            if tok == ":":
+                pos += 1
+                continue
+            if tok in ("{", "(", "["):
+                pos = matching(tokens, pos) + 1
+                expect_operand = False
+                continue
+            if tok == "<":
+                pos = angle_end(tokens, pos)
+                continue
+            if tok in (";", "}", ")", "]", "=>"):
+                return pos
+            if (
+                pos > 0
+                and tokens[pos - 1] == "&"
+                and _is_kw(tokens, raw_ident, pos, "raw")
+                and _is_kw_in(tokens, raw_ident, pos + 1, ("const", "mut"))
+            ):
+                pos += 2
+                continue
+            if _is_kw_in(
+                tokens, raw_ident, pos, ("if", "match", "while", "for", "loop", "unsafe", "const", "try", "async")
+            ):
+                blk_end = _consume_block_expr(tokens, raw_ident, pos, offsets=offsets)
+                if blk_end is not None:
+                    pos = blk_end
+                    expect_operand = False
+                    continue
+            if _is_kw_in(tokens, raw_ident, pos, ("static", "move", "async")):
+                pos += 1
+                continue
+            if tok == "|":
+                c_end = _skip_pattern_to(tokens, raw_ident, pos + 1, stop_punct=("|", ";", "{"))
+                if c_end < n and tokens[c_end] == "|":
+                    after = c_end + 1
+                    b_start = block_start(tokens, after)
+                    if b_start < n and tokens[b_start] == "{":
+                        pos = matching(tokens, b_start) + 1
+                        expect_operand = False
+                    else:
+                        pos = after
+                        expect_operand = True
+                    continue
+                pos = c_end + 1
+                continue
+            if _is_kw(tokens, raw_ident, pos, "continue"):
+                pos += 1
+                expect_operand = False
+                continue
+            if _is_kw(tokens, raw_ident, pos, "break"):
+                pos += 1
+                expect_operand = tokens[pos : pos + 1] != ["{"]
+                continue
+            if tokens[pos : pos + 3] == [".", ".", "="] and _tokens_adjacent(offsets, pos, 3):
+                pos += 3
+                continue
+            if tokens[pos : pos + 2] == [".", "."] and _tokens_adjacent(offsets, pos, 2):
+                pos += 2
+                expect_operand = tokens[pos : pos + 1] != ["{"]
+                continue
+            if _is_kw_in(tokens, raw_ident, pos, ("return", "yield", "mut", "ref", "box")) or tok in (
+                "&",
+                "*",
+                "!",
+                "-",
+                "+",
+                ".",
+                "::",
+            ):
+                pos += 1
+                continue
+            pos += 1
+            expect_operand = False
+        else:
+            if tok == "{":
+                return pos
+            if tok in (";", ",", "}", ")", "]", "=>"):
+                return pos
+            if stop_and_and and tokens[pos : pos + 2] == ["&", "&"] and _tokens_adjacent(offsets, pos, 2):
+                return pos
+            if tok == "!":
+                if tokens[pos + 1 : pos + 2] in (["("], ["["], ["{"]):
+                    pos = matching(tokens, pos + 1) + 1
+                else:
+                    pos += 1
+                continue
+            if tok in ("(", "["):
+                pos = matching(tokens, pos) + 1
+                continue
+            if tok == "?":
+                pos += 1
+                continue
+            if _is_kw(tokens, raw_ident, pos, "as"):
+                pos = _skip_type(tokens, raw_ident, pos + 1)
+                continue
+            if tok == "::":
+                pos += 1
+                if pos < n and tokens[pos] == "<":
+                    pos = angle_end(tokens, pos)
+                else:
+                    expect_operand = True
+                continue
+            if tok == "." and tokens[pos + 1 : pos + 2] != ["."]:
+                pos += 1
+                if pos < n and tokens[pos] not in PUNCTUATION:
+                    pos += 1
+                continue
+            if (
+                allow_let
+                and tokens[pos : pos + 2] == ["&", "&"]
+                and _tokens_adjacent(offsets, pos, 2)
+                and _is_kw(tokens, raw_ident, pos + 2, "let")
+            ):
+                pos = _skip_pattern_to(tokens, raw_ident, pos + 3, stop_punct=("=", ";"))
+                if pos < n and tokens[pos] == "=":
+                    pos += 1
+                expect_operand = True
+                continue
+            if tokens[pos : pos + 3] in (["<", "<", "="], [">", ">", "="], [".", ".", "="]) and _tokens_adjacent(
+                offsets, pos, 3
+            ):
+                pos += 3
+                expect_operand = True
+                continue
+            if tokens[pos : pos + 2] == [".", "."] and _tokens_adjacent(offsets, pos, 2):
+                pos += 2
+                expect_operand = tokens[pos : pos + 1] != ["{"]
+                continue
+            if _tokens_adjacent(offsets, pos, 2) and (
+                tokens[pos : pos + 2]
+                in (
+                    ["|", "|"],
+                    ["&", "&"],
+                    ["<", "<"],
+                    [">", ">"],
+                    ["<", "="],
+                    [">", "="],
+                    ["=", "="],
+                    ["!", "="],
+                )
+                or (pos + 1 < n and tokens[pos + 1] == "=" and tok in ("+", "-", "*", "/", "%", "&", "|", "^"))
+            ):
+                pos += 2
+                expect_operand = True
+                continue
+            if tok in PUNCTUATION:
+                pos += 1
+                expect_operand = True
+                continue
+            return pos
+    return pos
+
+
+def _is_value_shadowed_at(
+    tokens, at, name, token_scope, scopes, params_by_brace, end_limit, raw_ident=None, offsets=None
+):
+    """True if `name` is shadowed at token `at` by a `fn` param, `let`/`if let`/`while let`,
+    `for`, closure param, or `match` arm pattern in any enclosing non-module scope."""
+    if raw_ident is None:
+        raw_ident = [False] * len(tokens)
+    # Check enclosing fn parameter lists across all non-mod ancestor scopes.
+    cur = token_scope[at]
+    while cur is not None:
+        if cur != 0:
+            brace = scopes[cur]["start"] - 1
+            for pat in params_by_brace.get(brace, ()):
+                if pattern_binds_name(pat, name, 0, len(pat)):
+                    return True
+        if scopes[cur]["is_mod"]:
+            break
+        cur = scopes[cur]["parent"]
+    # Collect enclosing non-mod scopes up to the innermost enclosing item/mod boundary.
+    chain = []
+    cur = token_scope[at]
+    while cur is not None:
+        chain.append(cur)
+        if scopes[cur]["is_mod"]:
+            break
+        cur = scopes[cur]["parent"]
+    block_starts = {scopes[s]["start"] - 1: scopes[s]["end"] for s in chain if s != 0}
+    root_start = scopes[chain[-1]]["start"]
+    limit = min(at, end_limit)
+    head_spans = []
+    arm_end_by_arrow = {}
+    for k in range(root_start, limit):
+        if _is_kw_in(tokens, raw_ident, k, ("if", "while")):
+            head_spans.append((k + 1, _skip_head_expr(tokens, raw_ident, k + 1, allow_let=True, offsets=offsets)))
+        elif _is_kw(tokens, raw_ident, k, "for") and tokens[k + 1 : k + 2] != ["<"]:
+            pe = _skip_pattern_to(tokens, raw_ident, k + 1, stop_kw="in", stop_punct=(";",))
+            if _is_kw(tokens, raw_ident, pe, "in"):
+                head_spans.append(
+                    (pe + 1, _skip_head_expr(tokens, raw_ident, pe + 1, allow_let=False, offsets=offsets))
+                )
+        elif _is_kw(tokens, raw_ident, k, "match"):
+            m_open = _skip_head_expr(tokens, raw_ident, k + 1, allow_let=False, offsets=offsets)
+            head_spans.append((k + 1, m_open))
+            if m_open < len(tokens) and tokens[m_open] == "{":
+                m_close = matching(tokens, m_open)
+                if m_open < at < m_close:
+                    pos = m_open + 1
+                    while pos < m_close:
+                        while pos < m_close and tokens[pos] == "#" and tokens[pos + 1 : pos + 2] == ["["]:
+                            pos = matching(tokens, pos + 1) + 1
+                        pat_start = pos
+                        guard_start = None
+                        arrow = pos
+                        while arrow < m_close:
+                            t = tokens[arrow]
+                            if t in OPENING:
+                                arrow = matching(tokens, arrow) + 1
+                                continue
+                            if guard_start is None and _is_kw(tokens, raw_ident, arrow, "if"):
+                                guard_start = arrow
+                            if t == "=>":
+                                break
+                            arrow += 1
+                        if arrow >= m_close:
+                            break
+                        pat = tokens[pat_start : (arrow if guard_start is None else guard_start)]
+                        scope_lo = arrow + 1 if guard_start is None else guard_start
+                        blk_end = _consume_block_expr(tokens, raw_ident, arrow + 1, offsets=offsets)
+                        if blk_end is not None:
+                            blk_end = min(blk_end, m_close)
+                            if blk_end >= m_close:
+                                arm_end, next_pos = m_close, m_close
+                            elif tokens[blk_end] == ",":
+                                arm_end, next_pos = blk_end, blk_end + 1
+                            else:
+                                look = blk_end
+                                while look < m_close:
+                                    t = tokens[look]
+                                    if t in OPENING:
+                                        look = matching(tokens, look) + 1
+                                        continue
+                                    if t in (",", "=>"):
+                                        break
+                                    look += 1
+                                if look < m_close and tokens[look] == "=>":
+                                    arm_end, next_pos = blk_end, blk_end
+                                else:
+                                    arm_end, next_pos = look, look + 1
+                        else:
+                            look = arrow + 1
+                            while look < m_close:
+                                t = tokens[look]
+                                if t in OPENING:
+                                    look = matching(tokens, look) + 1
+                                    continue
+                                if t == ",":
+                                    break
+                                look += 1
+                            arm_end, next_pos = look, look + 1
+                        arm_end_by_arrow[arrow] = arm_end
+                        if pattern_binds_name(pat, name, 0, len(pat)) and scope_lo <= at < arm_end:
+                            return True
+                        pos = next_pos
+
+    idx = root_start
+    while idx < limit:
+        tok = tokens[idx]
+        if _is_kw(tokens, raw_ident, idx, "let"):
+            is_cond = _is_kw_in(tokens, raw_ident, idx - 1, ("if", "while")) or (
+                idx >= 2 and tokens[idx - 2 : idx] == ["&", "&"] and _tokens_adjacent(offsets, idx - 2, 2)
+            )
+            p_start = idx + 1
+            p_end = _skip_pattern_to(tokens, raw_ident, p_start, stop_punct=("=", ":", ";"))
+            if pattern_binds_name(tokens, name, p_start, p_end):
+                if is_cond:
+                    if tokens[p_end : p_end + 1] == ["="]:
+                        rhs_end = _skip_head_expr(
+                            tokens, raw_ident, p_end + 1, allow_let=False, stop_and_and=True, offsets=offsets
+                        )
+                        head_end = _skip_head_expr(tokens, raw_ident, p_end + 1, allow_let=True, offsets=offsets)
+                        if head_end < len(tokens) and tokens[head_end] == "{":
+                            if rhs_end <= at < block_starts.get(head_end, matching(tokens, head_end)):
+                                return True
+                        elif head_end in arm_end_by_arrow and rhs_end <= at < arm_end_by_arrow[head_end]:
+                            return True
+                else:
+                    semi = _skip_pattern_to(tokens, raw_ident, p_end, stop_punct=(";",))
+                    if semi < len(tokens) and tokens[semi] == ";":
+                        sc = token_scope[idx]
+                        if semi < at < scopes[sc]["end"]:
+                            return True
+        elif _is_kw(tokens, raw_ident, idx, "for") and tokens[idx + 1 : idx + 2] != ["<"]:
+            p_start = idx + 1
+            p_end = _skip_pattern_to(tokens, raw_ident, p_start, stop_kw="in", stop_punct=(";",))
+            if _is_kw(tokens, raw_ident, p_end, "in") and pattern_binds_name(tokens, name, p_start, p_end):
+                brace = _skip_head_expr(tokens, raw_ident, p_end + 1, allow_let=False, offsets=offsets)
+                if brace < len(tokens) and tokens[brace] == "{" and brace < at < matching(tokens, brace):
+                    return True
+        elif tok == "|":
+            before_idx = idx - 1
+            is_before_kw = (
+                before_idx >= 0
+                and not raw_ident[before_idx]
+                and (tokens[before_idx] in BEFORE_CLOSURE or tokens[before_idx] in ("box", "if", "match", "while"))
+            )
+            if before_idx < 0 or not (
+                tokens[before_idx] in CLOSING or (tokens[before_idx] not in PUNCTUATION and not is_before_kw)
+            ):
+                # Parse raw closure parameter slices so destructuring like `|(catch_unwind,)|` works.
+                c_end = _skip_pattern_to(tokens, raw_ident, idx + 1, stop_punct=("|", ";", "{"))
+                if c_end < len(tokens) and tokens[c_end] == "|":
+                    raw_c = [p for p in split_arguments(tokens[idx + 1 : c_end]) if p]
+                    if any(
+                        pattern_binds_name(trimmed, name, 0, len(trimmed))
+                        for p in raw_c
+                        for trimmed in (_trim_type_annotation(p),)
+                    ):
+                        b_start = block_start(tokens, c_end + 1)
+                        body_lo, body_hi = closure_body(tokens, len(tokens), b_start)
+                        if b_start < len(tokens) and tokens[b_start] != "{":
+                            for h_lo, h_end in head_spans:
+                                if h_lo <= idx < h_end:
+                                    body_hi = min(body_hi, h_end)
+                        if body_lo <= at < body_hi:
+                            return True
+        idx += 1
+    return False
+
+
+def _is_extern_blocked(scopes, extern_blocked, use_sc, root_name):
+    lo, hi = scopes[use_sc]["start"], scopes[use_sc]["end"]
+    return any(scopes[anc]["start"] <= lo and hi <= scopes[anc]["end"] for anc in extern_blocked.get(root_name, ()))
+
+
+def _resolve_expr_mod_prefix(tokens, raw_ident, ident_pos, sc, scopes):
+    """`(target_scope, via_self_or_super)` for an expression module prefix before `ident_pos`."""
+    if ident_pos == 0 or tokens[ident_pos - 1] != "::":
+        return (sc, False) if _is_root_at(tokens, raw_ident, ident_pos - 1) else (None, False)
+    cur_mod = sc if scopes[sc]["is_mod"] else scopes[sc]["parent_mod"]
+    if ident_pos >= 2 and _is_kw(tokens, raw_ident, ident_pos - 2, "self"):
+        return (cur_mod, True) if _is_root_at(tokens, raw_ident, ident_pos - 3) else (None, False)
+    pos = ident_pos
+    target = cur_mod
+    while pos >= 2 and tokens[pos - 1] == "::" and _is_kw(tokens, raw_ident, pos - 2, "super"):
+        target = scopes[target]["parent_mod"] if target is not None else None
+        if target is None:
+            return None, False
+        pos -= 2
+    if pos < ident_pos and _is_root_at(tokens, raw_ident, pos - 1):
+        return target, True
+    return None, False
+
+
+def _panic_scope_env(tokens, masked, raw_ident=None, offsets=None):
+    """Per-scope two-namespace + module-boundary model for catch_unwind and AssertUnwindSafe."""
+    if raw_ident is None:
+        raw_ident = [False] * len(tokens)
+    _, use_entries, scopes, token_scope = scope_tree(tokens, raw_ident=raw_ident)
+    params_by_brace = _panic_fn_param_patterns(tokens, masked, raw_ident=raw_ident)
+    is_impl_or_trait = [_direct_block_is_impl_or_trait(tokens, raw_ident, scopes, s) for s in range(len(scopes))]
+    is_extern_block = [_direct_block_is_extern(tokens, raw_ident, scopes, s) for s in range(len(scopes))]
+    local_type_defs = [set() for _ in scopes]
+    local_val_defs = [set() for _ in scopes]
+    extern_blocked = {"std": set(), "core": set()}
+    in_generic_params = bytearray(len(tokens))
+    for idx, tok in enumerate(tokens):
+        if masked[idx] or raw_ident[idx]:
+            continue
+        lt = None
+        if tok in ("impl", "for") and tokens[idx + 1 : idx + 2] == ["<"]:
+            lt = idx + 1
+        elif (
+            tok in ("fn", "struct", "enum", "union", "type", "trait")
+            and idx + 2 < len(tokens)
+            and tokens[idx + 1] not in PUNCTUATION
+            and tokens[idx + 2] == "<"
+        ):
+            lt = idx + 2
+        if lt is not None:
+            end = angle_end(tokens, lt)
+            k = lt + 1
+            while k < end - 1:
+                if tokens[k] == "{":
+                    k = matching(tokens, k) + 1
+                else:
+                    in_generic_params[k] = 1
+                    k += 1
+
+    for index, token in enumerate(tokens):
+        if masked[index] or raw_ident[index] or in_generic_params[index]:
+            continue
+        sc = token_scope[index]
+        def_sc = scopes[sc]["parent"] if is_extern_block[sc] and scopes[sc]["parent"] is not None else sc
+        if token in ("mod", "struct", "enum", "type", "trait", "union") and index + 1 < len(tokens):
+            name = tokens[index + 1]
+            if name not in PUNCTUATION:
+                if token == "type" and is_impl_or_trait[def_sc]:
+                    continue
+                local_type_defs[def_sc].add(name)
+                if token == "struct":
+                    pos = index + 2
+                    if tokens[pos : pos + 1] == ["<"]:
+                        pos = angle_end(tokens, pos)
+                    if tokens[pos : pos + 1] == ["("]:
+                        is_val_struct = True
+                    elif tokens[pos : pos + 1] == ["{"]:
+                        is_val_struct = False
+                    elif tokens[pos : pos + 1] == [";"]:
+                        is_val_struct = True
+                    else:
+                        end_b = body_brace(tokens, pos)
+                        is_val_struct = tokens[end_b : end_b + 1] != ["{"]
+                    if is_val_struct:
+                        local_val_defs[def_sc].add(name)
+        elif token == "fn" and index + 1 < len(tokens):
+            name = tokens[index + 1]
+            if name not in PUNCTUATION and not is_impl_or_trait[def_sc]:
+                local_val_defs[def_sc].add(name)
+        elif token in ("const", "static") and index + 1 < len(tokens):
+            prev_ok = (
+                index == 0
+                or tokens[index - 1] in (";", "{", "}", "]", ")")
+                or _is_kw_in(tokens, raw_ident, index - 1, ("pub", "default", "safe", "unsafe"))
+            )
+            nxt = index + 1
+            if token == "static" and _is_kw(tokens, raw_ident, nxt, "mut") and nxt + 1 < len(tokens):
+                nxt += 1
+            name = tokens[nxt]
+            if (
+                prev_ok
+                and name not in PUNCTUATION
+                and tokens[nxt + 1 : nxt + 2] == [":"]
+                and not (token == "const" and is_impl_or_trait[def_sc])
+            ):
+                local_val_defs[def_sc].add(name)
+        elif token == "extern" and _is_kw(tokens, raw_ident, index + 1, "crate") and index + 2 < len(tokens):
+            src = tokens[index + 2]
+            if _is_kw(tokens, raw_ident, index + 3, "as") and index + 4 < len(tokens):
+                bound = tokens[index + 4]
+            else:
+                bound = src
+            if not (src == bound and bound in ("std", "core")):
+                local_type_defs[def_sc].add(bound)
+                if def_sc == 0 and bound in ("std", "core"):
+                    extern_blocked[bound].add(0)
+
+    def fresh_state():
+        return {
+            "type_blocked": set(),
+            "val_blocked": set(),
+            "std_panic_aliases": set(),
+            "core_panic_aliases": set(),
+            "cu_trusted": False,
+            "aus_trusted": False,
+            "has_alien_glob": False,
+        }
+
+    env = [fresh_state() for _ in scopes]
+    uses_by_scope = [[] for _ in scopes]
+    for start, _end, sc, paths in use_entries:
+        if masked[start]:
+            continue
+        is_abs = tokens[start + 1 : start + 2] == ["::"]
+        uses_by_scope[sc].append((is_abs, paths))
+
+    def snapshot(st):
+        return (
+            frozenset(st["type_blocked"]),
+            frozenset(st["val_blocked"]),
+            frozenset(st["std_panic_aliases"]),
+            frozenset(st["core_panic_aliases"]),
+            st["cu_trusted"],
+            st["aus_trusted"],
+            st["has_alien_glob"],
+        )
+
+    def apply_local_defs(sc, st):
+        for name in local_type_defs[sc]:
+            st["type_blocked"].add(name)
+            st["std_panic_aliases"].discard(name)
+            st["core_panic_aliases"].discard(name)
+        for name in local_val_defs[sc]:
+            st["val_blocked"].add(name)
+            if name == "catch_unwind":
+                st["cu_trusted"] = False
+            elif name == "AssertUnwindSafe":
+                st["aus_trusted"] = False
+
+    def resolve_self_super_target(sc, info, path):
+        cur_mod = sc if info["is_mod"] else info["parent_mod"]
+        pos = 0
+        target = cur_mod
+        while pos < len(path) and target is not None:
+            if path[pos] == "self":
+                pos += 1
+            elif path[pos] == "super":
+                target = scopes[target]["parent_mod"]
+                pos += 1
+            else:
+                break
+        return target, path[pos:]
+
+    def trusted_self_super_kind(sc, info, path, bound):
+        target, rest = resolve_self_super_target(sc, info, path)
+        if target is None or len(rest) not in (1, 2):
+            return None
+        tgt = env[target]
+        if tgt["has_alien_glob"]:
+            return None
+        src_name = rest[0]
+        if len(rest) == 2:
+            if src_name in tgt["type_blocked"]:
+                return None
+            item = rest[1]
+            if item == "catch_unwind" and bound == "catch_unwind" and src_name in tgt["std_panic_aliases"]:
+                return "cu"
+            if (
+                item == "AssertUnwindSafe"
+                and bound == "AssertUnwindSafe"
+                and (src_name in tgt["std_panic_aliases"] or src_name in tgt["core_panic_aliases"])
+            ):
+                return "aus"
+            return None
+        if (
+            src_name == "catch_unwind"
+            and bound == "catch_unwind"
+            and tgt["cu_trusted"]
+            and src_name not in tgt["val_blocked"]
+        ):
+            return "cu"
+        if (
+            src_name == "AssertUnwindSafe"
+            and bound == "AssertUnwindSafe"
+            and tgt["aus_trusted"]
+            and src_name not in tgt["val_blocked"]
+        ):
+            return "aus"
+        if bound not in ("std", "core", "catch_unwind", "AssertUnwindSafe") and src_name not in tgt["type_blocked"]:
+            if src_name in tgt["std_panic_aliases"]:
+                return "std_panic"
+            if src_name in tgt["core_panic_aliases"]:
+                return "core_panic"
+        return None
+
+    for _ in range(len(scopes) + 4):
+        changed = False
+        for sc, info in enumerate(scopes):
+            old = snapshot(env[sc])
+            st = fresh_state()
+            parent = info["parent"]
+            if parent is not None and not info["is_mod"]:
+                p = env[parent]
+                st["type_blocked"] = set(p["type_blocked"])
+                st["val_blocked"] = set(p["val_blocked"])
+                st["std_panic_aliases"] = set(p["std_panic_aliases"])
+                st["core_panic_aliases"] = set(p["core_panic_aliases"])
+                st["cu_trusted"] = p["cu_trusted"]
+                st["aus_trusted"] = p["aus_trusted"]
+                st["has_alien_glob"] = p["has_alien_glob"]
+            apply_local_defs(sc, st)
+
+            # Partition globs and explicit uses, and collect ALL same-scope shadows first
+            # (including untrusted self::/super:: paths and rebinding aliases) so evaluation
+            # is independent of `use` declaration order.
+            super_globs = []
+            alien_globs = []
+            panic_globs = []
+            explicit_uses = []
+            deferred_mod_aliases = []
+            deferred_alias_uses = []
+            shadowed_type_here = set(local_type_defs[sc])
+            shadowed_val_here = set(local_val_defs[sc])
+            for is_abs, paths in uses_by_scope[sc]:
+                for raw_path, alias in paths:
+                    path = raw_path[:-1] if raw_path[-1:] == ["self"] else raw_path
+                    if not path:
+                        continue
+                    if path[-1] == "*":
+                        mod_path = path[:-1]
+                        if mod_path == ["super"] and not is_abs:
+                            super_globs.append(mod_path)
+                        elif mod_path in (["std", "panic"], ["core", "panic"]):
+                            panic_globs.append((is_abs, mod_path))
+                        else:
+                            alien_globs.append((is_abs, mod_path))
+                    else:
+                        bound = alias or path[-1]
+                        if (
+                            not is_abs
+                            and len(path) == 1
+                            and path[0] not in ("self", "super", "std", "core")
+                            and bound not in ("std", "core", "catch_unwind", "AssertUnwindSafe")
+                        ):
+                            deferred_mod_aliases.append((path[0], bound))
+                            exempt = True
+                        elif (
+                            not is_abs
+                            and len(path) == 2
+                            and path[0] not in ("self", "super")
+                            and path[1] in ("catch_unwind", "AssertUnwindSafe")
+                            and bound == path[1]
+                        ):
+                            deferred_alias_uses.append((path[0], path[1]))
+                            exempt = True
+                        else:
+                            explicit_uses.append((is_abs, path, alias))
+                            if not is_abs and path[0] in ("self", "super"):
+                                exempt = trusted_self_super_kind(sc, info, path, bound) is not None
+                            elif path in (["std"], ["core"]) and bound == path[0]:
+                                exempt = not _is_extern_blocked(scopes, extern_blocked, sc, bound)
+                            elif path in (["std", "panic"], ["core", "panic"]):
+                                exempt = bound not in ("std", "core", "catch_unwind", "AssertUnwindSafe")
+                            elif path == ["std", "panic", "catch_unwind"]:
+                                exempt = bound == "catch_unwind"
+                            elif path in (["std", "panic", "AssertUnwindSafe"], ["core", "panic", "AssertUnwindSafe"]):
+                                exempt = bound == "AssertUnwindSafe"
+                            else:
+                                exempt = False
+                        if not exempt:
+                            shadowed_type_here.add(bound)
+                            shadowed_val_here.add(bound)
+            st["type_blocked"].update(shadowed_type_here)
+            st["val_blocked"].update(shadowed_val_here)
+            for name in shadowed_type_here:
+                st["std_panic_aliases"].discard(name)
+                st["core_panic_aliases"].discard(name)
+            if "catch_unwind" in shadowed_val_here:
+                st["cu_trusted"] = False
+            if "AssertUnwindSafe" in shadowed_val_here:
+                st["aus_trusted"] = False
+
+            def path_root_ok(is_abs, root_name):
+                if is_abs:
+                    return not _is_extern_blocked(scopes, extern_blocked, sc, root_name)
+                return root_name not in st["type_blocked"] and not st["has_alien_glob"]
+
+            super_envs = []
+            super_type_blocked = set()
+            super_val_blocked = set()
+            for _ in super_globs:
+                cur_mod = sc if info["is_mod"] else info["parent_mod"]
+                pmod = scopes[cur_mod]["parent_mod"] if cur_mod is not None else None
+                if pmod is not None:
+                    pm = env[pmod]
+                    super_envs.append(pm)
+                    super_type_blocked.update(pm["type_blocked"])
+                    super_val_blocked.update(pm["val_blocked"])
+
+            def merge_mod_glob(src_env, *, propagate_alien):
+                if propagate_alien:
+                    st["has_alien_glob"] = True
+                    st["std_panic_aliases"].clear()
+                    st["core_panic_aliases"].clear()
+                    st["cu_trusted"] = False
+                    st["aus_trusted"] = False
+                st["type_blocked"].update(src_env["type_blocked"])
+                st["val_blocked"].update(src_env["val_blocked"])
+                for name in src_env["type_blocked"]:
+                    st["std_panic_aliases"].discard(name)
+                    st["core_panic_aliases"].discard(name)
+                if "catch_unwind" in src_env["val_blocked"]:
+                    st["cu_trusted"] = False
+                if "AssertUnwindSafe" in src_env["val_blocked"]:
+                    st["aus_trusted"] = False
+                if not propagate_alien:
+                    blocked_types = shadowed_type_here | src_env["type_blocked"] | super_type_blocked
+                    trusted_std = src_env["std_panic_aliases"] - blocked_types
+                    trusted_core = src_env["core_panic_aliases"] - blocked_types
+                    st["std_panic_aliases"].update(trusted_std)
+                    st["core_panic_aliases"].update(trusted_core)
+                    st["type_blocked"].difference_update(trusted_std | trusted_core)
+                    if (
+                        src_env["cu_trusted"]
+                        and "catch_unwind" not in shadowed_val_here
+                        and "catch_unwind" not in src_env["val_blocked"]
+                        and "catch_unwind" not in super_val_blocked
+                    ):
+                        st["cu_trusted"] = True
+                        st["val_blocked"].discard("catch_unwind")
+                    if (
+                        src_env["aus_trusted"]
+                        and "AssertUnwindSafe" not in shadowed_val_here
+                        and "AssertUnwindSafe" not in src_env["val_blocked"]
+                        and "AssertUnwindSafe" not in super_val_blocked
+                    ):
+                        st["aus_trusted"] = True
+                        st["val_blocked"].discard("AssertUnwindSafe")
+
+            # Process `use super::*;` before alien globs, and alien globs before trusted
+            # `std::panic::*` / `core::panic::*` globs, so evaluation is order-independent.
+            for pm in super_envs:
+                merge_mod_glob(pm, propagate_alien=pm["has_alien_glob"])
+
+            if alien_globs:
+                st["has_alien_glob"] = True
+                st["std_panic_aliases"].clear()
+                st["core_panic_aliases"].clear()
+                st["cu_trusted"] = False
+                st["aus_trusted"] = False
+
+            if any(not path_root_ok(is_abs, mod_path[0]) for is_abs, mod_path in panic_globs):
+                st["has_alien_glob"] = True
+                st["std_panic_aliases"].clear()
+                st["core_panic_aliases"].clear()
+                st["cu_trusted"] = False
+                st["aus_trusted"] = False
+                shadowed_val_here.update(("catch_unwind", "AssertUnwindSafe"))
+                st["val_blocked"].update(("catch_unwind", "AssertUnwindSafe"))
+
+            for is_abs, mod_path in panic_globs:
+                if path_root_ok(is_abs, mod_path[0]):
+                    if (
+                        mod_path[0] == "std"
+                        and "catch_unwind" not in shadowed_val_here
+                        and "catch_unwind" not in super_val_blocked
+                    ):
+                        st["cu_trusted"] = True
+                        st["val_blocked"].discard("catch_unwind")
+                    if "AssertUnwindSafe" not in shadowed_val_here and "AssertUnwindSafe" not in super_val_blocked:
+                        st["aus_trusted"] = True
+                        st["val_blocked"].discard("AssertUnwindSafe")
+
+            for is_abs, path, alias in explicit_uses:
+                bound = alias or path[-1]
+                if not is_abs and path[0] in ("self", "super"):
+                    kind = trusted_self_super_kind(sc, info, path, bound)
+                    if kind == "cu" and bound not in shadowed_val_here:
+                        st["cu_trusted"] = True
+                        st["val_blocked"].discard("catch_unwind")
+                        continue
+                    if kind == "aus" and bound not in shadowed_val_here:
+                        st["aus_trusted"] = True
+                        st["val_blocked"].discard("AssertUnwindSafe")
+                        continue
+                    if kind == "std_panic" and bound not in shadowed_type_here:
+                        st["std_panic_aliases"].add(bound)
+                        st["core_panic_aliases"].discard(bound)
+                        st["type_blocked"].discard(bound)
+                        continue
+                    if kind == "core_panic" and bound not in shadowed_type_here:
+                        st["core_panic_aliases"].add(bound)
+                        st["std_panic_aliases"].discard(bound)
+                        st["type_blocked"].discard(bound)
+                        continue
+                    st["type_blocked"].add(bound)
+                    st["val_blocked"].add(bound)
+                    st["std_panic_aliases"].discard(bound)
+                    st["core_panic_aliases"].discard(bound)
+                    if bound == "catch_unwind":
+                        st["cu_trusted"] = False
+                    if bound == "AssertUnwindSafe":
+                        st["aus_trusted"] = False
+                    continue
+
+                if path in (["std"], ["core"]) and bound == path[0]:
+                    if path_root_ok(is_abs, bound) and bound not in shadowed_type_here:
+                        st["type_blocked"].discard(bound)
+                    else:
+                        st["type_blocked"].add(bound)
+                        st["std_panic_aliases"].discard(bound)
+                        st["core_panic_aliases"].discard(bound)
+                elif (
+                    path == ["std", "panic"]
+                    and bound not in ("std", "core", "catch_unwind", "AssertUnwindSafe")
+                    and path_root_ok(is_abs, "std")
+                    and bound not in shadowed_type_here
+                ):
+                    st["std_panic_aliases"].add(bound)
+                    st["core_panic_aliases"].discard(bound)
+                    st["type_blocked"].discard(bound)
+                elif (
+                    path == ["core", "panic"]
+                    and bound not in ("std", "core", "catch_unwind", "AssertUnwindSafe")
+                    and path_root_ok(is_abs, "core")
+                    and bound not in shadowed_type_here
+                ):
+                    st["core_panic_aliases"].add(bound)
+                    st["std_panic_aliases"].discard(bound)
+                    st["type_blocked"].discard(bound)
+                elif (
+                    path == ["std", "panic", "catch_unwind"]
+                    and bound == "catch_unwind"
+                    and path_root_ok(is_abs, "std")
+                    and bound not in shadowed_val_here
+                ):
+                    st["cu_trusted"] = True
+                    st["val_blocked"].discard("catch_unwind")
+                elif (
+                    path in (["std", "panic", "AssertUnwindSafe"], ["core", "panic", "AssertUnwindSafe"])
+                    and bound == "AssertUnwindSafe"
+                    and path_root_ok(is_abs, path[0])
+                    and bound not in shadowed_val_here
+                ):
+                    st["aus_trusted"] = True
+                    st["val_blocked"].discard("AssertUnwindSafe")
+                else:
+                    st["type_blocked"].add(bound)
+                    st["val_blocked"].add(bound)
+                    st["std_panic_aliases"].discard(bound)
+                    st["core_panic_aliases"].discard(bound)
+                    if bound == "catch_unwind":
+                        st["cu_trusted"] = False
+                    if bound == "AssertUnwindSafe":
+                        st["aus_trusted"] = False
+
+            if deferred_mod_aliases:
+                explicit_bounds = {a or p[-1] for _, p, a in explicit_uses}
+                bound_counts = {}
+                for _src, bnd in deferred_mod_aliases:
+                    bound_counts[bnd] = bound_counts.get(bnd, 0) + 1
+                rebound = {
+                    bnd
+                    for src, bnd in deferred_mod_aliases
+                    if src != bnd or bound_counts[bnd] > 1 or bnd in explicit_bounds
+                }
+                st["std_panic_aliases"].difference_update(rebound)
+                st["core_panic_aliases"].difference_update(rebound)
+                for bnd in rebound:
+                    if bound_counts.get(bnd, 0) > 1 or bnd in explicit_bounds:
+                        shadowed_type_here.add(bnd)
+                        shadowed_val_here.add(bnd)
+                        st["type_blocked"].add(bnd)
+                        st["val_blocked"].add(bnd)
+                resolved_mod_bounds = set()
+                for _ in range(len(deferred_mod_aliases)):
+                    progressed = False
+                    for src, bnd in deferred_mod_aliases:
+                        if (
+                            bnd in shadowed_type_here
+                            or bnd in resolved_mod_bounds
+                            or st["has_alien_glob"]
+                            or src in st["type_blocked"]
+                        ):
+                            continue
+                        if src in st["std_panic_aliases"]:
+                            st["std_panic_aliases"].add(bnd)
+                            st["core_panic_aliases"].discard(bnd)
+                            st["type_blocked"].discard(bnd)
+                            resolved_mod_bounds.add(bnd)
+                            progressed = True
+                        elif src in st["core_panic_aliases"]:
+                            st["core_panic_aliases"].add(bnd)
+                            st["std_panic_aliases"].discard(bnd)
+                            st["type_blocked"].discard(bnd)
+                            resolved_mod_bounds.add(bnd)
+                            progressed = True
+                    if not progressed:
+                        break
+                for _src, bnd in deferred_mod_aliases:
+                    if bnd not in resolved_mod_bounds:
+                        shadowed_type_here.add(bnd)
+                        shadowed_val_here.add(bnd)
+                        st["type_blocked"].add(bnd)
+                        st["val_blocked"].add(bnd)
+                        st["std_panic_aliases"].discard(bnd)
+                        st["core_panic_aliases"].discard(bnd)
+
+            # Evaluate `use <alias>::{catch_unwind, AssertUnwindSafe};` order-independently
+            # after all other same-scope `use` items have populated panic aliases.
+            def alias_item_trusted(mod_name, item):
+                if mod_name in st["type_blocked"] or st["has_alien_glob"]:
+                    return False
+                if item == "catch_unwind":
+                    return mod_name in st["std_panic_aliases"]
+                return mod_name in st["std_panic_aliases"] or mod_name in st["core_panic_aliases"]
+
+            for mod_name, item in deferred_alias_uses:
+                if not alias_item_trusted(mod_name, item):
+                    shadowed_type_here.add(item)
+                    shadowed_val_here.add(item)
+                    st["type_blocked"].add(item)
+                    st["val_blocked"].add(item)
+                    if item == "catch_unwind":
+                        st["cu_trusted"] = False
+                    else:
+                        st["aus_trusted"] = False
+            for mod_name, item in deferred_alias_uses:
+                if alias_item_trusted(mod_name, item) and item not in shadowed_val_here:
+                    if item == "catch_unwind":
+                        st["cu_trusted"] = True
+                        st["val_blocked"].discard("catch_unwind")
+                    else:
+                        st["aus_trusted"] = True
+                        st["val_blocked"].discard("AssertUnwindSafe")
+
+            apply_local_defs(sc, st)
+            env[sc] = st
+            if snapshot(st) != old:
+                changed = True
+        if not changed:
+            break
+
+    return scopes, token_scope, env, extern_blocked, params_by_brace, raw_ident, offsets
+
+
+def _valid_catch_unwind_call(tokens, at, fn_end, panic_env):
+    scopes, token_scope, env, extern_blocked, params_by_brace, raw_ident, offsets = panic_env
+    sc = token_scope[at]
+    st = env[sc]
+    if at > 0 and tokens[at - 1] == ".":
+        return False
+    if at > 0 and tokens[at - 1] == "::":
+        if at >= 5 and tokens[at - 5 : at] == ["::", "std", "::", "panic", "::"]:
+            return (at == 5 or _is_root_at(tokens, raw_ident, at - 6)) and not _is_extern_blocked(
+                scopes, extern_blocked, sc, "std"
+            )
+        if at >= 4 and tokens[at - 4 : at] == ["std", "::", "panic", "::"]:
+            if at >= 5 and not _is_root_at(tokens, raw_ident, at - 5):
+                return False
+            return "std" not in st["type_blocked"] and not st["has_alien_glob"]
+        if at >= 2 and _is_kw_in(tokens, raw_ident, at - 2, ("self", "super")):
+            target, via = _resolve_expr_mod_prefix(tokens, raw_ident, at, sc, scopes)
+            if not via or target is None:
+                return False
+            tgt = env[target]
+            return tgt["cu_trusted"] and "catch_unwind" not in tgt["val_blocked"]
+        if at >= 2:
+            mod = tokens[at - 2]
+            target, _via = _resolve_expr_mod_prefix(tokens, raw_ident, at - 2, sc, scopes)
+            if target is None:
+                return False
+            tgt = env[target]
+            return mod not in tgt["type_blocked"] and mod in tgt["std_panic_aliases"]
+        return False
+    if "catch_unwind" in st["val_blocked"] or (st["has_alien_glob"] and not st["cu_trusted"]):
+        return False
+    return not _is_value_shadowed_at(
+        tokens, at, "catch_unwind", token_scope, scopes, params_by_brace, fn_end, raw_ident, offsets
+    )
+
+
+def _unwrap_assert_unwind_safe(tokens, lo, hi, fn_end, panic_env):
+    if lo >= hi:
+        return None
+    scopes, token_scope, env, extern_blocked, params_by_brace, raw_ident, offsets = panic_env
+    sc = token_scope[lo]
+    st = env[sc]
+    prefixes = (
+        (["::", "std", "::", "panic", "::"], "abs_std"),
+        (["::", "core", "::", "panic", "::"], "abs_core"),
+        (["std", "::", "panic", "::"], "std"),
+        (["core", "::", "panic", "::"], "core"),
+        ([], "bare"),
+    )
+    for prefix, kind in prefixes:
+        step = len(prefix)
+        if tokens[lo : lo + step] != prefix:
+            continue
+        if tokens[lo + step : lo + step + 2] != ["AssertUnwindSafe", "("]:
+            continue
+        if matching(tokens, lo + step + 1) != hi - 1:
+            return None
+        if kind == "abs_std" and _is_extern_blocked(scopes, extern_blocked, sc, "std"):
+            return None
+        if kind == "abs_core" and _is_extern_blocked(scopes, extern_blocked, sc, "core"):
+            return None
+        if kind == "std" and ("std" in st["type_blocked"] or st["has_alien_glob"]):
+            return None
+        if kind == "core" and ("core" in st["type_blocked"] or st["has_alien_glob"]):
+            return None
+        if kind == "bare" and (
+            "AssertUnwindSafe" in st["val_blocked"]
+            or (st["has_alien_glob"] and not st["aus_trusted"])
+            or _is_value_shadowed_at(
+                tokens, lo, "AssertUnwindSafe", token_scope, scopes, params_by_brace, fn_end, raw_ident, offsets
+            )
+        ):
+            return None
+        return lo + step
+    p = lo
+    while p + 1 < hi and tokens[p + 1] == "::" and _is_kw_in(tokens, raw_ident, p, ("self", "super")):
+        p += 2
+    if p + 3 < hi and tokens[p + 1 : p + 4] == ["::", "AssertUnwindSafe", "("] and matching(tokens, p + 3) == hi - 1:
+        mod = tokens[p]
+        target, _via = _resolve_expr_mod_prefix(tokens, raw_ident, p, sc, scopes)
+        if target is not None:
+            tgt = env[target]
+            if mod not in tgt["type_blocked"] and mod in (tgt["std_panic_aliases"] | tgt["core_panic_aliases"]):
+                return p + 2
+    return None
+
+
+def catch_unwind_arguments(tokens, masked, start, end, panic_env=None):
     """Only the closure body runs under the guard. Argument construction is eager."""
+    if panic_env is None:
+        panic_env = _panic_scope_env(tokens, masked)
     spans = []
     for at in positions(tokens, "catch_unwind", masked):
         if not start <= at < end or not called(tokens, at):
+            continue
+        if not _valid_catch_unwind_call(tokens, at, end, panic_env):
             continue
         paren = angle_end(tokens, at + 2) if tokens[at + 1 : at + 2] == ["::"] else at + 1
         lo, hi = paren + 1, matching(tokens, paren)
@@ -1848,10 +3125,9 @@ def catch_unwind_arguments(tokens, masked, start, end):
             continue
         if tokens[hi - 1] == ",":
             hi -= 1
-        if tokens[lo : lo + 4] == ["std", "::", "panic", "::"]:
-            lo += 4
-        if tokens[lo : lo + 2] == ["AssertUnwindSafe", "("] and matching(tokens, lo + 1) == hi - 1:
-            lo, hi = lo + 2, hi - 1
+        aus_at = _unwrap_assert_unwind_safe(tokens, lo, hi, end, panic_env)
+        if aus_at is not None:
+            lo, hi = aus_at + 2, hi - 1
             if tokens[hi - 1] == ",":
                 hi -= 1
             if tokens[lo:hi] == ["job"]:
@@ -1902,18 +3178,20 @@ def panic_boundary_violations(root, include_sdk=True):
         cached = parsed_cache.get(relative)
         if cached is None:
             source = path.read_text()
-            tokens, offsets = rust_tokens(source)
+            tokens, offsets = rust_tokens(source, literals=True)
+            raw_ident = [tok != "0" and source[off : off + 2] == "r#" for tok, off in zip(tokens, offsets)]
             masked = bytearray(len(tokens))
             for start, end in test_only(tokens):
                 masked[start:end] = b"\1" * (end - start)
-            cached = (source, tokens, offsets, masked)
+            panic_env = _panic_scope_env(tokens, masked, raw_ident=raw_ident, offsets=offsets)
+            cached = (source, tokens, offsets, masked, panic_env)
             parsed_cache[relative] = cached
-        source, tokens, offsets, masked = cached
+        source, tokens, offsets, masked, panic_env = cached
         bodies = function_bodies(tokens, function, masked)
         if not bodies:
             found.append(missing)
         for definition, start, end in bodies:
-            spans = catch_unwind_arguments(tokens, masked, start, end)
+            spans = catch_unwind_arguments(tokens, masked, start, end, panic_env=panic_env)
             if node_only and function == "start":
                 body = node_run_body(tokens, start, end)
                 spans = [(lo, hi) for lo, hi in spans if body and body[0] <= lo and hi <= body[1]]

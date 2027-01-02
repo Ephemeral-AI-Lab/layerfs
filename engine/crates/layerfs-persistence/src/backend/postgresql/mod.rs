@@ -1,6 +1,5 @@
 //! PostgreSQL Store engine (#506): connection with TLS, settings, schema,
-//! lane, objects, metadata and history statements, and Init's acquisition.
-pub(crate) mod acquisition;
+//! lane, objects, metadata and history statements.
 pub(crate) mod compact;
 pub(crate) mod diagnostic;
 pub(crate) mod history;

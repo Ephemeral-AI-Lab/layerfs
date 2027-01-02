@@ -17,6 +17,9 @@ pub(crate) struct PendingBatch {
     canonical_bytes: u64,
     object_limit: usize,
     byte_limit: u64,
+    /// The byte bound after a wave that shrank to half or less, and after any
+    /// other ([`Self::follow`]).
+    byte_limits: (u64, u64),
     /// The preparation waves the object bound ended (#346).
     pub(crate) object_bound_waves: u64,
     /// Those the byte bound ended.
@@ -33,10 +36,36 @@ impl PendingBatch {
             canonical_bytes: 0,
             object_limit: capacities.batch_objects,
             byte_limit: capacities.batch_bytes,
+            byte_limits: (capacities.batch_bytes, capacities.batch_bytes),
             object_bound_waves: 0,
             byte_bound_waves: 0,
             finish_tail_waves: 0,
         }
+    }
+
+    /// Bounds later waves at `objects`, in place of the capacities' bound, and
+    /// at `bytes` where that is less than theirs, as long as they shrink.
+    pub fn limit(&mut self, objects: usize, bytes: u64) {
+        self.object_limit = objects;
+        self.byte_limit = self.byte_limit.min(bytes);
+        self.byte_limits.0 = self.byte_limit;
+    }
+
+    /// Chooses the next wave's byte bound from what was just published:
+    /// `canonical` bytes that take `stored`.
+    pub fn follow(&mut self, canonical: u64, stored: u64) {
+        if canonical > 0 {
+            let (shrinking, other) = self.byte_limits;
+            self.byte_limit = match stored <= canonical / 2 {
+                true => shrinking,
+                false => other,
+            };
+        }
+    }
+
+    /// True when no object is held.
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
     }
 
     /// Canonical bytes currently held.

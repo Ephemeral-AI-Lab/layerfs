@@ -245,7 +245,7 @@ fn projection() -> String {
     format!("SELECT CASE WHEN ({tables})='{base}' THEN 0 WHEN ({tables})='{full}' THEN 1 ELSE -1 END,CASE WHEN (({tables})='{base}' AND h.schema_source=$doctor_source${SCHEMA}$doctor_source$ AND h.schema_definition IN ($doctor_columns${base_columns}$doctor_columns$,$doctor_columns${base_upgraded}$doctor_columns$)) OR (({tables})='{full}' AND h.schema_source=$doctor_source${SCHEMA}{ACQUISITION}$doctor_source$ AND h.schema_definition IN ($doctor_columns${COLUMNS}$doctor_columns$,$doctor_columns${full_upgraded}$doctor_columns$)) THEN CASE WHEN h.schema_definition=({columns}) THEN 1 ELSE 0 END ELSE 0 END,{meta} AND ((({tables})='{base}' AND ({columns}) IN ($doctor_columns${base_columns}$doctor_columns$,$doctor_columns${base_upgraded}$doctor_columns$)) OR (({tables})='{full}' AND ({columns}) IN ($doctor_columns${COLUMNS}$doctor_columns$,$doctor_columns${full_upgraded}$doctor_columns$)))")
 }
 
-pub(super) fn row(session: &Session) -> Result<(SimpleQueryRow, bool), BackendError> {
+pub(super) fn row(session: &Session) -> Result<SimpleQueryRow, BackendError> {
     let sql = format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path TO {}; {}; COMMIT",
         session.settings.schema,
@@ -257,15 +257,10 @@ pub(super) fn row(session: &Session) -> Result<(SimpleQueryRow, bool), BackendEr
     }
     let row = single(groups.swap_remove(2))?;
     refuse_pre_2_0(&row, 2)?;
-    let acquisition = match int(&row, 0)? {
-        0 => false,
-        1 => true,
-        _ => return Err(BackendError::Integrity),
-    };
-    if int(&row, 1)? != 1 {
+    if !matches!(int(&row, 0)?, 0 | 1) || int(&row, 1)? != 1 {
         return Err(BackendError::Integrity);
     }
-    Ok((row, acquisition))
+    Ok(row)
 }
 
 pub(super) fn guard(

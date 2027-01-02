@@ -298,6 +298,77 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(decoded[13]["background_read_aheads"], 15)
         self.assertEqual(decoded[13]["read_ahead_failures"], 16)
 
+    def test_empty_operation_header_marks_incomplete_without_crashing(self):
+        lines = [row(1, 0, 0, []), row(1, 99, 0, [1, 0, 0])]
+        [decoded] = decode_observations.decode(lines, {})
+        self.assertFalse(decoded["complete"])
+        self.assertNotIn("operation", decoded)
+        self.assertEqual(decoded["sections"]["operation"], {"unsupported_width": 0, "values": []})
+
+    def test_skips_malformed_rows_and_trace_entries(self):
+        base = {
+            "layerfs_observation": 1,
+            "call": 1,
+            "slot": 0,
+            "scope": SCOPE,
+            "daemon": DAEMON,
+            "section": 17,
+            "index": 0,
+            "available": True,
+            "values": [1],
+        }
+        bad = [
+            "[]",
+            json.dumps(base | {"layerfs_observation": 2}),
+            json.dumps(base | {"layerfs_observation": True}),
+            json.dumps(base | {"daemon": [1, 2, 3]}),
+            json.dumps(base | {"scope": [1, 2, 3, 2**64]}),
+            json.dumps(base | {"scope": [True, 2, 3, 4]}),
+            json.dumps(base | {"call": True}),
+            json.dumps(base | {"slot": "0"}),
+            json.dumps(base | {"available": 1}),
+            json.dumps(base | {"values": [True]}),
+            json.dumps(base | {"available": False, "values": [1]}),
+            json.dumps(base | {"call": -1}),
+            json.dumps(base | {"call": 2**64}),
+            json.dumps(base | {"slot": -1}),
+            json.dumps(base | {"slot": 2**64}),
+            json.dumps(base | {"section": -1}),
+            json.dumps(base | {"section": 65536}),
+            json.dumps(base | {"index": 2**63}),
+            json.dumps(base | {"values": [-1]}),
+            json.dumps(base | {"values": [2**64]}),
+        ]
+        self.assertEqual(list(decode_observations.decode(bad, {})), [])
+        ok_bounds = json.dumps(
+            base | {"daemon": [0, 0, 0, 2**64 - 1], "scope": [2**64 - 1, 0, 0, 0], "index": -2, "values": [2**64 - 1]}
+        )
+        [parsed] = list(decode_observations.decode([ok_bounds], {}))
+        self.assertEqual(parsed["sections"]["content_objects"], {"objects_read": 2**64 - 1})
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.jsonl"
+            trace.write_text(
+                "[]\n"
+                + json.dumps({"scope": "abc"})
+                + "\n"
+                + json.dumps({"scope": "s1", "id": ""})
+                + "\n"
+                + json.dumps({"scope": 123, "id": "x"})
+                + "\n"
+                + json.dumps({"scope": SCOPE_HEX, "id": "ok-1"})
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(decode_observations.trace_scopes(trace), {SCOPE_HEX: "ok-1"})
+
+    def test_footer_requires_index_zero_and_keeps_first_on_duplicate(self):
+        head = row(1, 0, 0, [2, 18, 65536])
+        [nonzero] = decode_observations.decode([head, row(1, 99, 1, [1, 3, 0])], {})
+        self.assertFalse(nonzero["complete"])
+        [dup] = decode_observations.decode([head, row(1, 99, 0, [1, 3, 0]), row(1, 99, 0, [9, 9, 9])], {})
+        self.assertFalse(dup["complete"])
+        self.assertEqual(dup["sections"]["footer"], {"records": 1, "numbers": 3, "unavailable": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

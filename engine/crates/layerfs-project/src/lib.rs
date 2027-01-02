@@ -3,9 +3,7 @@
 #![deny(missing_docs)]
 mod import;
 pub mod store;
-pub use error::{ProjectError, ProjectResult, RetainedAcquisition, SourceRefusal};
-#[cfg(unix)]
-pub(crate) use import::backing;
+pub use error::{ProjectError, ProjectResult, SourceRefusal};
 #[cfg(unix)]
 pub(crate) use import::batch;
 pub(crate) use import::error;
@@ -13,8 +11,6 @@ pub(crate) use import::error;
 pub(crate) use import::files;
 #[cfg(unix)]
 pub use import::git_index::{evidence, evidence_time, CommandUser};
-#[cfg(unix)]
-pub(crate) use import::namespace;
 pub use import::observe::{InitCounters, InitCounts, InitStep, NamespaceWork};
 pub(crate) use import::run as init;
 #[cfg(unix)]

@@ -197,6 +197,33 @@ pub fn public_code(code: &str) -> &'static str {
 pub const FIX: &str = "fix";
 /// The key of a refusal's detail that holds the fields the next call needs.
 pub const NEXT: &str = "next";
+/// Every field [`with_next`] gives. What comes from a machine's worker under
+/// another name is left out.
+pub const NEXT_FIELDS: &[&str] = &[
+    "attempt",
+    "attempted",
+    "blocked_by",
+    "cleanup",
+    "commit",
+    "conflicts",
+    "conflicts_count",
+    "exec",
+    "lease_release",
+    "machine",
+    "machines",
+    "matches",
+    "op",
+    "published",
+    "running",
+    "sandboxes",
+    "state",
+    "step",
+    "store",
+    "stores",
+    "worker_pids",
+    "workspace",
+    "workspaces",
+];
 
 /// `refusal` with its `fix`: one runnable shell line (two commands joined
 /// with `&&`) that the call boundary answers beside `error` and `message`.

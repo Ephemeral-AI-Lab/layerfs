@@ -1,11 +1,10 @@
 //! Store failures in words (LF2 review FAIL 2): a `PersistenceError`'s own
 //! `Display` prints Rust `Debug` text ("pack persistence: Refused { status:
-//! .. }"); `words::persistence` says each outcome in words, and the Init,
-//! import and acquisition words use it.
+//! .. }"); `words::persistence` says each outcome in words, and the Init and
+//! import words use it.
 use layerfs_history::HistoryError;
 use layerfs_project::store::InitError;
 use layerfs_project::ProjectError;
-use layerfs_storage::port::acquisition::AcquisitionError;
 use layerfs_storage::port::PersistenceError;
 use layerfs_store::words;
 
@@ -49,13 +48,14 @@ fn every_persistence_outcome_reads_as_words() {
 }
 
 #[test]
-fn init_import_and_acquisition_failures_use_the_same_words() {
+fn init_and_import_failures_use_the_same_words() {
     let busy = words::init_error(&InitError::Persistence(PersistenceError::Busy));
     assert_eq!(busy, words::persistence(&PersistenceError::Busy));
-    let acquisition = AcquisitionError::Persistence(PersistenceError::Malformed);
+    let many = ProjectError::TooManyEntries { entries: 9_000_000 };
     assert_eq!(
-        words::project_error(&ProjectError::Acquisition(acquisition)),
-        "the Store answered something malformed"
+        words::init_error(&InitError::Project(many)),
+        "the folder has too many files: after 9000000 entries their list needs more \
+         than 1 GB of memory"
     );
 }
 
