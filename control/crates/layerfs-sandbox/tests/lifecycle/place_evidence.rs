@@ -170,6 +170,63 @@ fn a_recreated_name_drops_its_older_tombstone() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[test]
+fn runtime_error_code_and_launch_failure_preserve_unsupported_and_unavailable() {
+    use layerfs_sandbox::lifecycle::boot::{finish_launch_failure, runtime_error_code};
+    use layerfs_sandbox::{LaunchFailure, LaunchPhase, RuntimeError};
+
+    let unsupported = RuntimeError::Unsupported("missing capability");
+    let unavailable = RuntimeError::Unavailable("stopped".to_owned());
+    let protocol = RuntimeError::Protocol("bad spec");
+    let io_err = RuntimeError::Io(std::io::Error::other("io"));
+    let json_err = RuntimeError::Json("bad json".to_owned());
+
+    assert_eq!(
+        runtime_error_code(&unsupported, "InvalidInput", false),
+        "Unsupported"
+    );
+    assert_eq!(
+        runtime_error_code(&unavailable, "InvalidInput", false),
+        "InvalidInput"
+    );
+    assert_eq!(
+        runtime_error_code(&protocol, "InvalidInput", false),
+        "InvalidInput"
+    );
+    assert_eq!(
+        runtime_error_code(&io_err, "InvalidInput", false),
+        "InvalidInput"
+    );
+    assert_eq!(
+        runtime_error_code(&json_err, "InvalidInput", false),
+        "InvalidInput"
+    );
+
+    assert_eq!(
+        runtime_error_code(&unsupported, "Failed", true),
+        "Unsupported"
+    );
+    assert_eq!(
+        runtime_error_code(&unavailable, "Failed", true),
+        "Unavailable"
+    );
+    assert_eq!(runtime_error_code(&protocol, "Failed", true), "Failed");
+    assert_eq!(runtime_error_code(&io_err, "Failed", true), "Failed");
+    assert_eq!(runtime_error_code(&json_err, "Failed", true), "Failed");
+
+    let failure = |phase, cause| LaunchFailure {
+        phase,
+        instance: None,
+        cause,
+    };
+    let refusal = finish_launch_failure("t1", failure(LaunchPhase::Validate, unsupported));
+    assert_eq!(refusal.code, "Unsupported", "{refusal:?}");
+    let refusal = finish_launch_failure("t1", failure(LaunchPhase::Validate, unavailable));
+    assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
+    let refusal = finish_launch_failure("t1", failure(LaunchPhase::Create, io_err));
+    assert_eq!(refusal.code, "Failed", "{refusal:?}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn serve_create_distinguishes_host_capabilities_from_invalid_deployment() {
