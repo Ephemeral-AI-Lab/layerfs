@@ -27,8 +27,11 @@ impl Overlay {
                 state.sealed_directory_entries = 0;
                 Ok(())
             })?;
+            self.installed_digests(capture.generation.0);
             self.enqueue(crate::reclaim::RETIRE, 0, capture.generation.0)
-        })
+        })?;
+        self.set_outgoing(std::sync::Arc::from([]));
+        Ok(())
     }
     /// Readiness before the one known-install attempt. The daemon fences later
     /// source acquisitions and parks the original job until exact releases.

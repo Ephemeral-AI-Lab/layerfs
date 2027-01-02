@@ -263,6 +263,12 @@ impl NamespaceJob {
                 true,
             )?
             .map(|(changes, inode)| (changes, Some(inode))),
+            Operation::Store {
+                serial,
+                offset,
+                data,
+            } => write::write(eval, *serial, crate::Position::At(*offset), data, now, true)?
+                .map(|(changes, inode)| (changes, Some(inode))),
             Operation::SetOpenAttributes {
                 file,
                 mode,

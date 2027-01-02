@@ -500,6 +500,8 @@ fn merge_clock() -> Result<(i64, u32), CommitError> {
 pub enum Stale<'a> {
     /// The inode's attributes, pages or listing.
     Inode(u64),
+    /// An inode removed by the install, already expired before publication.
+    Removed(u64),
     /// One name's binding in a directory, from one inode to another.
     Entry {
         parent: u64,
@@ -550,7 +552,10 @@ impl BoundWorkspace {
         let mut work = DifferenceWork::default();
         let walked = inode_changes(reader, &before, &after, &mut work, |serial, was, now| {
             let Some(was) = was else { return Ok(()) };
-            visit(Stale::Inode(serial))?;
+            visit(match now {
+                Some(_) => Stale::Inode(serial),
+                None => Stale::Removed(serial),
+            })?;
             let listing = |value: &InodeValue| {
                 (value.kind == InodeKind::Directory).then_some(value.content_root)
             };

@@ -106,10 +106,6 @@ impl<R: Ord + Copy, V: Copy> OwnerTable<R, V> {
     pub fn get(&self, owner: u64) -> Option<(V, R)> {
         self.owners.rows.get(&owner).copied()
     }
-    pub fn retained(&self, request: R) -> Option<V> {
-        let owner = self.requests.rows.get(&request)?;
-        self.owners.rows.get(owner).map(|(value, _)| *value)
-    }
     pub fn update(&mut self, owner: u64, value: V) -> OverlayResult<()> {
         let (_, request) = self.get(owner).ok_or(OverlayError::Stale)?;
         self.owners.put(owner, (value, request));

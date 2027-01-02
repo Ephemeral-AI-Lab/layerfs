@@ -59,6 +59,8 @@ pub enum KernelReadDecision {
 pub struct Decided {
     pub inode: Inode,
     pub parent: Option<Inode>,
+    /// The next install removes the inode (`Overlay::outgoing`).
+    pub outgoing: bool,
 }
 pub type KernelReadOutcome = KernelObservation<KernelReadDecision>;
 
@@ -68,6 +70,9 @@ pub struct KernelReadValue {
     /// The directory a LOOKUP named the inode in, from the same job: a reply
     /// that carries the directory's attributes reads nothing more for them.
     pub parent: Option<ViewStat>,
+    /// The next install removes the inode: the kernel asks again before the
+    /// next open of a path to it (`Overlay::outgoing`).
+    pub outgoing: bool,
     pub file: Option<OpenFile>,
     pub directory: Option<KernelDirectory>,
     pub original: Arc<KernelReadOutcome>,
@@ -125,7 +130,11 @@ pub(crate) fn decide_read(
     // The directory a refusing decision read, when it read one.
     let mut refused_directory = None;
     let decision = match decide(operation, &mut eval, &mut refused_directory) {
-        Ok(Some(decided)) => KernelReadDecision::Value(decided),
+        Ok(Some((inode, parent))) => KernelReadDecision::Value(Decided {
+            outgoing: rows.outgoing(inode.serial),
+            inode,
+            parent,
+        }),
         Ok(None) if !eval.needs.is_empty() => KernelReadDecision::Needs(eval.needs),
         Ok(None) => KernelReadDecision::Failed(
             ContentError::InvalidRecord("empty kernel read needs").into(),
@@ -149,13 +158,14 @@ pub(crate) fn decide_read(
         },
     })
 }
-/// One read's decision. `refused` receives the directory row a refusal read,
+/// One read's decision: the inode and, for a LOOKUP, the directory that named
+/// it. `refused` receives the directory row a refusal read,
 /// when the refused operation read one (LOOKUP of a name that binds nothing).
 fn decide(
     operation: &KernelReadOperation,
     eval: &mut Eval<'_>,
     refused: &mut Option<Inode>,
-) -> WorkspaceResult<Option<Decided>> {
+) -> WorkspaceResult<Option<(Inode, Option<Inode>)>> {
     match operation {
         KernelReadOperation::ReacquireLeaf { .. } => {
             Err(ContentError::InvalidRecord("leaf lookup in ordinary read decision").into())
@@ -163,16 +173,10 @@ fn decide(
         // The source's independent read reference permits removed metadata.
         // A serial no row or base inode has any more is stale (`held`).
         KernelReadOperation::Getattr { serial } | KernelReadOperation::Data { serial } => {
-            Ok(eval.held(*serial)?.map(|inode| Decided {
-                inode,
-                parent: None,
-            }))
+            Ok(eval.held(*serial)?.map(|inode| (inode, None)))
         }
         KernelReadOperation::Opendir { serial } => {
-            Ok(eval.held_directory(*serial)?.map(|inode| Decided {
-                inode,
-                parent: None,
-            }))
+            Ok(eval.held_directory(*serial)?.map(|inode| (inode, None)))
         }
         // The kernel names an inode it still references. A file whose
         // last name is gone stays openable under that reference, so a
@@ -180,10 +184,7 @@ fn decide(
         KernelReadOperation::Open { serial, .. } => {
             let inode = eval.held(*serial)?;
             match inode {
-                Some(inode) if inode.kind == InodeKind::File => Ok(Some(Decided {
-                    inode,
-                    parent: None,
-                })),
+                Some(inode) if inode.kind == InodeKind::File => Ok(Some((inode, None))),
                 Some(inode) if inode.kind == InodeKind::Directory => {
                     Err(WorkspaceError::Refused(Refusal::IsDirectory))
                 }
@@ -207,10 +208,7 @@ fn decide(
             };
             // The name resolved, so the reply also says what the directory
             // is: the same job read its row, and no second visit is needed.
-            Ok(eval.target(serial)?.map(|inode| Decided {
-                inode,
-                parent: Some(directory),
-            }))
+            Ok(eval.target(serial)?.map(|inode| (inode, Some(directory))))
         }
     }
 }

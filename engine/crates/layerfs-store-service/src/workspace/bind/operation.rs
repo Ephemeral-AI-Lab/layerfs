@@ -38,13 +38,23 @@ pub struct BoundWorkspace {
     /// The whiteout facts of one node this Workspace knows without a read
     /// while its mount admission excludes marker changes (`removal.rs`).
     pub(crate) removals: Mutex<Option<crate::history::whiteout::KnownRemovals>>,
-    /// While a writeback mount's Commit runs: drops the
-    /// kernel's cached entry `(parent, name)` (`commit/live.rs`).
-    pub(crate) release: Mutex<Option<EntryNotifier>>,
+    /// While a mounted Workspace's Commit runs: what it tells the kernel
+    /// before its install (`commit/live.rs`).
+    pub(crate) notices: Mutex<Option<Arc<dyn KernelNotices>>>,
 }
-/// Sends a kernel entry invalidation for `(parent serial, name)`; its
-/// outcome is not an answer (the references it may release are checked).
-pub type EntryNotifier = Arc<dyn Fn(u64, &[u8]) + Send + Sync>;
+/// The notifications a Commit sends to the kernel before its install.
+pub trait KernelNotices: Send + Sync {
+    /// Drops the cached binding of `name` in a folder, after every LOOKUP
+    /// answer on its way there.
+    fn entry(&self, parent: u64, name: &[u8]) -> std::io::Result<()>;
+    /// As [`Self::entry`], but the kernel keeps the binding, its file and the
+    /// pages, and looks the name up before it uses them again.
+    fn expire(&self, parent: u64, name: &[u8]) -> std::io::Result<()>;
+    /// Returns once the kernel took in every LOOKUP answer of the folder.
+    fn answered(&self, folder: u64) -> std::io::Result<()>;
+    /// Drops the cached attributes of a folder, not its listing.
+    fn attributes(&self, serial: u64) -> std::io::Result<()>;
+}
 pub struct StoreOperation {
     workspace: Workspace,
     ports: Arc<StorePorts>,
@@ -90,18 +100,18 @@ impl BoundWorkspace {
         }
     }
 
-    /// Runs `run` with `notifier` available to its merged-install checks,
-    /// then removes it: it is held for this call only.
-    pub fn with_entry_notifier<T>(
+    /// Runs `run` with `notices` available to its merged install, then
+    /// removes them: they are held for this call only.
+    pub fn with_kernel_notices<T>(
         &self,
-        notifier: Option<EntryNotifier>,
+        notices: Option<Arc<dyn KernelNotices>>,
         run: impl FnOnce() -> T,
     ) -> T {
-        if let Ok(mut slot) = self.release.lock() {
-            *slot = notifier;
+        if let Ok(mut slot) = self.notices.lock() {
+            *slot = notices;
         }
         let result = run();
-        if let Ok(mut slot) = self.release.lock() {
+        if let Ok(mut slot) = self.notices.lock() {
             *slot = None;
         }
         result
@@ -240,6 +250,14 @@ impl BoundWorkspace {
     /// Why this Workspace is broken, if it is (`OwnerClient::broken`).
     pub fn broken(&self) -> Option<String> {
         self.owner.broken(self.route())
+    }
+    /// What the kernel may know of one window of `serials`, asked after an
+    /// install (`Overlay::kernel_lookups`).
+    pub fn kernel_lookups(
+        &self,
+        serials: Vec<u64>,
+    ) -> Result<layerfs_overlay::KernelLookups, crate::OwnerError> {
+        self.owner.kernel_lookups(self.route(), serials)
     }
     /// One lookup in published history on a pooled reader borrowed for this
     /// lookup while this mount stays live (#394). It sees what is published
