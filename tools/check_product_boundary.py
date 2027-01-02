@@ -700,6 +700,10 @@ SHARED_PARTS = (
             "engine/crates/layerfs-persistence/src/backend/postgresql/upgrade/run.rs",
             "engine/crates/layerfs-persistence/src/backend/sqlite/compact/build.rs",
             "engine/crates/layerfs-persistence/src/backend/sqlite/upgrade/run.rs",
+            # SQLite forgets interrupts between statements. A scoped thread
+            # must be joined even after its caller's deadline. Keep sending
+            # interrupts until it exits, beyond any process wait deadline.
+            "engine/crates/layerfs-persistence/src/diagnostic/pipeline.rs",
             "engine/crates/layerfs-store-service/src/workspace/commit/live.rs",
         },
     ),

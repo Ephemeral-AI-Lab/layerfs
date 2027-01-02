@@ -1,5 +1,6 @@
 pub(crate) mod acquisition;
 pub(crate) mod auxiliary;
+pub(crate) mod batch;
 pub(crate) mod catalog;
 pub(crate) mod facts;
 pub(crate) mod history;

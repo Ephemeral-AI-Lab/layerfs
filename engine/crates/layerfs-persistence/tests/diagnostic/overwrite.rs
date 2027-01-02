@@ -325,10 +325,9 @@ fn cancellation_interrupts_scratch_publication_analysis_and_joins() {
     }
 }
 
-/// A deadline that comes while a statement runs in scratch stops it. The graph
-/// is peeled there by scans of all its nodes, so that nearly all of the pass is
-/// spent in statements; between them the deadline is looked at once in 64
-/// nodes.
+/// Exercise the graph pass under a deadline. Whether the watcher interrupts
+/// a scratch insert or the next row sees the deadline, healthy history must
+/// not be reported as corrupt.
 #[test]
 fn a_deadline_interrupts_a_running_scratch_statement() {
     use std::time::{Duration, Instant};
@@ -351,7 +350,7 @@ fn a_deadline_interrupts_a_running_scratch_statement() {
         tag: 0,
     };
     let branch = g.fork(1, ForkSource::Layer(s.head_layer));
-    for _ in 0..1024 {
+    for _ in 0..2048 {
         g.commit(branch, None);
     }
     let began = Instant::now();
@@ -366,14 +365,12 @@ fn a_deadline_interrupts_a_running_scratch_statement() {
         &mut |o| {
             // What comes before the pass takes as long as it takes.
             if o.id == "store.history.facts.summary" {
-                let start = deadline - Duration::from_millis(150);
+                let start = deadline - Duration::from_millis(15);
                 std::thread::sleep(start.saturating_duration_since(Instant::now()));
             }
-            println!("SEEN {} at {:?}", o.id, began.elapsed());
             output.push(o);
         },
     );
-    println!("STOPPED {result:?} at {:?}", began.elapsed());
     assert!(result.is_err(), "{output:?}");
     assert!(began.elapsed() < Duration::from_secs(3));
     let seen = |id: &str| output.iter().any(|o| o.id == id);

@@ -6,6 +6,7 @@ mod framing;
 mod history;
 mod inventory;
 mod namespace;
+mod one_sweep;
 mod overwrite;
 mod schema;
 mod sidecars;
