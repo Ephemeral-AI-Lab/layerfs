@@ -287,6 +287,15 @@ pub(crate) fn import<T>(
     ))
 }
 
+/// Each of an import's three Saves: of the scan, the files and the tree. They
+/// publish through the provider's fenced flight where eligible: one message
+/// per publication on PostgreSQL, with the ordinary publication's custody
+/// (#818 I3c), and have an import's bounds (layerfs-project#544).
+#[cfg(unix)]
+pub(crate) fn begin_save(store: &Storage) -> ProjectResult<Save<'_>> {
+    Ok(store.begin_save().map_err(storage)?.for_import())
+}
+
 /// Scans with attributes, constructs each file once, consumes serials and
 /// builds the tree. The returned tree save is unfinished.
 // Nine arguments: the run's op id is already `init_observed`'s, but the
@@ -307,10 +316,7 @@ fn acquire<'a>(
 ) -> ProjectResult<(ObjectId, u64, u64, u128, Save<'a>)> {
     let scanned = {
         let provider = store.reader().map_err(storage)?;
-        // Init's three Saves publish through the provider's fenced flight
-        // where eligible: one message per publication on PostgreSQL, with
-        // the ordinary publication's custody (#818 I3c).
-        let save = store.begin_save().map_err(storage)?.publishing_in_flights();
+        let save = begin_save(store)?;
         let built = timer.child("history.import_scan").run(|_| {
             let mut sink = save.sink();
             let mut objects = FilesystemObjects::new(&provider, &mut sink);
@@ -333,7 +339,7 @@ fn acquire<'a>(
             .run(|_| save.finish().map_err(storage))?;
         scanned
     };
-    let save = store.begin_save().map_err(storage)?.publishing_in_flights();
+    let save = begin_save(store)?;
     let logical = timer
         .child("history.import_files")
         .run(|_| files::save_files(backing, scanned.aliases, store, &save, &indexes, progress))?;

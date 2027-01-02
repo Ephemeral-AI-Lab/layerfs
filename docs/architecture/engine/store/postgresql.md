@@ -1910,8 +1910,9 @@ statement to `COMMIT`, never while it waits for the previous wave.
 [Publication peers](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/publication.rs)
 
 **Namespace Init's Saves (#818 I3c), a merge's and a publication's.** Init's
-three Saves (prerequisite, files, tree) and the one Save of a `branch.merge` or
-`branch.publish` are built with `Save::publishing_in_flights`, a flag of their
+three Saves (prerequisite, files, tree), built with `Save::for_import`, and the
+one Save of a `branch.merge` or `branch.publish`, built with
+`Save::publishing_in_flights`, have a flag of their
 own apart from captured output: every publication, finish included, goes
 through the same flight where eligible (`publish_captured_tail`: an
 untrusted completion is uncertain, the ordinary publication's custody) and

@@ -487,6 +487,9 @@ and the file root complete as construction closes.
   EOF -> complete mapping/file root -> accept root -> Save.finish remainder
 ```
 
+The two bounds are a Commit's. A project import on PostgreSQL takes larger ones
+([5.3](#53-bounds-and-what-they-do-not-imply)).
+
 There is no requirement to retain an entire large file before publishing its
 chunks. There is also no whole-import transaction: earlier acknowledged,
 reference-closed batches can survive a later failure. A final root is published
@@ -537,7 +540,7 @@ Commit/capture/snapshot paths that require a single construction producer.
 | --- | --- |
 | Small-file decision | 128 KiB default prefix/cutoff; policy is persisted |
 | Canonical object | At most 16 MiB |
-| Pending Save batch | 512 objects; ordinary canonical wave at most 4 MiB minus 1 byte |
+| Pending Save batch | 512 objects; ordinary canonical wave at most 4 MiB minus 1 byte. A project import on PostgreSQL: 3,500 objects, and 8 MiB, or 16 MiB after a wave that did not shrink to half |
 | Ordinary pack | 256 KiB maximum assembled body |
 | Metadata pooled pack | New pooled packs 64 KiB; accepted v22 pooled format 128 KiB |
 | Large singleton pack | Up to canonical limit plus 4,096 bytes framing slack |

@@ -156,12 +156,14 @@ per similar file (614 of them for an npm install of 10,002 files). Now:
   ring (the declared list is tried first), so its proposal is dropped;
 - otherwise the trial runs first against the base's canonical bytes, which
   the Save keeps for the whole-file objects it stored FULL
-  (`SAVE_PENDING_BASE_BYTES`, 256 KiB). A PREFIX that does not beat FULL
+  (`SAVE_PENDING_BASE_BYTES`, 256 KiB; 8 MiB in a project import
+  on PostgreSQL). A PREFIX that does not beat FULL
   stores FULL at once, counted as the trial and loss it is: tiny
   near-identical files, where the 32-byte base id alone outweighs the
   saving, end here;
-- a PREFIX that wins holds the object (`SAVE_DEFERRED_BYTES`, 1 MiB) until
-  the end of its preparation wave. The wave seals the held objects' bases
+- a PREFIX that wins holds the object (`SAVE_DEFERRED_BYTES`, 1 MiB; 8 MiB in a
+  project import on PostgreSQL), with the FULL record already made for it,
+  until the end of its preparation wave. The wave seals the held objects' bases
   with its own publication, then selects each held object as before, its
   proposal now tried after its declared candidates. If an incoming object
   directly references a held root or declares it as a predecessor, the Save

@@ -1,5 +1,5 @@
 //! Membership, exact reuse and one preparation wave.
-use super::{super::state::State, source::WaveSource};
+use super::{super::state::State, deferred::Waiting, source::WaveSource};
 use crate::{
     encoding::{
         delta::read::{BodyCaches, Resolver},
@@ -91,7 +91,7 @@ impl State<'_> {
         let held = self.deferred.take();
         let ids: BTreeSet<ObjectId> = held
             .iter()
-            .flat_map(|(object, base)| [object.id(), *base])
+            .flat_map(|(object, (base, _))| [object.id(), *base])
             .collect();
         let ids: Vec<ObjectId> = ids.into_iter().collect();
         {
@@ -101,8 +101,8 @@ impl State<'_> {
                 self.storage.source.locate(slice)?;
             }
         }
-        for (object, base) in &held {
-            self.place(object, Some(*base))?;
+        for (object, waiting) in held {
+            self.place(&object, Some(waiting))?;
         }
         Ok(())
     }
@@ -300,8 +300,8 @@ impl State<'_> {
         self.place(object, None)
     }
     /// Places `object`, not seen before in its wave: an exact reuse, or a new
-    /// object offered for selection (with `base`, a held one: `offer`).
-    fn place(&mut self, object: &FinalizedObject, base: Option<ObjectId>) -> StorageResult<()> {
+    /// object offered for selection (`held`, one that waited: `offer`).
+    fn place(&mut self, object: &FinalizedObject, held: Option<Waiting>) -> StorageResult<()> {
         if self.packer.pending(object.id()) {
             let required = self.packer.finish_pack_bound();
             self.reserve_packs(required)?;
@@ -351,7 +351,7 @@ impl State<'_> {
             // One new object group plus every currently unfinished group/queue.
             let required = self.packer.finish_pack_bound() + 1;
             self.reserve_packs(required)?;
-            self.offer(object, base)?;
+            self.offer(object, held)?;
         }
         Ok(())
     }

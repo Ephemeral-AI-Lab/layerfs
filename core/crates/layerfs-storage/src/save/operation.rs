@@ -1,8 +1,12 @@
 //! Save lifetime, one producer and explicit terminal failures.
-use super::{state::State, WriteOutcome};
+use super::{prepare::resolved::Resolved, state::State, WriteOutcome};
 use crate::{
     error::{StorageError, StorageResult},
     pack::layout::PackLane,
+    policy::{
+        IMPORT_BATCH_BYTES, IMPORT_BATCH_OBJECTS, IMPORT_DEFERRED_BYTES, IMPORT_OWN_PACK_BYTES,
+        IMPORT_PENDING_BASE_BYTES,
+    },
     storage::Storage,
 };
 use layerfs_content::{
@@ -52,11 +56,35 @@ impl<'a> Save<'a> {
     /// flight where it is eligible (`PackPersistence::publish_captured_tail`:
     /// one message on PostgreSQL, with the ordinary publication's outcome
     /// and custody), and as an ordinary publication otherwise. Payloads are
-    /// not kept, as for any non-captured Save. Used by Namespace Init
-    /// (#818 I3c), a merge and a publication.
+    /// not kept, as for any non-captured Save. Used by an import
+    /// ([`Self::for_import`]), a merge and a publication.
     pub fn publishing_in_flights(self) -> Self {
         self.state.borrow_mut().flights = true;
         self
+    }
+    /// The settings of a project import's Saves: publishes in flights (#818
+    /// I3c), and, where a read is a round trip, takes the larger bounds of
+    /// [`crate::policy::IMPORT_BATCH_OBJECTS`] and what follows it there
+    /// (layerfs-project#544). They cost memory and save round trips, so an
+    /// import into a local database has a Commit's. The similarity search and
+    /// every object's id are those of any Save. Called before the Save's first
+    /// object.
+    pub fn for_import(self) -> Self {
+        {
+            let mut state = self.state.borrow_mut();
+            // An accepted object is pending until a later one drains its wave.
+            debug_assert!(state.pending.is_empty(), "for_import after an object");
+            let source = &state.storage.source;
+            if source.metadata.batched_chain_reads() {
+                source.limit_own_packs(IMPORT_OWN_PACK_BYTES);
+                state
+                    .pending
+                    .limit(IMPORT_BATCH_OBJECTS, IMPORT_BATCH_BYTES);
+                state.stored_full = Resolved::new(IMPORT_PENDING_BASE_BYTES);
+                state.deferred.limit(IMPORT_DEFERRED_BYTES);
+            }
+        }
+        self.publishing_in_flights()
     }
     /// Accepts a finalized object, preparing the preceding bounded wave as needed.
     pub fn accept(&self, object: FinalizedObject) -> StorageResult<()> {
@@ -89,9 +117,16 @@ impl<'a> Save<'a> {
                 if captured && storage.source.metadata.batched_chain_reads() {
                     state.packs.retain_requested_whole_file_groups();
                 }
+                let (canonical, stored) =
+                    (state.outcome.canonical_bytes, state.outcome.stored_bytes);
                 let written = state.wave(objects);
                 state.captured_output = false;
                 written?;
+                let (canonical, stored) = (
+                    state.outcome.canonical_bytes - canonical,
+                    state.outcome.stored_bytes - stored,
+                );
+                state.pending.follow(canonical, stored);
             }
             Ok(())
         })();

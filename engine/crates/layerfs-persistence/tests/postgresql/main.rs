@@ -10,6 +10,9 @@ mod chains;
 mod commit_round_trips;
 mod history_scaling;
 mod identical_ids;
+mod import_rival;
+#[path = "../../../../../core/crates/layerfs-storage/tests/support/import_rival.rs"]
+mod import_rival_script;
 mod kept_plans;
 mod leaf_ordinals;
 mod own_reads;
