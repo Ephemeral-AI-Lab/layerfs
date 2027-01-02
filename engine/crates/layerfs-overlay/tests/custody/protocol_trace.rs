@@ -8,10 +8,8 @@
 //! With the variable unset the test runs as an ordinary custody test and
 //! emits nothing.
 use crate::orphans::{maintain, plain, put};
-use crate::support::fixture as payload_support;
 use crate::support::fixture::{kernel_close_open_file, kernel_open_file, Temp};
 use layerfs_overlay::*;
-use payload_support::File;
 
 fn trace_out() -> Option<std::fs::File> {
     std::env::var_os("LAYERFS_TRACE_OUT").map(|path| {
@@ -93,5 +91,4 @@ fn trace_overlay_custody_reclaim() {
     emit("restart_reclaim_s0");
     emit("recover");
     db.close_database().unwrap();
-    let _ = File::new; // keep the fixture helper linked in this module
 }

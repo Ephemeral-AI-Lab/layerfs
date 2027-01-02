@@ -182,9 +182,9 @@ fn trace_fused_commit_fence() {
     // its fresh root before the move, so the fence sees it stale.
     emit("stage", Some(("root", root_tag(8))));
     let stale = commit_request(&history, work, 8);
-    emit("bump", None);
     history.mark_branch_removed(work, 1_000).unwrap();
     assert_eq!(epoch(&path, proj), 1);
+    emit("bump", None);
     let refused = history.commit_branch(&stale).unwrap_err();
     assert!(
         matches!(
