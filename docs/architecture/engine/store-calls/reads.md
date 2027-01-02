@@ -29,10 +29,15 @@ and the root come from the same record. A read call (`stat`, `read`, `list`,
 `glob`, `grep`, `blame`, through `snapshot_full`) also keeps that record and
 reads the node's `history_serial` together with the project's
 `project.remove_file` markers in one statement (`node_path_removals`) where
-the serial alone was read (#818 R2). The record builds the answer's `at`
-without a second read; the markers reach the visibility filter at the place
-the marker read used to be, so its failure still refuses there: a failed
-serial read refuses instead of falling back to serial 0 (an order change
+the serial alone was read (#818 R2). To build `at`, `ref` and `comparedTo`,
+`saved::Anchor` takes only the node id, root and originating Branch id.
+A file read uses the resolved record directly. A history page keeps this
+small anchor even if the starting row leaves the eight-row cache. Both
+resolve the Branch name at reply construction, reusing a known name or
+known absence. A Layer always names `main`.
+
+The markers reach the visibility filter at the original marker read step.
+A failed serial read refuses there instead of falling back to serial 0 (a change
 approved by the owner, 2026-11-27). A node with
 no row, or a provider without the combined read, reads the markers alone.
 

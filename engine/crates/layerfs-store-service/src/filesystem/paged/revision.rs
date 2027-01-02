@@ -8,7 +8,10 @@ use super::{
     query,
 };
 use crate::store::{Store, StorePorts};
-use crate::{history::rows::Rows, lookup as args};
+use crate::{
+    history::{rows::Rows, saved::Anchor},
+    lookup as args,
+};
 use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_history::{LayerStackId, NodeId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -83,10 +86,10 @@ pub fn list(
     // (#818 H3).
     let reader = &super::super::cache::Cached::new(reader)?;
     let mut lookups = Versions::new(store, reader, path, batching);
-    let anchor = rows.record(start)?.clone();
+    let anchor = Anchor::new(start, rows.record(start)?);
     // The walk's Commits in windows where the Store batches reads (#818 H4).
     rows.walk(query::MAXIMUM_QUERY_WORK as usize + 1);
-    if reader.entry(anchor.root(), path)?.is_some() {
+    if reader.entry(anchor.root, path)?.is_some() {
         if let Some(frontier) = visibility.hidden_at(path, visibility.serial()) {
             return Err(Visibility::refusal(path, frontier));
         }
@@ -248,10 +251,7 @@ pub fn list(
     let answer = root::answer(vec![
         ("continuation", continuation),
         ("kind", SdkValue::text("ok")),
-        ("at", {
-            rows.hold(start, anchor, None);
-            rows.reference(start)?
-        }),
+        ("at", anchor.value(|id| rows.name(id))?),
         ("path", SdkValue::text(path)),
         ("traversal", SdkValue::text(traversal)),
         ("items", SdkValue::List(items)),

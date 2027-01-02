@@ -17,7 +17,7 @@
 //! row a read would return; a row that failed to read is that Commit's
 //! refusal, met only when the walk reaches it. On SQLite no window is read
 //! and the walk reads each row as before.
-use super::{super::lookup as args, MAIN};
+use super::{super::lookup as args, saved};
 use crate::filesystem::tree::visibility::Visibility;
 use crate::store::Store;
 use layerfs_content::ObjectId;
@@ -193,11 +193,7 @@ impl<'a> Rows<'a> {
         if let Some(name) = self.names.get(&branch) {
             return Ok(name.clone());
         }
-        let name = self
-            .store
-            .published(|history| history.branch_any(branch))
-            .map_err(args::published)?
-            .map(|b| b.name.as_str().to_owned());
+        let name = saved::branch_name(self.store, branch)?;
         self.remember(branch, name.clone());
         Ok(name)
     }
@@ -233,14 +229,8 @@ impl<'a> Rows<'a> {
     /// A full immutable reference with its recorded originating Branch
     /// (`saved::reference`).
     pub fn reference(&mut self, node: NodeId) -> Result<SdkValue> {
-        let (root, branch) = match self.record(node)?.clone() {
-            NodeRecord::Layer(record) => (record.root, Some(MAIN.to_owned())),
-            NodeRecord::Commit(record) => {
-                let branch = record.meta.branch.map(|id| self.name(id)).transpose()?;
-                (record.root, branch.flatten())
-            }
-        };
-        Ok(super::saved::reference_value(node, root, branch))
+        let anchor = saved::Anchor::new(node, self.record(node)?);
+        anchor.value(|id| self.name(id))
     }
 
     fn optional(&mut self, node: Option<NodeId>) -> Result<SdkValue> {

@@ -2,7 +2,7 @@
 use super::{super::lookup as args, MAIN};
 use crate::store::Store;
 use layerfs_content::ObjectId;
-use layerfs_history::{LayerStackRecord, NodeId};
+use layerfs_history::{BranchId, LayerStackRecord, NodeId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ pub const LOOKUP_WORK: usize = 10_000;
 
 /// A full immutable reference, with its recorded originating branch when known.
 pub fn reference(store: &Arc<Store>, node: NodeId) -> Result<SdkValue> {
-    super::rows::Rows::new(store).reference(node)
+    reference_of(store, node, &args::node_record(store, node)?, None)
 }
 
 /// [`reference`] from the node's record the caller already read (#818 R2):
@@ -24,9 +24,51 @@ pub fn reference_of(
     record: &args::NodeRecord,
     recorded: Option<&Option<String>>,
 ) -> Result<SdkValue> {
-    let mut rows = super::rows::Rows::new(store);
-    rows.hold(node, record.clone(), recorded.cloned());
-    rows.reference(node)
+    Anchor::new(node, record).value(|id| match recorded {
+        Some(name) => Ok(name.clone()),
+        None => branch_name(store, id),
+    })
+}
+
+/// A recorded name includes retired Branches. A missing row has no name.
+pub(super) fn branch_name(store: &Arc<Store>, id: BranchId) -> Result<Option<String>> {
+    Ok(store
+        .published(|history| history.branch_any(id))
+        .map_err(args::published)?
+        .map(|branch| branch.name.as_str().to_owned()))
+}
+
+/// Keep just the facts needed for a reference across row eviction. Resolve
+/// the name when the reply needs it, so a lookup error still occurs there.
+pub(crate) struct Anchor {
+    node: NodeId,
+    pub(crate) root: ObjectId,
+    branch: Option<BranchId>,
+}
+
+impl Anchor {
+    pub(crate) fn new(node: NodeId, record: &args::NodeRecord) -> Self {
+        let branch = match record {
+            args::NodeRecord::Commit(r) => r.meta.branch,
+            args::NodeRecord::Layer(_) => None,
+        };
+        Self {
+            node,
+            root: record.root(),
+            branch,
+        }
+    }
+
+    pub(crate) fn value(
+        self,
+        name: impl FnOnce(BranchId) -> Result<Option<String>>,
+    ) -> Result<SdkValue> {
+        let branch = match self.node {
+            NodeId::Layer(_) => Some(MAIN.to_owned()),
+            NodeId::Commit(_) => self.branch.map(name).transpose()?.flatten(),
+        };
+        Ok(reference_value(self.node, self.root, branch))
+    }
 }
 
 /// The reference value of `node`, its `root` and recorded `branch`.

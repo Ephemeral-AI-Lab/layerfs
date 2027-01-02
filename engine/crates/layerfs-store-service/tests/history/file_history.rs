@@ -129,6 +129,25 @@ fn first_changed_inherited_file_is_modified_and_provenance_includes_init() {
 }
 
 #[test]
+fn a_known_missing_origin_does_not_trigger_another_lookup() {
+    use layerfs_store_service::{history::saved, lookup};
+
+    let f = Fixture::new("saved-reference-origin", |_| 0);
+    f.fork("work");
+    let reply = f.apply("work", vec![write("/f", "one")]);
+    let store = &f.service.store;
+    let node = lookup::node(id(&reply)).unwrap();
+    let record = lookup::node_record(store, node).unwrap();
+    let before = f.work();
+    let missing = saved::reference_of(store, node, &record, Some(&None)).unwrap();
+    assert_eq!(f.since(before).statements, 0);
+    assert_eq!(missing.get("branch"), Some(&SdkValue::Null));
+    let found = saved::reference_of(store, node, &record, None).unwrap();
+    assert_eq!(found.get_text("branch"), Some("work"));
+    f.cleanup();
+}
+
+#[test]
 fn supporting_reads_return_pins_and_numbered_queries_do_not_skip_matches() {
     let f = Fixture::new("file-numbered-reads", |source| {
         for name in ["a", "b", "c"] {
@@ -296,6 +315,15 @@ fn history_and_commit_list_cursors_resume_in_constant_work() {
         );
     }
 
+    // The walk outlives the recent rows. Every page must still name the
+    // exact snapshot a direct read pinned before the walk.
+    let stat = f.call(
+        "file.stat",
+        vec![("branch", t("work")), ("path", t("/f.txt"))],
+    );
+    let anchor = stat.get("at").unwrap();
+    assert_eq!(anchor.get_text("branch"), Some("work"));
+
     // Every page of ten, from the cursor of the page before, against one page
     // of all the rows: `next` gives the arguments a page's cursor adds.
     type Next = fn(&SdkValue) -> Option<Vec<(&'static str, SdkValue)>>;
@@ -338,6 +366,9 @@ fn history_and_commit_list_cursors_resume_in_constant_work() {
             let before = f.work();
             let page = f.call(method, args);
             works.push(f.since(before));
+            if method == "file.history" {
+                assert_eq!(page.get("at"), Some(anchor));
+            }
             paged.extend(items(&page).iter().cloned());
             cursor = next(&page);
         }
