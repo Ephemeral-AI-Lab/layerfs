@@ -1,0 +1,35 @@
+{
+  "rule": "nm -S -n -C (t/T) + objdump -d --no-show-raw-insn; multiset per demangled symbol name of (byte_size, cleaned instruction sequence); clean removes only objdump comments, bare hex branch target, (%rip) displacement and $0x absolute addresses",
+  "script_sha256": "2db01f40c828ec8eab547e2fa272c27692e95de7fd75ae89103eafdcf9677b6e",
+  "provenance": {
+    "scale_small_task_commit": "12f80c6ff33549aac578f67f7244b888891857971335548bc90154a4f31df4953b",
+    "scale_small_main_commit": "32aae3659ebb645dd843b4e207a8b8adc190177276e55e711b144b730996218cc2",
+    "final_task_commit": "12d37a94a16ce7e66a81b4b1c6b194a1351074918a171e72527171e6c21b7fc37e",
+    "final_main_commit": "32aafe0405f77bbabbed8b1825f7affd09ba2bbe49932f33ede9f67c52c62ee963"
+  },
+  "time_change": {
+    "symbols_a": 11277,
+    "symbols_b": 11277,
+    "symbols_only_in_a": 0,
+    "symbols_only_in_b": 0,
+    "byte_size_multiset_mismatches": 0,
+    "instruction_sequence_multiset_mismatches": 0,
+    "sample_mismatches": [],
+    "binary_a_sha256": "e8ed8a6d84f876c8e6e1ab2c07e12d15b4eb245b469c16175549ece0f81efaea",
+    "binary_b_sha256": "761a59e41ce0ac5053d6bf26cbc5467b7d9909cea4b224aab8c82706c2e8de4c",
+    "identical": true
+  },
+  "time_main": {
+    "symbols_a": 11263,
+    "symbols_b": 11263,
+    "symbols_only_in_a": 0,
+    "symbols_only_in_b": 0,
+    "byte_size_multiset_mismatches": 0,
+    "instruction_sequence_multiset_mismatches": 0,
+    "sample_mismatches": [],
+    "binary_a_sha256": "af4e9a9fbedf1871979b3cb171bfe5c82c5aa6e693f74cf7ee286ea47e4f3dbe",
+    "binary_b_sha256": "68b996d25f65bc403aaad708a92b2621182a878914266b19f55e071c41050774",
+    "identical": true
+  },
+  "all_identical": true
+}

@@ -166,7 +166,7 @@ release_operation(owner) -> OPERATION_RECORD cleanup, one envelope a step
 
 | Rule | Source |
 | --- | --- |
-| The overlay gives records no meaning; Content and Workspace own every value (Commit construction scratch, SDK hard-link maps) | [`ports/operation_record.rs`](../../../../engine/crates/layerfs-vfs/src/ports/operation_record.rs) |
+| The overlay gives records no meaning; Content and Workspace own every value (Commit construction scratch) | [`ports/operation_record.rs`](../../../../engine/crates/layerfs-vfs/src/ports/operation_record.rs) |
 | `apply` checks every expected value (`Missing` or `ExactBytes`) before changing a row; a mismatch is `NotApplied { index, key, actual }` and changes nothing | [`custody/operation_record.rs`](../../../../engine/crates/layerfs-overlay/src/custody/operation_record.rs) |
 | Values are written seven to a statement. A change that keeps its record as it is only checks it, and a batch of checks begins no transaction | [`custody/operation_record.rs`](../../../../engine/crates/layerfs-overlay/src/custody/operation_record.rs) `indexed_writes` |
 | Keys of one kind that are at most 4 apart are read, and checked before a write, as one range; any other key by itself. A construction works on inodes in serial order, so a window of its records is about one range for each kind. Answers and refusals are those of one key at a time | same, `indexed_values` |

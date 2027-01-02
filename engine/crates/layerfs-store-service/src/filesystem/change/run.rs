@@ -600,14 +600,14 @@ fn change(
                     overwrite,
                 } => {
                     let source = sources.get(&workspace.store, project, at)?;
-                    mutation.copy_at(source, from, to, index as u64, *overwrite)
+                    mutation.copy_at(source, from, to, *overwrite)
                 }
                 Change::Cp {
                     from,
                     to,
                     at: None,
                     overwrite,
-                } => match mutation.copy(from, to, index as u64, *overwrite) {
+                } => match mutation.copy(from, to, *overwrite) {
                     Err(refusal) if refusal.code == "NoSuchPath" => match removed(from)? {
                         Some(hidden) => Err(hidden),
                         None => Err(refusal),
