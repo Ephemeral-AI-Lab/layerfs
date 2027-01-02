@@ -40,10 +40,10 @@ fn import(tag: u8, runtime: Option<&str>, boot: Option<&str>) -> GcIntent {
     GcIntent::shared([tag; 16], kind, scope, stack(tag).as_slice()).owned(runtime, boot)
 }
 
-fn register(handles: &SqliteHandles, label: &GcIntent, uncertain: bool) {
+fn register(path: &Path, handles: &SqliteHandles, label: &GcIntent, uncertain: bool) {
     handles.history.gc_register(label).unwrap();
     if uncertain {
-        assert!(handles.history.gc_mark_uncertain(&label.op_id).unwrap());
+        crate::legacy(path, &label.op_id, "uncertain", "");
     }
 }
 
@@ -72,7 +72,7 @@ fn a_dead_imports_label_goes_also_when_it_is_uncertain() {
             let (_temp, handles, path) = create_store();
             for (tag, uncertain) in [(1, false), (2, true)] {
                 let label = import(tag, Some(runtime), Some(boot));
-                register(&handles, &label, uncertain);
+                register(&path, &handles, &label, uncertain);
             }
             assert_eq!(labels(&path), ["init live", "init uncertain"]);
             let expected = match rebuild {
@@ -102,7 +102,7 @@ fn a_live_label_of_another_boot_goes_only_with_a_rebuild() {
         let (_temp, handles, path) = create_store();
         for (tag, uncertain) in [(1, false), (2, true)] {
             let label = import(tag, Some(runtime), Some(&boot));
-            register(&handles, &label, uncertain);
+            register(&path, &handles, &label, uncertain);
         }
         if rebuild {
             whole_file(&handles, b"a pack no root reaches");
@@ -134,13 +134,13 @@ fn an_import_that_is_not_proven_dead_keeps_only_a_live_label() {
     }
     for (what, runtime, boot) in owners {
         let (_temp, handles, path) = create_store();
-        register(&handles, &import(1, runtime, boot), true);
+        register(&path, &handles, &import(1, runtime, boot), true);
         let receipt = handles.compact(&request(9)).unwrap();
         assert_eq!(receipt.path, CompactPath::None, "{what}");
         assert_eq!(labels(&path), [""; 0], "{what}");
 
         let (_temp, handles, path) = create_store();
-        register(&handles, &import(1, runtime, boot), false);
+        register(&path, &handles, &import(1, runtime, boot), false);
         let refused = handles.compact(&request(9)).unwrap_err();
         assert!(
             matches!(&refused, HistoryError::BusyOp(state) if state.kind == GcIntentKind::Init),
@@ -173,13 +173,18 @@ fn an_older_imports_rows_stay_while_an_import_may_live() {
         })
     };
     let own = format!("pid:{}@0{}", std::process::id(), namespace());
-    register(&handles, &import(3, Some(&own), Some(&boot(here()))), false);
+    register(
+        &path,
+        &handles,
+        &import(3, Some(&own), Some(&boot(here()))),
+        false,
+    );
     let refused = handles.compact(&request(9)).unwrap_err();
     assert!(matches!(refused, HistoryError::BusyOp(_)), "{refused:?}");
     assert_eq!(rows(), [1, 5, 4]);
 
     let handles = reopen(&path);
-    assert!(handles.history.gc_mark_uncertain(&[3; 16]).unwrap());
+    crate::legacy(&path, &[3; 16], "uncertain", "");
     let receipt = handles.compact(&request(10)).unwrap();
     assert_eq!(receipt.path, CompactPath::None);
     assert_eq!(rows(), [0; 3]);
@@ -193,7 +198,12 @@ fn an_older_imports_rows_stay_while_an_import_may_live() {
         false => "pid:1@1",
     };
     let earlier = boot(here().wrapping_add(1));
-    register(&handles, &import(4, Some(elsewhere), Some(&earlier)), false);
+    register(
+        &path,
+        &handles,
+        &import(4, Some(elsewhere), Some(&earlier)),
+        false,
+    );
     let receipt = handles.compact(&request(11)).unwrap();
     assert_eq!(receipt.path, CompactPath::None);
     assert_eq!(rows(), [0; 3]);
@@ -211,9 +221,19 @@ fn labels_of_other_kinds_and_settled_imports_stay() {
         GcIntentKind::Compaction,
     ] {
         let (_temp, handles, path) = create_store();
-        register(&handles, &import(1, Some(&gone()), Some(&boot)), true);
-        assert!(handles.history.gc_release_done(&[1; 16], "op").unwrap());
-        register(&handles, &import(2, Some(&gone()), Some(&boot)), true);
+        register(
+            &path,
+            &handles,
+            &import(1, Some(&gone()), Some(&boot)),
+            true,
+        );
+        crate::legacy(&path, &[1; 16], "done", "op");
+        register(
+            &path,
+            &handles,
+            &import(2, Some(&gone()), Some(&boot)),
+            true,
+        );
         let sql = "UPDATE gc_intent SET kind=?1 WHERE state='uncertain'";
         let raw = rusqlite::Connection::open(&path).unwrap();
         assert_eq!(raw.execute(sql, [kind.as_str()]).unwrap(), 1);

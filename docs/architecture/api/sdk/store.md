@@ -40,7 +40,7 @@ The `store` calls: list and read Stores, create a sqlite Store, connect a Postgr
 | [`store.detach`](#storedetach) | PostgreSQL | `{ ok }` | `admin` |
 | [`store.move`](#storemove) | sqlite | `{ moved_bytes }` | `admin` |
 | [`store.remove`](#storeremove) | sqlite | `{ ok }`, or `{ left }` | `admin` |
-| [`store.repair_mount_holders`](#storerepair_mount_holders) | both | a page of holders or done rows (`items`, `next_cursor`), or one settled/released op | `admin` |
+| [`store.repair_mount_holders`](#storerepair_mount_holders) | both | a page of holders or done rows (`items`, `next_cursor`), or one dropped holder | `admin` |
 | [`store.compact`](#storecompact) | both | `{ freed_bytes }` | `admin` |
 | [`store.upgrade`](#storeupgrade) | both | `{ outcome }` | `admin` |
 | [`store.doctor`](#storedoctor) | both | the doctor report | `admin` |
@@ -209,7 +209,7 @@ section: `holders` (pids of other live processes holding the Store's lease;
 `phases` (a running compaction's phases), `behind` (the buckets whose backup
 heads differ from the Store's; null for PostgreSQL or unread heads),
 `server_version` and `latency_ms` (PostgreSQL only), and `gc_audit`, a sqlite
-Store's retained done operator-audit rows (layerfs-project#227 §5): the first
+Store's historical done operator-audit rows (layerfs-project#227 §5): the first
 page of 16, `{ items, page, limit, has_more }`, null for PostgreSQL or when it
 could not be read
 ([`status.rs`](../../../../control/crates/layerfs-inspect/src/store/status.rs)).
@@ -686,52 +686,60 @@ $ layerfs store remove nope
 
 ### store.repair_mount_holders
 
-Explicit, operator-only repair of the admissions that hold one Branch: its
-mount rows, and the Init, merge and removal rows at the Branch or its
-project. An operation row records no place, so when its owner ran in another
-PID namespace or on another host nothing can prove it gone, and this call is
-how it is cleared (#776 G1). Nothing is automatic: list, preview and audit write nothing, the doctor only
-reports the same rows without releasing them, and no action deletes a live
-row.
+Repair one Branch mount or an Init, merge or removal at the Branch or project.
+`list`, `preview` and `audit` are read-only. Only `drop` changes the Store.
+The CLI, SDK, Node, MCP admin profile and executing worker use the same actions.
+
 
 ```text
-CLI     layerfs store repair-mount-holders <project> <branch> <action> [--op HEX] [--legacy] [--force] [--expect-dead] [--operator NAME] [--limit 100] [--cursor C]
+CLI     layerfs store repair-mount-holders <project> <branch> <action> [--op HEX] [--expect-dead | --force] [--limit 100] [--cursor C]
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `project` | project | `<store>/<project>` |
 | `branch` | name | the Branch whose holders are repaired; `audit` reads the rows recorded under this name, so a removed Branch's rows stay readable |
-| `action` | name | `list`, `preview`, `settle`, `release`, `settle_legacy` or `audit` |
-| `op` option | text | the holder `settle` and `release` act on: 16 bytes of hex |
-| `legacy` option | bool | `settle` only a mount row without owner or place evidence |
-| `force` option | bool | `settle` a holder that still looks `live` |
-| `expect_dead` option | bool | on `settle` or `release`, require current liveness `dead` or refuse `Conflict`. Incompatible with `force` and `legacy` |
-| `operator` option | text | the label a release records: at most 128 characters, no control characters; empty is `local`; not an authenticated principal |
+| `action` | name | `list`, `preview`, `drop` or `audit` |
+| `op` | text | one exact operation ID, 16 bytes of hex, required for `drop` |
+| `expect_dead` | bool | recheck death while protected, refuse if the proof no longer holds |
+| `force` | bool | the operator independently verified abandonment and drained older writers |
 | `limit` option | int | rows of one page (`list`, `preview`, `audit`): 1 to 1000, default 100 |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the project, Branch and action, and the place the page ended (the last holder op, or for `audit` the last row's `updated_ms` and op) |
 
 | Action | Effect |
 | --- | --- |
 | `list` | one page of holders by op, read-only |
-| `preview` | the same page (what `settle` and `release` would act on), read-only |
-| `settle` | marks exactly `--op` uncertain, answering `{ action, operation, status: "uncertain" }`; a holder whose `liveness` is `live` is refused `InUse` unless `--force` (or `--legacy` for a row without evidence); a row released since it was listed is `NotFound`; a later call reports `Unresolved`, never `Busy`. A Commit of that mount that starts later and has something to publish is refused (`holder label is gone`), so use `--force` only for a mount that is gone, or whose uncommitted files you have copied out |
-| `release` | needs the preceding settle; retains the row with status `done` and `action=release;operator=NAME;op=HEX` in `evidence` (replacing the `place:v1;...` place tokens a live row keeps there) and clears the owner columns, so the unique owner key cannot block a remount, answering `{ action, operation, status: "done" }`. The row is stamped no earlier than one millisecond after the Branch's newest done row, so a host whose clock is behind still ranks it newest. A Branch keeps its newest 100 done rows: a release deletes the oldest beyond them, never the row it retains. On PostgreSQL the holder's own session keeps its advisory keys until the owner releases its op (that release unlocks them and leaves the done row) or the session closes |
-| `settle_legacy` | marks only mount rows with missing owner or place evidence: `{ action, settled }` |
-| `audit` | one page of the Branch's retained `done` rows, oldest first by `(updated_ms, op)`; the next page starts strictly after the last row, so a release between two pages repeats no row and skips none of the Branch's own (releases are serialized and each is stamped after its Branch's newest done row). The audit selects by project and Branch name, while the stamp follows only the current Branch's rows: after a Branch (or its project) is removed and created again under the same names, a release of the new Branch whose host clock is not past the earlier Branch's newest stamp sorts among the earlier rows, and a cursor already past them misses it; a read without `cursor` returns every retained row. Changes nothing |
+| `preview` | same page and cursor rules as `list` |
+| `drop` | requires exactly one mode. Recheck the observed identity and ownership evidence inside the write transaction, delete that one label and answer `{action: "drop", operation: HEX, status: "released"}` |
+| `audit` | historical `done` rows by project and Branch name, oldest first by `(updated_ms, op)`, including rows of a removed Branch. No entries are added for new drops |
+
+**Migration.** Upgrade clients and executing workers together. Old workers refuse
+`drop`. New ones refuse `settle`, `settle_legacy` and `release` with guidance.
+Never fall back to an older mutation. Replace a proven-dead pair of calls with
+`drop --op HEX --expect-dead`. There is no bulk action, separate revoke-and-hold
+step or new Store audit entry. The home call log is local. Save any required
+operator evidence separately. Historical rows remain readable.
+
+Use `--force` only after independently verifying the exact owner is gone,
+draining unguarded builds and resolving any outstanding publication. On a
+reconnected mount without a key, deleting its label revokes later publication.
+A later registration with the same operation ID cannot authorize an old
+writer. An already authorized dispatch may still land. A missing label alone never
+proves a failed operation did not land. Check the original attempt before
+taking further action. A held PostgreSQL scope key blocks the repair. A
+legacy mount missing owner or placement evidence still needs proof of death.
+A private file call has no machine or Sandbox. Its boot token now ends in
+`file:<workspace hex>`. This identifies the exact private Workspace for
+guarded force after abandonment. It never proves death. Old unplaced rows
+retain their protection.
 
 A page answers `{ action, items, next_cursor }`. Each holder row carries its
 `kind` (`mount`, `init`, `merge` or `removal`), the typed view (`operation`, `project`, `branch`, `workspace`, `sandbox`, `machine`,
 `owner_runtime`, `owner_boot`, `machine_incarnation`, `sandbox_generation`,
 `legacy`, never true for an operation row) and three words: `status`, the row's own state (`live`, or
-`uncertain` once settled); `liveness`, what admission would say of it now
-from the owner check and this home's place view (`live`, `uncertain` or
-`dead`; a shared PostgreSQL Store proves no death from a place, so there a
-row is never `dead` from its place evidence, which gives `uncertain` at most,
-and only this process's own owner check can call one `dead`; a holder on
-another host stays `live`, so most PostgreSQL settles need `--force`); and
-`safe`, true unless it still looks
-`live`. An `audit` row is a retained `done` row: `operation`, `kind`,
+`uncertain` for a historical row). Current `liveness` is `live`, `uncertain`
+or `dead`. Only `dead` sets `safe`. A shared Store cannot prove death from
+place evidence alone. An `audit` row is a retained `done` row with `operation`, `kind`,
 `scope_kind`, `scope_id`, `project`, `branch`, `machine`, `sandbox`, `phase`,
 `evidence` and `updated_ms`. A row's own word is `status` and its id
 `operation` (DECISIONS.md RM-2): `state` and `op` are the state table's. A
@@ -742,21 +750,21 @@ runs in the calling process.
 
 | Answer | Keys |
 | --- | --- |
-| short | `action`; when set: `items`, `next_cursor`, `operation`, `status`, `settled` |
-| long | `items, next_cursor, action, operation, status, settled` |
+| short | `action`; when set: `items`, `next_cursor`, `operation`, `status` |
+| long | `items, next_cursor, action, operation, status` |
 | `items[]` short | `operation`, `kind`; when set: `status`, `liveness`, `safe`, `legacy`, `project`, `branch`, `workspace`, `sandbox`, `machine`, `phase`, `evidence`, `updated_ms` |
 | `items[]` long | `operation, kind, status, liveness, safe, legacy, project, branch, workspace, sandbox, machine, owner_runtime, owner_boot, machine_incarnation, sandbox_generation, scope_kind, scope_id, phase, evidence, updated_ms` |
 | call | writes one call-log line; MCP `admin` |
 
 | Error | When |
 | --- | --- |
-| `InvalidInput` | an unknown action; a missing or malformed `--op`; a bad operator label; a `limit` out of range; a cursor of another action, project or Branch, or one whose place cannot be read |
+| `InvalidInput` | retired or unknown action, missing or malformed ID, invalid drop mode, `legacy` or `operator` on drop, invalid limit or cursor |
 | `NoSuchStore` | no Store of that name in this home |
 | `NoSuchProject` | no project of that name in the Store |
 | `NoSuchBranch` | no Branch of that name (every action but `audit`, which reads the names the rows recorded) |
-| `NotFound` | no holder with that op at the Branch or its project (for a settle or release: already released, on either Store kind) |
-| `InUse` | `settle` of a holder that still looks `live`; `fix: … settle --op HEX --force` |
-| `Conflict` | release before settle |
+| `NotFound` | the exact op is absent or outside the Branch and project |
+| `Busy` | the scope is locked or a legacy owner cannot safely be cleared |
+| `Conflict` | the holder changed or `expect_dead` lacks current proof |
 | `Unavailable`, `Unknown` | the owning worker is not reachable or its answer was lost |
 
 ### store.compact
@@ -815,7 +823,7 @@ active.
 | `Busy` | PostgreSQL: another connection held a table for longer than the lock timeout (30 s unless set); it carries no detail | run it again |
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
 | `Stopped` | stopped by the caller before install (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite and `null` for PostgreSQL) | |
-| `Unresolved` | the engine's admission met the label of another operation that is marked uncertain (PostgreSQL); it carries the intent's `{entity, phase, op}` | of an import or a compaction: run it again once that has ended, and it removes the label. Of a mount, a merge or a removal: `store repair-mount-holders`, which lists such labels and releases one by its `op` |
+| `Unresolved` | the engine's admission met the label of another operation that is marked uncertain (PostgreSQL); it carries the intent's `{entity, phase, op}` | of an import or a compaction: run it again once that has ended, and it removes the label. Of a mount, a merge or a removal: `store repair-mount-holders`, which lists such labels and drops one by its `op` with `--expect-dead` or `--force` under the safeguards above |
 | `Unknown` | the reply was lost after the request went out; the dead `op` settles to `last_op` on the next call that takes the record for an operation (and the next `store compact` adopts leftovers) | `fix: layerfs store compact <store>` |
 | `Failed` or `Unknown` | PostgreSQL compaction settled, but releasing its exclusive intent was refused or the release reply was lost. `cleanup` carries `phase: release`, the operation ID (`op`), and the installed `generation`. | `fix: layerfs store compact <store>` |
 | `Capacity` | a real allocation refusal during the rebuild; the old Store is kept | |
@@ -889,7 +897,7 @@ whatever was asked. A lost reply or killed process leaves `Unknown` with
 | Refusal | When | Next |
 | --- | --- | --- |
 | `InUse` | a Workspace of the Store is mounted, a lease is held, a Sandbox uses it, or (sqlite) another process has the file open; a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). | the call that releases it, when known |
-| `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or live or uncertain `gc_intent` rows this run's process cannot prove dead name this Store (#300: rows proven dead — another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing — settle with the upgrade; an uncertain row, and one this build cannot read, is never settled by the upgrade) | this build does not open the Store before its upgrade: release the rows with the build that wrote it, then upgrade again. An owner that still runs releases its own; a Branch's or project's row whose owner is gone takes `store repair-mount-holders` `settle`, then `release` (a settle alone leaves it uncertain, which still holds the Store); a Store-scope row is cleared at the engine with `gc_mark_uncertain`, then `gc_release`. The refusal names at most three rows this build cannot read and counts the rest |
+| `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or live or uncertain `gc_intent` rows this run's process cannot prove dead name this Store (#300: rows proven dead — another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing — settle with the upgrade; an uncertain row, and one this build cannot read, is never settled by the upgrade) | this build does not open the Store before its upgrade: release the rows with the build that wrote it, then upgrade again. A running owner releases its own row. For other rows use that build's repair or recovery path. The refusal names at most three rows this build cannot read and counts the rest |
 | `Unavailable` | the Store's machine is stopped, its worker is of another build, or the OS refused to start the run's cancel watcher thread over a worker (no upgrade request was sent) | as for `store.compact` |
 | `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a 1.x Store, one written before LayerFS 2.0.0 (the message names the release that upgrades it), or one newer than this build (said as such) | `fix: layerfs store disconnect <store>` (PostgreSQL, but not for formats 3 to 5); none for a sqlite Store (#1706) or a newer one. For a LayerFS format without a step the message says to keep the Store; a foreign file gets no such words |
 | `Failed` | a check before COMMIT failed (named), or the OS refused to start the run's cancel watcher thread in this process (named; SQLite changed nothing and PostgreSQL sent no conversion request) | |

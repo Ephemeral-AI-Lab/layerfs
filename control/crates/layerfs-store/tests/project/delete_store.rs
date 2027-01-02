@@ -319,6 +319,39 @@ fn a_live_mount_refuses_the_delete_after_the_sidecar_and_leaves_no_intent() {
 }
 
 #[test]
+fn refused_pending_retry_preserves_the_uncertain_holder_and_receipt() {
+    let Some((home, open, stack)) = shop("uncertain-retry") else {
+        return;
+    };
+    mount_main(&open, stack, [8; 16]);
+    remove(&home).unwrap_err();
+    release(&open, [8; 16]);
+    let saved = Intent::read(&home, "shop", "app").unwrap().unwrap();
+    let op = saved.op.unwrap();
+    let holder =
+        layerfs_store_service::history::gc_admission::project_removal_at(stack, op, Some("app"));
+    with_service(&open, |service| {
+        service.store.history().gc_register(&holder).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let changed = rusqlite::Connection::open(paths::store_file(&home, "shop"))
+        .unwrap()
+        .execute(
+            "UPDATE gc_intent SET state='uncertain', uncertain=1 WHERE op_id=?1",
+            [op],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let before = intents(&open, stack);
+    assert!(before[0].uncertain);
+    assert_eq!(remove(&home).unwrap_err().code, "Conflict");
+    assert_eq!(intents(&open, stack), before);
+    assert_eq!(Intent::read(&home, "shop", "app").unwrap(), Some(saved));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn a_live_operation_at_the_project_scope_is_busy_and_keeps_the_pending_sidecar() {
     let Some((home, open, stack)) = shop("busy") else {
         return;
@@ -379,6 +412,7 @@ fn a_repair_guard_defers_worker_cleanup_after_the_marker_commits() {
     let entry = paths::project_dir(&home, "shop", "app");
     let guard = discovery::guard(&entry).unwrap();
     let mut frame = DeleteFrame {
+        generation: None,
         store: StoreName::parse("shop").unwrap(),
         project: Some("app".to_owned()),
         stack,
@@ -427,6 +461,80 @@ fn a_repair_guard_defers_worker_cleanup_after_the_marker_commits() {
 }
 
 #[test]
+fn a_dropped_worker_cannot_mark_even_when_the_receipt_is_readmitted() {
+    use layerfs_store::data::project::delete::worker::delete_project;
+    use layerfs_store::data::project::frame::DeleteFrame;
+    let Some((home, open, stack)) = shop("dropped-marker") else {
+        return;
+    };
+    let request = DeleteAdmitFrame {
+        fenced: true,
+        store: StoreName::parse("shop").unwrap(),
+        stack,
+        op: [17; 16],
+        project: Some("app".to_owned()),
+        store_record: open.store_record.clone(),
+    };
+    let register = || {
+        admit_project(&home, &request)
+            .unwrap()
+            .get_int("generation")
+            .unwrap()
+    };
+    let first = register();
+    let mut marker = DeleteFrame {
+        generation: Some(first),
+        store: request.store.clone(),
+        stack,
+        project: request.project.clone(),
+        op_id: Some(request.op),
+        pending_retry: Some(false),
+        can_defer_cleanup: true,
+        deleted_ms: Some(42),
+        store_record: request.store_record.clone(),
+    };
+    let held = intents(&open, stack);
+    with_service(&open, |service| {
+        assert!(service
+            .store
+            .history()
+            .gc_drop_holder(&held[0], true)
+            .unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(delete_project(&home, &marker).unwrap_err().code, "Conflict");
+    let second = register();
+    assert_ne!(first, second);
+    assert_eq!(delete_project(&home, &marker).unwrap_err().code, "Conflict");
+    use layerfs_store::data::project::delete::worker::release_project;
+    use layerfs_store::data::project::frame::DeleteReleaseFrame;
+    let mut release = DeleteReleaseFrame {
+        generation: Some(first),
+        store: request.store.clone(),
+        op: request.op,
+        store_record: request.store_record.clone(),
+    };
+    for generation in [Some(first), None] {
+        release.generation = generation;
+        let delayed = DeleteReleaseFrame::decode(&release.encode()).unwrap();
+        release_project(&home, &delayed).unwrap();
+        assert_eq!(intents(&open, stack)[0].generation, second);
+    }
+    marker.generation = Some(second);
+    assert_eq!(
+        delete_project(&home, &marker)
+            .unwrap()
+            .get_int("deleted_ms"),
+        Some(42)
+    );
+    release.generation = Some(second);
+    release_project(&home, &release).unwrap();
+    assert!(intents(&open, stack).is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn an_unnamed_admission_names_the_project_for_a_later_refusal() {
     let Some((home, open, stack)) = shop("unnamed-admit") else {
         return;
@@ -435,6 +543,7 @@ fn an_unnamed_admission_names_the_project_for_a_later_refusal() {
     // older control, or one that only knows the Stack): the worker fills the
     // name from the Stack record, so the stored row still names the project.
     let frame = DeleteAdmitFrame {
+        fenced: false,
         store: StoreName::parse("shop").unwrap(),
         stack,
         op: [7; 16],
@@ -488,8 +597,18 @@ fn killed_after_marker_reuses_pending_admission_and_finishes_once() {
         let open = OpenArgs::of_record(&home, "shop", &record).unwrap();
         let row = project_removal_at(saved.stack, saved.op.unwrap(), Some("app"));
         with_service(&open, |service| {
-            service.store.history().gc_register(&row).unwrap();
-            let result = delete_stack_with(&service.store, saved.stack, saved.deleted_ms, &row)?;
+            let (label, _) = service
+                .store
+                .history()
+                .gc_register_writer(row, None)
+                .unwrap();
+            let result = delete_stack_with(
+                &service.store,
+                saved.stack,
+                saved.deleted_ms,
+                Some("app"),
+                Some(label),
+            )?;
             assert!(matches!(result, Deletion::Marked { .. }));
             raise(Signal::SIGKILL).unwrap();
             Ok(())

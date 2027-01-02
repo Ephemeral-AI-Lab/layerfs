@@ -57,3 +57,5 @@ machine = ["layerfs-machine/machine"]
 # persistence PostgreSQL feature already locks, no new version.
 [dev-dependencies]
 postgres = "=0.19.14"
+# Seed a legacy uncertain admission in the project deletion retry test.
+rusqlite = "=0.40.2"

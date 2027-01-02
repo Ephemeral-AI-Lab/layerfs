@@ -270,7 +270,14 @@ and keep their pending receipt. Older callers read only `kind` and `stack_id` fr
 `Admitted`, so the name is additive. An older worker retains its own
 legacy index cleanup behavior until upgraded.
 
-The caller attempts one release even after a lost admission reply.
+For a newly minted operation ID the caller attempts one release even after
+a lost admission reply. A retry with a saved ID releases only after successful
+admission. Otherwise it keeps the receipt and leaves any earlier holder alone.
+Current callers send `fenced` on admission and echo the returned `generation`
+on the marker and release. A missing answer allows only legacy generation-zero
+cleanup. The receipt recovers a newer registration on explicit retry. Each registration renews that value, even for the same saved
+ID. The marker transaction checks both values before it writes. Older callers
+use generation zero. Upgrade both ends before relying on retry fencing.
 A missing or mismatched `Released` acknowledgement leaves the operation ID
 in the pending receipt for explicit retry. The marker transaction settles
 dead conflicting owners and commits the marker together. The caller's own

@@ -44,7 +44,7 @@ impl HistoryCatalog for MemoryHistory {
         }
     }
     // It keeps no label to read; what an Init creates is seen by both.
-    fn held(&self, _holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+    fn held(&self, _holder: WriterLabel) -> HistoryResult<Box<dyn HistoryCatalog>> {
         Ok(Box::new(Self {
             stacks: self.stacks.clone(),
             layers: self.layers.clone(),

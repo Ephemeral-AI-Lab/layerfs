@@ -53,7 +53,7 @@ impl From<HistoryError> for Fused {
 pub struct Committer {
     engine: Engine,
     /// The Committing Workspace's own label, read as a held catalog's is.
-    holder: Option<[u8; 16]>,
+    holder: Option<layerfs_history::WriterLabel>,
 }
 
 impl HistoryProvider {
@@ -72,7 +72,7 @@ impl HistoryProvider {
 impl Committer {
     /// This committer for a Workspace that registered the label `holder`.
     #[must_use]
-    pub fn held_by(&self, holder: Option<[u8; 16]>) -> Self {
+    pub fn held_by(&self, holder: Option<layerfs_history::WriterLabel>) -> Self {
         let engine = self.engine.clone();
         Self { engine, holder }
     }
@@ -168,7 +168,7 @@ fn sqlite(
     tail: Option<&Publication>,
     request: &CommitRequest,
     hints: &[BindingHint],
-    holder: Option<[u8; 16]>,
+    holder: Option<layerfs_history::WriterLabel>,
 ) -> Result<CommitOutcome, Fused> {
     if let Some(batch) = tail {
         // SQLite's publication bound: the port's default (4 MiB).

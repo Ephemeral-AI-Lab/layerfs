@@ -457,9 +457,8 @@ of its intent loses the reply; its own answer stands.
 **A server that cannot be reached at that moment, falls silent, or refuses or
 loses the one release, leaves the hold.** Nothing is tried again, and the Branch
 counts as mounted (`MountsActive`). A merge or publish row keeps refusing
-what it refused (`Busy`). Where another connection of the call
-still answers, a lost release marks the row uncertain instead (`Unresolved`),
-and only an operator ends that hold, as below. What ends any other hold
+what it refused (`Busy`). A failed release leaves any surviving label live.
+Older uncertain rows continue to block admission (`Unresolved`). What ends a live hold
 depends on where the owning process ran (for the CLI the host worker, which
 ends 60 s after its last call; an SDK program itself); a lost bind's hold goes
 earlier, at the same session's next file write or mount:
@@ -471,8 +470,9 @@ earlier, at the same session's next file write or mount:
   recorded there and nothing proves the owner gone.
 
 Where it stays, an operator who knows that the process has ended runs `store
-repair-mount-holders`: `preview`, `settle --op OP --force` (the holder still
-looks `live`), then `release --op OP`. The cleanup above does not cover an
+repair-mount-holders` with `preview`, then `drop --op OP --expect-dead` if
+death is proven. After independently confirming abandonment and draining
+older writers, `drop --op OP --force` still respects scope keys. Cleanup excludes
 unmount's release, that of a file call whose bind was refused after it
 registered, or a lost reply in `project.init` or `project.delete`.
 
@@ -1126,8 +1126,8 @@ left `held_ops` before the flight, so it is recorded as an orphan directly
 (`writer_reopen_release.rs`). A release whose delete was sent and whose
 outcome is unknown is not an orphan: no reopen deletes it a second time (the
 documented limit below). The row of a merge or a publish is given
-up once ([Writer reopen](#writer-reopen)); any other row stays, marked
-uncertain by `release_or_mark`.
+up once ([Writer reopen](#writer-reopen)). Other surviving labels keep
+their original state and block conflicting operations until safely cleared.
 
 `postgresql_gc_sessions` pins the counts of one warm mount register and
 release: register 1 round trip since step B (the one message; 6 before it,
@@ -1273,7 +1273,7 @@ writer, and none on a reader; it never opens or uses the control reader
  writer  branch_snapshot or branch_snapshot_named            1 RT  one fenced autocommit
          (a bind by Branch id takes the project name for            statement
          the intent from the same row)
- writer  gc_register_mount: BEGIN batch, the session keys,    1 RT  one pipelined message
+ writer  gc_register_writer: BEGIN batch, the session keys,    1 RT  one pipelined message
          the asserting insert, COMMIT, then paths_node_markers       (Mount admission in one
          (the bound node's serial and every path_removed             message)
          marker of its project)
@@ -1437,7 +1437,7 @@ Since #768 step B a PostgreSQL Branch mount's registration is one pipelined
 writer message, one round trip, after the snapshot read
 ([`history/mount.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/history/mount.rs),
 [`admission/mount.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/mount.rs),
-`HistoryCatalog::gc_register_mount`):
+`HistoryCatalog::gc_register_writer`):
 
 ```text
  1  BEGIN READ COMMITTED; SET LOCAL search_path, synchronous_commit,
@@ -1521,8 +1521,8 @@ that could release the row.
 **Known limit: an unmount's release whose reply is lost.** The release may
 have deleted the row or not; the reopen does not delete it a second time
 and takes none of its keys again (`mount_fault_*` "unknown, row kept").
-A row left there stays until the daemon exits and the owner is settled
-(`gc_mark_uncertain`, an owner reconcile, or an operator's release).
+A surviving label stays until owner release, proven-dead adoption or an
+explicit checked drop. A lost reply alone never proves the owner dead.
 
 ```text
                                   after step A    after step B
@@ -2346,7 +2346,7 @@ write transaction when upgraded; 1, 1, 0 when current.
 
 ## Mount admission peer and bounded release (#862)
 
-- **Dedicated lazy admission connection (Option C).** A writable `Session` opens a dedicated `admission_peer` connection lazily on `prepare_mount_writes` (daemon open) or first mount admission (`Session::mount_session`). Workspace mount snapshots (`branch_snapshot_with_stack_name`, `branch_snapshot_named`), mount registration (`gc_register_mount`, `gc_register(Mount)`), and mount owner release (`gc_release`) run on that peer, so mounting or unmounting a Workspace never queues behind an unrelated publication write in the main writer's in-process `Admission` FIFO. Short-lived CLI/SDK opens that never mount open zero extra connections (`store.open` stays `[1, 1, 1, 1]`). Non-mount intents (`init`, `merge`, `removal`, `compaction`) stay on the main publication writer.
+- **Dedicated lazy admission connection (Option C).** A writable `Session` opens a dedicated `admission_peer` connection lazily on `prepare_mount_writes` (daemon open) or first mount admission (`Session::mount_session`). Workspace mount snapshots (`branch_snapshot_with_stack_name`, `branch_snapshot_named`), mount registration (`gc_register_writer`, `gc_register(Mount)`), and mount owner release (`gc_release`) run on that peer, so mounting or unmounting a Workspace never queues behind an unrelated publication write in the main writer's in-process `Admission` FIFO. Short-lived CLI/SDK opens that never mount open zero extra connections (`store.open` stays `[1, 1, 1, 1]`). Non-mount intents (`init`, `merge`, `removal`, `compaction`) stay on the main publication writer.
 - **What stays on the writer.** A Commit's head read (`branch_snapshot`) runs on the writer, never the peer: it does not queue behind a mount, and a quarantined writer reopens (ending its lost backends) before it reads. `prepare_mount_writes` prepares it on the writer first, so a daemon's `store.prepare` is `[1, 2, 1, 2]` (the writer's prepare flight, then the peer's connect and its backend read with the mount prepares) and every Commit pin is unchanged.
 - **The peer is a session of its own.** The writer's reopen reopens only the writer. A quarantined peer reopens in its own next turn (a mount, an unmount or a mount snapshot), within its own one-call budget: that is when its mount keys are taken again and its orphans deleted. Until then the mount rows keep refusing removals and compaction. A peer that cannot reopen (a key it cannot take again, a refused connection) fails only mount calls; the writer's Commits go on. The peer's connection is opened with no lock held, so a slow connect never stalls the writer's calls that look for the peer.
 - **Bounded `lock_timeout` on owner release.** `history/release.rs` wraps `gc_intent_release_owner` in a single-flight pipelined `READ COMMITTED` transaction with `SET LOCAL synchronous_commit`, `SET LOCAL lock_timeout`, and `layerfs.attempt`, followed by `COMMIT` and `mount/unlock.sql` (still 1 round trip). An operator lock on `gc_intent` or `history_meta` returns `HistoryError::Busy` (`55P03`) within `lock_timeout_ms` without quarantining the session; `set_config('layerfs.released', ..., false)` rolls back on abort so session advisory keys remain held. Reopen orphan cleanup (`session/reopen.rs::release_orphans`) uses the same bounded transaction. On a new connection the delete is first prepared under `lock_timeout` too, since parsing it locks `gc_intent`. A `Busy` keeps that orphan and the ones after it for a later reopen, and the reopen goes on rather than failing, so an operator lock never holds the session quarantined. The reopen's re-prepare (`prepare_again`) is bounded the same way; a statement it could not prepare is prepared at its first use.
@@ -2355,15 +2355,22 @@ write transaction when upgraded; 1, 1, 0 when current.
 ## One label check (layerfs-project#471)
 
 A call that registers a `gc_intent` row (its label) and then publishes does so
-through a held catalog, `HistoryCatalog::held(op_id)`: a Workspace Commit, the
-file calls, a merge, a publication, an Init and an import. Before it writes
+through a held catalog, `HistoryCatalog::held(WriterLabel)`: a Workspace Commit, the
+file calls, a merge, a publication, an Init, an import and an admitted project deletion. Each
+registration gets a new nonzero nonce in the existing nullable
+`gc_intent.generation` column. A saved operation ID identifies a retry,
+but the old writer cannot publish against the retry's registration.
+A project deletion also conditions release and the session unlock token
+on that registration. A lost response leaves the receipt responsible for
+recovery, so no ID-only release is queued for a replacement holder.
+The nonce is independent of the Store incarnation. Before it writes
 anything to the history, each publishing write of that catalog asks
 `gc/intent/live.sql`, on both engines. No row (the label is released, uncertain or `done`) refuses
 `Conflict("holder label is gone")`, and the transaction leaves nothing.
 
 - **No round trip.** The question goes in one message with the statements the
   write asks first (`Transaction::ahead`). A fused Commit asks it inside
-  `fused/head.sql`, whose parameter `$7` is the label, `NULL` for none.
+  `fused/head.sql`, whose parameters `$7` and `$8` carry the ID and nonce, both `NULL` for none.
 - **No lock.** It is a plain read. A label that ends between this read and
   `COMMIT` does not refuse the write. A removal or a compaction cannot use that
   gap: each registers under the lane's exclusive key, which waits for the

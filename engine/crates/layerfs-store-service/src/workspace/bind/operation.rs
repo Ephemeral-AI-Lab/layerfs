@@ -1,7 +1,7 @@
 //! Fresh operation custody over shared Workspace identity, base and serial
 //! ranges, and the logical history sizes reused by incremental canonical
 //! accounting.
-use crate::history::gc_admission::{release_or_mark, Release};
+use crate::history::gc_admission::{release_owner, Release};
 use crate::store::{ports::ReaderTarget, PortError, Recognizer, Store, StorePorts};
 use crate::OwnerClient;
 use layerfs_content::ObjectId;
@@ -20,7 +20,7 @@ pub struct BoundWorkspace {
     pub(crate) identity: WorkspaceId,
     pub(crate) workspace: Arc<Workspace>,
     /// The mount admission intent this Workspace must delete on unmount.
-    pub(crate) gc_op: Option<[u8; 16]>,
+    pub(crate) gc_op: Option<layerfs_history::WriterLabel>,
     /// Remains true until terminal close starts to release admission.
     pub(crate) admitted: Option<Arc<AtomicBool>>,
     pub(crate) committing: AtomicBool,
@@ -121,10 +121,10 @@ impl BoundWorkspace {
     /// retried, and a poisoned reader pool keeps compaction excluded.
     pub fn close(&self) -> Result<(), crate::store::CloseError> {
         if self.pending_release.swap(false, Ordering::AcqRel) {
-            return layerfs_persistence::one_call(|| self.release_intent(false, release_or_mark));
+            return layerfs_persistence::one_call(|| self.release_intent(false, release_owner));
         }
         self.admit_close()?;
-        layerfs_persistence::one_call(|| self.close_once(false, release_or_mark))
+        layerfs_persistence::one_call(|| self.close_once(false, release_owner))
     }
     fn admit_close(&self) -> Result<(), crate::store::CloseError> {
         self.committing
@@ -183,9 +183,9 @@ impl BoundWorkspace {
                 if !private && self.lost_publication.load(Ordering::Acquire) {
                     history
                         .pass_publication_lane()
-                        .and_then(|()| release(history, &op))
+                        .and_then(|()| release(history, &op.op))
                 } else {
-                    release(history, &op)
+                    release(history, &op.op)
                 }
             }
             None => Ok(()),
@@ -379,7 +379,7 @@ impl Store {
         let close = || loop {
             let next = (left.lock().unwrap_or_else(PoisonError::into_inner)).next();
             let Some(workspace) = next else { return };
-            let _ = layerfs_persistence::one_call(|| workspace.close_once(false, release_or_mark));
+            let _ = layerfs_persistence::one_call(|| workspace.close_once(false, release_owner));
         };
         std::thread::scope(|scope| {
             for _ in 0..helpers {

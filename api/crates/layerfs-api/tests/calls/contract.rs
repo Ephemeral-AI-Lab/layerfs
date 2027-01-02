@@ -1426,7 +1426,8 @@ fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     // 35: `workspace commit`'s `displaced` in the short form.
     // 36: lookup of a Workspace publication by caller attempt (#470).
     // 37: destructive Workspace unmount with a separate cleanup receipt.
-    assert_eq!(spec.get_int("version"), Some(37));
+    // 38: one guarded drop replaces settle and release (#471).
+    assert_eq!(spec.get_int("version"), Some(38));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

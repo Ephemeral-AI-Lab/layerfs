@@ -2474,7 +2474,7 @@ fn a_live_or_uncertain_authority_keeps_the_compact_barrier() {
 
     // An uncertain owner is `Unresolved`, never adopted.
     let reopened = reopen(&path);
-    reopened.history.gc_mark_uncertain(&live.op_id).unwrap();
+    crate::legacy(&path, &live.op_id, "uncertain", "");
     assert!(matches!(
         reopen(&path).compact(&request(0x93)).unwrap_err(),
         HistoryError::Unresolved(_)

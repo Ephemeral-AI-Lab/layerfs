@@ -12,9 +12,7 @@ use std::path::Path;
 /// the Store `args` names, if one remains: a forced `sandbox.remove` calls
 /// it once the Sandbox whose daemon owned the intent is stopped, so the
 /// intent does not refuse every later compaction (RC-B F1). Each one left
-/// is released once, or marked uncertain when the Store refuses the delete
-/// (`release_or_mark`, the daemon's own unmount release); answers how many
-/// there were. Nothing is retried.
+/// is released once. A failed delete leaves the original outcome intact.
 pub fn end_mount(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
@@ -74,7 +72,7 @@ fn discard_one(
     });
     let mut ended = 0;
     for intent in left {
-        layerfs_store_service::history::gc_admission::release_or_mark(catalog, &intent.op_id)
+        layerfs_store_service::history::gc_admission::release_owner(catalog, &intent.op_id)
             .map_err(failed)?;
         ended += 1;
     }

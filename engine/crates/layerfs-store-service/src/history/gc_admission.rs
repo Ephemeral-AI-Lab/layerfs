@@ -138,11 +138,6 @@ pub fn project_removal(stack: &LayerStackRecord) -> GcIntent {
     )
 }
 
-/// A `project.delete` intent when only the stack id is known.
-pub fn project_removal_from_id(stack: LayerStackId) -> GcIntent {
-    project_removal_at(stack, op_id(), None)
-}
-
 /// A `project.delete` intent under an operation identity the caller already
 /// registered. The control layer admits the project scope before its sidecar
 /// and marker and reuses the identity there, so one row is taken and released
@@ -180,7 +175,7 @@ use layerfs_os::process::pid_namespace;
 /// conservatively live: `/proc` may be one namespace's view and another
 /// user's processes can be unreadable, so absence there never proves death;
 /// the holder it reports names the Sandbox, machine and operation, and its
-/// owner (or an operator with `gc_mark_uncertain` and `gc_release`) settles
+/// owner (or an operator dropping the exact holder) settles
 /// it. A local SQLite Store is bounded further: every admission runs on the
 /// machine that holds the file, so an intent from an earlier boot is provably
 /// gone and is adopted. The boot token carries a unique suffix (the operation
@@ -244,8 +239,26 @@ pub fn mount_intent(
     place: &layerfs_protocol::daemon::MountPlace,
     authority: PlaceAuthority,
 ) -> GcIntent {
+    bind_intent(workspace, snapshot, project, place, authority, false)
+}
+
+/// Only a private Store call can opt into the unplaced file-call identity.
+/// Ordinary mounts with unknown placement keep the historical protection.
+pub(crate) fn bind_intent(
+    workspace: layerfs_history::WorkspaceId,
+    snapshot: &layerfs_history::BranchSnapshot,
+    project: Option<&str>,
+    place: &layerfs_protocol::daemon::MountPlace,
+    authority: PlaceAuthority,
+    private: bool,
+) -> GcIntent {
     let body: [u8; 32] = workspace.as_slice().try_into().unwrap_or([0u8; 32]);
-    let (runtime, boot) = owner_tokens(&format!("ws:{}", hex16(&body)));
+    let suffix = if private {
+        layerfs_history::MountHolderView::private_suffix(&body)
+    } else {
+        format!("ws:{}", hex16(&body))
+    };
+    let (runtime, boot) = owner_tokens(&suffix);
     GcIntent::shared(
         op_id(),
         GcIntentKind::Mount,
@@ -266,49 +279,25 @@ pub fn mount_intent(
 /// How a Workspace's close releases its intent.
 pub(crate) type Release = fn(&dyn HistoryCatalog, &[u8; 16]) -> HistoryResult<()>;
 
-/// Releases one intent. When the Store refuses the delete, the owner has gone
-/// (a failed unmount or a lost bind): the row is marked uncertain instead of
-/// staying `live`, so a later call reports `Unresolved` and the owning call
-/// can settle it, rather than every GC call meeting `MountsActive` forever.
-/// On SQLite the mark after a `Busy` release is a history write, so it deletes
-/// the row instead of marking it.
-pub fn release_or_mark(
-    catalog: &dyn HistoryCatalog,
-    op_id: &[u8; 16],
-) -> Result<(), layerfs_history::HistoryError> {
-    match catalog.gc_release(op_id) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = catalog.gc_mark_uncertain(op_id);
-            Err(error)
-        }
-    }
+/// SQLite keeps its existing Busy queue until this handle's next write.
+pub fn release_owner(catalog: &dyn HistoryCatalog, op_id: &[u8; 16]) -> HistoryResult<()> {
+    catalog.gc_release(op_id)
 }
 
-/// Deletes the row of a call that is over. When PostgreSQL did not answer,
-/// one more try deletes it once the lost backend is proven gone; the error is
-/// returned all the same. If that fails too, or the delete is refused, the
-/// row is marked uncertain, so a later call reports `Unresolved` instead of a
-/// permanent `Busy`. It stays live where the mark cannot be sent either.
+/// PostgreSQL may finish a lost release only after fencing the old backend.
+/// Preserve the caller's original result even when cleanup succeeds.
 pub(crate) fn release_or_give_up(
     catalog: &dyn HistoryCatalog,
     op_id: &[u8; 16],
 ) -> HistoryResult<()> {
     let released = catalog.gc_release(op_id);
-    if let Err(error) = &released {
-        if !error.unknown() || catalog.gc_release_lost(op_id).is_err() {
-            let _ = catalog.gc_mark_uncertain(op_id);
-        }
+    if matches!(&released, Err(error) if error.unknown()) {
+        let _ = catalog.gc_release_lost(op_id);
     }
     released
 }
 
-/// [`release_or_give_up`] for a call whose change is already published: a
-/// definite refusal leaves only this call's own row behind, so it is not the
-/// call's answer. On SQLite a row refused `Busy` is deleted by the next write
-/// of the same handle. Any other row stays, marked uncertain if the mark is
-/// accepted, and refuses the removals it covers until it is settled.
-/// A release whose outcome is unknown is still reported (spec §10 A6).
+/// A definite cleanup refusal cannot undo a publication. Unknown stays unknown.
 pub fn release_landed(
     catalog: &dyn HistoryCatalog,
     op_id: &[u8; 16],
@@ -322,12 +311,9 @@ pub fn release_landed(
 /// A short-lived shared intent (Init or merge), released on success or drop.
 pub struct SharedIntent<'a> {
     catalog: &'a dyn HistoryCatalog,
-    op_id: [u8; 16],
-    scope_kind: GcScopeKind,
     entity: String,
     phase: String,
-    admitted: bool,
-    released: bool,
+    admitted: Option<layerfs_history::WriterLabel>,
 }
 
 impl<'a> SharedIntent<'a> {
@@ -367,11 +353,11 @@ impl<'a> SharedIntent<'a> {
             .named(Some(stack.name.as_str()), branch)
             .with_phase(Some(&phase));
         let intent = owned(intent, op);
-        let admitted = match catalog.gc_register(&intent) {
-            Ok(()) => true,
+        let admitted = match catalog.gc_register_writer(intent, None) {
+            Ok((label, _)) => Some(label),
             // Only a catalog with no admission at all proceeds unadmitted; a
             // real provider's `Unsupported` (a pooled connection) refuses.
-            Err(error) if error.no_admission() => false,
+            Err(error) if error.no_admission() => None,
             Err(error) => {
                 // A lost reply may have left the row; the refusal stays the
                 // answer.
@@ -389,36 +375,32 @@ impl<'a> SharedIntent<'a> {
         };
         Ok(Self {
             catalog,
-            op_id: op,
-            scope_kind,
             entity,
             phase,
             admitted,
-            released: false,
         })
     }
 
     /// The catalog this call publishes through, held by the label it
     /// registered; `None` when it registered none.
     pub(crate) fn held(&self) -> Result<Option<Box<dyn HistoryCatalog>>, SdkRefusal> {
-        let held = self.admitted.then(|| self.catalog.held(self.op_id));
+        let held = self.admitted.map(|label| self.catalog.held(label));
         held.transpose().map_err(lookup::history)
     }
 
     /// Releases the intent of a change that is published, reporting only a
     /// delete whose outcome is unknown ([`release_landed`]).
     pub fn release(mut self) -> Result<(), SdkRefusal> {
-        self.released = true;
-        if !self.admitted {
+        let Some(label) = self.admitted.take() else {
             return Ok(());
-        }
-        release_landed(self.catalog, &self.op_id).map_err(|error| {
+        };
+        release_landed(self.catalog, &label.op).map_err(|error| {
             lookup::history_in(
                 error,
-                self.scope_kind,
+                GcScopeKind::Project,
                 &self.entity,
                 Some(&self.phase),
-                Some(&self.op_id),
+                Some(&label.op),
             )
         })
     }
@@ -426,8 +408,8 @@ impl<'a> SharedIntent<'a> {
 
 impl Drop for SharedIntent<'_> {
     fn drop(&mut self) {
-        if !self.released && self.admitted {
-            let _ = release_or_give_up(self.catalog, &self.op_id);
+        if let Some(label) = self.admitted {
+            let _ = release_or_give_up(self.catalog, &label.op);
         }
     }
 }

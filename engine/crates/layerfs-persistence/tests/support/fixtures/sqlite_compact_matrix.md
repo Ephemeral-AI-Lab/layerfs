@@ -264,7 +264,7 @@ render; the runner asserts the raw `phase=compact` line and its coarse
   (WAL/OFF), `CARGO_TARGET_DIR=/tmp/target-t123c`.
 - Verified here: `sqlite_compact` `matrix` (1 test); the persistence suites
   `sqlite_compact` (47), `sqlite_compact_crash` (24),
-  `sqlite_compact_fixtures` (1), `admission` (32), `path_removal` (4),
+  `sqlite_compact_fixtures` (1), `admission` (33), `path_removal` (4),
   `branch_removal` (7), `project_delete` (4), `epoch_fence` (7),
   `gc_backfill` (5), `kept_objects` (11); the Store-service path suites
   `sdk_path_merge_removal` (7), `sdk_mount_bind_failure` (1),

@@ -140,7 +140,7 @@ pub(crate) fn import<T>(
     counters: Arc<InitCounters>,
     publish: impl FnOnce(
         &StackInitialization,
-        Option<[u8; 16]>,
+        Option<layerfs_history::WriterLabel>,
     ) -> layerfs_history::HistoryResult<(LayerStackRecord, T)>,
 ) -> ProjectResult<(Initialized, T)> {
     if stop
@@ -164,24 +164,19 @@ pub(crate) fn import<T>(
     .named(Some(request.name.as_str()), None)
     .with_phase(Some("init"))
     .owned(Some(&runtime), Some(&boot));
-    let admitted = match catalog.gc_register(&intent) {
-        Ok(()) => true,
+    let admitted = match catalog.gc_register_writer(intent, None) {
+        Ok((label, _)) => Some(label),
         // A catalog without admission cannot exclude a removal; Init still
         // proceeds, as it did before #41 T6. A real provider's own
         // `Unsupported` (a pooled connection) refuses Init (#776 C1).
-        Err(error) if error.no_admission() => false,
+        Err(error) if error.no_admission() => None,
         Err(error) => {
             return Err(ProjectError::History(
                 error.with_unknown(init_unknown_state(request.name.as_str(), Some(op))),
             ))
         }
     };
-    let mut admission = InitAdmission {
-        catalog,
-        op_id: op,
-        admitted,
-        released: false,
-    };
+    let mut admission = InitAdmission { catalog, admitted };
     counters.step(InitStep::Scan);
     let mut progress = ImportProgress::observed_with_stop(request.deadline, stop, counters);
     progress.tick()?;
@@ -242,7 +237,7 @@ pub(crate) fn import<T>(
             genesis_root: built.root,
             logical,
         };
-        publish(&created, admission.admitted.then_some(op))
+        publish(&created, admission.admitted)
             .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
     })?;
     admission
@@ -431,39 +426,27 @@ pub(crate) fn init_unknown_state(name: &str, op: Option<[u8; 16]>) -> UnknownOut
 /// failure (best effort: the original failure is the reported one).
 struct InitAdmission<'a> {
     catalog: &'a dyn HistoryCatalog,
-    op_id: [u8; 16],
-    admitted: bool,
-    released: bool,
+    admitted: Option<layerfs_history::WriterLabel>,
 }
 
 impl InitAdmission<'_> {
     /// Releases the intent of an Init that is published: only a release whose
     /// outcome is unknown is reported, as the project exists either way.
     fn release(&mut self) -> Result<(), layerfs_history::HistoryError> {
-        self.released = true;
-        if !self.admitted {
+        let Some(label) = self.admitted.take() else {
             return Ok(());
-        }
-        match self.catalog.gc_release(&self.op_id) {
-            Ok(()) | Err(layerfs_history::HistoryError::Unsupported(_)) => Ok(()),
-            Err(error) => {
-                // The owner cannot settle its row; mark it uncertain so a
-                // later call reports `Unresolved` and its owner can adopt it.
-                let _ = self.catalog.gc_mark_uncertain(&self.op_id);
-                if error.unknown() {
-                    Err(error)
-                } else {
-                    Ok(())
-                }
-            }
+        };
+        match self.catalog.gc_release(&label.op) {
+            Err(error) if error.unknown() => Err(error),
+            _ => Ok(()),
         }
     }
 }
 
 impl Drop for InitAdmission<'_> {
     fn drop(&mut self) {
-        if !self.released && self.admitted && self.catalog.gc_release(&self.op_id).is_err() {
-            let _ = self.catalog.gc_mark_uncertain(&self.op_id);
+        if let Some(label) = self.admitted {
+            let _ = self.catalog.gc_release(&label.op);
         }
     }
 }

@@ -451,7 +451,7 @@ fn a_live_operation_is_busy_and_an_uncertain_owner_is_unresolved() {
         HistoryError::BusyOp(_)
     ));
 
-    history.gc_mark_uncertain(&op(9)).unwrap();
+    crate::legacy(&temp.join("store.sqlite"), &op(9), "uncertain", "");
     let refusal = history
         .gc_remove_branch(branch, 1_000, &removal(project_id, 10))
         .unwrap_err();
@@ -784,8 +784,7 @@ fn placed_mount(
 /// this one: `/proc` may be a view of one namespace, and another user's
 /// processes can be unreadable. It therefore stays explicitly and boundedly
 /// live — reported as a holder naming its Sandbox and machine, never adopted
-/// — and the settlement path is the owner's release, or an operator's
-/// `gc_mark_uncertain` followed by `gc_release`.
+/// — until the owner releases it or an operator performs a checked drop.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_cross_namespace_owner_stays_conservatively_live() {
@@ -814,7 +813,7 @@ fn a_cross_namespace_owner_stays_conservatively_live() {
 
     // The owning call is gone; the operator settles the row, and only then
     // does the Branch go.
-    history.gc_mark_uncertain(&op(31)).unwrap();
+    crate::legacy(&temp.join("store.sqlite"), &op(31), "uncertain", "");
     assert!(matches!(
         history.gc_remove_branch(branch, 2_000, &removal(project_id, 33)),
         Err(HistoryError::Unresolved(_))
@@ -1031,7 +1030,7 @@ fn a_dead_uncertain_owner_stays_unresolved_until_released() {
     history
         .gc_register(&dead_mount(project_id, branch, 27))
         .expect("admit the dead mount");
-    history.gc_mark_uncertain(&op(27)).expect("mark uncertain");
+    crate::legacy(&temp.join("store.sqlite"), &op(27), "uncertain", "");
 
     // The owner is provably dead, but the row is uncertain: settling it would
     // erase the evidence that its operation may not have finished.
@@ -1051,8 +1050,10 @@ fn a_dead_uncertain_owner_stays_unresolved_until_released() {
         "the removed call leaves the row uncertain"
     );
 
-    // The owning call settles it; only then does the Branch go.
-    history.gc_release(&op(27)).expect("settle");
+    assert!(history
+        .gc_register(&dead_mount(project_id, branch, 27))
+        .is_err());
+    assert!(history.gc_drop_holder(&listed[0], false).unwrap());
     history
         .gc_remove_branch(branch, 2_000, &removal(project_id, 29))
         .expect("removal after settlement");
@@ -1357,7 +1358,7 @@ fn sqlite_mount_register_fast_path_counts_and_fallbacks() {
         .history
         .gc_register(&mount(project_id, branch, 6))
         .unwrap();
-    assert!(handles.history.gc_release_done(&op(6), "repaired").unwrap());
+    crate::legacy(&temp.join("store.sqlite"), &op(6), "done", "repaired");
     let err = handles
         .history
         .gc_register(&mount(project_id, branch, 6))
@@ -1738,7 +1739,6 @@ fn a_release_refused_busy_is_deleted_by_the_next_write() {
         .unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert_eq!(history.gc_release(&op(1)), Err(HistoryError::Busy));
-    assert_eq!(history.gc_mark_uncertain(&op(1)), Err(HistoryError::Busy));
     other.execute_batch("ROLLBACK").unwrap();
     drop(other);
     assert_eq!(held().len(), 1);
@@ -1762,4 +1762,72 @@ fn a_release_refused_busy_is_deleted_by_the_next_write() {
         .gc_remove_branch(branch, 1_000, &removal(project_id, 4))
         .expect("the next write deletes the row before it admits");
     assert!(held().is_empty());
+}
+
+/// A queued owner release is not proof for operator repair. Another
+/// connection can also refresh the same ID while the queue is pending.
+#[test]
+fn repair_does_not_drain_queued_owner_releases() {
+    let temp = Temp::new("repair-orphan");
+    let path = temp.join("store.sqlite");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    let list = || {
+        history
+            .gc_intents(GcScopeKind::Branch, branch.as_slice())
+            .unwrap()
+    };
+    for tag in 1..=2 {
+        history
+            .gc_register(&mount(project_id, branch, tag))
+            .unwrap();
+    }
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(history.gc_release(&op(1)), Err(HistoryError::Busy));
+    other.execute_batch("ROLLBACK").unwrap();
+    let before = list();
+    let queued = before.iter().find(|row| row.op_id == op(1)).unwrap();
+    assert!(matches!(
+        history.gc_drop_holder(queued, false),
+        Err(HistoryError::Conflict(_))
+    ));
+    assert_eq!(list(), before);
+    let refreshed = mount(project_id, branch, 1).owned(Some("other"), Some("new-boot"));
+    writable(&path).gc_register(&refreshed).unwrap();
+    let current = list();
+    assert_ne!(current, before);
+    assert!(matches!(
+        history.gc_drop_holder(queued, true),
+        Err(HistoryError::Conflict(_))
+    ));
+    assert_eq!(list(), current);
+    let target = before.iter().find(|row| row.op_id == op(2)).unwrap();
+    assert!(history.gc_drop_holder(target, true).unwrap());
+    let remaining = list();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].owner_runtime.as_deref(), Some("other"));
+    let still_held = || {
+        assert!(matches!(
+            history.gc_remove_branch(branch, 1_000, &removal(project_id, 4)),
+            Err(HistoryError::MountsActive(_))
+        ));
+    };
+    still_held();
+    assert_eq!(list(), remaining);
+
+    // A successful repair followed by reuse of the ID cannot transfer
+    // the pending cleanup to the replacement either.
+    // The failed removal above may have drained the first queue in its sweep.
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(history.gc_release(&op(1)), Err(HistoryError::Busy));
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(history.gc_drop_holder(&remaining[0], true).unwrap());
+    let replacement = mount(project_id, branch, 1).owned(Some("third"), Some("third-boot"));
+    writable(&path).gc_register(&replacement).unwrap();
+    still_held();
+    history.gc_register(&mount(project_id, branch, 3)).unwrap();
+    assert!(list()
+        .iter()
+        .any(|row| row.owner_runtime.as_deref() == Some("third")));
 }

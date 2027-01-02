@@ -18,8 +18,7 @@ use store_holders::{
 
 /// `store.mount_holders.settle_release` (Ephemeral-AI-Lab/layerfs#748): a
 /// Sandbox a `machine stop` closed by its records left its mount admission;
-/// `store repair-mount-holders <store>/<project> <branch> settle --op <op>`
-/// then `release` end it, and the Store's holders are `ok`.
+/// one checked drop ends it, and the Store has no holders.
 #[test]
 fn store_mount_holders_settle_release() {
     let home = Home::new("proof-748");
@@ -35,20 +34,11 @@ fn store_mount_holders_settle_release() {
     assert_eq!(found.check, Some("store.mount_holders"));
     let remedy = found.remedy.expect("the remedy");
     assert_eq!(remedy.id, REMEDY);
-    let [settle, release] = remedy.steps.as_slice() else {
-        panic!("expected settle and release: {remedy:?}");
+    let [release] = remedy.steps.as_slice() else {
+        panic!("expected one guarded drop: {remedy:?}");
     };
     let tombstone = layerfs_home::disk::paths::sandbox_tombstone(&home.root, "dev", "sb");
     let evidence = std::fs::read(&tombstone).unwrap();
-    std::fs::remove_file(&tombstone).unwrap();
-    let denied = try_step(&home.root, settle).unwrap_err();
-    assert_eq!(denied.code, "Conflict", "{denied:?}");
-
-    std::fs::write(&tombstone, &evidence).unwrap();
-    assert_eq!(
-        run_step(&home.root, settle).get_text("status"),
-        Some("uncertain")
-    );
     std::fs::remove_file(&tombstone).unwrap();
     let denied = try_step(&home.root, release).unwrap_err();
     assert_eq!(denied.code, "Conflict", "{denied:?}");
@@ -56,7 +46,7 @@ fn store_mount_holders_settle_release() {
     std::fs::write(&tombstone, &evidence).unwrap();
     assert_eq!(
         run_step(&home.root, release).get_text("status"),
-        Some("done")
+        Some("released")
     );
 
     assert_eq!(probe(&home.root, Kind::Store, "s"), Verdict::ok());
@@ -148,7 +138,14 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
     let generation = home.generation(300);
     machine(&home.root, "dev", "stopped");
     sandbox(&home.root, "sb", "dev", &generation, true);
-    hold(&home.root, "s", 0x77, ("sb", "dev"), &generation);
+    hold_owned(
+        &home.root,
+        "s",
+        0x77,
+        ("sb", "dev"),
+        &generation,
+        Some(("pid:1@0", "boot:1:77")),
+    );
     remove_sandbox(&home.root, "sb");
 
     let uncertain = probe(&home.root, Kind::Store, "s");
@@ -166,17 +163,21 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
     // this home closed the Sandbox, so the message names the operator's
     // repair and what to know before it
     let message = uncertain.message.expect("the finding");
-    assert!(message.contains("no other copy of this home"), "{message}");
-    for action in ["settle", "release"] {
-        let line = format!(
-            "`layerfs store repair-mount-holders s/app main {action} --op {}`",
-            op_hex(0x77)
-        );
-        assert!(message.contains(&line), "{message}");
-    }
+    assert!(message.contains("no copy of this home"), "{message}");
+    assert!(
+        message.contains(&format!("drop --op {} --force", op_hex(0x77))),
+        "{message}"
+    );
 
     // a holder newer than the tombstone may be active: no repair is named
-    hold(&home.root, "s", 0x79, ("sb", "dev"), &home.generation(400));
+    hold_owned(
+        &home.root,
+        "s",
+        0x79,
+        ("sb", "dev"),
+        &home.generation(400),
+        Some(("pid:1@0", "boot:1:79")),
+    );
     let newer = probe(&home.root, Kind::Store, "s");
     assert_eq!(holders(&newer).len(), 2, "{newer:?}");
     let message = newer.message.expect("the finding");
@@ -185,21 +186,18 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
     let mut request = RepairRequest {
         project: "s/app".to_owned(),
         branch: "main".to_owned(),
-        action: "settle".to_owned(),
+        action: "drop".to_owned(),
         op: Some(op_hex(0x77)),
         expect_dead: true,
         ..RepairRequest::default()
     };
     let refused = repair(&home.root, &request).unwrap_err();
     assert_eq!(refused.code, "Conflict", "{refused:?}");
-    // the named repair needs no --force
     request.expect_dead = false;
+    request.force = true;
     for op in [0x77, 0x79] {
         request.op = Some(op_hex(op));
-        for action in ["settle", "release"] {
-            request.action = action.to_owned();
-            repair(&home.root, &request).unwrap();
-        }
+        repair(&home.root, &request).unwrap();
     }
 
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();

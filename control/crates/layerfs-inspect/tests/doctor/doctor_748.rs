@@ -60,14 +60,15 @@ fn a_removed_sandbox_s_holder_gives_store_mount_holders_and_others_are_a_notice(
         "{verdict:?}"
     );
     let remedy = verdict.remedy.expect("the proven remedy");
-    assert_eq!(remedy.steps.len(), 2);
-    assert!(remedy
-        .steps
-        .iter()
-        .all(|step| step.args.get_text("op") == Some(op_hex(0x74).as_str())));
+    assert_eq!(remedy.steps.len(), 1);
+    let args = &remedy.steps[0].args;
+    assert_eq!(args.get_text("op"), Some(op_hex(0x74).as_str()));
+    assert_eq!(args.get_text("action"), Some("drop"));
+    assert!(args.get_bool("expect_dead"));
+    assert!(!args.get_bool("force"));
 
     // another home's holder on the same Store is a notice once sb's is
-    // settled; dk's healthy holder is never named
+    // dropped; dk's healthy holder is never named
     hold(
         &home.root,
         "s",

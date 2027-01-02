@@ -6,6 +6,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// counter and the clock, hashed. It only tells this transaction from an
 /// implicit one; it is not a secret.
 pub(crate) fn nonce() -> String {
+    attempt().to_hex()[..32].to_owned()
+}
+
+/// A fresh registration, even on a retry with the same operation ID.
+pub(crate) fn generation() -> i64 {
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&attempt().as_bytes()[..8]);
+    match i64::from_le_bytes(bytes) {
+        0 => 1,
+        value => value,
+    }
+}
+
+fn attempt() -> blake3::Hash {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"layerfs/fused-commit/v1\0");
@@ -15,5 +29,5 @@ pub(crate) fn nonce() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     hasher.update(&now.to_le_bytes());
-    hasher.finalize().to_hex()[..32].to_owned()
+    hasher.finalize()
 }

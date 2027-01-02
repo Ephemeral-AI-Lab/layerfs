@@ -722,32 +722,32 @@ const ARGS: &[(&str, &str, &str)] = &[
     (
         "store.repair_mount_holders",
         "action",
-        "list, preview, settle, release, settle_legacy or audit",
+        "list, preview, drop or audit",
     ),
     (
         "store.repair_mount_holders",
         "op",
-        "the holder settle and release act on: 16 bytes of hex",
+        "the holder to drop, 16 bytes of hex",
     ),
     (
         "store.repair_mount_holders",
         "legacy",
-        "settle only a mount row without owner or place evidence",
+        "retired settle option, invalid for drop",
     ),
     (
         "store.repair_mount_holders",
         "force",
-        "settle a holder that still looks live",
+        "drop one verified abandoned label after draining older writers, never bypassing a held lock",
     ),
     (
         "store.repair_mount_holders",
         "expect_dead",
-        "settle or release only while the holder is still proven dead",
+        "drop only while the holder is still proven dead",
     ),
     (
         "store.repair_mount_holders",
         "operator",
-        "the label a release records; empty is local",
+        "retired release option, invalid for drop",
     ),
     ("backup.connect", "name", "the bucket's name in this home"),
     (

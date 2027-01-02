@@ -159,7 +159,7 @@ pub(crate) fn commit(
     request: &CommitRequest,
     record: CommitRecord,
     blocks: &[Block],
-    holder: Option<[u8; 16]>,
+    holder: Option<layerfs_history::WriterLabel>,
 ) -> Result<CommitOutcome, Fused> {
     let generation = session.incarnation.load(Ordering::SeqCst);
     if generation == 0 {
@@ -252,9 +252,10 @@ pub(crate) fn commit(
             optional(head.as_deref()),
             bytes(request.expected_root.as_bytes()),
             Box::new(nonce.clone()),
-            optional(holder.as_ref().map(<[u8; 16]>::as_slice)),
+            optional(holder.as_ref().map(|label| label.op.as_slice())),
+            Box::new(holder.map(|label| label.generation)),
         ],
-        17 + 17 + 33 + 33 + 32 + 32 + 16,
+        17 + 17 + 33 + 33 + 32 + 32 + 16 + 8,
     );
     if let Some(batch) = tail {
         let (values, bound) = row_values(batch)?;

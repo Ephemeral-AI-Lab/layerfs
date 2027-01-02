@@ -10,7 +10,7 @@
 //! admission judges with, `place_view::from_home`); only those can be
 //! orphans. One whose liveness is not `live` is an error: nothing of this
 //! home can prove it is live, and it keeps the Branch from removal and the
-//! Store from compaction. Holders proved dead can be settled then released.
+//! Store from compaction. Only proven-dead holders get an automatic remedy.
 //! Uncertain holders may still be active and have no executable remedy. On a
 //! shared Store admission keeps a holder uncertain even when this home's
 //! records say its Sandbox ended (another copy of the home may run it); the
@@ -264,7 +264,7 @@ fn judge(store: &str, holders: &[Holder]) -> Verdict {
     }
 }
 
-/// `settle` then `release` of each holder, as the repair call takes them;
+/// One checked drop per holder, as the repair call takes it.
 /// None when a holder names no project or Branch (a name the doctor did
 /// not observe is never filled) or the remedy has no proof.
 fn remedy(store: &str, orphans: &[&Holder]) -> Option<Remedy> {
@@ -273,20 +273,18 @@ fn remedy(store: &str, orphans: &[&Holder]) -> Option<Remedy> {
     for holder in orphans {
         let (project, branch) = names(&holder.row)?;
         let op = holder.row.get_text("operation")?;
-        for action in ["settle", "release"] {
-            let args = SdkValue::map([
-                ("project", SdkValue::text(format!("{store}/{project}"))),
-                ("branch", SdkValue::text(&branch)),
-                ("action", SdkValue::text(action)),
-                ("op", SdkValue::text(op)),
-                ("expect_dead", SdkValue::Bool(true)),
-            ]);
-            steps.push(Step {
-                call: CALL,
-                args,
-                safety: Safety::Disruptive,
-            });
-        }
+        let args = SdkValue::map([
+            ("project", SdkValue::text(format!("{store}/{project}"))),
+            ("branch", SdkValue::text(&branch)),
+            ("action", SdkValue::text("drop")),
+            ("op", SdkValue::text(op)),
+            ("expect_dead", SdkValue::Bool(true)),
+        ]);
+        steps.push(Step {
+            call: CALL,
+            args,
+            safety: Safety::Disruptive,
+        });
         sandboxes.insert(hint(&holder.row, "sandbox").to_owned());
     }
     let sandboxes: Vec<String> = sandboxes.into_iter().collect();
@@ -301,17 +299,15 @@ fn remedy(store: &str, orphans: &[&Holder]) -> Option<Remedy> {
 /// The repair an operator runs for a holder only this home's records say
 /// ended, and what to know first; None when it names no project or Branch.
 fn repair_by_hand(store: &str, holder: &Holder) -> Option<String> {
+    if holder.row.get_bool("legacy") {
+        return None;
+    }
     let (project, branch) = names(&holder.row)?;
     let op = holder.row.get_text("operation")?;
     let project = shell_word(&format!("{store}/{project}"));
     let branch = shell_word(&branch);
-    let line = |action: &str| {
-        format!("`layerfs store repair-mount-holders {project} {branch} {action} --op {op}`")
-    };
     Some(format!(
-        "once you know no other copy of this home runs that Sandbox, {} then {} end it",
-        line("settle"),
-        line("release")
+        "once all older writers have drained and you know no copy of this home runs that Sandbox, use `layerfs store repair-mount-holders {project} {branch} drop --op {op} --force`"
     ))
 }
 

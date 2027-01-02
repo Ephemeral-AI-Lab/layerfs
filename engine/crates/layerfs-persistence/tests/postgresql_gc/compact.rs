@@ -669,7 +669,7 @@ fn an_uncertain_intent_records_an_unresolved_refusal() {
     )
     .with_phase(Some("mark"));
     handles.history.gc_register(&intent).unwrap();
-    handles.history.gc_mark_uncertain(&dead).unwrap();
+    crate::legacy(&mut schema.client(), &dead, "uncertain", "");
 
     let capture = CompactMetricsCapture::start();
     let error = handles.compact(&request(24)).unwrap_err();
@@ -3177,6 +3177,7 @@ fn admission_peer_follows_incarnation_after_compaction() {
     let _dead = whole_file(&handles, b"unreachable-before-compaction");
 
     let make_mount = |tag: u8| GcIntent {
+        generation: 0,
         op_id: [tag; 16],
         kind: GcIntentKind::Mount,
         scope_kind: GcScopeKind::Branch,
