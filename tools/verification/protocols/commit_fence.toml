@@ -1,0 +1,84 @@
+[protocol]
+name = "fused-commit-fence"
+[state]
+head = { type = "int", initial = 0 }
+prev_head = { type = "int", initial = 0 }
+staged = { type = "bool", initial = false }
+pending_root = { type = "int", initial = 0 }
+epoch = { type = "int", initial = 0 }
+observed = { type = "int", initial = 0 }
+epoch_bumps = { type = "int", initial = 0 }
+crashed = { type = "bool", initial = false }
+stale_observed = { type = "bool", initial = false }
+[[transition]]
+event = "open"
+guard = "not staged and gen == epoch"
+update = { observed = "gen", crashed = "false" }
+[[transition]]
+event = "stage"
+guard = "not staged and not crashed and root != head"
+update = { staged = "true", pending_root = "root", prev_head = "head" }
+[[transition]]
+event = "bump"
+update = { epoch = "epoch + 1", epoch_bumps = "epoch_bumps + 1" }
+[[transition]]
+event = "commit"
+guard = "staged and observed == epoch"
+update = { head = "pending_root", prev_head = "pending_root", staged = "false", stale_observed = "false" }
+[[transition]]
+event = "stale_commit"
+guard = "observed != epoch"
+update = { staged = "false", pending_root = "prev_head", stale_observed = "true" }
+[[transition]]
+event = "stale_commit_advance"
+fault_only = true
+guard = "staged and observed != epoch"
+update = { head = "pending_root", staged = "false", stale_observed = "true" }
+[[transition]]
+event = "publish_partial"
+fault_only = true
+guard = "staged"
+update = { head = "pending_root" }
+[[transition]]
+event = "rollback"
+update = { staged = "false", pending_root = "prev_head" }
+[[transition]]
+event = "crash"
+update = { staged = "false", pending_root = "prev_head", crashed = "true" }
+[[transition]]
+event = "recover"
+update = { crashed = "false" }
+[[invariant]]
+name = "stale_generation_write_rejected"
+expr = "not stale_observed or head == prev_head"
+[[invariant]]
+name = "no_partial_commit_visible"
+expr = "not staged or head == prev_head"
+[[invariant]]
+name = "committed_head_consistent"
+expr = "head == prev_head"
+[[invariant]]
+name = "staged_root_invisible"
+expr = "not staged or pending_root != head"
+[[invariant]]
+name = "epoch_monotone"
+expr = "epoch <= epoch_bumps"
+[[invariant]]
+name = "crashed_clears_stage"
+expr = "not crashed or not staged"
+[[negative_trace]]
+name = "reject_future_open"
+expect_guard_failure = true
+events = [{ event = "open", args = { gen = 1 } }]
+[[negative_trace]]
+name = "reject_stale_open"
+expect_guard_failure = true
+events = [{ event = "bump" }, { event = "open", args = { gen = 0 } }]
+[[negative_trace]]
+name = "reject_stale_advance"
+expect_invariant = "stale_generation_write_rejected"
+events = [{ event = "open", args = { gen = 0 } }, { event = "stage", args = { root = 7 } }, { event = "bump" }, { event = "stale_commit_advance" }]
+[[negative_trace]]
+name = "reject_partial_visible"
+expect_invariant = "no_partial_commit_visible"
+events = [{ event = "open", args = { gen = 0 } }, { event = "stage", args = { root = 7 } }, { event = "publish_partial" }]

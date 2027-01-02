@@ -1,0 +1,171 @@
+[protocol]
+name = "store-gc"
+
+[state]
+p0_present = { type = "bool", initial = true }
+p0_live = { type = "bool", initial = true }
+p0_intent = { type = "bool", initial = false }
+p0_mount = { type = "bool", initial = false }
+p1_present = { type = "bool", initial = true }
+p1_live = { type = "bool", initial = false }
+p1_intent = { type = "bool", initial = false }
+p1_mount = { type = "bool", initial = false }
+p2_present = { type = "bool", initial = true }
+p2_live = { type = "bool", initial = false }
+p2_intent = { type = "bool", initial = false }
+p2_mount = { type = "bool", initial = false }
+epoch = { type = "int", initial = 0 }
+mark = { type = "int", initial = 0 }
+
+[[transition]]
+event = "live_p0"
+guard = "p0_present"
+update = { p0_live = "true" }
+[[transition]]
+event = "intent_p0"
+guard = "p0_present"
+update = { p0_intent = "true" }
+[[transition]]
+event = "settle_intent_p0"
+update = { p0_intent = "false" }
+[[transition]]
+event = "mount_enter_p0"
+guard = "p0_present"
+update = { p0_mount = "true" }
+[[transition]]
+event = "mount_exit_p0"
+update = { p0_mount = "false" }
+[[transition]]
+event = "live_p1"
+guard = "p1_present"
+update = { p1_live = "true" }
+[[transition]]
+event = "intent_p1"
+guard = "p1_present"
+update = { p1_intent = "true" }
+[[transition]]
+event = "settle_intent_p1"
+update = { p1_intent = "false" }
+[[transition]]
+event = "mount_enter_p1"
+guard = "p1_present"
+update = { p1_mount = "true" }
+[[transition]]
+event = "mount_exit_p1"
+update = { p1_mount = "false" }
+[[transition]]
+event = "live_p2"
+guard = "p2_present"
+update = { p2_live = "true" }
+[[transition]]
+event = "intent_p2"
+guard = "p2_present"
+update = { p2_intent = "true" }
+[[transition]]
+event = "settle_intent_p2"
+update = { p2_intent = "false" }
+[[transition]]
+event = "mount_enter_p2"
+guard = "p2_present"
+update = { p2_mount = "true" }
+[[transition]]
+event = "mount_exit_p2"
+update = { p2_mount = "false" }
+[[transition]]
+event = "mark"
+guard = "mark <= epoch"
+update = { mark = "epoch" }
+[[transition]]
+event = "epoch_bump"
+update = { epoch = "epoch + 1" }
+[[transition]]
+event = "remove_p0"
+guard = "p0_present and not p0_live and not p0_intent and not p0_mount and mark == epoch"
+update = { p0_present = "false" }
+[[transition]]
+event = "crash_p0"
+update = { p0_mount = "false" }
+[[transition]]
+event = "reconcile_p0"
+update = { p0_intent = "false" }
+[[transition]]
+event = "remove_p1"
+guard = "p1_present and not p1_live and not p1_intent and not p1_mount and mark == epoch"
+update = { p1_present = "false" }
+[[transition]]
+event = "crash_p1"
+update = { p1_mount = "false" }
+[[transition]]
+event = "reconcile_p1"
+update = { p1_intent = "false" }
+[[transition]]
+event = "remove_p2"
+guard = "p2_present and not p2_live and not p2_intent and not p2_mount and mark == epoch"
+update = { p2_present = "false" }
+[[transition]]
+event = "crash_p2"
+update = { p2_mount = "false" }
+[[transition]]
+event = "reconcile_p2"
+update = { p2_intent = "false" }
+[[transition]]
+event = "remove_live_p1"
+fault_only = true
+guard = "p1_present and p1_live and mark == epoch"
+update = { p1_present = "false" }
+[[transition]]
+event = "remove_live_p2"
+fault_only = true
+guard = "p2_present and p2_live and mark == epoch"
+update = { p2_present = "false" }
+[[transition]]
+event = "remove_intent_p1"
+fault_only = true
+guard = "p1_present and p1_intent and mark == epoch"
+update = { p1_present = "false" }
+[[transition]]
+event = "remove_mounted_p1"
+fault_only = true
+guard = "p1_present and p1_mount and mark == epoch"
+update = { p1_present = "false" }
+[[invariant]]
+name = "no_live_pack_deleted"
+expr = "(not p0_live or p0_present) and (not p1_live or p1_present) and (not p2_live or p2_present)"
+
+[[invariant]]
+name = "intent_pack_held"
+expr = "(not p0_intent or p0_present) and (not p1_intent or p1_present) and (not p2_intent or p2_present)"
+
+[[invariant]]
+name = "mount_pack_held"
+expr = "(not p0_mount or p0_present) and (not p1_mount or p1_present) and (not p2_mount or p2_present)"
+
+[[invariant]]
+name = "mark_within_epoch"
+expr = "mark <= epoch"
+
+[[negative_trace]]
+name = "reject_remove_live"
+expect_invariant = "no_live_pack_deleted"
+events = [{ event = "live_p1" }, { event = "mark" }, { event = "remove_live_p1" }]
+
+[[negative_trace]]
+name = "reject_remove_intent"
+expect_invariant = "intent_pack_held"
+events = [{ event = "intent_p1" }, { event = "mark" }, { event = "remove_intent_p1" }]
+
+[[negative_trace]]
+name = "reject_remove_mounted"
+expect_invariant = "mount_pack_held"
+events = [{ event = "mount_enter_p1" }, { event = "mark" }, { event = "remove_mounted_p1" }]
+
+[[negative_trace]]
+name = "reject_stale_epoch_remove"
+expect_guard_failure = true
+events = [{ event = "mark" }, { event = "epoch_bump" }, { event = "remove_p1" }]
+
+[[negative_trace]]
+name = "reject_remove_live_safe_guard"
+expect_guard_failure = true
+events = [{ event = "live_p1" }, { event = "mark" }, { event = "remove_p1" }]
+

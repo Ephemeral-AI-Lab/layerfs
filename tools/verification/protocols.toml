@@ -1,0 +1,23 @@
+[flowlean]
+project_root = "../.."
+
+[[protocol]]
+name = "fused-commit-fence"
+spec = "protocols/commit_fence.toml"
+trace_cmd = ["cargo", "test", "--locked", "-p", "layerfs-persistence", "--test", "gc", "protocol_trace::trace_fused_commit_fence", "--", "--exact"]
+trace_env = "LAYERFS_TRACE_OUT"
+required_events = ["open", "stage", "commit", "bump", "stale_commit"]
+
+[[protocol]]
+name = "store-gc"
+spec = "protocols/gc.toml"
+trace_cmd = ["cargo", "test", "--locked", "-p", "layerfs-persistence", "--test", "gc", "protocol_trace::trace_store_gc_admission", "--", "--exact"]
+trace_env = "LAYERFS_TRACE_OUT"
+required_events = ["live_p0", "intent_p1", "mount_enter_p2", "crash_p2", "reconcile_p1", "epoch_bump", "mark", "remove_p1", "remove_p2"]
+
+[[protocol]]
+name = "overlay-custody"
+spec = "protocols/overlay_custody.toml"
+trace_cmd = ["cargo", "test", "--locked", "-p", "layerfs-overlay", "--test", "custody", "protocol_trace::trace_overlay_custody_reclaim", "--", "--exact"]
+trace_env = "LAYERFS_TRACE_OUT"
+required_events = ["acquire_s0", "detach_s0", "pin_s1", "detach_s1", "crash", "restart_reclaim_s1", "restart_reclaim_s0", "recover"]
