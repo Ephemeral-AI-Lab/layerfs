@@ -654,11 +654,19 @@ Node    await layerfs.file.cp(project, branch, path, to, { from, overwrite, expe
 | call | writes one call-log line; MCP `admin` |
 
 Copies a path, a folder with everything in it, with `mv`'s path rules. New
-entries get new inode serials and keep their modes; a file seen twice (a
-hard link) becomes a link to its first copy, tracked in the private
-overlay's indexed records, not in memory; bytes are copied in 128 KiB
-windows, binary or text alike, inside the Store: none pass through the
-caller.
+entries get new inode serials and keep their modes; a multiply linked
+regular file (`namespace_refs` > 1 in the Workspace, `namespace_ref_count`
+> 1 in the `from` tree) seen twice in one copy becomes a link to its first
+copy, tracked in one private in-memory map held only for that copy (a
+single-file root, directories, symlinks and single-name files are not
+entered). Memory scales with the distinct multiply linked source inodes
+encountered; because another name of one inode can lie outside the copied
+subtree, the map can grow to one entry per copied file. The map is dropped
+as soon as the copy succeeds or fails, releasing its ownership immediately
+(process RSS can stay elevated while the allocator retains freed pages);
+it touches no overlay operation record and queues no record reclaim.
+Bytes are copied in 128 KiB windows, binary or text alike, inside the
+Store: none pass through the caller.
 
 With `--from R` the path is read from another tree. Under a folder scope,
 a full 66-character Commit id stays unchanged. Every other value, including

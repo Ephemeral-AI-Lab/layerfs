@@ -318,6 +318,27 @@ impl<'a> Mutation<'a> {
             rest = tail;
         }
     }
+    /// Streams `length` new-copy bytes from `read` through `write_at` in overlay
+    /// read windows; refuses a source that ends before `length`.
+    pub(super) fn copy_stream<B: AsRef<[u8]>>(
+        &mut self,
+        copied: u64,
+        length: u64,
+        mut read: impl FnMut(&Self, u64) -> Result<B>,
+    ) -> Result<()> {
+        let mut offset = 0;
+        while offset < length {
+            let bytes = read(self, offset)?;
+            let bytes = bytes.as_ref();
+            if bytes.is_empty() {
+                return Err(args::failed("copy shortened"));
+            }
+            self.write_at(copied, offset, bytes)?;
+            offset += bytes.len() as u64;
+        }
+        Ok(())
+    }
+
     pub fn write(&mut self, path: &str, bytes: &[u8], mode: Option<u32>) -> Result<()> {
         let (serial, existing) = self.target(path, mode)?;
         let same = existing == Some(bytes.len() as u64);

@@ -26,9 +26,8 @@ use layerfs_content::filesystem::SymlinkTarget;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError};
 use layerfs_history::LayerStackRecord;
-use layerfs_overlay::IndexedOperationRecordScope;
-use layerfs_vfs::Operation;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The tree a copy reads from: one Commit's, with the project's markers
@@ -132,19 +131,9 @@ fn window<'a>(
 }
 
 impl Mutation<'_> {
-    /// Copies the entry at `from` in `source` to `to`, a folder with
-    /// everything in it that is not hidden there. A path `source` does not
-    /// hold is refused `NoSuchPath` naming it, a hidden one `Removed`. An
-    /// existing `to` is refused `Exists` unless `overwrite`: a file copied
-    /// onto a file is refilled in place, anything else is removed first.
-    pub fn copy_at(
-        &mut self,
-        source: &Tree,
-        from: &str,
-        to: &str,
-        index: u64,
-        overwrite: bool,
-    ) -> Result<()> {
+    /// Copies `from` in `source` to `to` (a folder with all its visible
+    /// entries), keeping hard links through a per-call in-memory map.
+    pub fn copy_at(&mut self, source: &Tree, from: &str, to: &str, overwrite: bool) -> Result<()> {
         let reader = &*source.reader;
         let memo = Memo::new(reader);
         let found = visibility::checked(&memo, &source.snap, from, &source.visibility)?;
@@ -155,92 +144,49 @@ impl Mutation<'_> {
         }
         if let Some(target) = self.displace(to, existing, top.value.kind)? {
             let file = open(reader, &top)?;
-            let length = file.logical_len();
             let read = |_: &Self, offset| window(reader, &file, offset);
-            return self.refill(&target, mode(reader, &top)?, length, read);
+            return self.refill(&target, mode(reader, &top)?, file.logical_len(), read);
         }
         if self.create_parents {
             self.write_parent(to)?;
         }
-        self.linking(index, |mutation, scope| {
-            mutation.place(reader, &top, to, scope)?;
-            if top.value.kind != InodeKind::Directory {
-                return Ok(());
-            }
-            let mut walk = Walker::from_entry(memo, &source.snap, from, top, None);
-            let hidden = |path: &str| source.visibility.hidden(path).is_some();
-            let prefix = if from == "/" { 0 } else { from.len() };
-            let growth = to.len().saturating_sub(prefix);
-            while let Some((mut path, entry)) = walk.next_leaving(&hidden)? {
-                // The walker keeps its own source path for descent. Reuse
-                // this one after visibility, keeping the slash below root.
-                path.reserve_exact(growth);
-                path.replace_range(..prefix, to);
-                mutation.place(reader, &entry, &path, scope)?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Makes the copy of one committed entry at `to`, whose parent exists: a
-    /// folder (empty), a symbolic link, or a file with its bytes; a second
-    /// name of one file links to its first copy.
-    fn place(
-        &mut self,
-        reader: &dyn AuthenticatedObjects,
-        entry: &EntryFacts,
-        to: &str,
-        scope: IndexedOperationRecordScope,
-    ) -> Result<()> {
-        let (parent, name) = self.parent(to)?;
-        let kind = entry.value.kind;
-        let linked = kind == InodeKind::RegularFile && entry.value.namespace_ref_count > 1;
-        if linked {
-            if let Some(serial) = self.copied(scope, entry.serial)? {
-                self.apply(Operation::Link {
-                    serial,
-                    parent,
-                    name,
-                })?;
-                return Ok(());
-            }
-        }
-        let operation = match kind {
-            InodeKind::Directory => Operation::Mkdir {
-                parent,
-                name,
-                mode: mode(reader, entry)?,
-            },
-            InodeKind::RegularFile => Operation::Create {
-                parent,
-                name,
-                mode: mode(reader, entry)?,
-            },
-            InodeKind::Symlink => Operation::Symlink {
-                parent,
-                name,
-                target: (reader.read_canonical(entry.value.content_root))
-                    .and_then(|canonical| SymlinkTarget::decode(&canonical))
-                    .map_err(args::content)?,
-            },
+        let mut links = HashMap::new();
+        let mut one = |me: &mut Self, entry: &EntryFacts, to: &str, track: bool| -> Result<()> {
+            let kind = entry.value.kind;
+            let key =
+                (track && kind == InodeKind::RegularFile && entry.value.namespace_ref_count > 1)
+                    .then_some((&mut links, entry.serial));
+            me.copy_entry(
+                kind,
+                to,
+                key,
+                || mode(reader, entry),
+                |_| {
+                    reader
+                        .read_canonical(entry.value.content_root)
+                        .and_then(|c| SymlinkTarget::decode(&c))
+                        .map_err(args::content)
+                },
+                |me, copied| {
+                    let file = open(reader, entry)?;
+                    me.copy_stream(copied, file.logical_len(), |_, o| window(reader, &file, o))
+                },
+            )
         };
-        let copied = self
-            .apply(operation)?
-            .ok_or_else(|| args::failed("copy inode"))?;
-        if kind == InodeKind::RegularFile {
-            let file = open(reader, entry)?;
-            let mut offset = 0;
-            while offset < file.logical_len() {
-                let bytes = window(reader, &file, offset)?;
-                if bytes.is_empty() {
-                    return Err(args::failed("copy shortened"));
-                }
-                self.write_at(copied.serial, offset, &bytes)?;
-                offset += bytes.len() as u64;
-            }
-            if linked {
-                self.remember(scope, entry.serial, copied.serial)?;
-            }
+        one(self, &top, to, false)?;
+        if top.value.kind != InodeKind::Directory {
+            return Ok(());
+        }
+        let mut walk = Walker::from_entry(memo, &source.snap, from, top, None);
+        let hidden = |path: &str| source.visibility.hidden(path).is_some();
+        let prefix = if from == "/" { 0 } else { from.len() };
+        let growth = to.len().saturating_sub(prefix);
+        while let Some((mut path, entry)) = walk.next_leaving(&hidden)? {
+            // The walker keeps its own source path for descent. Reuse
+            // this one after visibility, keeping the slash below root.
+            path.reserve_exact(growth);
+            path.replace_range(..prefix, to);
+            one(self, &entry, &path, true)?;
         }
         Ok(())
     }
