@@ -376,20 +376,16 @@ impl BoundWorkspace {
         let Some(notices) = self.kernel_notices() else {
             return Ok(());
         };
-        let route = self.route();
         let failed = |_| CommitError::Context("kernel notice before a merged install failed");
-        let mut answered = BTreeSet::new();
+        let mut answers = layerfs_overlay::KernelAnswers::default();
         for window in gone.folders.chunks(OVERLAP_WINDOW) {
-            let known = self
-                .owner
-                .kernel_lookups(route, window.to_vec())
-                .map_err(CommitError::Owner)?;
-            for folder in known.folders {
-                if answered.insert(folder) {
-                    notices.answered(folder).map_err(failed)?;
-                }
-            }
-            for serial in known.serials {
+            let known = self.kernel_lookups(
+                window.to_vec(),
+                &mut answers,
+                |folder| notices.answered(folder).map_err(failed),
+                CommitError::Owner,
+            )?;
+            for serial in known {
                 notices.attributes(serial).map_err(failed)?;
             }
         }
@@ -406,10 +402,8 @@ impl BoundWorkspace {
             serials.sort_unstable();
             serials.dedup();
             let known = self
-                .owner
-                .kernel_lookups(route, serials)
-                .map_err(CommitError::Owner)?
-                .serials;
+                .kernel_lookup_serials(serials)
+                .map_err(CommitError::Owner)?;
             for (parent, name, serial) in names.drain(..) {
                 if known.binary_search(&serial).is_ok() {
                     let name = name.as_bytes();
@@ -461,11 +455,15 @@ impl BoundWorkspace {
         let mut known = false;
         if self.kernel_notices().is_some() {
             for window in step.removed.chunks(OVERLAP_WINDOW) {
+                // The lane needs only membership. Resolving a multi-parent
+                // inode here would involve unrelated cached directories.
                 let found = self
-                    .owner
-                    .kernel_lookups(self.route(), window.to_vec())
+                    .kernel_lookup_serials(window.to_vec())
                     .map_err(CommitError::Owner)?;
-                known |= !found.serials.is_empty();
+                if !found.is_empty() {
+                    known = true;
+                    break;
+                }
             }
         }
         if !known {

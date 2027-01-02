@@ -101,10 +101,17 @@ changed inodes; a LOOKUP counts its reference in the job that decides its
 answer, so none is missed), and sends one entry notification to each of these
 folders (`Invalidator::answered`) before the inode notifications. An entry
 notification takes the folder's lock, which a program holds from its LOOKUP
-until the inode exists; the name does not matter. Each folder is waited for
-once. The Commit's answer therefore waits for the requests under way in those
-folders, as it always did for folders with a changed name. A file looked up in
-several folders (a hard link) makes it wait for every folder the kernel knows.
+until the inode exists. The name does not matter. A pass remembers up to
+512 folders to skip repeated waits. Eviction can repeat a harmless wait.
+
+A lookup through several folders (a hard link) may need every parent.
+The owner returns the highest cached parent serial, then serves at most
+512 parents per job in increasing order up to that serial. A FORGET cannot
+shift later results, and new lookups cannot extend the walk. A pending
+answer pins its parent. One such walk covers the rest of this pass.
+The Commit sends the notifications outside the owner job and outside the
+publication lane. The in-lane probe, name expiry and removed-page eviction
+only ask which serials have lookup rows and never enumerate parents.
 
 A file the kernel used after its one LOOKUP answer makes it wait for nothing:
 a request that names the file (an OPEN, a GETATTR, a LOOKUP in a directory)

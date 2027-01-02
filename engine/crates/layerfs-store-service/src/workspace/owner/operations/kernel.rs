@@ -210,6 +210,21 @@ impl OwnerClient {
             Ok(())
         })
     }
+    pub fn kernel_lookup_serials(
+        &self,
+        route: Route,
+        serials: Vec<u64>,
+    ) -> Result<Vec<u64>, OwnerError> {
+        self.observe(route, move |db| db.kernel_lookup_serials(serials))
+    }
+    pub fn kernel_parent_page(
+        &self,
+        route: Route,
+        after: u64,
+        through: u64,
+    ) -> Result<Vec<u64>, OwnerError> {
+        self.observe(route, move |db| db.kernel_parent_page(after, through))
+    }
     /// What the kernel may know of one window of `serials`
     /// (`Overlay::kernel_lookups`), asked by a Commit between its install
     /// and its answer.

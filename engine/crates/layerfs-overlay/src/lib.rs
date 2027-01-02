@@ -43,8 +43,8 @@ pub use backing::statements::{
 pub use compound::SourceRows;
 pub use contract::custody::{CapturedReader, OpenFile, OperationOwner};
 pub use contract::kernel::{
-    KernelApplied, KernelDecision, KernelEffect, KernelLink, KernelLookups, KernelMount,
-    KernelMountState, KernelObservation,
+    KernelAnswers, KernelApplied, KernelDecision, KernelEffect, KernelLink, KernelLookups,
+    KernelMount, KernelMountState, KernelObservation,
 };
 pub use contract::kernel_directory::{
     KernelCookieOffer, KernelDirectory, KernelDirectoryAttribute,

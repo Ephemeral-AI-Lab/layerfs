@@ -38,10 +38,59 @@ pub struct KernelLink {
 pub struct KernelLookups {
     /// The referenced ones, in the order asked for.
     pub serials: Vec<u64>,
-    /// The folders with a LOOKUP answer that may still bring one of them,
-    /// each once, sorted.
+    /// Distinct parents in the window, empty when all parents are needed.
     pub folders: Vec<u64>,
+    /// Last known parent at the time of a multi-folder lookup. Wait only
+    /// through this key, even if new folders keep arriving.
+    pub all_through: Option<u64>,
 }
+
+/// Folder barriers for one notification pass. A window can repeat a wait
+/// after eviction. Once all pre-existing folders have been covered no
+/// further wait is needed for answers decided before this pass.
+#[derive(Default)]
+pub struct KernelAnswers {
+    recent: std::collections::BTreeSet<u64>,
+    all: bool,
+}
+impl KernelAnswers {
+    pub fn wait<E>(
+        &mut self,
+        known: KernelLookups,
+        mut page: impl FnMut(u64, u64) -> Result<Vec<u64>, E>,
+        mut answered: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Vec<u64>, E> {
+        if !self.all {
+            if let Some(end) = known.all_through {
+                let mut after = 0;
+                while after < end {
+                    let parents = page(after, end)?;
+                    let Some(&last) = parents.last() else { break };
+                    for parent in parents {
+                        if !self.recent.contains(&parent) {
+                            answered(parent)?;
+                        }
+                    }
+                    after = last;
+                }
+                self.all = true;
+            } else {
+                for parent in known.folders {
+                    if self.recent.contains(&parent) {
+                        continue;
+                    }
+                    answered(parent)?;
+                    if self.recent.len() == PARENT_WINDOW {
+                        self.recent.clear();
+                    }
+                    self.recent.insert(parent);
+                }
+            }
+        }
+        Ok(known.serials)
+    }
+}
+pub(crate) const PARENT_WINDOW: usize = 512;
 
 /// Result of the caller's bounded semantic decision over one SourceRows view.
 /// None requires no acquisition (for example missing facts or a negative name).

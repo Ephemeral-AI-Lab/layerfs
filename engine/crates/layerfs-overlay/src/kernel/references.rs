@@ -176,6 +176,36 @@ impl Overlay {
             Ok((Some(row), owner))
         })
     }
+    /// Only lookup rows, in input order. In particular a publication-lane
+    /// probe must not enumerate open files or possible parents of aliases.
+    pub fn kernel_lookup_serials(&self, mut serials: Vec<u64>) -> OverlayResult<Vec<u64>> {
+        self.available()?;
+        let Some(mount) = self.live_kernel_mount() else {
+            return Ok(Vec::new());
+        };
+        let open = self.open.borrow();
+        serials.retain(|&serial| open.kernel_reference(mount.owner, serial).is_some());
+        Ok(serials)
+    }
+
+    /// Resume by key so a FORGET between jobs cannot shift the next page.
+    /// An old LOOKUP still in flight pins its parent. Newly acquired
+    /// parents have no old answers to wait for.
+    pub fn kernel_parent_page(&self, after: u64, through: u64) -> OverlayResult<Vec<u64>> {
+        self.available()?;
+        if after >= through || self.live_kernel_mount().is_none() {
+            return Ok(Vec::new());
+        }
+        let open = self.open.borrow();
+        Ok(open
+            .parents
+            .rows
+            .range(after + 1..=through)
+            .take(crate::contract::kernel::PARENT_WINDOW)
+            .map(|(&serial, _)| serial)
+            .collect())
+    }
+
     /// Which of `serials` the attached mount references, and the folders
     /// whose LOOKUPs gave them to the kernel: every folder the kernel knows
     /// when one of them came through several, and none for a file whose
@@ -202,14 +232,16 @@ impl Overlay {
                 folders.insert(row.folder);
             }
         }
-        let folders = match folders.contains(&ANY_FOLDER) {
-            true => open.parents.rows.keys().copied().collect(),
-            false => folders.into_iter().collect(),
-        };
-        Ok(KernelLookups {
+        let mut result = KernelLookups {
             serials: known,
-            folders,
-        })
+            ..KernelLookups::default()
+        };
+        if folders.contains(&ANY_FOLDER) {
+            result.all_through = open.parents.rows.keys().next_back().copied();
+        } else {
+            result.folders = folders.into_iter().collect();
+        }
+        Ok(result)
     }
     /// Announces the files and folders that the next install removes, sorted,
     /// in place of those announced before: until an install, no LOOKUP

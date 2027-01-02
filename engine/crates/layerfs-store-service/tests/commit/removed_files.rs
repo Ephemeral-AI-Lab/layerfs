@@ -83,9 +83,15 @@ struct Scene {
 }
 impl Scene {
     fn new(label: &str, id: u8) -> Rc<Self> {
+        Self::prepared(label, id, &[])
+    }
+    fn prepared(label: &str, id: u8, initial: &[Change<'_>]) -> Rc<Self> {
         tmp();
         let fixture = Fixture::new(label, base);
         fixture.fork("lane");
+        if !initial.is_empty() {
+            fixture.workspace_commit("lane", initial, id - 1, || {});
+        }
         let workspace = live::bind(&fixture, id, "lane");
         let mount = {
             let operation = workspace.operation().unwrap();
@@ -109,8 +115,10 @@ impl Scene {
     /// A LOOKUP of `name`, or a GETATTR of the file it had: the inode, and
     /// whether the answer said that it goes.
     fn asked(&self, name: &str, serial: Option<u64>) -> Option<(u64, bool)> {
+        self.asked_in(self.mount.root_serial(), name, serial)
+    }
+    fn asked_in(&self, root: u64, name: &str, serial: Option<u64>) -> Option<(u64, bool)> {
         let operation = self.workspace.operation().unwrap();
-        let root = self.mount.root_serial();
         let mut facts = Arc::new(VisitFacts::default());
         loop {
             let asked = match serial {
@@ -531,5 +539,37 @@ fn a_merge_must_not_bind_a_name_to_a_held_orphan() {
         .unwrap_or_else(|failed| panic!("{failed:?}"));
     assert!(published(&committed));
     assert_eq!(scene.asked("alias", None), Some((serial, false)));
+    scene.end();
+}
+
+#[test]
+fn a_second_merge_removes_both_names_of_a_kernel_referenced_alias() {
+    let scene = Scene::prepared(
+        "alias-in-lane",
+        84,
+        &[Change::Link("/second", "/folder/alias")],
+    );
+    let file = scene.serials["second"];
+    let folder = scene.serials["folder"];
+    assert_eq!(scene.asked_in(folder, "alias", None), Some((file, false)));
+    scene.elsewhere(85, &[Change::Unlink("/first")]);
+    live::change(&scene.workspace, &[Change::Create("/own", b"mine")]);
+    let during = scene.clone();
+    let result = scene.commit(move |phase, end| {
+        if (phase, end) == ("lane", false) {
+            during.elsewhere(
+                86,
+                &[Change::Unlink("/second"), Change::Unlink("/folder/alias")],
+            );
+        }
+    });
+    let committed = result.unwrap_or_else(|failed| panic!("{failed:?}"));
+    assert!(published(&committed));
+    assert!(committed.merge.unwrap().lane_paths.is_some());
+    let told = scene.told.take();
+    let root = scene.mount.root_serial();
+    assert!(told.contains(&format!("the name second in {root}")));
+    assert!(told.contains(&format!("the name alias in {folder}")));
+    assert!(!told.iter().any(|line| line.starts_with("wait for answers")));
     scene.end();
 }

@@ -11,7 +11,7 @@ use layerfs_overlay::{Rebound, CHANGED_ROWS};
 use layerfs_protocol::daemon::{ControlCode, WorkspaceToken};
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
-use {layerfs_fuse::session::Invalidator, std::collections::BTreeSet, std::io};
+use {layerfs_fuse::session::Invalidator, std::io};
 
 /// Changed inodes one owner job looks up in the kernel's references.
 #[cfg(target_os = "linux")]
@@ -46,7 +46,7 @@ struct Changed<'a> {
     /// As `window`, of inodes the install removed.
     removed: Vec<u64>,
     /// The folders whose answers from before the install are all taken in.
-    answered: BTreeSet<u64>,
+    answers: layerfs_overlay::KernelAnswers,
 }
 #[cfg(target_os = "linux")]
 impl Changed<'_> {
@@ -68,8 +68,11 @@ impl Changed<'_> {
     }
     fn send_removed(&mut self) -> io::Result<()> {
         let window = std::mem::take(&mut self.removed);
-        let known = (self.workspace.kernel_lookups(window)).map_err(io::Error::other)?;
-        for serial in known.serials {
+        let known = self
+            .workspace
+            .kernel_lookup_serials(window)
+            .map_err(io::Error::other)?;
+        for serial in known {
             self.invalidator.inode(serial)?;
         }
         Ok(())
@@ -80,13 +83,13 @@ impl Changed<'_> {
     /// LOOKUP decided from now on answers from the installed root.
     fn send(&mut self) -> io::Result<()> {
         let window = std::mem::take(&mut self.window);
-        let known = (self.workspace.kernel_lookups(window)).map_err(io::Error::other)?;
-        for folder in known.folders {
-            if self.answered.insert(folder) {
-                self.invalidator.answered(folder)?;
-            }
-        }
-        for serial in known.serials {
+        let known = self.workspace.kernel_lookups(
+            window,
+            &mut self.answers,
+            |folder| self.invalidator.answered(folder),
+            io::Error::other,
+        )?;
+        for serial in known {
             self.invalidator.inode(serial)?;
         }
         Ok(())
@@ -192,7 +195,7 @@ impl Service {
                 invalidator: &invalidator,
                 window: Vec::new(),
                 removed: Vec::new(),
-                answered: BTreeSet::new(),
+                answers: layerfs_overlay::KernelAnswers::default(),
             };
             self.follow_install(workspace, shown, installed, |stale| match stale {
                 Stale::Inode(serial) => changed.inode(*serial),

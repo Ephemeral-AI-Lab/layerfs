@@ -251,13 +251,31 @@ impl BoundWorkspace {
     pub fn broken(&self) -> Option<String> {
         self.owner.broken(self.route())
     }
-    /// What the kernel may know of one window of `serials`, asked after an
-    /// install (`Overlay::kernel_lookups`).
-    pub fn kernel_lookups(
+    /// Only the serials of this window that have a lookup row.
+    pub fn kernel_lookup_serials(&self, serials: Vec<u64>) -> Result<Vec<u64>, crate::OwnerError> {
+        self.owner.kernel_lookup_serials(self.route(), serials)
+    }
+    /// Wait outside the owner job for any outstanding LOOKUP answers,
+    /// before invalidating these serials. Both sides of the install use
+    /// this walk, with a fresh set of barriers for each pass.
+    pub fn kernel_lookups<E>(
         &self,
         serials: Vec<u64>,
-    ) -> Result<layerfs_overlay::KernelLookups, crate::OwnerError> {
-        self.owner.kernel_lookups(self.route(), serials)
+        answers: &mut layerfs_overlay::KernelAnswers,
+        answered: impl FnMut(u64) -> Result<(), E>,
+        error: impl Fn(crate::OwnerError) -> E,
+    ) -> Result<Vec<u64>, E> {
+        let route = self.route();
+        let known = self.owner.kernel_lookups(route, serials).map_err(&error)?;
+        answers.wait(
+            known,
+            |after, end| {
+                self.owner
+                    .kernel_parent_page(route, after, end)
+                    .map_err(&error)
+            },
+            answered,
+        )
     }
     /// One lookup in published history on a pooled reader borrowed for this
     /// lookup while this mount stays live (#394). It sees what is published

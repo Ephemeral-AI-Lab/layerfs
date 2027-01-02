@@ -35,6 +35,7 @@ fn known(serials: &[u64], folders: &[u64]) -> KernelLookups {
     KernelLookups {
         serials: serials.to_vec(),
         folders: folders.to_vec(),
+        all_through: None,
     }
 }
 
@@ -125,7 +126,11 @@ fn a_file_found_in_two_folders_names_every_folder_the_kernel_knows() {
     }
     lookup(&db, mount, 2, 10, InodeKind::File);
     lookup(&db, mount, 3, 10, InodeKind::File);
-    let everywhere = known(&[10], &[ROOT, 2, 3, 4]);
+    let everywhere = KernelLookups {
+        all_through: Some(4),
+        ..known(&[10], &[])
+    };
+    assert_eq!(db.kernel_parent_page(0, 4).unwrap(), [ROOT, 2, 3, 4]);
     assert_eq!(db.kernel_lookups(&[10]).unwrap(), everywhere);
     lookup(&db, mount, 3, 10, InodeKind::File);
     db.kernel_forget_owner(mount, 10, 2, None).unwrap();
@@ -152,6 +157,66 @@ fn a_failed_lookup_records_no_folder() {
     });
     assert!(refused.result.is_err());
     assert_eq!(db.kernel_lookups(&[10]).unwrap(), known(&[10], &[ROOT]));
+    db.revoke_kernel_mount(mount).unwrap();
+    db.close().unwrap();
+}
+
+/// One removed alias among many unrelated directories. The publication
+/// probe needs only membership. Even after the lane is released no owner
+/// job may return the entire parent map, or scan it again for another alias.
+#[test]
+fn a_hundred_thousand_cached_folders_are_paged_once_outside_the_probe() {
+    const END: u64 = 100_001;
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([11; 32]).unwrap();
+    let mount = db.create_kernel_mount_named(ROOT, false).unwrap();
+    for folder in 2..=END {
+        lookup(&db, mount, ROOT, folder, InodeKind::Directory);
+    }
+    let file = END + 1;
+    lookup(&db, mount, 2, file, InodeKind::File);
+    lookup(&db, mount, 3, file, InodeKind::File);
+    let probe = db.kernel_lookup_serials(vec![file, file + 1]).unwrap();
+    assert_eq!(probe, [file]);
+    let known = db.kernel_lookups(&probe).unwrap();
+    assert_eq!(known.all_through, Some(END));
+    assert!(known.folders.is_empty());
+    let mut answers = layerfs_overlay::KernelAnswers::default();
+    let mut pages = 0;
+    let mut last = 0;
+    let sent = answers
+        .wait(
+            known,
+            |after, through| {
+                let page = db.kernel_parent_page(after, through)?;
+                assert!(page.len() <= 512);
+                if pages == 0 {
+                    // Neither losing a previous key nor adding a later one
+                    // can shift the next page or extend this pass.
+                    db.kernel_forget_owner(mount, 4, 1, None)?;
+                    lookup(&db, mount, ROOT, END + 2, InodeKind::Directory);
+                }
+                pages += 1;
+                Ok::<_, OverlayError>(page)
+            },
+            |parent| {
+                assert_eq!(parent, last + 1);
+                last = parent;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent, probe);
+    assert_eq!(last, END);
+    assert_eq!(pages, END.div_ceil(512));
+    answers
+        .wait(
+            db.kernel_lookups(&probe).unwrap(),
+            |_, _| panic!("repeated parent scan"),
+            |_| panic!("repeated barrier"),
+        )
+        .unwrap_or_else(|_: OverlayError| panic!("second window failed"));
     db.revoke_kernel_mount(mount).unwrap();
     db.close().unwrap();
 }
