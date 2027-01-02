@@ -129,6 +129,53 @@ fn first_changed_inherited_file_is_modified_and_provenance_includes_init() {
 }
 
 #[test]
+fn published_history_distinguishes_the_layer_from_its_source_commit() {
+    use layerfs_store_service::{history::saved, lookup};
+
+    let f = Fixture::new("file-history-publish", |_| 0);
+    f.fork("work");
+    let changed = f.call(
+        "file.write",
+        vec![
+            ("branch", t("work")),
+            ("path", t("/target")),
+            ("content", t("one")),
+            ("message", t("first version")),
+        ],
+    );
+    let node = lookup::node(id(&changed)).unwrap();
+    let detail = saved::record(&f.service.store, node).unwrap();
+    f.apply("work", vec![write("/unrelated", "two")]);
+    f.call("branch.publish", vec![("branch", t("work"))]);
+
+    let branch = revision(&f, "main", "/target", None, None, 10, "branch");
+    let history = revision(&f, "main", "/target", None, None, 10, "provenance");
+    assert_eq!(branch.get("at"), history.get("at"));
+    assert_eq!(items(&branch).len(), 1);
+    let layer = &items(&branch)[0];
+    assert_eq!(layer.get("ref"), branch.get("at"));
+    assert_eq!(layer.get("message"), Some(&SdkValue::Null));
+    assert_eq!(layer.get("recordedAt"), Some(&SdkValue::Null));
+    assert_eq!(layer.get_text("timeStatus"), Some("unavailable"));
+
+    // Publication can change the file's metadata relative to main. Its
+    // source history must contain exactly one change by a Commit.
+    let changes: Vec<_> = items(&history)
+        .iter()
+        .filter(|row| row.get("ref").unwrap().get_text("kind") == Some("Commit"))
+        .collect();
+    assert_eq!(changes.len(), 1);
+    let commit = changes[0];
+    assert_eq!(commit.get("ref"), detail.get("ref"));
+    assert_eq!(commit.get("comparedTo"), layer.get("comparedTo"));
+    assert_eq!(commit.get_text("message"), Some("first version"));
+    assert_eq!(commit.get_int("candidateIndex"), Some(2));
+    assert_eq!(commit.get("recordedAt"), detail.get("time"));
+    assert_eq!(commit.get_text("timeStatus"), Some("recorded"));
+    f.cleanup();
+}
+
+#[test]
 fn a_known_missing_origin_does_not_trigger_another_lookup() {
     use layerfs_store_service::{history::saved, lookup};
 

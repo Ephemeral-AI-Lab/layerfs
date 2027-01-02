@@ -14,24 +14,8 @@ use crate::{
 };
 use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_history::{LayerStackId, NodeId};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use std::sync::Arc;
-
-fn parent(
-    rows: &mut Rows<'_>,
-    node: NodeId,
-    provenance: bool,
-) -> Result<Option<NodeId>, SdkRefusal> {
-    if provenance {
-        return Ok(rows.revision(node)?.1);
-    }
-    Ok(match rows.record(node)? {
-        args::NodeRecord::Commit(r) => {
-            Some(r.parent.map_or(NodeId::Layer(r.base_layer), NodeId::Commit))
-        }
-        args::NodeRecord::Layer(r) => r.parent.map(NodeId::Layer),
-    })
-}
 
 /// The bytes of one page's rows: the reply budget less room for the
 /// header and the continuation. A page that reaches it ends early with a
@@ -131,7 +115,7 @@ pub fn list(
             ));
         }
         examined += 1;
-        let previous = parent(&mut rows, node, provenance)?;
+        let previous = rows.previous(node, provenance)?;
         let (now, serial) = match carried.take() {
             Some((held, found, serial)) if held == node => (found, serial),
             _ => {
@@ -184,7 +168,14 @@ pub fn list(
             boundary = Some((node, candidate + examined as u64 - 1));
             break;
         }
-        let record = rows.details(node)?;
+        let (message, recorded_at, status) = match rows.revision_info(node)? {
+            Some(info) => (
+                SdkValue::opt_text(info.message),
+                SdkValue::Int(info.time),
+                "recorded",
+            ),
+            None => (SdkValue::Null, SdkValue::Null, "unavailable"),
+        };
         let item = SdkValue::map([
             (
                 "candidateIndex",
@@ -209,18 +200,9 @@ pub fn list(
             ("before", facts::facts(reader, before)?),
             ("after", facts::facts(reader, now)?),
             ("changes", facts::flags(content, metadata, identity, None)),
-            (
-                "message",
-                record.get("message").cloned().unwrap_or_default(),
-            ),
-            (
-                "recordedAt",
-                record.get("time").cloned().unwrap_or_default(),
-            ),
-            (
-                "timeStatus",
-                record.get("timeStatus").cloned().unwrap_or_default(),
-            ),
+            ("message", message),
+            ("recordedAt", recorded_at),
+            ("timeStatus", SdkValue::text(status)),
         ]);
         let cost = facts::value_bytes(&item);
         if !items.is_empty() && spent + cost > ROW_BYTES {

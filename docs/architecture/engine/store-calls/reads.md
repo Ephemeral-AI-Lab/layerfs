@@ -157,6 +157,15 @@ args.page present?  no  -> offset paging: pagePos skipped by walking
 Boundary caches hold immutable positions keyed by immutable ids, so
 eviction changes only how far a page walks, never what it answers.
 
+`file.history` follows ids from the saved row. A Commit leads to its
+parent or base Layer. At a publication, provenance follows the source
+Commit when present and branch traversal stays on the Layer chain.
+Provenance checks the originating Branch before examining the path.
+Only a matching item admitted by the page count needs its message and
+time. It checks the same related records and Branch names in the same
+order as saved details, without building a full SDK Commit or its merge
+fields. A Layer has no message or recorded time of its own.
+
 ## Blame and attribution
 
 ```text

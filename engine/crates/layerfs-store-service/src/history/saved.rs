@@ -38,6 +38,14 @@ pub(super) fn branch_name(store: &Arc<Store>, id: BranchId) -> Result<Option<Str
         .map(|branch| branch.name.as_str().to_owned()))
 }
 
+/// A Layer belongs to main even when it was published from another Branch.
+pub(super) fn origin(record: &args::NodeRecord) -> Option<BranchId> {
+    match record {
+        args::NodeRecord::Commit(r) => r.meta.branch,
+        args::NodeRecord::Layer(_) => None,
+    }
+}
+
 /// Keep just the facts needed for a reference across row eviction. Resolve
 /// the name when the reply needs it, so a lookup error still occurs there.
 pub(crate) struct Anchor {
@@ -48,14 +56,10 @@ pub(crate) struct Anchor {
 
 impl Anchor {
     pub(crate) fn new(node: NodeId, record: &args::NodeRecord) -> Self {
-        let branch = match record {
-            args::NodeRecord::Commit(r) => r.meta.branch,
-            args::NodeRecord::Layer(_) => None,
-        };
         Self {
             node,
             root: record.root(),
-            branch,
+            branch: origin(record),
         }
     }
 
