@@ -1,10 +1,31 @@
 # Symbolic control-flow contracts for layerfs-storage (read source, pack
 # cache, publish, encoding pool memo). One crate per FlowLean config:
 # run via tools/verification/run_flowlean.py --scope storage.
+# `--features trial-fault` is enabled so the feature-gated
+# `handle::set_trial_gate` is extracted too: bind-check has no feature
+# filter, and the default (feature-off) extraction would leave it
+# unmodeled. The feature is test-only and adds no other function.
 [flowlean]
-cargo_args = ["--locked", "-p", "layerfs-storage", "--lib"]
+cargo_args = ["--locked", "-p", "layerfs-storage", "--lib", "--features", "trial-fault"]
 project_root = "../.."
 work_dir = ".flowlean"
+
+# 100% code binding: every production function in the crate must be
+# covered by the freshly extracted ULLBC (default-on in `flowlean check`).
+# Charon records sources relative to the repository root, so the root is
+# the `core/` parent that reproduces that spelling exactly; sibling
+# crates and integration tests (separate targets, not in the --lib
+# extraction) are excluded.
+[bind]
+target_os = "linux"
+target_arch = "x86_64"
+roots = ["../../core"]
+exclude_paths = [
+  "core/crates/layerfs-content/**",
+  "core/crates/layerfs-history/**",
+  "core/crates/layerfs-telemetry/**",
+  "core/crates/layerfs-storage/tests/**",
+]
 
 # Pack cache insert consults the current entry before keeping a body.
 [[rule]]
@@ -124,11 +145,12 @@ kind = "excludes"
 fn = "layerfs_storage::save::publish::unsettled::store_first"
 forbidden = "core::panicking::panic"
 
+# Charon names the std mutex lock `std::sync::poison::mutex::lock`.
 [[rule]]
 name = "pack_cache_insert_no_blocking_lock"
 kind = "excludes"
 fn = "layerfs_storage::pack::cache::insert"
-forbidden = "std::sync::Mutex::lock"
+forbidden = "std::sync::poison::mutex::lock"
 
 [[rule]]
 name = "memo_insert_no_panic"

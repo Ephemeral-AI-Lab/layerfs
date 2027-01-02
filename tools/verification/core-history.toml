@@ -51,8 +51,12 @@ kind = "excludes"
 fn = "layerfs_history::admission::holder::legacy"
 forbidden = "core::panicking::panic"
 
+# Charon names the std mutex lock `std::sync::poison::mutex::lock`; the
+# crate takes no mutex at all, so the canonical name is absent from the
+# extracted program and the absence assertion is explicit.
 [[rule]]
 name = "liveness_no_blocking_lock"
 kind = "excludes"
 fn = "layerfs_history::admission::authority::liveness"
-forbidden = "std::sync::Mutex::lock"
+forbidden = "std::sync::poison::mutex::lock"
+allow_unknown_symbol = true
