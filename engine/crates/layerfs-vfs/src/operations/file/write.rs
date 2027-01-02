@@ -5,7 +5,8 @@ use crate::{Position, Refusal, Time, WorkspaceResult, WriteData};
 use layerfs_overlay::{Changes, Inode, InodeKind, PayloadWrite, WRITE_WINDOW};
 
 /// Outer None: undecided this round. An empty write changes nothing. A file
-/// that lost its last name but still has a row accepts descriptor writes.
+/// that lost its last name but still has a row accepts writes through a
+/// descriptor, and from the kernel, whose reference the visit has checked.
 /// `clip` is the mapped-store rule: bytes at or beyond the current size are
 /// dropped, so the size is never changed by the store.
 pub(crate) fn write(
@@ -24,7 +25,7 @@ pub(crate) fn write(
         Some(None) => return refuse(Refusal::Missing),
         Some(Some(inode)) => inode,
     };
-    if !eval.alive(&old) && eval.open_serial != Some(serial) {
+    if !eval.alive(&old) && eval.open_serial != Some(serial) && eval.kernel.is_none() {
         return refuse(Refusal::Missing);
     }
     match old.kind {

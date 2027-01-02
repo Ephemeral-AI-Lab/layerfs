@@ -25,7 +25,7 @@ impl Overlay {
     }
     /// Takes or ends one carried reference on a file.
     pub(crate) fn file_ref(&self, serial: i64, add: bool) -> OverlayResult<()> {
-        let refs = {
+        {
             let mut open = self.open.borrow_mut();
             let mut refs = open.custody.rows.get(&serial).copied().unwrap_or_default();
             refs.change(add)?;
@@ -34,10 +34,6 @@ impl Overlay {
             } else {
                 open.custody.put(serial, refs);
             }
-            refs
-        };
-        if !add && refs.opens == 0 {
-            self.digest_closed(serial)?;
         }
         if add {
             if self.orphan(serial)?.is_some() {

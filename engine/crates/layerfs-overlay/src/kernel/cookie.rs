@@ -137,7 +137,7 @@ impl Overlay {
             // LOOKUP of it gives the extra one back, as one answered by
             // `entry_taken`.
             for entry in &offer.handled {
-                self.add_kernel_lookup(directory.mount, entry.serial)?;
+                self.add_kernel_lookup(directory.mount, entry.serial, directory.serial)?;
                 // Listed in an earlier job: it may have been moved since.
                 let now = self.name_change(&state, directory.serial, &entry.name)?;
                 let there = now.map_or(offer.base == state.base_root, |(now, _)| {

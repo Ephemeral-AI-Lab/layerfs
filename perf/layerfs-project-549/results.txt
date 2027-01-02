@@ -1,0 +1,270 @@
+# PR 1 release probes, closed SQLite Store, Docker Linux x86-64
+
+## scan549-v1
+837c80ce4354390440327c5e9f001e11aab4f9aee5b512751f57cea63e398152  /tmp/main
+7985fa6f806b669fd7c9715114a3a5b63c942b1803beb6317db5ecc5fb49dd31  /tmp/pr
+grep (GNU grep) 3.8
+Linux 6.6.87.2-microsoft-standard-WSL2 x86_64 GNU/Linux
+Cpus_allowed_list:	8-15
+
+running 1 test
+test first_scan::scan_probe ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 10.81s
+
+b8649af348408c92e668bdb9b7b16a4367caf764f0ad97f87465c8d5ade96d21  store.sqlite
+COLD files 43324 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=8593828527
+VERIFIED files=43324 bytes=500002284 ns=5588775
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 8.60s
+
+ARM main
+COLD files 1 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=13441561023
+VERIFIED files=43324 bytes=500002284 ns=3781901
+OP lookup 48740
+OP getattr 1
+OP open 43324
+OP read 43336
+OP flush 1
+OP release 43324
+OP opendir 5418
+OP readdir 10876
+OP releasedir 5418
+TOTAL 200438
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 13.77s
+
+ARM main
+COLD files 1 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=12811705625
+VERIFIED files=43324 bytes=500002284 ns=3384003
+OP lookup 48740
+OP getattr 1
+OP open 43324
+OP read 43332
+OP flush 1
+OP release 43324
+OP opendir 5418
+OP readdir 10876
+OP releasedir 5418
+TOTAL 200434
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 13.14s
+
+ARM main
+COLD files 1 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=12611792015
+VERIFIED files=43324 bytes=500002284 ns=3016928
+OP lookup 48740
+OP getattr 1
+OP open 43324
+OP read 43325
+OP flush 1
+OP release 43324
+OP opendir 5418
+OP readdir 10876
+OP releasedir 5418
+TOTAL 200427
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 12.92s
+
+ARM pr
+COLD files 1 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=9652286112
+VERIFIED files=43324 bytes=500002284 ns=3167375
+OP lookup 48740
+OP getattr 1
+OP open 1
+OP read 43325
+OP flush 1
+OP opendir 5418
+OP readdir 10876
+OP releasedir 5418
+TOTAL 113780
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 9.95s
+
+ARM pr
+COLD files 1 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=9878809531
+VERIFIED files=43324 bytes=500002284 ns=3448410
+OP lookup 48740
+OP forget 4022
+OP batch_forget 3
+OP getattr 4499
+OP unlink 3578
+OP rmdir 447
+OP open 1
+OP read 43407
+OP flush 1
+OP opendir 6316
+OP readdir 12265
+OP releasedir 6316
+TOTAL 129595
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 10.17s
+
+
+Wrapper timed out, exit failure. Last PR sample invalid (cleanup overlap).
+
+## scan549-v2
+837c80ce4354390440327c5e9f001e11aab4f9aee5b512751f57cea63e398152  /tmp/main
+7985fa6f806b669fd7c9715114a3a5b63c942b1803beb6317db5ecc5fb49dd31  /tmp/pr
+grep (GNU grep) 3.8
+Linux 6.6.87.2-microsoft-standard-WSL2 x86_64 GNU/Linux
+Cpus_allowed_list:	8-15
+b8649af348408c92e668bdb9b7b16a4367caf764f0ad97f87465c8d5ade96d21  store.sqlite
+ARM pr
+COLD files 1 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=9965021469
+VERIFIED files=43324 bytes=500002284 ns=3328448
+OP lookup 48740
+OP getattr 1
+OP open 1
+OP read 43324
+OP flush 1
+OP opendir 5418
+OP readdir 10876
+OP releasedir 5418
+TOTAL 113779
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 10.27s
+
+ARM main
+COLD files 1 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=13151549279
+VERIFIED files=43324 bytes=500002284 ns=3384182
+OP lookup 48740
+OP getattr 1
+OP open 43324
+OP read 43330
+OP flush 1
+OP release 43324
+OP opendir 5418
+OP readdir 10876
+OP releasedir 5418
+TOTAL 200432
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 13.45s
+
+ARM main
+COLD files 1 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=12801187524
+VERIFIED files=43324 bytes=500002284 ns=3477664
+OP lookup 48740
+OP getattr 1
+OP open 43324
+OP read 43326
+OP flush 1
+OP release 43324
+OP opendir 5418
+OP readdir 10876
+OP releasedir 5418
+TOTAL 200428
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 13.10s
+
+ARM pr
+COLD files 1 resident bytes 0
+
+running 1 test
+test first_scan::scan_probe ... SCAN ns=9921205241
+VERIFIED files=43324 bytes=500002284 ns=2992712
+OP lookup 48740
+OP getattr 1
+OP open 1
+OP read 43324
+OP flush 1
+OP opendir 5418
+OP readdir 10876
+OP releasedir 5418
+TOTAL 113779
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 10.22s
+
+
+## stress-main
+
+running 1 test
+test random_merge::two_way_merges_under_readers ... STRESS round=200 merges=303
+STRESS round=400 merges=608
+STRESS round=600 merges=906
+STRESS round=800 merges=1212
+STRESS round=1000 merges=1509
+STRESS round=1200 merges=1802
+READER reads=89169 stale=0
+READER reads=89379 stale=0
+MOUNTED_COMMIT_RIG store_opened=1 sealed=0 reopened=0 handles_after_stop=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 10.73s
+
+
+## stress-pr
+
+running 1 test
+test random_merge::two_way_merges_under_readers ... STRESS round=200 merges=303
+STRESS round=400 merges=608
+STRESS round=600 merges=906
+STRESS round=800 merges=1212
+STRESS round=1000 merges=1509
+STRESS round=1200 merges=1802
+READER reads=928631 stale=0
+READER reads=930791 stale=0
+MOUNTED_COMMIT_RIG store_opened=1 sealed=0 reopened=0 handles_after_stop=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 9.97s
+
+
+## collision
+
+running 1 test
+
+thread 'collision::a_merged_link_waits_for_the_last_orphan_reference' panicked at engine/crates/layerfs-daemon/tests/mounted_commit/collision.rs:42:18:
+installed a held orphan, alias lookup Err(Os { code: 5, kind: Uncategorized, message: "Input/output error" }), next commit Some(Kernel(KernelFailure { code: Failed, phase: "workspace:broken", detail: "Missing", evidence: None }))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+LAYERFS_MOUNT_STOPPED /tmp/layerfs-installed-2838-0-held-merged-link/mounts/1: Missing
+test collision::a_merged_link_waits_for_the_last_orphan_reference ... FAILED
+
+failures:
+
+failures:
+    collision::a_merged_link_waits_for_the_last_orphan_reference
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.08s
+
+
+## Candidate collision and mounted_commit checks
+test no_open::a_merged_link_waits_for_the_last_orphan_reference ... ok
+test result: ok. 61 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 20.67s

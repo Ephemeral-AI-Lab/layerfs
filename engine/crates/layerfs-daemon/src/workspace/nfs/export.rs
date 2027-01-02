@@ -476,7 +476,9 @@ impl Service {
         let visit = |found: &crate::store::Stale<'_>| {
             if stale.len() < refreshes {
                 stale.insert(match found {
-                    crate::store::Stale::Inode(serial) => *serial,
+                    crate::store::Stale::Inode(serial) | crate::store::Stale::Removed(serial) => {
+                        *serial
+                    }
                     crate::store::Stale::Entry { parent, .. } => *parent,
                 });
             }
