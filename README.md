@@ -25,6 +25,15 @@
   <a href="https://discord.gg/8mmAMCDc2"><img src="https://img.shields.io/badge/Discord-join-5865F2.svg?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
+<a name="layerfs-vs-cloudflare-computer"></a>
+<p align="center">
+  <strong>32 scripted coding agents finished 14.2× faster on LayerFS in one local benchmark.</strong><br>
+  From setup through verification, LayerFS took <strong>3.34 s</strong> and Cloudflare Computer took <strong>47.49 s</strong>.
+  Both retained all 32 changesets.<br>
+  <a href="docs/cloudflare-computer.md">See all 20 comparisons</a> ·
+  <a href="https://ephemeral-ai-lab.github.io/layerfs-vs-cloudflare-computer/">Interactive report</a>
+</p>
+
 > [!WARNING]
 > **Machine management and built-in SQLite backups are planned for removal in a later release.**
 >
@@ -212,31 +221,6 @@ Removing these features will leave your VMs, Docker volumes and bucket files int
 
 <sub>SQLite Store, one sample per row, release build of `main` at `c85cef5569`. Every suite and how it was measured:
 [layerfs.ai/benchmarks](https://layerfs.ai/benchmarks/).</sub>
-
-### LayerFS vs Cloudflare Computer
-
-**32 scripted coding agents finished in 3.34 s on LayerFS and 47.49 s on Cloudflare Computer.**
-Both systems retained all 32 changesets. The 14.2× difference includes workspace setup,
-Computer’s initial sync and verification. Publishing the edits alone took 0.78 s and 1.55 s, respectively.
-
-| Workload | LayerFS 2.0.1 | Computer 0.11.6 |
-| --- | ---: | ---: |
-| Warm workspace to first sample check (10,000 files + 250 MB) | **79.48 ms** | 5,640.90 ms |
-| Publish 128 independent edits from 128 writers | **1.79 s** | 3.44 s |
-| Read a remote edit with 80 ms of added round-trip latency | 4.75 s | **0.87 s** |
-
-When eight agents edited the same line, both systems kept one edit in the shared file.
-LayerFS reported seven conflicts. Computer reported eight completed syncs.
-The other seven edits remained available locally on both systems.
-
-LayerFS also retained **1,024 branches of a 1 GiB file** with a different 4 KiB edit on each branch.
-Encoded data grew by 5.29 MiB and the SQLite file grew by 13.11 MiB. These measurements overlap.
-
-<sub>One local run per configuration, with native FUSE mounts and a local Durable Object.
-The multi-writer comparisons use Computer’s primed sync path.</sub>
-
-[Explore all 20 workloads](https://ephemeral-ai-lab.github.io/layerfs-vs-cloudflare-computer/) ·
-[Scripts and evidence](https://github.com/Ephemeral-AI-Lab/layerfs-vs-cloudflare-computer/tree/15e07853c0310773977593ea9b05f38c65660556)
 
 ## Maintainers
 
