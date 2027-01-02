@@ -164,14 +164,14 @@ compaction holds one already and never retains the URL.
                                  quarantined, the connection's backend
                                  (pid, start), the closed connections'
                                  backends not yet ended, work counters
-   held_ops, orphans             keys of each held intent; mount intents
-                                 whose admission reply was lost (reopen)
+   held_ops, orphans             ops with their held keys (empty key list
+                                 after reconnect); orphan labels to delete
    lane: Mutex<Option<LaneConnection>>
                                  second connection, opened on first
                                  hold_lane (the synchronous postgres
                                  client), with the id of its open
                                  lane transaction
-   settings: schema, synchronous_commit, lock_timeout_ms
+   settings: schema, synchronous_commit, lock_timeout_ms, keepalive, keepalive_local
    connector: Config; TLS as its sslmode says (`session/tls.rs`)
 ```
 
@@ -188,6 +188,7 @@ compaction holds one already and never retains the URL.
 | `prepares`, `connects` | statement-cache misses and COPY statements; new connections (session and lane, a reopen included) | same |
 | `connect_ns`, `probe_connects`, `returned_bytes` | connection handshake wall time, `Connector::ask` connections (the pooler probe, and those that end a lost reply's backend; separate from `connects`), and wire column payload bytes returned (layerfs-project#290 R0) | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs), [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
 | `reopens`, `last_reopen_ms` | writer reopens that settled and served (a failed attempt is not counted), and the wall-clock time of the last one in ms since the Unix epoch ([Writer reopen](#writer-reopen)) | [`reopen.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs) |
+| TCP keepalives and `tcp_user_timeout` | Client socket on TCP (`SO_KEEPALIVE` 10 s idle / 3 s interval / 3 probes via driver keepalive config; client `TCP_USER_TIMEOUT` 30 s on Linux only — `tokio-postgres` `connect_socket.rs` applies it under `#[cfg(target_os = "linux")]` and leaves it unset elsewhere), never startup options; server GUCs (`tcp_keepalives_idle` 10, `tcp_keepalives_interval` 3, `tcp_keepalives_count` 3, `tcp_user_timeout` 30000) sent as session `SET` inside messages already sent: the open's check (`Full` before `COMMIT`, `Light` after its `SELECT`), the peer's and reopen's `read_backend` before its `SELECT`, and `SET LOCAL` in `lane_begin`/`branch_lane_begin`, so no extra round trip and a default PgBouncer session pooler accepts them. A URL (`postgres://`/`postgresql://`) or keyword conninfo setting a keepalive parameter key (`keepalives*` or `tcp_user_timeout`, percent-decoded in URLs) or an `options` GUC assignment (`-c`/`--` setting `tcp_user_timeout` or `tcp_keepalives_*`, with `-` in the GUC name left of `=` treated as `_` as PostgreSQL's `ParseLongOption` does, after URL decoding and conninfo unescaping) gets neither client nor server change; values merely naming them (such as `application_name=keepalives_probe` or `application_name=x#keepalives_idle=7`) do not opt out. A URL's query is the text after the first `?` after any credentials (credentials before the first `@` are skipped), split on `&` with keys and values percent-decoded and no `#` fragment cut (tokio-postgres's `UrlParser` has no fragment handling, so `#` stays in a parameter value). Handles that never reopen get them at their open check: compaction's session never reopens ([`compact/run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/compact/run.rs) never calls `enable_reopen`, and product `enable_reopen` calls are at [`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) `:439` and `:458` plus the delegating `peer.enable_reopen()` at [`reopen.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs) `:190`), so `held_op_ids` on it equals the ops holding advisory keys | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs), [`profile.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/profile.rs), [`schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs) |
 
 The ordinary driver is a tokio-postgres client on a current-thread runtime
 the session owns, with its connection as a task on it
@@ -269,8 +270,23 @@ Sandbox's daemon is started with a cleared environment (`PATH` only) and
 reads none, so a CA its Store needs is added to the machine's system
 trust store; on macOS it is the Security framework, which reads no such
 variable, so the CA must be trusted in the login or system keychain.
-Every setting is `SET LOCAL` in the same round trip as `BEGIN`, so a
-transaction-pooling proxy never carries one session's settings to another.
+Transaction-local settings (`search_path`, `synchronous_commit`,
+`lock_timeout`, `jit`, `plan_cache_mode`, `enable_seqscan`, and the lane
+keepalive `SET LOCAL` twin) are `SET LOCAL` in the same round trip as
+`BEGIN`, so a transaction-pooling proxy never carries them to another
+session ([`profile.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/profile.rs)).
+TCP keepalive GUCs otherwise use session `SET` piggybacked on the open check
+(`Full` before its `COMMIT`, where a session `SET` survives commit; `Light`
+after its `SELECT`) and on reopen's `read_backend` before its `SELECT`, on
+read as well as writable connections
+([`schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs),
+[`reopen.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs)).
+On a writable open these session `SET`s run inside `schema::check` before
+writable pooler detection (`probe_transaction_pooler`, or its deferred
+mount-probe check), so a transaction pooler that reuses a backend without
+reset may retain a session `SET` left by a connection; writable opens are
+refused once pooler detection identifies a transaction pooler, and lane
+`BEGIN` uses `SET LOCAL` so it leaves no session setting behind.
 
 A quarantine closes the session's ordinary connection (finding #3), and
 the server ends its backend: the client is dropped, its connection task
@@ -372,8 +388,8 @@ order, before the new connection serves anything:
 | --- | --- | --- |
 | 1. End the old backends | One message ends every recorded lost backend by pid and start (`pg_terminate_backend` bounded by `lock_timeout`, 30 s when unset), then reads the list of backends anew: one no longer listed is gone, also when it exited by itself before the signal. One whose start is unknown (the role could not read it) is never ended: the pid alone may name another client's backend | A backend not proven gone stays recorded and the reopen proceeds; a later `pass_lane` ends it before any resolution concludes "not committed". Only a lost reply fails the reopen |
 | 2. Read the new backend | The Store's generation, `pg_backend_pid()` and the backend start in one statement | a moved generation `Stale` |
-| 3. Take held keys again | The advisory keys of every intent the session still holds (`held_ops`: its live mounts) went with the old connection. They are taken again, all or none, in the statement a registration uses (`gc_lock_session`, generation and backend checked) | a refused key `Busy`, a moved generation `Stale`, a key on another backend (a transaction-pooling proxy) `Integrity`: the new connection is closed, the writer stays quarantined and the call fails. The intent rows were never touched, so they kept refusing removals and compaction |
-| 4. Release orphaned rows | Two kinds of intent row no caller will release: a mount whose admission reply was lost (it may have committed its row and never reached its caller), and an op whose release found the writer quarantined and could not be sent (its owner has closed; the closed connection gave its keys back, so it left `held_ops` and step 3 does not take them again). Each was recorded inside the turn that found it; its row is deleted by the owner release's generation-checked statement, by op id (token `reopen`). This step runs only when step 1 proved every closed connection's backend gone, so no admission `COMMIT` can land after the delete; otherwise every orphan waits for a later reopen | An orphan whose delete was answered is forgotten (a definite refusal leaves the row). One whose delete may not have run (a lost reply, its prepare's included) stays, with those not yet attempted, and the reopen fails. The delete names one op and is a no-op once the row is gone, so sending it at a later reopen never touches another op's row |
+| 3. Keep labels without keys | Every intent the session still holds (`held_ops`: its live mounts) lost its keys with the old connection. The op stays in `held_ops` with its key list emptied and its label row untouched: a mount after reconnect is a label without a lock. Its live label row still refuses removals and compaction, and every publishing write checks its own label; `gc_release` finds the op by `holds_op`, sends no unlock for an empty key list, and deletes the row | No key is taken, so a key another session holds never refuses the reopen. A moved generation is caught at step 2 (`Stale`). A newly registered mount after the reconnect takes its own keys normally |
+| 4. Release orphaned rows | Two kinds of intent row no caller will release: a mount whose admission reply was lost (it may have committed its row and never reached its caller), and an op whose release could not be sent because its turn found the session quarantined (its owner has given it up, so it left `held_ops` as an orphan). Each was recorded inside the turn that found it; its row is deleted by the owner release's generation-checked statement, by op id (token `reopen`). This step runs only when step 1 proved every closed connection's backend gone, so no admission `COMMIT` can land after the delete; otherwise every orphan waits for a later reopen | An orphan whose delete was answered is forgotten (a definite refusal leaves the row). One whose delete may not have run (a lost reply, its prepare's included) stays, with those not yet attempted, and the reopen fails. The delete names one op and is a no-op once the row is gone, so sending it at a later reopen never touches another op's row |
 | 5. Prepare again | What the closed connection had prepared ahead of its use is prepared on the new one in one flight ([below](#statements-prepared-ahead)): on the writer a daemon's Commit statements (`prepare_mounts`) or those of a change of files (`prepare_sdk_writes`, #818 W4), on the mount admission peer, which reopens for itself, those of a mount and an owner release. A reader's are prepared at their next use | as any prepare |
 
 **Custody never straddles a reopen.** Every change to `held_ops` and the
@@ -381,10 +397,13 @@ orphans happens inside a writer turn, together with the statement that
 changes what the connection holds, and a reopen reads them inside its own
 turn, so a reopen never sees an op half registered or half released. A
 mount's one-message admission holds its op, or records it as an orphan,
-before its turn ends. A release takes the op from `held_ops` after the
-turn is ready (a reopen in that turn has taken its keys again, so the
-unlock gives back exactly that level) and puts it back, when the unlock
-gave nothing back, before the turn ends. A registration statement by
+before its turn ends. A release takes an op the session held from `held_ops`
+after the turn is ready and puts it back before the turn ends whenever its
+delete did not succeed (with its keys, or with its empty key list), so a
+refused release of an unkeyed label keeps the op tracked for `orphans`
+([`release.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/history/release.rs));
+it only restores an op this session already held, never inserting one it
+did not hold. A registration statement by
 statement (removal, Init, merge, compaction and a mount's fallback) takes
 its keys in one turn and writes its row in a second turn pinned to the
 connection that holds them (`Session::ready_pinned`, by the connection's
@@ -1037,9 +1056,9 @@ killed on another host or in a container blocks nothing:
   the next compaction such a label still refuses imports, mounts and removals,
   unless it is not marked uncertain and the caller can tell that its owner is
   dead, as on the same computer before a reboot.
-- Labels of mounts and merges stay: those sessions reopen and take their keys
-  again. Labels of removals stay too, and `done` labels as the operator's
-  audit.
+- Labels of mounts and merges stay: their sessions reopen and keep the labels in
+  `gc_intent` without taking advisory keys again ([Writer reopen](#writer-reopen)).
+  Labels of removals stay too, and `done` labels as the operator's audit.
 - The rows go with one `TRUNCATE ... CONTINUE IDENTITY`, so no operation id is
   used twice. A reader that holds one of the tables longer than `lock_timeout`
   makes the call `Busy`, and neither labels nor rows have changed.
@@ -1109,9 +1128,10 @@ a review finding, fixed by the token.) After a
 stale or refused delete it gives nothing back and the session keeps the
 keys with the op, so a later release still can. A lost delete reply is
 `UnknownOutcome` and quarantines the session; a refused or lost unlock
-quarantines it too, while the release answers its delete, as before. Such
-an op has left `held_ops` inside the release's own turn, so no writer
-reopen takes its keys again ([Writer reopen](#writer-reopen)). A release
+quarantines it too, while the release answers its delete, as before. An op
+with an empty key list sends no unlock; its release deletes its row, or on a
+refused delete keeps the op in `held_ops` with no keys so a later failed
+release can still hand it to `orphans` ([Writer reopen](#writer-reopen)). A release
 whose turn finds the writer quarantined, and whose reopen fails or is
 refused, sends nothing: its op leaves `held_ops` and its row becomes an
 orphan the next reopen deletes. So does a release whose flight quarantined
@@ -1586,9 +1606,9 @@ is lent for a file's bytes need not be the one that located the file.
 | --- | --- |
 | [`mount_pipeline.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_session/mount_pipeline.rs) | the random equivalence and edge cases above; a mount racing a compaction or a project removal on another session is never both admitted; two sessions mounting one Branch are both admitted; a backend terminated while the insert waits on a table lock is an unknown outcome with no row and no key, and the session refuses further calls; an insert reaching the lock timeout gives its keys back and the fallback reports `Busy`; a release whose delete the server refuses keeps its row and keys, and the next release frees both in one round trip; a release whose generation moves after its delete gives its keys back; a `BEGIN` batch that meets the lock timeout answers `Busy` within about the lock timeout, with no row and no key; a `BEGIN` batch cancelled while it waits (`57014`) falls back once and the mount is admitted when the lock goes |
 | [`reader_idle.rs`](../../../../engine/crates/layerfs-store-service/tests/postgresql/reader_idle.rs) | the pool reader's idle check at checkout: under the threshold no check query is sent; past it, a reset path and a silently dead backend both get the demand a fresh reader, the second within the 5 s bound; a reader silent past the threshold is checked at its next checkout |
-| [`fault_drop.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_drop.rs), [`fault_kill.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_kill.rs) | a dropped connection, and a terminated backend, at every step of a repeated mount and of an unmount (`support/mount_sweep.rs`): an answered mount holds its row and three keys (unless the backend ended after every reply); an answered unmount left neither; a failed call whose service still works left nothing (a mount) or kept both (an unmount); an unknown one closed the writer's connection, so no key, at most its row, and the next call reopened the writer (at most once): a mount's row is released by the reopen, an unmount's row is kept, and the old backend has ended; a backend terminated after every reply of a mount loses its keys, which the reopen takes again; a fresh service mounts; no backend is left in a transaction |
+| [`fault_drop.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_drop.rs), [`fault_kill.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_kill.rs) | a dropped connection, and a terminated backend, at every step of a repeated mount and of an unmount (`support/mount_sweep.rs`): an answered mount holds its row and three keys (unless the backend ended after every reply); an answered unmount left neither; a failed call whose service still works left nothing (a mount) or kept both (an unmount); an unknown one closed the writer's connection, so no key, at most its row, and the next call reopened the writer (at most once): a mount's row is released by the reopen, an unmount's row is kept, and the old backend has ended; a backend terminated after every reply of a mount loses its keys, which the reopen does not take again; a fresh service mounts; no backend is left in a transaction |
 | [`reopen.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/reopen.rs) | Writer sessions reopen independently of the mount that lost its reply. Its Commit stays terminal. An independent writer preserves the history chain. |
-| [`races.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/races.rs), [`orphan_release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/orphan_release.rs), [`writer_reopen_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/store_service_cases/writer_reopen_sweep.rs), [`control_reader.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/control_reader.rs) | Racing calls preserve mount keys. Faults across writer reopen keep live holders and never replay on a broken mount. A server restart leaves that mount terminal. |
+| [`races.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/races.rs), [`orphan_release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/orphan_release.rs), [`writer_reopen_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/store_service_cases/writer_reopen_sweep.rs), [`control_reader.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/control_reader.rs) | Racing calls keep live mount labels across a reopen without retaking keys. Faults across writer reopen keep live holders and never replay on a broken mount. A server restart leaves that mount terminal. |
 | [`custody.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/custody.rs), [`lost_backend.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/lost_backend.rs), [`one_call.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/one_call.rs) | Lost backend evidence and mount admission survive a second fault. Tests requiring server control need an isolated PostgreSQL container. |
 | [`release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/release.rs) | A release whose flight prepares its statements and loses the prepare's reply quarantines the writer with nothing sent; its row is an orphan the next reopen deletes (keys gone, compaction admitted) |
 
@@ -2443,7 +2463,7 @@ write transaction when upgraded; 1, 1, 0 when current.
 
 - **Dedicated lazy admission connection (Option C).** A writable `Session` opens a dedicated `admission_peer` connection lazily on `prepare_mount_writes` (daemon open) or first mount admission (`Session::mount_session`). Workspace mount snapshots (`branch_snapshot_with_stack_name`, `branch_snapshot_named`), mount registration (`gc_register_mount`, `gc_register(Mount)`), and mount owner release (`gc_release`) run on that peer, so mounting or unmounting a Workspace never queues behind an unrelated publication write in the main writer's in-process `Admission` FIFO. Short-lived CLI/SDK opens that never mount open zero extra connections (`store.open` stays `[1, 1, 1, 1]`). Non-mount intents (`init`, `merge`, `removal`, `compaction`) stay on the main publication writer.
 - **What stays on the writer.** A Commit's head read (`branch_snapshot`) runs on the writer, never the peer: it does not queue behind a mount, and a quarantined writer reopens (ending its lost backends) before it reads. `prepare_mount_writes` prepares it on the writer first, so a daemon's `store.prepare` is `[1, 2, 1, 2]` (the writer's prepare flight, then the peer's connect and its backend read with the mount prepares) and every Commit pin is unchanged.
-- **The peer is a session of its own.** The writer's reopen reopens only the writer. A quarantined peer reopens in its own next turn (a mount, an unmount or a mount snapshot), within its own one-call budget: that is when its mount keys are taken again and its orphans deleted. Until then the mount rows keep refusing removals and compaction. A peer that cannot reopen (a key it cannot take again, a refused connection) fails only mount calls; the writer's Commits go on. The peer's connection is opened with no lock held, so a slow connect never stalls the writer's calls that look for the peer.
+- **The peer is a session of its own.** The writer's reopen reopens only the writer. A quarantined peer reopens in its own next turn (a mount, an unmount or a mount snapshot), within its own one-call budget: its orphans are deleted then, and its held mounts stay labels without locks (no keys taken again). A reconnecting peer never waits on a key held elsewhere, and a peer that cannot reconnect (a refused or failed connection) fails only mount calls; healthy Commits go on and never wait for the peer's dial. Until reconnect the mount rows keep refusing removals and compaction. The peer's connection is opened with no lock held, so a slow connect never stalls the writer's calls that look for the peer.
 - **Bounded `lock_timeout` on owner release.** `history/release.rs` wraps `gc_intent_release_owner` in a single-flight pipelined `READ COMMITTED` transaction with `SET LOCAL synchronous_commit`, `SET LOCAL lock_timeout`, and `layerfs.attempt`, followed by `COMMIT` and `mount/unlock.sql` (still 1 round trip). An operator lock on `gc_intent` or `history_meta` returns `HistoryError::Busy` (`55P03`) within `lock_timeout_ms` without quarantining the session; `set_config('layerfs.released', ..., false)` rolls back on abort so session advisory keys remain held. Reopen orphan cleanup (`session/reopen.rs::release_orphans`) uses the same bounded transaction. On a new connection the delete is first prepared under `lock_timeout` too, since parsing it locks `gc_intent`. A `Busy` keeps that orphan and the ones after it for a later reopen, and the reopen goes on rather than failing, so an operator lock never holds the session quarantined. The reopen's re-prepare (`prepare_again`) is bounded the same way; a statement it could not prepare is prepared at its first use.
 - **Publication contract.** `Storage::publish`, and a separate history write without a label, never read `gc_intent`: verified at runtime by holding `ACCESS EXCLUSIVE` on it and checking `pg_stat_user_tables` scan deltas. A fused Commit names the table even without a label, so that lock refuses it `Busy` within `lock_timeout`, also on a session that has not prepared it yet. A compaction takes it only for its short swap, with every other table a fused Commit names; an operator's `VACUUM FULL` may hold it for long. Preparing ahead (`Session::prepare`) gives up after the same limit and leaves each statement to its first use. A held write reads one row of it, its own label's, by its key, and waits for no ordinary lock on the table or the row: verified beside a session that has updated every row and not committed.
 

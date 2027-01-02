@@ -14,15 +14,14 @@
 //! * R1 (keys before scan), two forms: the statement-by-statement
 //!   registration's second turn must not insert its row on the reopened
 //!   connection, which holds none of the keys the first turn took; and a
-//!   refused one message's unlock must not run on the reopened connection,
-//!   where it would drop the level another live mount's keys were taken
-//!   again at.
+//!   refused one message's release must leave no key held on the reopened
+//!   connection after the labels are released.
 //! * R2: a release whose reply is lost must not leave its keys held on the
 //!   new backend with no owner: once everything is released, compaction is
 //!   admitted.
 //! * R3: a mount whose reply is lost after its `COMMIT` is an orphan the
 //!   reopen (or the next one) deletes; a mount admitted just before its
-//!   backend ended keeps its keys on the reopened connection.
+//!   backend ended keeps its label without a key on the reopened connection.
 //!
 //! R2 and R3 are the closest tests the proxy can force: in the code before
 //! the fix the custody change came right after the turn ended, with no SQL
@@ -149,10 +148,10 @@ fn r1_a_registration_second_turn_never_runs_on_the_reopened_connection() {
 /// merge in the project, on a session of its own, makes A's one-message
 /// mount of `a` refuse at its insert with its keys held (Holding), so the
 /// one message gives them back in a later turn. A's message is held, B1 is
-/// terminated, a queued read reopens on B2 and takes M's keys again; then
-/// A's unlock runs. Before the fix it ran on B2 and dropped the only level
-/// B2 holds, M's; after it, the unlock is pinned to B1's connection, which
-/// gave A's keys back when it closed, and sends nothing.
+/// terminated, a queued read reopens on B2 with no keys; then
+/// A's unlock runs, pinned to B1's connection (M's label keeps
+/// removal refused). The unlock gave A's keys back when it closed,
+/// and sends nothing.
 #[test]
 fn r1_b_a_refused_admission_never_unlocks_on_the_reopened_connection() {
     let Some(rig) = rig2("wr2_r1b") else {
@@ -199,10 +198,9 @@ fn r1_b_a_refused_admission_never_unlocks_on_the_reopened_connection() {
     );
     assert!(rows.is_empty(), "A wrote nothing: {rows:?}");
     assert_eq!(m_rows, vec!["live".to_owned()], "M is still mounted");
-    assert_eq!(
-        after, keys,
-        "M is live but its keys are no longer held on the reopened backend {b2}"
-    );
+    assert!(after.is_empty(), "M is a label without a key on {b2}");
+    assert_ne!(compact(&rig.store), "Ok", "label refuses compaction");
+    assert_ne!(remove(&rig.store, "a"), "Ok", "label refuses removal");
     history(&other).gc_release(&busy.op_id).unwrap();
     if let layerfs_persistence::Handles::Postgres(other) = other {
         other.close();
@@ -215,8 +213,8 @@ fn r1_b_a_refused_admission_never_unlocks_on_the_reopened_connection() {
 /// R2 (closest test). Mounts X (Branch `a`) and Y (Branch `b`) are live.
 /// X's release message is held after the server ran it, a read is queued,
 /// and X's client is cut: the release's reply is lost and the writer is
-/// quarantined; the queued read reopens. X's keys must not be held on the
-/// new backend for nobody: only Y's are, and once Y is released nothing is
+/// quarantined; the queued read reopens and takes no keys again.
+/// Once Y is released nothing is
 /// and compaction is admitted.
 #[test]
 fn r2_a_lost_release_reply_leaves_no_ownerless_keys_after_a_queued_reopen() {
@@ -257,7 +255,7 @@ fn r2_a_lost_release_reply_leaves_no_ownerless_keys_after_a_queued_reopen() {
     assert!(answer.is_err(), "the release's reply was lost");
     assert!(queued.is_ok(), "the queued read reopened: {queued:?}");
     assert_ne!(b2, b1, "a new backend");
-    assert_eq!(held, y_keys, "only Y's keys on the reopened backend");
+    assert!(held.is_empty(), "no keys on the reopened backend");
     rig.history().gc_release(&y.op_id).unwrap();
     // The server ran X's delete before its reply was lost.
     assert!(x_rows.is_empty(), "X's row: {x_rows:?}");
@@ -323,10 +321,10 @@ fn r3_a_mount_lost_after_commit_is_an_orphan_the_queued_reopen_deletes() {
 /// R3, hold (closest test). A mount's message is held after the server
 /// admitted it; its backend is terminated and a read is queued; then the
 /// held replies arrive and the mount is admitted. The queued read's reopen
-/// must take the new mount's keys again: a live mount never ends up
-/// without its keys.
+/// leaves the new mount a live label without a key until
+/// its release.
 #[test]
-fn r3_b_a_mount_admitted_as_its_backend_ends_keeps_its_keys_after_the_reopen() {
+fn r3_b_a_mount_admitted_as_its_backend_ends_keeps_its_label_after_the_reopen() {
     let Some(rig) = rig2("wr2_r3_hold") else {
         return;
     };
@@ -361,7 +359,9 @@ fn r3_b_a_mount_admitted_as_its_backend_ends_keeps_its_keys_after_the_reopen() {
     match answer {
         Ok(true) => {
             assert_eq!(rows, vec!["live".to_owned()]);
-            assert_eq!(held, keys, "a live mount without its keys on B2 {b2}");
+            assert!(held.is_empty(), "label without a key on B2 {b2}");
+            assert_ne!(compact(&rig.store), "Ok", "label refuses compaction");
+            assert_ne!(remove(&rig.store, "a"), "Ok", "label refuses removal");
             rig.history().gc_release(&intent.op_id).unwrap();
         }
         other => panic!("the held replies arrived whole: {other:?}"),

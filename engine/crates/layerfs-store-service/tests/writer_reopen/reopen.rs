@@ -10,11 +10,9 @@
 //!   waited before the lane folds back, and the next Commit carries the
 //!   change once (head and tree read from a fresh service);
 //! * a Workspace mounted across the reopen keeps refusing `branch.remove`
-//!   and compaction, its keys are held again on the new backend, and its
-//!   unmount releases its row and keys;
-//! * a key the reopen cannot take again refuses the admission session's
-//!   reopen (it stays quarantined; the writer, which holds no mount key,
-//!   commits meanwhile, #862) until it is free;
+//!   and compaction as a label without a key, and its
+//!   unmount releases its row;
+//! * a key held elsewhere does not refuse the admission session's reopen;
 //! * a mount whose reply was lost after its `COMMIT` leaves a row the next
 //!   call's reopen deletes, so compaction is admitted again;
 //! * a reopen against a server that is down fails and stays quarantined;
@@ -26,7 +24,7 @@ use crate::adversary;
 use crate::fault_proxy;
 
 use adversary::{
-    commit, verdict, wait_until, write, Gate, Node, Service, TestStore, Verdict, CURSOR,
+    commit, tree_of, verdict, wait_until, write, Gate, Node, Service, TestStore, Verdict, CURSOR,
 };
 use fault_proxy::{Fault, FaultProxy};
 use layerfs_history::{BranchId, HistoryError};
@@ -374,7 +372,7 @@ fn a_commit_cut_before_the_server_commits_stays_unpublished_across_the_reopen() 
 }
 
 #[test]
-fn a_mount_kept_across_the_reopen_keeps_its_row_and_keys() {
+fn a_mount_kept_across_the_reopen_keeps_its_row_without_keys() {
     let Some(rig) = rig("reopen_mounts") else {
         return;
     };
@@ -401,16 +399,13 @@ fn a_mount_kept_across_the_reopen_keeps_its_row_and_keys() {
     );
     assert_eq!(admission_call(&rig, b), Ok(true));
     assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
-    let keys = keys_by_backend(&rig);
-    assert_eq!(keys.len(), 1, "one backend holds keys: {keys:?}");
-    assert_ne!(keys[0].0, old_admission, "the new backend");
-    assert_eq!(keys[0].1, 4, "a's and b's keys are held again");
+    assert_eq!(keys_by_backend(&rig), vec![], "reopen takes no keys");
     assert_eq!(intent_rows(&rig.store, a), 1, "a's row stays");
     assert_eq!(remove(&rig.store, "a"), "MountsActive");
     assert_eq!(compact(&rig.store, 1), "MountsActive");
     rig.service.unmount(held);
     assert_eq!(intent_rows(&rig.store, a), 0, "a's row released");
-    assert_eq!(keys_by_backend(&rig)[0].1, 3, "a's Branch key released");
+    assert_eq!(keys_by_backend(&rig), vec![], "no key held or taken");
     rig.service.unmount(committer);
     assert_eq!(keys_by_backend(&rig), vec![], "no key left");
     assert_eq!(compact(&rig.store, 2), "Ok");
@@ -418,7 +413,7 @@ fn a_mount_kept_across_the_reopen_keeps_its_row_and_keys() {
 }
 
 #[test]
-fn a_key_that_cannot_be_taken_again_refuses_the_reopen() {
+fn a_key_held_by_another_does_not_refuse_the_reopen() {
     let Some(rig) = rig("reopen_key_refused") else {
         return;
     };
@@ -443,16 +438,24 @@ fn a_key_that_cannot_be_taken_again_refuses_the_reopen() {
     // The writer holds no mount key (#862): its reopen and Commit go on.
     committed(&workspace, "the writer's Commit");
     assert_eq!(reopens(&rig.service), 1, "the writer reopened");
-    // The admission session's reopen must take a's keys again: refused.
-    let refused = admission_call(&rig, a);
-    assert!(refused.is_err(), "the reopen is refused: {refused:?}");
-    assert_eq!(reopens(&rig.service), 1, "no admission reopen");
+    // A reconnect takes no keys again: the reopen works while admin holds a's key.
+    assert_eq!(admission_call(&rig, a), Ok(true), "the reopen works");
+    assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
+    assert_eq!(keys_by_backend(&rig), vec![], "no key retaken");
     assert_eq!(intent_rows(&rig.store, a), 1, "a's row stays");
     admin
         .query_one("SELECT pg_advisory_unlock($1)", &[&exclusive])
         .unwrap();
-    assert_eq!(admission_call(&rig, a), Ok(true), "the next call reopens");
-    assert_eq!(reopens(&rig.service), 2, "the admission session reopened");
+    assert_eq!(
+        remove(&rig.store, "a"),
+        "MountsActive",
+        "label refuses removal"
+    );
+    assert_eq!(
+        compact(&rig.store, 3),
+        "MountsActive",
+        "label refuses compaction"
+    );
     // Read through a fresh service's mount, which needs a's key free.
     assert!(landed(&rig.store, a, "/a", b"a\n"));
     rig.service.unmount(workspace);
@@ -576,5 +579,123 @@ fn two_commits_queued_when_the_writer_dies_reopen_once() {
     assert!(landed(&rig.store, b, "/b", b"b\n"));
     rig.service.unmount(wa);
     rig.service.unmount(wb);
+    rig.service.stop();
+}
+
+fn four_label_mounts(rig: &Rig) -> (Vec<BranchId>, Vec<BoundWorkspace>) {
+    let branches: Vec<_> = (0..4).map(|i| rig.store.fork(&format!("m{i}"))).collect();
+    let mounts = branches.iter().map(|b| rig.service.bind(*b)).collect();
+    (branches, mounts)
+}
+
+/// `m0`'s label is deleted before any reconnect: three live labels commit
+/// and land; `m0` is refused with files readable.
+fn three_land_one_refused(rig: &Rig, branches: &[BranchId], mounts: &[BoundWorkspace]) {
+    let sql = "DELETE FROM gc_intent WHERE scope_kind = 'branch' AND scope_id = $1";
+    let deleted = rig
+        .store
+        .admin()
+        .execute(sql, &[&branches[0].as_slice()])
+        .unwrap();
+    assert_eq!(deleted, 1, "one label deleted before reconnect");
+    let data: [&[u8]; 4] = [b"f0\n", b"f1\n", b"f2\n", b"f3\n"];
+    for (i, m) in mounts.iter().enumerate() {
+        write(m, &format!("/f{i}"), data[i]);
+    }
+    for m in &mounts[1..] {
+        committed(m, "live label commit");
+    }
+    let refused = verdict(&commit(&mounts[0]));
+    assert!(
+        matches!(refused, Verdict::Refused(_)),
+        "label-less Commit refused: {refused:?}"
+    );
+    assert_eq!(
+        tree_of(&mounts[0]).get("/f0"),
+        Some(&Node::File(b"f0\n".to_vec()))
+    );
+}
+
+#[test]
+fn four_idle_mounts_commit_by_label_after_key_connection_lost() {
+    let Some(rig) = rig("reopen_label_4m") else {
+        return;
+    };
+    let (branches, mounts) = four_label_mounts(&rig);
+    let holders = keys_by_backend(&rig);
+    assert_eq!(holders.len(), 1, "one mount key backend: {holders:?}");
+    kill(&rig.store, holders[0].0);
+    assert!(
+        alive(&rig.store, rig.writer),
+        "writer connection still healthy"
+    );
+    assert_eq!(
+        keys_by_backend(&rig),
+        vec![],
+        "keys died with mount backend"
+    );
+    three_land_one_refused(&rig, &branches, &mounts);
+    assert_eq!(reopens(&rig.service), 0, "no reopen served the Commits");
+    assert_eq!(admission_call(&rig, branches[1]), Ok(true));
+    assert_eq!(
+        keys_by_backend(&rig),
+        vec![],
+        "after reconnect: label without lock"
+    );
+    assert_eq!(remove(&rig.store, "m1"), "MountsActive");
+    assert_eq!(compact(&rig.store, 9), "MountsActive");
+    for m in mounts {
+        assert!(rig.service.try_unmount(m).is_ok());
+    }
+    for name in ["m0", "m1", "m2", "m3"] {
+        assert_eq!(remove(&rig.store, name), "Ok");
+    }
+    assert_eq!(compact(&rig.store, 10), "Ok");
+    rig.service.stop();
+}
+
+/// The same with a half-open connection (peer ended on server, its close
+/// notice held by the proxy as in `reader_idle`): healthy Commit does not wait.
+/// Guards #1889's existing non-waiting property (passes on `main` too); checks
+/// event order, not wall-clock time.
+#[test]
+fn healthy_commit_does_not_wait_on_half_open_mount_connection() {
+    let Some(rig) = rig("reopen_label_halfopen") else {
+        return;
+    };
+    let (branches, mounts) = four_label_mounts(&rig);
+    let peer = keys_by_backend(&rig)[0].0;
+    rig.proxy.arm(Some((0, Fault::Pause)));
+    kill(&rig.store, peer);
+    assert!(
+        rig.proxy.wait_fired(Duration::from_secs(10)),
+        "peer close held"
+    );
+    assert!(!alive(&rig.store, peer) && alive(&rig.store, rig.writer));
+    assert_eq!(keys_by_backend(&rig), vec![]);
+    // Event order: all three healthy Commits (and the refused one) finish while
+    // the proxy's Pause still holds the peer's close (30 s proxy hold cap; 20 s
+    // bounded hang guard). release/disarm run only after they completed.
+    std::thread::scope(|scope| {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let rig_ref = &rig;
+        let branches_ref = &branches;
+        let mounts_ref = &mounts;
+        scope.spawn(move || {
+            three_land_one_refused(rig_ref, branches_ref, mounts_ref);
+            let _ = done_tx.send(());
+        });
+        match done_rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("worker panicked before completing")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("healthy Commits still waiting after 20 s with peer Pause active")
+            }
+        }
+    });
+    rig.proxy.release();
+    rig.proxy.disarm();
     rig.service.stop();
 }

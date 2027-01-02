@@ -15,7 +15,8 @@
 //!   keys on the admission backend (since #866, #862 Option C: the
 //!   dedicated mount admission peer the first bind opens, as in
 //!   `support/fault/mount_sweep.rs`), or, after a kill that came once every
-//!   reply arrived, the row (the reopen takes the keys again);
+//!   reply arrived, the row (no keys after reopen, or its 3 keys when the
+//!   armed bind itself reopened and re-admitted on the new backend);
 //! * a refusal on a writer that needed no reopen leaked nothing;
 //! * a refusal whose writer was reopened (an unknown outcome) closed the old
 //!   connection, which holds no key, and the reopen deleted the row of the
@@ -108,6 +109,7 @@ struct Run {
     rows: i64,
     keys: i64,
     rebound: bool,
+    reopens_before: u64,
     reopens: u64,
     writer_alive: bool,
     /// Rows and every proxied backend's keys after the next bind and close.
@@ -157,6 +159,10 @@ fn run(store: &TestStore, proxy: &FaultProxy, name: &str, target: Option<(u64, F
     };
     // The same service binds again (reopening a quarantined writer once),
     // with the armed Workspace still bound.
+    let reopens_before = (service.service.opened.session_diagnostics(None))
+        .unwrap()
+        .unwrap()
+        .reopens;
     let rebound = match bind_named(&service, name) {
         Ok(other) => service.try_unmount(other).is_ok(),
         Err(_) => false,
@@ -182,6 +188,7 @@ fn run(store: &TestStore, proxy: &FaultProxy, name: &str, target: Option<(u64, F
         rows: rows_now,
         keys: keys_now,
         rebound,
+        reopens_before,
         reopens,
         writer_alive,
         rows_after: rows(store, name),
@@ -197,13 +204,14 @@ fn run(store: &TestStore, proxy: &FaultProxy, name: &str, target: Option<(u64, F
 /// Checks one run's invariants; returns its state label.
 fn check(store: &TestStore, name: &str, run: &Run) -> &'static str {
     let label = format!(
-        "{name}: fired {:?}, error {:?}, rows {}, keys {}, rebound {}, reopens {}, \
-         writer alive {}, after: rows {} keys {}",
+        "{name}: fired {:?}, error {:?}, rows {}, keys {}, rebound {}, reopens before {}, \
+         reopens {}, writer alive {}, after: rows {} keys {}",
         run.window.fired,
         run.error,
         run.rows,
         run.keys,
         run.rebound,
+        run.reopens_before,
         run.reopens,
         run.writer_alive,
         run.rows_after,
@@ -232,7 +240,15 @@ fn check(store: &TestStore, name: &str, run: &Run) -> &'static str {
             let killed = run.window.fired.as_ref().and_then(|fired| fired.killed);
             assert_eq!(killed, Some(true), "{label}: only a later kill");
             assert_eq!((run.rows, run.keys), (1, 0), "{label}: the row stays");
-            assert_eq!(after, (1, 3), "{label}: the keys are taken again");
+            assert_eq!(
+                after,
+                if run.reopens_before == 1 {
+                    (1, 3)
+                } else {
+                    (1, 0)
+                },
+                "{label}: exact rows and keys by reopens_before"
+            );
             "bound, then killed"
         }
         (false, false) => {

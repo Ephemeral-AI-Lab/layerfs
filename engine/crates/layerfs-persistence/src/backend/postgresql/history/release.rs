@@ -19,6 +19,7 @@
 //! | ok | ran, row already gone | ok | one row per key | `Ok` | given back |
 //! | ok | stale (generation moved) | ok | no row | `StaleStore` | kept with the op |
 //! | ok | `55P03` / definite SQLSTATE | rolled back | no row | `Busy` / that refusal | kept with the op |
+//! | ok | `55P03` / definite SQLSTATE, keyless op | rolled back | not sent (0 keys) | `Busy` / that refusal | none; op kept in `held_ops` |
 //! | definite SQLSTATE | no-op (attempt false) | ok | no row | that refusal | kept with the op |
 //! | ok | ran | definite SQLSTATE | no row | that refusal | kept with the op |
 //! | ok | ran | ok | refused, 0 rows, or reply lost | `Ok` | unknown: quarantined |
@@ -30,7 +31,7 @@ use super::super::session::attempt::nonce;
 use super::statements;
 use crate::backend::error::{BackendError, TRANSACTION_POOLED};
 use crate::backend::postgresql::session::{
-    connection::{Session, SessionKey, State},
+    connection::{Session, State},
     pipeline::{count_transaction, Refusal, Reply, Request},
     rows,
 };
@@ -50,9 +51,8 @@ pub(crate) fn unlock_sql(schema: &str) -> String {
 }
 
 fn delete_sql(schema: &str) -> Result<String, BackendError> {
-    statements::bare("gc_intent_release_owner")
-        .map(|sql| sql.replace("{s}", schema))
-        .ok_or(BackendError::Integrity)
+    let sql = statements::bare("gc_intent_release_owner").ok_or(BackendError::Integrity)?;
+    Ok(sql.replace("{s}", schema))
 }
 
 fn begin_sql(session: &Session, attempt: &str) -> String {
@@ -73,21 +73,19 @@ fn begin_sql(session: &Session, attempt: &str) -> String {
 pub(crate) struct Released {
     /// The delete's answer, as the statement-by-statement release gave it.
     pub(crate) answer: Result<(), HistoryError>,
-    /// Whether the session still holds the op's keys (the unlock gave
-    /// nothing back): the caller keeps them with the op.
+    /// Whether the op stays in `held_ops` for a later release (its delete did
+    /// not succeed): the caller keeps its keys and op there.
     pub(crate) kept: bool,
 }
 
 /// Sends one owner release of `op_id` (see the module documentation), with
-/// the unlock of the keys this session holds for it. The op is taken from
-/// `held_ops` inside the release's own writer turn, after the session is
-/// ready (a reopen there took its keys again), and put back there when the
-/// unlock gave nothing back, before the turn ends: no reopen sees the op
-/// half released. A turn refused on a quarantined writer sends nothing; the
-/// closed connection gave the op's keys back, so the op leaves `held_ops`
-/// (no reopen takes them again) and its row, which its owner has given up,
-/// is an orphan the next reopen deletes (`session/reopen.rs`). `Err` only
-/// when nothing was sent.
+/// the unlock of the keys this session holds for it (none when its key list
+/// is empty). The op is taken from `held_ops` inside the release's own writer
+/// turn, after the session is ready, and put back there before the turn ends
+/// whenever its delete did not succeed: no reopen sees the op half released.
+/// A turn refused on a quarantined writer sends nothing; the op leaves
+/// `held_ops` and its row, which its owner has given up, is an orphan the next
+/// reopen deletes (`session/reopen.rs`). `Err` only when nothing was sent.
 pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, BackendError> {
     release_inner(session, op_id, false)
 }
@@ -144,7 +142,8 @@ fn release_inner(
             orphaned(session, op_id);
             return Err(error);
         }
-        let keys: Vec<SessionKey> = session.take_op(op_id).unwrap_or_default();
+        let taken = session.take_op(op_id);
+        let (held_before, keys) = (taken.is_some(), taken.unwrap_or_default());
         let (ids, modes): (Vec<i64>, Vec<bool>) = keys.iter().copied().unzip();
         let expected_pid = session.backend_pid.load(Ordering::SeqCst);
         let delete_params: [&(dyn ToSql + Sync); 4] = [&op, &expected, &token, &attempt];
@@ -185,7 +184,7 @@ fn release_inner(
             }
             Err(_) => true,
         };
-        if kept && !keys.is_empty() {
+        if kept && held_before {
             session.hold_op(*op_id, keys);
         }
         released
@@ -200,13 +199,8 @@ fn release_inner(
 /// batch was refused (no transaction began), else whether both its delete and
 /// its `COMMIT` answered (a failed delete's `COMMIT` rolls it back).
 fn ended(replies: &[Result<Reply, Refusal>]) -> Option<bool> {
-    match replies.first()? {
-        Ok(_) => Some(matches!(
-            (replies.get(1), replies.get(2)),
-            (Some(Ok(_)), Some(Ok(_)))
-        )),
-        Err(_) => None,
-    }
+    let ok = replies.first()?.is_ok();
+    ok.then(|| matches!((replies.get(1), replies.get(2)), (Some(Ok(_)), Some(Ok(_)))))
 }
 
 /// Deletes one orphaned intent row on an already-locked connection state
@@ -393,7 +387,7 @@ fn decide(
     // session's own backend a `released = false` key was not held, so
     // nothing of it is held either way: only the backend decides.
     let (kept, pooled) = match (keys, unlock_reply) {
-        (0, _) => (Some(false), false),
+        (0, _) => (Some(answer.is_err()), false),
         (_, Some(Ok(Reply::Rows(found)))) if found.is_empty() && answer.is_err() => {
             (Some(true), false)
         }

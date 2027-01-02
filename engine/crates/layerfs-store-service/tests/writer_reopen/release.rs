@@ -99,3 +99,82 @@ fn a_release_whose_prepare_reply_is_lost_leaves_an_orphan_the_reopen_deletes() {
     assert_eq!(compact(&rig.store), "Ok", "compaction admitted");
     rig.handles.close();
 }
+
+/// After a reconnect (op kept in `held_ops` with no keys), an unmount refused
+/// by a lock timeout and then cut off leaves no label once the session is back:
+/// `release_inner` put it back, `orphaned` moved it to `orphans`, and the next
+/// reopen's `release_orphans` deleted its label (no later `gc_release` of it).
+#[test]
+fn unmount_refused_then_cut_leaves_no_label_once_session_back() {
+    use testerwr as tw;
+    let Some(rig) = tw::rig_with("slim_rel_cut", 200) else {
+        return;
+    };
+    let (a, b) = (rig.store.fork("a"), rig.store.fork("b"));
+    let leaving = rig.service.bind(a);
+    let holders = tw::key_holders(&rig);
+    assert_eq!(holders.len(), 1);
+    tw::kill(&rig.store, holders[0].0);
+    assert_eq!(tw::key_holders(&rig), vec![], "keys died with peer");
+    let conns_before = rig.proxy.pids().len();
+    assert_eq!(tw::admission_call(&rig, a), Ok(true));
+    assert_eq!(tw::reopens(&rig.service), 1, "mount session reconnected");
+    assert_eq!(tw::key_holders(&rig), vec![], "label without a lock");
+
+    let sql = "SELECT op_id FROM gc_intent WHERE scope_kind = 'branch' AND scope_id = $1";
+    let raw: Vec<u8> = rig
+        .store
+        .admin()
+        .query_one(sql, &[&a.as_slice()])
+        .unwrap()
+        .get(0);
+    let op: [u8; 16] = raw.try_into().unwrap();
+
+    // 1. Lock timeout on the label row refuses the release; op stays held.
+    let mut locker = rig.store.admin();
+    locker.batch_execute("BEGIN").unwrap();
+    locker
+        .query_one(
+            "SELECT 1 FROM gc_intent WHERE op_id = $1 FOR UPDATE",
+            &[&op.as_slice()],
+        )
+        .unwrap();
+    let history = rig.service.service.store.history();
+    let refused = history.gc_release(&op);
+    assert!(
+        matches!(refused, Err(layerfs_history::HistoryError::Busy)),
+        "{refused:?}"
+    );
+    assert_eq!(tw::rows(&rig.store, a), (1, 0), "refused delete kept label");
+
+    // 2. Cut off with reconnect refused: `orphaned` notes the op only because
+    // the refused release put it back in `held_ops`.
+    let all_pids: Vec<i32> = rig.proxy.pids()[conns_before..]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    let live: Vec<i32> = all_pids
+        .into_iter()
+        .filter(|pid| tw::alive(&rig.store, *pid))
+        .collect();
+    assert_eq!(live.len(), 1, "one live reconnected peer: {live:?}");
+    rig.gate.refuse(true);
+    tw::kill(&rig.store, live[0]);
+    let cut = history.gc_release(&op);
+    assert!(cut.is_err(), "release on cut session refused: {cut:?}");
+    locker.batch_execute("ROLLBACK").unwrap();
+    rig.gate.refuse(false);
+
+    // 3. Session back via a snapshot of another Branch (never `gc_release(op)`):
+    // only `release_orphans` at reopen can delete `a`'s label.
+    assert_eq!(tw::admission_call(&rig, b), Ok(true), "session back");
+    assert_eq!(tw::reopens(&rig.service), 2);
+    assert_eq!(tw::rows(&rig.store, a), (0, 0), "no label left behind");
+    assert_eq!(tw::remove(&rig.store, "a"), "Ok", "label gone");
+    let _ = rig.service.try_unmount(leaving);
+    assert_eq!(compact(&rig.store), "Ok");
+    assert_eq!(all_rows(&rig.store), 0);
+    rig.service.stop();
+    assert!(rig.store.no_open_transaction());
+}
