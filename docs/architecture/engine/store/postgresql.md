@@ -1369,16 +1369,16 @@ of a session's open
   name), the markers, the admission message's lock and insert statements
   and those of the separate path. A daemon opens it with its Store, any
   other service at its first mount, and no mount prepares anything itself.
-- **A pooled reader**, when it opens (at its first demand borrowed from the
-  pool, or after readiness for the prefilled idle reader,
+- **A pooled reader or `StoreService` control reader (index 0)**, when it
+  opens (at first use, or after readiness for the prefilled idle reader,
   `Store::prefill_reader`): what a demand for objects sends (the chain
-  locates, one of them with chunk groups, the pack ranges and directories,
-  the inode value blocks, `mount::reader_texts`), each in its fenced
-  autocommit form, in the message of the open's check. A read-only service
-  (`StoreService::open_postgres_read_only`, #819 P-A/P-B reads) opens the
-  same way when it is told the call it opens for, without the locate that
-  brings chunk groups (`mount::call_texts`), since a call never takes any. A
-  control reader that is not told prepares none.
+  locates, one of them with chunk groups, the pack ranges, heads, ranged and
+  classified reads, pack reads, and inode value blocks, `mount::reader_texts`),
+  each in its fenced autocommit form, in the message of the open's check. A
+  read-only service (`StoreService::open_postgres_read_only`, #819 P-A/P-B
+  reads) opens with `mount::call_texts` (the five base texts, without the
+  locate that brings chunk groups or the four extra object-read texts) when it
+  is told the call it opens for; if not told, it prepares none.
 
 A prepare changes nothing on the server: a refused one fails the open or the
 call whose flight it is, as its one attempt (in the message of a check it

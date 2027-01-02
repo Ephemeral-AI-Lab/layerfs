@@ -165,55 +165,59 @@ const SQLITE: &[Pin] = &[
 /// - #412: a search counts the names of the folders it reads together before
 ///   it lists them, so all ten go together: round trips `grep.tree_1k.cold`
 ///   32 → 30, `glob.tree.cold` 27 → 25.
+/// - #549 (PR 1): pre-preparing all 10 reader statements (5 base, carried_packs,
+///   and 4 extra read-path texts) inside the open-check flight on PostgreSQL
+///   control reader open removes 5 lazy prepares (−5 round trips, +1 prepare
+///   transaction on every `.cold` case; `.warm` and SQLite unchanged).
 const POSTGRESQL: &[Pin] = &[
     // probe stat.root: 18 trips
-    pin("stat.root.cold", NONE, [1, 16, 10, 0], NONE),
+    pin("stat.root.cold", NONE, [1, 11, 10, 1], NONE),
     pin("stat.root.warm", NONE, [0, 1, 1, 0], NONE),
     // probe stat.depth3: 50
-    pin("stat.depth3.cold", NONE, [1, 22, 16, 0], NONE),
+    pin("stat.depth3.cold", NONE, [1, 17, 16, 1], NONE),
     pin("stat.depth3.warm", NONE, [0, 1, 1, 0], NONE),
     // probe stat.depth7: 73
-    pin("stat.depth7.cold", NONE, [1, 26, 20, 0], NONE),
+    pin("stat.depth7.cold", NONE, [1, 21, 20, 1], NONE),
     pin("stat.depth7.warm", NONE, [0, 1, 1, 0], NONE),
     // probe read.small_depth3: 38
-    pin("read.small_depth3.cold", NONE, [1, 23, 17, 0], NONE),
+    pin("read.small_depth3.cold", NONE, [1, 18, 17, 1], NONE),
     pin("read.small_depth3.warm", NONE, [0, 1, 1, 0], NONE),
     // probe read.2000_lines: 32
-    pin("read.2000_lines.cold", NONE, [1, 20, 14, 0], NONE),
+    pin("read.2000_lines.cold", NONE, [1, 15, 14, 1], NONE),
     pin("read.2000_lines.warm", NONE, [0, 1, 1, 0], NONE),
     // probe read.lines_100_200: 30
-    pin("read.lines_100_200.cold", NONE, [1, 20, 14, 0], NONE),
+    pin("read.lines_100_200.cold", NONE, [1, 15, 14, 1], NONE),
     pin("read.lines_100_200.warm", NONE, [0, 1, 1, 0], NONE),
     // probe list.root: 18
-    pin("list.root.cold", NONE, [1, 17, 11, 0], NONE),
+    pin("list.root.cold", NONE, [1, 12, 11, 1], NONE),
     pin("list.root.warm", NONE, [0, 1, 1, 0], NONE),
     // probe list.dir_100: 33
-    pin("list.dir_100.cold", NONE, [1, 23, 17, 0], NONE),
+    pin("list.dir_100.cold", NONE, [1, 18, 17, 1], NONE),
     pin("list.dir_100.warm", NONE, [0, 1, 1, 0], NONE),
     // probe glob.dir_100: 30
-    pin("glob.dir_100.cold", NONE, [1, 21, 15, 0], NONE),
+    pin("glob.dir_100.cold", NONE, [1, 16, 15, 1], NONE),
     pin("glob.dir_100.warm", NONE, [0, 1, 1, 0], NONE),
     // probe glob.tree: 23
-    pin("glob.tree.cold", NONE, [1, 25, 19, 0], NONE),
+    pin("glob.tree.cold", NONE, [1, 20, 19, 1], NONE),
     pin("glob.tree.warm", NONE, [0, 1, 1, 0], NONE),
     // probe grep.one_file_dir: 23
-    pin("grep.one_file_dir.cold", NONE, [1, 20, 14, 0], NONE),
+    pin("grep.one_file_dir.cold", NONE, [1, 15, 14, 1], NONE),
     pin("grep.one_file_dir.warm", NONE, [0, 1, 1, 0], NONE),
     // probe grep.tree_1k: 78
-    pin("grep.tree_1k.cold", NONE, [1, 30, 24, 0], NONE),
+    pin("grep.tree_1k.cold", NONE, [1, 25, 24, 1], NONE),
     pin("grep.tree_1k.warm", NONE, [0, 1, 1, 0], NONE),
     // #1303: `project.stats` of the whole tree (not in the probe), the
     // level walk: a chunk of up to 256 folders reads their pages in one
     // demand and their names' inodes in one more, about one chunk per
     // level here. The ordered walk, two demands per folder window, took
     // 92 trips cold (80 statements), 74 warm, 93 hidden.
-    pin("stats.tree.cold", NONE, [1, 42, 30, 0], NONE),
+    pin("stats.tree.cold", NONE, [1, 37, 30, 1], NONE),
     pin("stats.tree.warm", NONE, [0, 13, 13, 0], NONE),
     // Markers present.
-    pin("hidden.stat.depth3.cold", NONE, [1, 22, 16, 0], NONE),
-    pin("hidden.list.dir_100.cold", NONE, [1, 21, 15, 0], NONE),
-    pin("hidden.stat.removed.cold", NONE, [1, 21, 15, 0], NONE),
-    pin("hidden.stats.tree.cold", NONE, [1, 43, 31, 0], NONE),
+    pin("hidden.stat.depth3.cold", NONE, [1, 17, 16, 1], NONE),
+    pin("hidden.list.dir_100.cold", NONE, [1, 16, 15, 1], NONE),
+    pin("hidden.stat.removed.cold", NONE, [1, 16, 15, 1], NONE),
+    pin("hidden.stats.tree.cold", NONE, [1, 38, 31, 1], NONE),
 ];
 
 const fn pin(case: &'static str, writer: Counts, control: Counts, workspace: Counts) -> Pin {

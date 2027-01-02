@@ -83,7 +83,8 @@ const NAMES: usize = 8;
 /// with waves of 512 serials: 39 and 30 (a wave over 1,024 fails the
 /// level walk's compile-time check against the storage reader's limit).
 const SQLITE_STATEMENTS: u64 = 37;
-const POSTGRESQL_ROUND_TRIPS: u64 = 28;
+// #549 (PR 1): 3 lazy prepares absorbed into the reader open-check flight (28 → 25).
+const POSTGRESQL_ROUND_TRIPS: u64 = 25;
 
 fn wide_chunks(mut store: Store) {
     let source = store.dir.join("source");

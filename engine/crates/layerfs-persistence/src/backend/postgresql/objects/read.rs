@@ -256,6 +256,11 @@ pub(crate) fn head_sql(schema: &str) -> String {
     format!("SELECT {HEAD_COLUMNS} FROM {schema}.pack p WHERE p.pack_id=$1")
 }
 
+/// The text of a single ranged pack body read (`SELECT substring(...)`).
+pub(crate) fn ranged_sql(schema: &str) -> String {
+    format!("SELECT substring(body FROM $2 FOR $3) FROM {schema}.pack WHERE pack_id=$1")
+}
+
 /// Exact ranges of one body: the body is stored uncompressed out of line
 /// (`STORAGE EXTERNAL`), so `substring` fetches only the chunks it covers.
 /// The descriptor and the body's head come in one statement; a read the
@@ -291,10 +296,7 @@ fn read_with<T>(
         return Err(PersistenceError::Malformed);
     }
     let head = &pack.head;
-    let ranged = format!(
-        "SELECT substring(body FROM $2 FOR $3) FROM {}.pack WHERE pack_id=$1",
-        tx.schema
-    );
+    let ranged = ranged_sql(tx.schema);
     acquire(descriptor, &mut |offset, bytes| {
         if let Some(held) = offset
             .checked_add(bytes.len())
@@ -303,7 +305,10 @@ fn read_with<T>(
             bytes.copy_from_slice(held);
             return Ok(());
         }
-        let from = i32::try_from(offset + 1).map_err(|_| PersistenceError::Malformed)?;
+        let from = offset
+            .checked_add(1)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or(PersistenceError::Malformed)?;
         let count = i32::try_from(bytes.len()).map_err(|_| PersistenceError::Malformed)?;
         let rows = tx.typed(&ranged, &[&id, &from, &count], 16)?;
         let slice: Vec<u8> = rows

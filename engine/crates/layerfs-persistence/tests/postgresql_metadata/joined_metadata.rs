@@ -106,10 +106,11 @@ fn only_a_locate_that_may_bring_groups_sends_the_statement_that_lends_them() {
     let ids: Vec<_> = absent.chain([file.id()]).collect();
     let (one, many) = (&ids[LOCATED_GROUP_OBJECTS..], &ids[..]);
     // One text each: the locate alone and with packs, ranges, values and
-    // directories; a mount's locate with groups, and a call's first read.
+    // directories; a mount's locate with groups, and a call's first read;
+    // plus the 4 object-read statements pre-prepared on mount/control readers (extra_call_texts, #549).
     for (session, handles, opened, expected) in [
         ("a writer", store.open(), 0, [1, 0, 1, 0, 0]),
-        ("a mount's reader", reader(None), 6, [0; 5]),
+        ("a mount's reader", reader(None), 10, [0; 5]),
         ("a call's session", reader(Some(&call)), 6, [0, 0, 1, 0, 0]),
     ] {
         let count = || handles.diagnostics().unwrap().prepares;
@@ -135,4 +136,41 @@ fn only_a_locate_that_may_bring_groups_sends_the_statement_that_lends_them() {
         }
         assert_eq!(prepared, expected, "{session}");
     }
+}
+
+/// Preparing more than `STATEMENT_CACHE` (256) distinct statements evicts the
+/// least-recently-used entry instead of clearing the entire cache.
+#[test]
+fn statement_cache_evicts_least_recently_used_entry() {
+    let Some(url) = url() else { return };
+    let store = Store::new(&url, "stmt_lru");
+    let handles = store.open();
+    let probe = |tag: usize| {
+        let sql = format!("SELECT {tag}::bigint");
+        layerfs_persistence::internals::postgresql_unit(&handles, |turn| turn.prepare(&[&sql]))
+            .unwrap();
+    };
+    let prepares = || handles.diagnostics().unwrap().prepares;
+    // Fill cache to 256 (0 is oldest, 1..=255 follow).
+    for i in 0..256 {
+        probe(i);
+    }
+    let after_fill = prepares();
+    // Touch 0 so 1 becomes least recently used.
+    probe(0);
+    assert_eq!(prepares(), after_fill, "hot entry 0 stays cached");
+    // Insert 256 -> must evict 1 only, keeping 0 and 2..=255.
+    probe(256);
+    assert_eq!(prepares(), after_fill + 1);
+    let before_hot = prepares();
+    probe(0);
+    probe(255);
+    assert_eq!(
+        prepares(),
+        before_hot,
+        "hot entries survive single eviction"
+    );
+    // Cold entry 1 was evicted and must prepare again.
+    probe(1);
+    assert_eq!(prepares(), before_hot + 1, "cold entry 1 was evicted");
 }

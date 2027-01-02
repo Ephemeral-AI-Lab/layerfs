@@ -60,10 +60,12 @@ const SQLITE: &[Pin] = &[
 ///   `grep.large.cold` 222 → 193, `grep.large.warm` 185 → 170.
 /// - #412: a search counts the names of the folders it reads together before
 ///   it lists them: round trips `grep.large.cold` 193 → 191.
+/// - #549 (PR 1): pipelined pre-prepare on control reader open (−5 cold round
+///   trips, +1 transaction; `.warm` pin kept at 170 within SPREAD = 8).
 const POSTGRESQL: &[Pin] = &[
-    pin("grep.large.cold", NONE, [1, 191, 185, 0], NONE),
+    pin("grep.large.cold", NONE, [1, 186, 185, 1], NONE),
     pin("grep.large.warm", NONE, [0, 170, 170, 0], NONE),
-    pin("glob.large.cold", NONE, [1, 21, 15, 0], NONE),
+    pin("glob.large.cold", NONE, [1, 16, 15, 1], NONE),
     pin("glob.large.warm", NONE, [0, 1, 1, 0], NONE),
 ];
 

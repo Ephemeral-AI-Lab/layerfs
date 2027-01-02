@@ -208,7 +208,7 @@ fn postgresql_damage_refuses_after_the_entries_before_it() {
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "{what}");
         set(&gone, lost);
     }
-    assert_eq!(asked, [24, 22, 40], "trips of the refused exports");
+    assert_eq!(asked, [20, 18, 35], "trips of the refused exports");
     export(Some(work), false).unwrap();
     check_tree(&source, &dest);
     fs::remove_dir_all(dir).unwrap();
@@ -305,10 +305,10 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
                     ("destination", t(dest.to_str().unwrap())),
                 ],
             );
-            assert_eq!(copied - before, 153, "isolated historical file.cp");
+            assert_eq!(copied - before, 150, "isolated historical file.cp");
             // The copy left these files' packs in the reader, so the lookup of
             // their lengths is the one trip that reading them together adds.
-            assert_eq!(total() - copied, 36, "export at the original commit");
+            assert_eq!(total() - copied, 35, "export at the original commit");
             return Ok(());
         }
         if tag == "single" {
@@ -321,7 +321,7 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
                     ("destination", t(dest.to_str().unwrap())),
                 ],
             );
-            assert_eq!(total() - before, 21, "single-file project.export");
+            assert_eq!(total() - before, 18, "single-file project.export");
             return Ok(());
         }
         ok(
@@ -343,12 +343,12 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
                 ],
             );
             let copied = total();
-            assert_eq!(exported - before, 240, "large project.export");
+            assert_eq!(exported - before, 235, "large project.export");
             assert_eq!(copied - exported, 3139, "large file.cp --from main");
         } else {
             assert_eq!(
                 exported - before,
-                21,
+                17,
                 "project.export on an open PostgreSQL Store"
             );
         }

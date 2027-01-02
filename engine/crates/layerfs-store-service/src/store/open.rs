@@ -444,13 +444,9 @@ fn open_postgres(
     let registry = observations.clone();
     let places: Arc<layerfs_storage::read::SharedPlaces> = Arc::default();
     let factory: crate::store::ReaderFactory = Arc::new(move |index| {
-        // #768: a Workspace reader (the control reader is index 0) prepares
-        // its mount statements in the message of its open's check: at the
-        // mount that opens it, or after readiness for the idle reader.
-        let opened = match index {
-            0 => PostgresHandles::open_read_only(&selection, &binding, cursor_key)?,
-            _ => PostgresHandles::open_reader(&selection, &binding, cursor_key, None)?,
-        };
+        // #768, #549: prepare reader statements in the open check flight for
+        // both pooled Workspace readers and PG control reader (index 0).
+        let opened = PostgresHandles::open_reader(&selection, &binding, cursor_key, None)?;
         // A reader reopens too: a read changes nothing on the server, so a
         // lost reply leaves no custody, and a reader whose connection
         // closed (a lost reply, a restart) serves its next call on a new
@@ -460,7 +456,8 @@ fn open_postgres(
         let session = opened.storage.clone();
         let stop = opened.storage.stopper();
         // The pool lends any of its readers to a demand, so they tell each
-        // other where files lie (#412). Reader 0 is not in the pool.
+        // other where files lie (#412). Reader 0 is not in the pool (its read
+        // entry points do not call `Fetch::doubt`).
         let mut storage = Storage::new(opened.storage)?;
         if index != 0 {
             storage = storage.sharing_places(places.clone());

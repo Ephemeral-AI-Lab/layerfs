@@ -4,6 +4,7 @@ pub(crate) mod alone;
 pub(crate) mod arriving;
 pub(crate) mod attempt;
 pub(crate) mod connection;
+pub(crate) mod diagnostics;
 pub(crate) mod driver;
 pub(crate) mod first;
 mod keepalive;

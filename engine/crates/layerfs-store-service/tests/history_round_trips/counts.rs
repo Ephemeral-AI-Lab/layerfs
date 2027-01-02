@@ -133,17 +133,19 @@ const SQLITE: &[Pin] = &[
 /// - #412: a read finds the caches the last call left: round trips
 ///   `blame.h100.warm` 22 → 6, `blame.h10.warm` 12 → 4, `revision.h100.warm`
 ///   48 → 22.
+/// - #549 (PR 1): pipelined pre-prepare on control reader open (−6 cold round
+///   trips, +1 transaction on each `.cold` case; `.warm` unchanged).
 const POSTGRESQL: &[Pin] = &[
     // probe blame.h10: 267 trips
-    pin("blame.h10.cold", NONE, [1, 38, 28, 0], NONE),
+    pin("blame.h10.cold", NONE, [1, 32, 28, 1], NONE),
     pin("blame.h10.warm", NONE, [0, 4, 4, 0], NONE),
     // probe blame.h100: 2,325
-    pin("blame.h100.cold", NONE, [1, 65, 55, 0], NONE),
+    pin("blame.h100.cold", NONE, [1, 59, 55, 1], NONE),
     pin("blame.h100.warm", NONE, [0, 6, 6, 0], NONE),
     // probe revision.h10 (appended at P0)
-    pin("revision.h10.cold", NONE, [1, 52, 38, 0], NONE),
+    pin("revision.h10.cold", NONE, [1, 46, 38, 1], NONE),
     // probe revision.h100: 3,890
-    pin("revision.h100.cold", NONE, [1, 92, 78, 0], NONE),
+    pin("revision.h100.cold", NONE, [1, 86, 78, 1], NONE),
     pin("revision.h100.warm", NONE, [0, 22, 22, 0], NONE),
 ];
 

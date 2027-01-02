@@ -25,12 +25,13 @@ use tokio_postgres::{
     Config,
 };
 
-/// Prepared statements kept per connection before the cache is cleared.
-const STATEMENT_CACHE: usize = 256;
+/// Prepared statements kept per connection before the least-recently-used entry is evicted.
+pub(super) const STATEMENT_CACHE: usize = 256;
 
 pub(crate) struct State {
     pub(crate) client: super::driver::Driver,
-    pub(super) statements: HashMap<String, Statement>,
+    pub(super) statements: HashMap<String, (Statement, u64)>,
+    pub(super) statement_clock: u64,
     pub(crate) quarantined: bool,
     pub(crate) work: SqlWork,
     /// The backend of the current connection as the open's check (or a
@@ -64,6 +65,7 @@ impl State {
         Self {
             client,
             statements: HashMap::new(),
+            statement_clock: 0,
             quarantined: false,
             work: SqlWork {
                 connects: 1,
@@ -115,16 +117,16 @@ impl State {
 
     /// One prepared statement for `sql`, prepared once per connection.
     pub(crate) fn statement(&mut self, sql: &str) -> Result<Statement, super::driver::Error> {
-        if let Some(statement) = self.statements.get(sql) {
+        let next = self.statement_clock.wrapping_add(1);
+        if let Some((statement, used)) = self.statements.get_mut(sql) {
+            self.statement_clock = next;
+            *used = next;
             return Ok(statement.clone());
         }
         self.work.prepares += 1;
         self.work.round_trips += 1;
         let statement = self.client.prepare(sql)?;
-        if self.statements.len() >= STATEMENT_CACHE {
-            self.statements.clear();
-        }
-        self.statements.insert(sql.to_owned(), statement.clone());
+        self.insert_statement(sql.to_owned(), statement.clone());
         Ok(statement)
     }
 
@@ -143,11 +145,19 @@ impl State {
         sqls: &[&str],
         begin: Option<&str>,
     ) -> Result<Vec<Statement>, super::driver::Error> {
-        // Resolve cached statements first: inserting may clear the cache.
-        let mut found: Vec<Option<Statement>> = sqls
-            .iter()
-            .map(|sql| self.statements.get(*sql).cloned())
-            .collect();
+        // Resolve cached statements first: inserting may evict a cold entry.
+        let mut found: Vec<Option<Statement>> = Vec::with_capacity(sqls.len());
+        for sql in sqls {
+            let next = self.statement_clock.wrapping_add(1);
+            let hit = if let Some((statement, used)) = self.statements.get_mut(*sql) {
+                self.statement_clock = next;
+                *used = next;
+                Some(statement.clone())
+            } else {
+                None
+            };
+            found.push(hit);
+        }
         let mut seen = HashSet::new();
         let missing: Vec<&str> = sqls
             .iter()
@@ -174,10 +184,7 @@ impl State {
             let reply = reply.map_err(|e| if index < sent { e } else { e.unsent() });
             match reply {
                 Ok(statement) => {
-                    if self.statements.len() >= STATEMENT_CACHE {
-                        self.statements.clear();
-                    }
-                    self.statements.insert(sql.to_owned(), statement.clone());
+                    self.insert_statement(sql.to_owned(), statement.clone());
                     prepared.insert(sql, statement);
                 }
                 Err(e) => {
@@ -624,6 +631,7 @@ impl Session {
             state: Mutex::new(State {
                 client: super::driver::Driver::Ordinary(client),
                 statements: HashMap::new(),
+                statement_clock: 0,
                 quarantined: false,
                 // The connection; the open's check reads the server version.
                 work: SqlWork {
@@ -886,6 +894,7 @@ impl Session {
             state: Mutex::new(State {
                 client: super::driver::Driver::Ordinary(client),
                 statements: HashMap::new(),
+                statement_clock: 0,
                 quarantined: false,
                 work: SqlWork {
                     connects: 1,
@@ -956,36 +965,5 @@ impl Session {
             }
         }
         Ok(peer)
-    }
-
-    pub(crate) fn diagnostics(&self) -> Result<SqlWork, BackendError> {
-        let mut work = {
-            let state = self.state.lock().map_err(|_| BackendError::Unknown)?;
-            let mut work = state.work;
-            work.connects += self.lane_work.connects.load(Ordering::Relaxed);
-            work.connect_ns += self.lane_work.connect_ns.load(Ordering::Relaxed);
-            work.probe_connects += self.lane_work.probe_connects.load(Ordering::Relaxed);
-            work.round_trips += self.lane_work.round_trips.load(Ordering::Relaxed);
-            work
-        };
-        if let Some(peer) = self.mount_session_if_open() {
-            work.accumulate(&peer.diagnostics()?);
-        }
-        // Under this lock a peer is either still listed (its lease has not
-        // dropped) or its work is in `publication_closed`, never both. The
-        // lock is held across each peer's own diagnostics, which may wait out
-        // a wave that peer is publishing (`run_ordered`); a lease that drops
-        // meanwhile waits too. Nothing under it waits for this lock, so it
-        // only delays. A poisoned lock still holds whole counters.
-        let closed = self
-            .publication_closed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        work.accumulate(&closed);
-        for peer in self.publication_sessions_open() {
-            work.accumulate(&peer.diagnostics()?);
-        }
-        drop(closed);
-        Ok(work)
     }
 }
