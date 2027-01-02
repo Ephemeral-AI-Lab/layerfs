@@ -170,6 +170,48 @@ fn a_recreated_name_drops_its_older_tombstone() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_create_distinguishes_host_capabilities_from_invalid_deployment() {
+    use layerfs_sandbox::lifecycle::{force_remove::local_host, serve::create};
+    use layerfs_sandbox::record::discovery::sandbox_dir;
+    use layerfs_sandbox::{NamespaceProvider, RuntimeError};
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = scratch("refusal", true);
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run = scratch("runtime", false);
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut host = local_host(&home, "t1").unwrap();
+    let directory = sandbox_dir(&host).unwrap();
+    let deploy = host.deploy.as_mut().unwrap();
+    deploy.sandbox = Some("namespaces".to_owned());
+    deploy.local_dir = Some(run.display().to_string());
+
+    // Leave the daemon unset so even a capable host stops before launch.
+    let refusal = create(&host, None, None).unwrap_err();
+    if !nix::unistd::geteuid().is_root() {
+        assert_eq!(refusal.code, "Unsupported", "{refusal:?}");
+    } else if let Err(RuntimeError::Unsupported(reason)) = NamespaceProvider::new(&run) {
+        assert_eq!(refusal.code, "Unsupported", "{refusal:?}");
+        assert!(refusal.message.contains(reason), "{refusal:?}");
+    } else {
+        assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
+    }
+    assert!(!directory.try_exists().unwrap());
+
+    // A bad runtime path must still be InvalidInput on every host.
+    let deploy = host.deploy.as_mut().unwrap();
+    deploy.sandbox = Some("process".to_owned());
+    deploy.local_dir = Some("relative".to_owned());
+    let refusal = create(&host, None, None).unwrap_err();
+    assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
+    assert!(refusal.message.contains("deploy.localDir relative"));
+    assert!(!directory.try_exists().unwrap());
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::remove_dir_all(&run).unwrap();
+}
+
 // Linux only: it deploys the `namespaces` runtime, which macOS refuses.
 #[cfg(target_os = "linux")]
 #[test]

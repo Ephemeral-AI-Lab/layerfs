@@ -59,8 +59,13 @@ fn deployed(
             "deploy.localDir is not configured; a native Sandbox needs it (the machine's run root)",
         )
     })?;
-    let runtime = native_runtime(root, backend)
-        .map_err(|error| refused("InvalidInput", format!("deploy.localDir {root}: {error}")))?;
+    let runtime = native_runtime(root, backend).map_err(|error| {
+        let code = match error {
+            crate::RuntimeError::Unsupported(_) => "Unsupported",
+            _ => "InvalidInput",
+        };
+        refused(code, format!("deploy.localDir {root}: {error}"))
+    })?;
     let executable = PathBuf::from(required(deploy.daemon.as_deref(), "daemon")?);
     Ok((runtime, backend, executable))
 }
