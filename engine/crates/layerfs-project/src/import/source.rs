@@ -30,19 +30,19 @@ pub(super) fn read_link(path: &Path, scanned: &Metadata) -> Result<Vec<u8>, Proj
     Ok(target.as_bytes().to_vec())
 }
 
-/// Refuses a backing whose files are the source or lie inside it.
+/// Refuses a Store folder that is the source or lies inside it.
 ///
-/// The placement is resolved through its links first, then each ancestor's
-/// host identity is compared with the source's, so a symlinked or otherwise
-/// aliased spelling of a directory inside the source is recognised. Nothing is
-/// begun or changed: a backing inside the source would both alter the source
-/// while it is read and be acquired as part of it.
-pub(super) fn outside_source(source: &Metadata, placement: &Path) -> Result<(), ProjectError> {
-    let mut ancestor = fs::canonicalize(placement)?;
+/// The folder is resolved through its links first, then each ancestor's host
+/// identity is compared with the source's, so a symlinked or otherwise aliased
+/// spelling of a directory inside the source is recognised. Nothing is begun
+/// or changed: a Store inside the source would both alter the source while it
+/// is read and be imported as part of it.
+pub(super) fn outside_source(source: &Metadata, folder: &Path) -> Result<(), ProjectError> {
+    let mut ancestor = fs::canonicalize(folder)?;
     loop {
         let metadata = fs::symlink_metadata(&ancestor)?;
         if metadata.dev() == source.dev() && metadata.ino() == source.ino() {
-            return Err(ProjectError::BackingInsideSource);
+            return Err(ProjectError::StoreInsideSource);
         }
         if !ancestor.pop() {
             return Ok(());

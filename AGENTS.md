@@ -112,7 +112,8 @@ Do not revive, extend, or restore any retired item (details and provenance in
   uncommitted work, pages still in the kernel cache included.
 - **No artificial caps:** Use indexed/backed state, bounded windows, streaming
   and backpressure (physical/format limits and explicit admission remain). Only
-  open-file and kernel-reference state is resident.
+  open-file and kernel-reference state is resident. Exception: a project import
+  keeps its list of files in memory, at most 1 GiB, and refuses a larger source.
 - **Automatic bounded reclamation** runs after release, during activity and
   idle time, and after a Commit's answer. Unmount skips what is queued and
   deletes the whole overlay. Neither deletes global history.

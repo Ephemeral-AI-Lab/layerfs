@@ -558,7 +558,7 @@ pub(super) fn on_sqlite(label: &str, run: Scenarios) -> Vec<Measured> {
     let handles =
         SqliteHandles::create(config.clone(), StoragePolicy::frozen_default(), &catalog()).unwrap();
     let storage = Storage::new(handles.storage.clone()).unwrap();
-    let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+    let branch = initialize(&dir, &storage, &handles.history);
     drop(storage);
     let sealed = handles.seal().unwrap();
     let config = PersistenceConfig::sqlite(&sealed.path)
@@ -581,7 +581,7 @@ pub(super) fn on_postgresql(label: &str, tag: &str, run: Scenarios) -> Option<Ve
             PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &catalog())
                 .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+        let branch = initialize(&dir, &storage, &handles.history);
         drop(storage);
         drop(handles);
         run(
@@ -615,12 +615,7 @@ fn catalog() -> HistoryCatalogConfig {
     }
 }
 
-fn initialize(
-    dir: &Path,
-    storage: &Storage,
-    history: &dyn HistoryCatalog,
-    acquisition: &dyn layerfs_storage::port::acquisition::Acquisition,
-) -> BranchId {
+fn initialize(dir: &Path, storage: &Storage, history: &dyn HistoryCatalog) -> BranchId {
     let source = dir.join("source");
     for index in 0..DIRS * SUBDIRS * FILES {
         let file = source.join(&path(index)[1..]);
@@ -656,7 +651,7 @@ fn initialize(
             history,
             InitRequest {
                 source: &source,
-                acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([81; 16]),
                 name: HistoryName::new(PROJECT).unwrap(),
                 scope_seed: [81; 32],

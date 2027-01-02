@@ -7,9 +7,9 @@
 use layerfs_history::records::{GcIntentKind, GcScopeKind};
 use layerfs_history::{HistoryError, OpConflict, UnknownOutcomeState};
 use layerfs_project::store::InitError;
-use layerfs_project::{ProjectError, RetainedAcquisition};
+use layerfs_project::ProjectError;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use layerfs_storage::port::acquisition::Owner;
+use layerfs_storage::StorageError;
 use layerfs_store::data::project::init::sqlite::add_failure;
 use layerfs_store::data::unknown::named_unknown;
 
@@ -166,53 +166,40 @@ fn a_bare_init_unknown_outcome_names_the_project_and_init_phase() {
     }
 }
 
-fn uncertain(cause: ProjectError) -> InitError {
-    InitError::Project(ProjectError::Uncertain {
-        cause: Box::new(cause),
-        retained: RetainedAcquisition {
-            owner: Owner {
-                operation: 1,
-                epoch: 2,
-            },
-            work: None,
-        },
-    })
+/// A Store answer that was lost while objects were saved says so: whether they
+/// are stored is not known.
+#[test]
+fn a_lost_store_answer_says_its_outcome_is_unknown() {
+    let lost = StorageError::UnknownOutcome {
+        original: Box::new(StorageError::OwnershipUnavailable),
+    };
+    let error = InitError::Project(ProjectError::Storage(lost));
+    let refusal = add_failure(error, None, "shop", "store");
+    assert_eq!(refusal.code, "Failed", "{refusal:?}");
+    for words in ["The project was not added", "unknown", "run it again"] {
+        assert!(refusal.message.contains(words), "{refusal:?}");
+    }
 }
 
-/// F43R6-1: `init.rs`'s `reserve_inodes` failure carries an `UnknownOutcome`
-/// whose context `backing.settle` retains as `ProjectError::Uncertain { cause }`;
-/// `add_failure` still reaches the client as `Unknown` naming the project,
-/// the Init phase and the durable operation, never `Failed` with a null
-/// detail.
+/// A source with too many files, or with its Store inside, takes the project's
+/// entry away: nothing of it was published.
 #[test]
-fn a_lost_reserve_inodes_is_unknown_through_uncertain() {
-    let error = uncertain(ProjectError::History(
-        HistoryError::UnknownOutcome.with_unknown(unknown_state()),
-    ));
-    let refusal = add_failure(error, None, "shop", "store");
-    assert_unknown_names_shop(&refusal);
-}
-
-/// The new `Uncertain` arm keeps a definite history cause's own code: it does
-/// not become `Unknown` merely because the acquisition retained it.
-#[test]
-fn a_definite_history_cause_in_uncertain_keeps_its_code() {
-    let conflict = OpConflict::new(
-        GcIntentKind::Compaction,
-        GcScopeKind::Store,
-        "store",
-        Some("compact".to_owned()),
-        "aa".repeat(8),
-        false,
-    );
-    let error = uncertain(ProjectError::History(HistoryError::BusyOp(Box::new(
-        conflict,
-    ))));
-    let refusal = add_failure(error, None, "shop", "store");
-    assert_eq!(refusal.code, "Busy", "{refusal:?}");
-    let entity = refusal.detail.get("entity").expect("entity");
-    assert_eq!(entity.get_text("kind"), Some("store"));
-    assert_eq!(entity.get_text("name"), Some("store"));
+fn a_refused_source_takes_the_project_s_entry_away() {
+    let name = format!("layerfs-add-refused-{}", std::process::id());
+    let entry = std::env::temp_dir().join(name);
+    for (error, words) in [
+        (
+            ProjectError::TooManyEntries { entries: 7 },
+            "too many files: after 7",
+        ),
+        (ProjectError::StoreInsideSource, "the Store lies inside"),
+    ] {
+        std::fs::create_dir_all(&entry).unwrap();
+        let refusal = add_failure(InitError::Project(error), Some(&entry), "shop", "store");
+        assert_eq!(refusal.code, "Failed", "{refusal:?}");
+        assert!(refusal.message.contains(words), "{refusal:?}");
+        assert!(!entry.exists(), "{refusal:?}");
+    }
 }
 
 /// A source entry the host could not read is named and takes the project's

@@ -38,7 +38,7 @@ pub(super) fn pg_fixture(
             &handles.history,
             InitRequest {
                 source: &source,
-                acquisition: &handles.acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([23; 16]),
                 name: HistoryName::new("installed").unwrap(),
                 scope_seed: [31; 32],

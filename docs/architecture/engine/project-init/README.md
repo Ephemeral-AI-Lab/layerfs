@@ -21,16 +21,16 @@ index gets the numbers a mount shows for its files ([Git index](#git-index)).
 ## Picture
 
 ```text
- source dir                              Store (SQLite file or PG schema)
+ source dir                              this process's memory
    | Scan: breadth first, name order,    +------------------------------+
-   | never follow links  --------------->| acquisition tables (one      |
-   |                                     | operation's working rows)    |
+   | never follow links  --------------->| rows: one for each entry,    |
+   |                                     | 104 bytes a file + its name  |
    |                                     +------------------------------+
-   | Files: 4 workers construct_stream          | keyset windows
+   | Files: 4 workers construct_stream          |
    |   --> batches --> 1 Save owner             v
    | Tree: build_directory, build_table, FilesystemRoot --> Save
-   v
- discard working rows -> Save::finish -> binding hints
+   v                                            |
+ Save::finish -> binding hints <----------------+
    -> initialize_project (genesis + first Branch in one transaction)
         |                                        |
         v                                        v
@@ -60,18 +60,18 @@ only the opened handles differ ([`store/init.rs`](../../../../engine/crates/laye
 
 | Step | What happens | Source |
 | --- | --- | --- |
-| Root | A real directory, not a symlink, at position 0. The Store's directory, resolved through links, must not be the source or under it (`BackingInsideSource`, before anything begins). | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs), [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
+| Root | A real directory, not a symlink, at position 0. The Store's directory, resolved through links, must not be the source or under it (`StoreInsideSource`, before anything begins). | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs), [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
 | Order | Directories read in position order, so each parent's children are contiguous and sorted by name bytes. | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs) |
-| Observe | `symlink_metadata`, never followed; a symlink target is read once, re-stat'ed and kept as bytes. Dangling, external and cyclic links are stored as they are. | [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
-| Wide directory | At 512 children the buffer is written unpositioned; the backing orders them and `place_wide` positions them a window at a time. A window binds and places its children in set statements, not two statements per child, on both backends ([PostgreSQL](../store/postgresql.md#acquisition), #818 I2a; [SQLite](../store/sqlite.md#acquisition), I2b). | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs) |
-| Hard links | The backing answers each regular file's canonical position (first path with that device and inode). Later paths bind the same serial and are never constructed; `check_aliases` re-stats them. Equal bytes alone make no alias. | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs), [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
+| Observe | `symlink_metadata`, never followed. A symlink is looked at again once its folder is ordered: its kind, mode and time must still be the row's, else it is refused `Changed`. Then its target is read once, re-stat'ed and saved as bytes. Dangling, external and cyclic links are stored as they are. | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs), [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
+| Rows | One for each entry, in memory only: 24 bytes, for a regular file 80 more (identity, evidence, content root), for a directory 48, for a link 32, and the name. They lie in blocks that never move; the names of a directory and the names of one file are sorted in place. A directory of any width takes the same route. Nothing of it is written to the Store or to a file. | [`import/rows.rs`](../../../../engine/crates/layerfs-project/src/import/rows.rs) |
+| Hard links | After the scan the files are sorted by device and inode: every path of one file binds the serial of the first. A later path scanned with other evidence is refused `Changed`; the later paths are never constructed, and `check_aliases` re-stats them. Equal bytes alone make no alias. | [`import/rows.rs`](../../../../engine/crates/layerfs-project/src/import/rows.rs), [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
 | Copy counts | Into a sqlite Store on another machine, the caller sends the entries, regular files and bytes its walk counted; the worker counts the staging folder before the add and refuses `Failed` a copy that is short, removing it whole. Hard links are one path per link on both sides (the copy carries the paths, not the link). | [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs), [`init/staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs), [`init/run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs), [`init/worker.rs`](../../../../control/crates/layerfs-store/src/data/project/init/worker.rs) |
 | Copy records | `D`, `W` and `L` write entries; `M` carries a directory's or link's mode and times; `E` is an `M` of a regular file with the hash of the source's stat data (`evidence`), which the copy keeps as the file's access time until Init reads it. An older caller's `M` of a file is read as metadata with no evidence: its copy keeps the copy's own access time, so Init digests that file, and the import is right (slower). A newer caller's `E` is not read by an older worker: a sealed worker of another build is refused at its hello by the bundle hash before anything is sent; a worker with no sealed bundle (a development build) is checked by protocol alone, and protocol 3 is unchanged, so its older code refuses the part `InvalidInput` malformed and the caller discards the copy. | [`project/init/tree.rs`](../../../../control/crates/layerfs-store/src/data/project/init/tree.rs), [`project/init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs), [`project/init/staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs), [`route/guest/hello.rs`](../../../../control/crates/layerfs-machine/src/route/guest/hello.rs) |
 
 | Kind | Stored mode | Allowed bits |
 | --- | --- | --- |
 | Directory | `mode & 0o7777` | `0o1777` |
-| Regular file | `mode & 0o7777`, with a 44-byte host evidence stamp (length, mode, mtime, ctime) | `0o777` |
+| Regular file | `mode & 0o7777`; the row also keeps length, mtime and ctime as evidence | `0o777` |
 | Symlink | `0o777` | `0o777` |
 | Device, FIFO, socket | refused `InvalidInput { Special }` | — |
 
@@ -79,14 +79,13 @@ only the opened handles differ ([`store/init.rs`](../../../../engine/crates/laye
 
 ```text
  init_observed                                     InitStep
-   check_root, outside_source, acquisition.begin   Scan
-   Save #1: scan rows + symlink targets; finish
-   Save #2: files (4 workers -> 1 owner),         Files
+   check_root, outside_source                      Scan
+   rows; Save #1 opens: symlink targets
+   Save #1: files (4 workers -> 1 owner),         Files
             logical bytes summed; finish
    reserve_inodes(scope, entries)                  Tree
-   Save #3: git indexes, directories, inode table, root
-   discard working rows                            Publish
-   Save #3 finish; record_new_bindings
+   Save #2: git indexes, directories, inode table, root
+   Save #2 finish; record_bindings from the rows   Publish
    publish genesis and first Branch together
  caller: seal or close                             Seal
 ```
@@ -95,16 +94,17 @@ only the opened handles differ ([`store/init.rs`](../../../../engine/crates/laye
 | --- | --- | --- |
 | Files | Content `construct_stream`, one job per host identity | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
 | Serials | `reserve_inodes`: one contiguous range, serial = start + position; scope from `scope_for_seed` | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs) |
-| Directories, table, root | Content `build_directory`, `empty_directory` (once), `build_table`, `FilesystemRoot::new` | [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
+| Directories, table, root | Content `build_directory`, `empty_directory` (once), `build_table`, `FilesystemRoot::new` | [`import/tree.rs`](../../../../engine/crates/layerfs-project/src/import/tree.rs) |
 | Logical bytes | Each constructor sums its files' scanned lengths (`stamp.len`, which construction checked equal to the built length); `check_aliases` adds the identity's length for every later path. That is `logical_size` of the built root (length × namespace references, regular files only), with no read of the roots (#818 I1); tests keep `logical_size` as the oracle | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
-| Binding hints | Every binding of the new root, 4096 rows per write | [`import/hints.rs`](../../../../engine/crates/layerfs-project/src/import/hints.rs) |
+| Binding hints | Every binding of the new root, taken from the rows once the tree is saved, 4096 a write (`record_overflow_bindings`: one message each on PostgreSQL) | [`import/publish.rs`](../../../../engine/crates/layerfs-project/src/import/publish.rs) |
 | Genesis and Branch | `initialize_project` creates both in one history write before Init releases its admission | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs), [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs) |
 
-Three Saves keep each step reading only finished objects. Init adds no
+The tree has a Save of its own: the serials are reserved between the two, and
+it names only finished objects. Init adds no
 encoder: `layerfs-project` depends only on Content, Storage, History,
 Persistence, Bridge and Telemetry, the same libraries a Workspace Commit uses
 ([`Cargo.toml`](../../../../engine/crates/layerfs-project/Cargo.toml),
-[Commit](../commit/README.md)). Each of the three Saves publishes in fenced
+[Commit](../commit/README.md)). Both Saves publish in fenced
 flights (`Save::for_import`, #818 I3c): one round trip per
 publication on PostgreSQL, with the ordinary publication's custody
 ([Namespace Init's Saves](../store/postgresql.md#captured-save-registration));
@@ -119,12 +119,12 @@ while its whole-file packs fit. On SQLite they would only cost memory and CPU
 ([`policy.rs`](../../../../core/crates/layerfs-storage/src/policy.rs), `IMPORT_*`).
 
 ```text
- owner thread (holds Save and backing)
-   backing.jobs --> job feed sync_channel(512) --> workers 1..4
+ owner thread (holds Save and rows)
+   rows.next_file --> job feed sync_channel(512) --> workers 1..4
                     construct_stream, stamp checks, deadline
    <-- ImportBatch sync_channel(QUEUE_SLOTS = 32): <= 256 KiB,
        <= 512 objects, <= 512 completions
-   Save::accept; complete_files every 4096 roots
+   Save::accept; the root goes into the file's row
 ```
 
 Init keeps this parallel profile (`INIT_WORKERS` = 4, fixed in source); every
@@ -151,12 +151,12 @@ first `git status` in every Workspace reads the whole work tree.
          when that is the entry's object, it notes the file's position and
          time in the entry
  Tree    reserve_inodes --> each copy read once: stat data as a mount shows
-         it, checksum --> Save #3
+         it, checksum --> Save #2
 ```
 
 | Rule | Why | Source |
 | --- | --- | --- |
-| An entry is filled only when the file's content is the entry's object: Init compared them, or the source's stat data is the entry's to the nanosecond and older than the index, which is when git there takes the file for unchanged too. Any other entry (another content, a filter such as CRLF or LFS, a later path of a hard link, a link in a wide directory) has no stat data left. | git takes a file for changed whose entry has no length, also with `core.checkStat=minimal`, and compares it itself. A copy of a source, as a SQLite Store in a container imports it, has other inode numbers and change times; each file of it keeps a hash of the source's as its access time (`evidence`), so nothing of a clean repository is digested there either. | [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs) |
+| An entry is filled only when the file's content is the entry's object: Init compared them, or the source's stat data is the entry's to the nanosecond and older than the index, which is when git there takes the file for unchanged too. Any other entry (another content, a filter such as CRLF or LFS, a later path of a hard link) has no stat data left. | git takes a file for changed whose entry has no length, also with `core.checkStat=minimal`, and compares it itself. A copy of a source, as a SQLite Store in a container imports it, has other inode numbers and change times; each file of it keeps a hash of the source's as its access time (`evidence`), so nothing of a clean repository is digested there either. | [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs) |
 | What is filled: the stored modification time as both times, the inode number of the file's serial, the command identity as owner, the length. | The numbers [every route shows](../kernel-routes/README.md); 501:20, but for a SQLite Store on a Mac's own machine, whose Sandboxes run as this user (`CommandUser`). A PostgreSQL Store always writes 501:20: shared from a Mac whose user is not 501:20 it answers correctly, and its first `git status` reads every tracked file, as without this step. | [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs), [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs), [`init/postgresql.rs`](../../../../control/crates/layerfs-store/src/data/project/init/postgresql.rs) |
 | Not noticed: a file whose bytes are its object, although git's own conversion would now make another object of it (committed with CRLF, a `text` attribute added since). | git compares what its conversion makes of a file, Init the file. In the source git calls it modified, in a mount only once its time changes. | same |
 | Found at `.git/index` of any directory, and through a `.git` file with a relative `gitdir` inside the source (a submodule, a linked worktree). | An absolute `gitdir` does not exist in a mount. | same |
@@ -193,11 +193,11 @@ in [Bridge](../bridge/README.md).
 file, or a PostgreSQL schema with the feature), refuses a taken name
 (`Exists`), runs the same Init through the Store's admission and writer lane,
 publishes the genesis and first Branch together and closes the session. A
-failed fork rolls back the new stack. No seal or replacement is needed. On
-PostgreSQL the release of the last operation empties the acquisition tables
+failed fork rolls back the new stack. No seal or replacement is needed. Several
+adds into one Store can run at once, and a Store without the acquisition tables
+takes a project too
 ([`store/live.rs`](../../../../engine/crates/layerfs-project/src/store/live.rs),
-[`store/live_open.rs`](../../../../engine/crates/layerfs-project/src/store/live_open.rs),
-[`acquisition/cleanup.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/acquisition/cleanup.rs)).
+[`store/live_open.rs`](../../../../engine/crates/layerfs-project/src/store/live_open.rs)).
 
 | Route | Store | Seals | Init statistics |
 | --- | --- | --- | --- |
@@ -212,14 +212,14 @@ PostgreSQL the release of the last operation empties the acquisition tables
 | --- | --- |
 | The source is the complete tree; nothing is filtered. | `InitRequest::source` in [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs); [`complete_root.rs`](../../../../engine/crates/layerfs-project/tests/init/complete_root.rs) |
 | Full-root acquisition is explicit: only a `ProjectApi` call runs it; mount and Commit never do. | No production dependency on `layerfs-project` from Workspace, daemon, Store-call or NFS crates (dev-dependencies only); see each [`Cargo.toml`](../../../../engine/crates/layerfs-store-service/Cargo.toml) |
-| One encoder: objects come from Content and go through the Storage Save. | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs), [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
+| One encoder: objects come from Content and go through the Storage Save. | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs), [`import/tree.rs`](../../../../engine/crates/layerfs-project/src/import/tree.rs) |
 | A SQLite Store must be Normal. | `explicit Normal Store profile required` in [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs), [`store/live.rs`](../../../../engine/crates/layerfs-project/src/store/live.rs), [`store/install.rs`](../../../../engine/crates/layerfs-project/src/store/install.rs) |
 | Symbolic links are stored, never followed. | [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
-| Each host file identity is constructed once; hard links share its serial. | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs), [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
-| Working rows are removed before the tree Save finishes and before any history is published. | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs) |
-| Input-sized state lives in the acquisition backing, and git indexes in a file without a name beside it; resident buffers are fixed windows. No total file, entry or byte cap. | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs), [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs); [`namespace_scaling.rs`](../../../../engine/crates/layerfs-project/tests/init/namespace_scaling.rs) |
+| Each host file identity is constructed once; hard links share its serial. | [`import/rows.rs`](../../../../engine/crates/layerfs-project/src/import/rows.rs), [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
+| Init writes only finished objects, names and history to the Store, no working row. An import that is killed leaves no rows, only its label, which the next compaction clears; on SQLite, after a restart of the computer, the next one that rebuilds the Store. | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs); [`postgresql.rs`](../../../../engine/crates/layerfs-project/tests/init/postgresql.rs) |
+| What Init keeps of each entry is in memory, about 120 bytes a file, and counted before it is taken; git indexes go to a file without a name in the Store's folder (PostgreSQL: the temporary folder); every other buffer is fixed. | [`import/rows.rs`](../../../../engine/crates/layerfs-project/src/import/rows.rs), [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs); [`rows_memory.rs`](../../../../engine/crates/layerfs-project/tests/init/rows_memory.rs) |
 | git is told that a file is unchanged only when its content was compared or git in the source takes it for unchanged. | [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs); [`git_index.rs`](../../../../engine/crates/layerfs-project/tests/init/git_index.rs) |
-| Every backing call, Store write and install send is one attempt; an unknown outcome is kept, never replayed or deleted. | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs), [`store/install_outcome.rs`](../../../../engine/crates/layerfs-project/src/store/install_outcome.rs) |
+| Every Store write and install send is one attempt; an unknown outcome is kept, never replayed or deleted. | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs), [`store/install_outcome.rs`](../../../../engine/crates/layerfs-project/src/store/install_outcome.rs) |
 
 Init opens the Store with the Normal profile (WAL, `synchronous=NORMAL`). Durable
 execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
@@ -229,8 +229,8 @@ execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
 | Platform | Unix; elsewhere `ProjectError::Unsupported` | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs) |
-| Child buffer, job queue | 512 rows (`WINDOW_ROWS`) | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs) |
-| Backing read / write window | 512 rows, 256 KiB / 4096 rows, 1 MiB | [`contract.rs`](../../../../core/crates/layerfs-storage/src/port/acquisition/contract.rs) |
+| Rows in memory | At most 1 GiB (`LIMIT`), about nine million files; past it `TooManyEntries`, with nothing published. A million files take 125 to 165 MB with the sorts. | [`import/rows.rs`](../../../../engine/crates/layerfs-project/src/import/rows.rs) |
+| Job queue | 512 files (`JOBS`) | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
 | Git indexes | The first 4,096 of a source (`INDEXES`), each at most 256 MiB (`INDEX_BYTES`) and all copies at most 1 GiB (`COPIES_BYTES`): on disk a copy of each, in memory 65,536 chain heads (`CHAINS`, 512 KiB, twice while an index is read) and 64 KiB for each stream; an index past that, or one that would pass either bound, is imported as it is. Stop and the Init deadline are checked at least once per 64 KiB read window of a copy or a construction | [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs) |
 | One object over `CANONICAL_LIMIT` | `ObjectLimitExceeded` | [`import/batch.rs`](../../../../engine/crates/layerfs-project/src/import/batch.rs) |
 | Deadline | `Deadline`; set by the caller | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs), [`init/worker.rs`](../../../../control/crates/layerfs-store/src/data/project/init/worker.rs) |
@@ -239,28 +239,39 @@ execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
 | Set-ID or sticky file; mtime nanoseconds out of range | `InvalidInput { Mode \| Mtime }` | [`import/error.rs`](../../../../engine/crates/layerfs-project/src/import/error.rs) |
 | Source changed while read (stamp, length or symlink re-stat) | `InvalidInput { Changed }`, no second read | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
 | A source entry the host cannot read (permission, gone, a failed read) | `Unreadable { path, error }`; a failure of a working file is `Io` | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs), [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs), [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
-| Store inside the source | `BackingInsideSource`, nothing begun | [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
+| Store inside the source | `StoreInsideSource`, nothing begun | [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
 | Worker or channel gone; a constructor thread the OS refused to start | `WorkerUnavailable` | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
-| Position or serial overflow (`i64::MAX`) | `Capacity` | [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
-| Unknown Store, history or backing outcome | `Uncertain { cause, retained }`: record and rows left exactly | [`import/error.rs`](../../../../engine/crates/layerfs-project/src/import/error.rs) |
-| Removing working rows failed | `Cleanup { cause, error, retained }`; nothing published | same |
-| Add: name taken, no acquisition tables, another add's rows remain | `Exists`, `NoAcquisition`, `Busy` | [`store/live.rs`](../../../../engine/crates/layerfs-project/src/store/live.rs) |
+| Serial overflow (`i64::MAX`) | `Capacity` | [`import/tree.rs`](../../../../engine/crates/layerfs-project/src/import/tree.rs) |
+| Unknown Store or history outcome | `Storage(UnknownOutcome)`, or `History` with the project, the phase and the operation | [`import/error.rs`](../../../../engine/crates/layerfs-project/src/import/error.rs) |
+| Add: name taken | `Exists` | [`store/live.rs`](../../../../engine/crates/layerfs-project/src/store/live.rs) |
 | Seal with the session still shared, or checkpoint busy | `Busy` | [`config/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`lifecycle/seal.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/seal.rs) |
 | PostgreSQL schema exists; feature off | `Refused { "schema exists" }`; `BackendUnavailable` | [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs) |
 | Init, add or install failed | `InitFailure`, `AddFailure`, `InstallFailure` (phase, attempted, accepted, acknowledged): the output file and anything acknowledged are kept | [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs), [`store/install_outcome.rs`](../../../../engine/crates/layerfs-project/src/store/install_outcome.rs) |
 
-While retained working rows remain, a later add into that Store is `Busy`.
-The acquisition port offers `abandoned` and `discard_abandoned` for rows of
-a fenced owner; no product caller uses them.
+The scan sends nothing to the Store unless it finds more links than one
+publication takes. On PostgreSQL the connection that holds the import's key is
+idle for that long. It sends TCP keepalives after a minute, so a network that
+forgets quiet connections keeps it. With its label the import lifts the
+server's `idle_session_timeout` from its own session. A pooler, proxy or
+administrator that ends the session still ends the import with it, at its first
+write after the scan and with nothing published. A server that forgets a
+vanished client only by that limit now does it by its own TCP keepalives
+(`tcp_keepalives_idle`), and holds the import's label until then.
+
+Versions before layerfs-project#544 kept the rows in the acquisition tables of
+the Store. The tables stay in the format, and an older version can still
+import into the same Store.
 
 ## Demonstration
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
-| [`sqlite.rs`](../../../../engine/crates/layerfs-project/tests/init/sqlite.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init sqlite` | macOS or Linux (elsewhere only the refusal test) | Normal Init matches the in-memory root, passes the namespace oracle, leaves no working rows; refusals for missing acquisition tables and a Store inside the source. |
+| [`sqlite.rs`](../../../../engine/crates/layerfs-project/tests/init/sqlite.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init sqlite` | macOS or Linux (elsewhere only the refusal test) | Normal Init matches the in-memory root and passes the namespace oracle, also in a Store without the acquisition tables; a Store inside the source is refused. |
 | [`complete_root.rs`](../../../../engine/crates/layerfs-project/tests/init/complete_root.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init complete_root` | Unix; the SQLite-backed case macOS only | `.git`, ignored files, `node_modules`, caches, outputs, hard links and symlink targets imported exactly. |
 | [`git_index.rs`](../../../../engine/crates/layerfs-project/tests/init/git_index.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init git_index` | Unix | Entries, checksum and time of an imported git index in versions 2 to 4; what is compared and what is taken over; entries that share a chain; submodules and worktrees; a file that is no whole index, or cannot be copied, stays as it is. |
-| [`custody.rs`](../../../../engine/crates/layerfs-project/tests/acquisition/custody.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test acquisition custody` | Unix | Backing placement refusal, cleanup before publish, untouched rows on an unknown outcome, a git index replaced after the scan, and source entries that are refused, unreadable or gone, by their path. |
-| [`namespace_scaling.rs`](../../../../engine/crates/layerfs-project/tests/init/namespace_scaling.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init namespace_scaling` | Unix | Backed counts grow with the tree while buffers and windows stay fixed. |
-| [`postgresql.rs`](../../../../engine/crates/layerfs-project/tests/init/postgresql.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init postgresql` | Unix with `LAYERFS_TEST_POSTGRES_URL`; otherwise it reports NOT_RUN | The same folder in SQLite and PostgreSQL gives the same root and no leftover acquisition rows; an import whose connection ends never opens another. |
+| [`custody.rs`](../../../../engine/crates/layerfs-project/tests/acquisition/custody.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test acquisition custody` | Unix | A Store inside the source, and source entries that are refused, unreadable, gone or changed during the import, by their path. |
+| [`positions.rs`](../../../../engine/crates/layerfs-project/tests/acquisition/positions.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test acquisition positions` | Unix | Serials, tree and name hints of folders of 511, 512, 513, 1,302 and 17,000 names equal those of the whole-namespace constructor and of a reader of the tree. |
+| [`rows_memory.rs`](../../../../engine/crates/layerfs-project/tests/init/rows_memory.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init rows_memory` | Unix; the million names are a load test | A file takes less than 200 bytes of rows with the sorts, in small folders and in one. |
+| [`postgresql.rs`](../../../../engine/crates/layerfs-project/tests/init/postgresql.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init postgresql` | Unix with `LAYERFS_TEST_POSTGRES_URL`; otherwise it reports NOT_RUN | The same folder in SQLite and PostgreSQL gives the same root, and no row is ever put into the acquisition tables. |
+| [`two_at_once.rs`](../../../../engine/crates/layerfs-project/tests/init/two_at_once.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init two_at_once` | Unix; the PostgreSQL half with `LAYERFS_TEST_POSTGRES_URL`, otherwise it reports NOT_RUN | Two imports that overlap in one Store, on SQLite and PostgreSQL, each have the tree id they have alone and read back whole. |
 | [`verify_namespace.rs`](../../../../engine/crates/layerfs-project/examples/verify_namespace.rs) | `cargo +1.85.1 run --locked -p layerfs-project --example verify_namespace -- <store> <unused> <root-hex> <stack-hex> <manifest.tsv> <manifest-sha256> normal` | macOS or Linux; `LAYERFS_HISTORY_CURSOR_KEY` (hex) | Independent check of a Store's genesis root against a manifest; it skips `.git` index `index` paths in its sampled content check and its metadata check (Init rewrites them), while their path, kind and count still compare; seals the Store at the end. Pass `normal` explicitly: an omitted profile selects the pre-existing `durable` default, which the owner's policy forbids running. |

@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &handles.history,
             InitRequest {
                 source: Path::new(&args[1]),
-                acquisition: &handles.acquisition,
+                store_folder: Path::new(&args[2]).parent(),
                 stack: LayerStackId::from_authority([0x41; 16]),
                 name: HistoryName::new(&args[3]).unwrap(),
                 scope_seed: [0x42; 32],

@@ -70,6 +70,11 @@ pub(crate) use super::removal::{delete_stack, intents, remove_branch, remove_pat
 pub(super) use crate::backend::postgresql::session::transaction::Mode;
 
 const INSERT: &str = "gc_intent_insert";
+/// [`INSERT`], which also lifts the server's `idle_session_timeout` from the
+/// session. An import sends nothing while it reads its source, however long
+/// that takes, and a server that ended the session meanwhile would end the
+/// import with it. Its connection serves nothing else and closes with it.
+const INSERT_IMPORT: &str = "gc_intent_insert_import";
 const RELEASE: &str = "gc_intent_release";
 pub(super) const RELEASE_DONE: &str = "gc_intent_release_done";
 const UNCERTAIN: &str = "gc_intent_uncertain";
@@ -79,7 +84,7 @@ const OPS_PROJECT: &str = "gc_intent_ops_project";
 const OPS_STORE: &str = "gc_intent_ops_store";
 pub(super) const ALL_BRANCH: &str = "gc_intent_all_branch";
 pub(super) const ALL_PROJECT: &str = "gc_intent_all_project";
-const ALL_STORE: &str = "gc_intent_all_store";
+pub(super) const ALL_STORE: &str = "gc_intent_all_store";
 pub(super) const MACHINE_INTENTS: &str = "gc_intent_list_machine";
 
 const DONE: &str = "gc_intent_done";
@@ -265,7 +270,7 @@ fn another_boot(recorded: u128, here: u128) -> bool {
 /// user's process, `hidepid`) or a failed one proves nothing. A start of 0 is
 /// one the writer could not read: a running process under the pid is then no
 /// proof either way (#776 G2), while an absent or ended pid still is.
-fn process_gone(pid: u32, start: u64) -> bool {
+pub(super) fn process_gone(pid: u32, start: u64) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         layerfs_os::process::LocalProcess {
@@ -283,7 +288,7 @@ fn process_gone(pid: u32, start: u64) -> bool {
 }
 
 /// The pid, start time and PID namespace an `owner_runtime` token names.
-fn parse_runtime(text: &str) -> Option<(u32, u64, Option<u64>)> {
+pub(super) fn parse_runtime(text: &str) -> Option<(u32, u64, Option<u64>)> {
     let body = text.strip_prefix("pid:")?;
     let (facts, namespace) = match body.split_once("@ns:") {
         Some((facts, namespace)) => (facts, Some(namespace.parse().ok()?)),
@@ -304,7 +309,7 @@ fn parse_boot(text: &str) -> Option<u128> {
 /// same-namespace owner) and never scans the process table.
 pub(crate) struct OwnerView {
     boot: Option<u128>,
-    namespace: Option<u64>,
+    pub(super) namespace: Option<u64>,
 }
 
 impl OwnerView {
@@ -595,8 +600,12 @@ pub(crate) fn register_in(
         "live"
     };
     let uncertain = i64::from(intent.uncertain);
+    let insert = match postgres && intent.kind == GcIntentKind::Init {
+        true => INSERT_IMPORT,
+        false => INSERT,
+    };
     let written = tx.execute(
-        INSERT,
+        insert,
         params![
             intent.op_id.to_vec(),
             intent.kind.as_str(),
@@ -666,7 +675,7 @@ pub(crate) fn advisory_key(catalog: CatalogId, kind: u8, id: &[u8]) -> i64 {
     head.copy_from_slice(&digest.as_bytes()[..8]);
     i64::from_be_bytes(head)
 }
-const EMPTY_OP: [u8; 16] = [0u8; 16];
+pub(super) const EMPTY_OP: [u8; 16] = [0u8; 16];
 fn xact_lock(tx: &Transaction<'_>, key: i64, shared: bool) -> HistoryResult<()> {
     let found = tx.query(
         if shared {
