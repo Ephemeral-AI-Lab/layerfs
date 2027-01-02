@@ -385,6 +385,12 @@ fn project_stats_commit_pin_requires_current_first_parent_history() {
         let counted = fixture.call("project.stats", fields);
         let work = fixture.since(before);
         assert_eq!(&reported_pin(&counted), want);
+        let expected = if want == &ancestor {
+            b"alpha\n".len() + b"first ancestor\n".len()
+        } else {
+            b"forced\n".len() + b"first ancestor\n".len()
+        };
+        assert_eq!(counted.get_int("logical"), Some(expected as i64));
         println!("stats statement diagnostic selector={selector} sqlite_normal={work:?}");
     }
     for pin in [displaced.as_str(), &displaced[..16]] {
@@ -406,16 +412,29 @@ fn project_stats_commit_pin_requires_current_first_parent_history() {
         reported_pin(&fixture.call("project.stats", args("lane", &ancestor[..16]))),
         ancestor
     );
+    let mut inherited = args("inheritor", &ancestor);
+    inherited.push(("path", SdkValue::text("/b.txt")));
+    let subtree = fixture.call("project.stats", inherited);
+    assert_eq!(reported_pin(&subtree), ancestor);
+    let at = subtree.get("at").unwrap();
+    assert_eq!(at.get_text("branch"), Some("lane"));
+    assert_eq!(
+        subtree.get_int("logical"),
+        Some(b"first ancestor\n".len() as i64)
+    );
     assert_eq!(
         reported_pin(&fixture.call("project.stats", args("inheritor", &ancestor))),
         ancestor
     );
     let layer = node_text(NodeId::Layer(record.base_layer));
     for branch in ["lane", "main"] {
+        let published = fixture.call("project.stats", args(branch, &layer));
+        assert_eq!(reported_pin(&published), layer);
         assert_eq!(
-            reported_pin(&fixture.call("project.stats", args(branch, &layer))),
-            layer
+            published.get("at").unwrap().get_text("branch"),
+            Some("main")
         );
+        assert_eq!(published.get_int("logical"), Some(12));
     }
 
     fixture.fork("other");

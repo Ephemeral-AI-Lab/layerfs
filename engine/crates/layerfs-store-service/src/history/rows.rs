@@ -17,7 +17,7 @@
 //! row a read would return; a row that failed to read is that Commit's
 //! refusal, met only when the walk reaches it. On SQLite no window is read
 //! and the walk reads each row as before.
-use super::{super::lookup as args, MAIN};
+use super::{super::lookup as args, saved};
 use crate::filesystem::tree::visibility::Visibility;
 use crate::store::Store;
 use layerfs_content::ObjectId;
@@ -43,6 +43,65 @@ const WINDOWS: [usize; 4] = [16, 32, 64, 128];
 /// parents (a Layer's source Commit before its parent Layer), and its
 /// record as the history calls show it.
 pub type Revision = (ObjectId, Option<NodeId>, SdkValue);
+
+/// A Commit has both a time and an optional message. A publication has
+/// neither, even when its source Commit has both.
+pub(crate) struct RevisionInfo {
+    pub(crate) message: Option<String>,
+    pub(crate) time: i64,
+}
+
+impl RevisionInfo {
+    /// Extract only the facts shared by a file history item and a blame
+    /// owner. Each call keeps its own checks of related records.
+    pub(crate) fn of(record: &NodeRecord) -> Option<Self> {
+        match record {
+            NodeRecord::Commit(r) => Some(Self {
+                message: r.meta.message.clone(),
+                time: r.meta.time_ms,
+            }),
+            NodeRecord::Layer(_) => None,
+        }
+    }
+}
+
+/// The links checked for saved details, in the order they are read.
+/// A publication's source is distinct from its parent on main.
+#[derive(Default)]
+pub(crate) struct Links {
+    parent: Option<NodeId>,
+    second: Option<NodeId>,
+    base: Option<NodeId>,
+    source: Option<NodeId>,
+    source_branch: Option<BranchId>,
+}
+
+impl Links {
+    pub(crate) fn of(record: &NodeRecord) -> Self {
+        match record {
+            NodeRecord::Commit(r) => Self {
+                parent: r.parent.map(NodeId::Commit),
+                second: r.second_parent,
+                base: Some(NodeId::Layer(r.base_layer)),
+                ..Self::default()
+            },
+            NodeRecord::Layer(r) => Self {
+                parent: r.parent.map(NodeId::Layer),
+                source: r.source_commit.map(NodeId::Commit),
+                source_branch: r.source_branch,
+                ..Self::default()
+            },
+        }
+    }
+
+    fn previous(&self, provenance: bool) -> Option<NodeId> {
+        if provenance {
+            self.source.or(self.parent).or(self.base)
+        } else {
+            self.parent.or(self.base)
+        }
+    }
+}
 
 /// The rows and Branch names one call has read.
 pub struct Rows<'a> {
@@ -193,11 +252,7 @@ impl<'a> Rows<'a> {
         if let Some(name) = self.names.get(&branch) {
             return Ok(name.clone());
         }
-        let name = self
-            .store
-            .published(|history| history.branch_any(branch))
-            .map_err(args::published)?
-            .map(|b| b.name.as_str().to_owned());
+        let name = saved::branch_name(self.store, branch)?;
         self.remember(branch, name.clone());
         Ok(name)
     }
@@ -209,38 +264,79 @@ impl<'a> Rows<'a> {
         }
     }
 
-    /// The node's root, parent and record value (`filesystem::paged::revision::revision`).
+    /// Provenance checks the originating Branch before looking at the
+    /// path. Branch traversal only follows the parent or base.
+    pub(crate) fn previous(&mut self, node: NodeId, provenance: bool) -> Result<Option<NodeId>> {
+        let record = self.record(node)?;
+        let previous = Links::of(record).previous(provenance);
+        if provenance {
+            let branch = saved::origin(record);
+            self.check_name(branch)?;
+        }
+        Ok(previous)
+    }
+
+    /// A name already in the memo needs no copy when only checking a link.
+    fn check_name(&mut self, branch: Option<BranchId>) -> Result<()> {
+        if let Some(id) = branch.filter(|id| !self.names.contains_key(id)) {
+            self.name(id)?;
+        }
+        Ok(())
+    }
+
+    /// The node's root, provenance parent and full SDK value.
     pub fn revision(&mut self, node: NodeId) -> Result<Revision> {
-        Ok(match self.record(node)?.clone() {
-            NodeRecord::Commit(r) => {
-                let branch = r.meta.branch.map(|id| self.name(id)).transpose()?.flatten();
-                (
-                    r.root,
-                    Some(r.parent.map_or(NodeId::Layer(r.base_layer), NodeId::Commit)),
-                    args::commit_value(&r, branch.as_deref()),
-                )
-            }
-            NodeRecord::Layer(r) => (
-                r.root,
-                r.source_commit
-                    .map(NodeId::Commit)
-                    .or(r.parent.map(NodeId::Layer)),
-                args::layer_value(&r, None),
-            ),
-        })
+        let branch = saved::origin(self.record(node)?);
+        let branch = branch.map(|id| self.name(id)).transpose()?.flatten();
+        // A name lookup leaves the record in the row cache.
+        let record = self.record(node)?;
+        let value = match record {
+            NodeRecord::Commit(r) => args::commit_value(r, branch.as_deref()),
+            NodeRecord::Layer(r) => args::layer_value(r, None),
+        };
+        Ok((record.root(), Links::of(record).previous(true), value))
     }
 
     /// A full immutable reference with its recorded originating Branch
     /// (`saved::reference`).
     pub fn reference(&mut self, node: NodeId) -> Result<SdkValue> {
-        let (root, branch) = match self.record(node)?.clone() {
-            NodeRecord::Layer(record) => (record.root, Some(MAIN.to_owned())),
-            NodeRecord::Commit(record) => {
-                let branch = record.meta.branch.map(|id| self.name(id)).transpose()?;
-                (record.root, branch.flatten())
-            }
-        };
-        Ok(super::saved::reference_value(node, root, branch))
+        let anchor = saved::Anchor::new(node, self.record(node)?);
+        anchor.value(|id| self.name(id))
+    }
+
+    /// Read a publication's source before its links, as saved details do.
+    fn source_time(&mut self, source: Option<NodeId>) -> Result<Option<i64>> {
+        source
+            .map(|id| match self.record(id)? {
+                NodeRecord::Commit(commit) => Ok(commit.meta.time_ms),
+                NodeRecord::Layer(_) => Err(args::failed("Commit row kind")),
+            })
+            .transpose()
+    }
+
+    /// A history match observes the same related rows and Branch refusals
+    /// as full details, but returns just the Commit's message and time.
+    pub(crate) fn revision_info(&mut self, node: NodeId) -> Result<Option<RevisionInfo>> {
+        let record = self.record(node)?;
+        let info = RevisionInfo::of(record);
+        let branch = saved::origin(record);
+        let links = Links::of(record);
+        self.check_links(links)?;
+        self.check_name(branch)?;
+        Ok(info)
+    }
+
+    /// Validate the related rows in saved-detail order. The caller checks
+    /// the current node's Branch last, or resolves it for the reply.
+    pub(crate) fn check_links(&mut self, links: Links) -> Result<()> {
+        self.source_time(links.source)?;
+        self.check_name(links.source_branch)?;
+        let related = [links.parent, links.second, links.base, links.source];
+        for id in related.into_iter().flatten() {
+            let branch = saved::origin(self.record(id)?);
+            self.check_name(branch)?;
+        }
+        Ok(())
     }
 
     fn optional(&mut self, node: Option<NodeId>) -> Result<SdkValue> {
@@ -252,21 +348,17 @@ impl<'a> Rows<'a> {
     /// Saved details (`saved::record`): publication parent/source and their
     /// times remain distinct.
     pub fn details(&mut self, node: NodeId) -> Result<SdkValue> {
-        let mut fields = match self.record(node)?.clone() {
+        let record = self.record(node)?;
+        let links = Links::of(record);
+        let mut fields = match record {
             NodeRecord::Commit(r) => {
-                let SdkValue::Map(mut fields) = args::commit_value(&r, None) else {
+                let SdkValue::Map(mut fields) = args::commit_value(r, None) else {
                     unreachable!()
                 };
                 fields.extend([
-                    (
-                        "parentRef".into(),
-                        self.optional(r.parent.map(NodeId::Commit))?,
-                    ),
-                    ("secondParentRef".into(), self.optional(r.second_parent)?),
-                    (
-                        "baseLayer".into(),
-                        self.reference(NodeId::Layer(r.base_layer))?,
-                    ),
+                    ("parentRef".into(), self.optional(links.parent)?),
+                    ("secondParentRef".into(), self.optional(links.second)?),
+                    ("baseLayer".into(), self.optional(links.base)?),
                     ("sourceCommitRef".into(), SdkValue::Null),
                     ("sourceTime".into(), SdkValue::Null),
                     ("timeStatus".into(), SdkValue::text("recorded")),
@@ -274,29 +366,18 @@ impl<'a> Rows<'a> {
                 fields
             }
             NodeRecord::Layer(r) => {
-                let source = r
-                    .source_commit
-                    .map(|id| match self.record(NodeId::Commit(id))? {
-                        NodeRecord::Commit(commit) => Ok(commit.meta.time_ms),
-                        NodeRecord::Layer(_) => Err(args::failed("Commit row kind")),
-                    })
-                    .transpose()?;
+                let r = r.clone();
+                let source = self.source_time(links.source)?;
                 let source_branch = r.source_branch.map(|id| self.name(id)).transpose()?;
                 let value = args::layer_value(&r, source_branch.flatten().as_deref());
                 let SdkValue::Map(mut fields) = value else {
                     unreachable!()
                 };
                 fields.extend([
-                    (
-                        "parentRef".into(),
-                        self.optional(r.parent.map(NodeId::Layer))?,
-                    ),
+                    ("parentRef".into(), self.optional(links.parent)?),
                     ("secondParentRef".into(), SdkValue::Null),
                     ("baseLayer".into(), SdkValue::Null),
-                    (
-                        "sourceCommitRef".into(),
-                        self.optional(r.source_commit.map(NodeId::Commit))?,
-                    ),
+                    ("sourceCommitRef".into(), self.optional(links.source)?),
                     (
                         "sourceTime".into(),
                         source.map_or(SdkValue::Null, SdkValue::Int),

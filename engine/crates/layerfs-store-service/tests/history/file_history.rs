@@ -129,6 +129,72 @@ fn first_changed_inherited_file_is_modified_and_provenance_includes_init() {
 }
 
 #[test]
+fn published_history_distinguishes_the_layer_from_its_source_commit() {
+    use layerfs_store_service::{history::saved, lookup};
+
+    let f = Fixture::new("file-history-publish", |_| 0);
+    f.fork("work");
+    let changed = f.call(
+        "file.write",
+        vec![
+            ("branch", t("work")),
+            ("path", t("/target")),
+            ("content", t("one")),
+            ("message", t("first version")),
+        ],
+    );
+    let node = lookup::node(id(&changed)).unwrap();
+    let detail = saved::record(&f.service.store, node).unwrap();
+    f.apply("work", vec![write("/unrelated", "two")]);
+    f.call("branch.publish", vec![("branch", t("work"))]);
+
+    let branch = revision(&f, "main", "/target", None, None, 10, "branch");
+    let history = revision(&f, "main", "/target", None, None, 10, "provenance");
+    assert_eq!(branch.get("at"), history.get("at"));
+    assert_eq!(items(&branch).len(), 1);
+    let layer = &items(&branch)[0];
+    assert_eq!(layer.get("ref"), branch.get("at"));
+    assert_eq!(layer.get("message"), Some(&SdkValue::Null));
+    assert_eq!(layer.get("recordedAt"), Some(&SdkValue::Null));
+    assert_eq!(layer.get_text("timeStatus"), Some("unavailable"));
+
+    // Publication can change the file's metadata relative to main. Its
+    // source history must contain exactly one change by a Commit.
+    let changes: Vec<_> = items(&history)
+        .iter()
+        .filter(|row| row.get("ref").unwrap().get_text("kind") == Some("Commit"))
+        .collect();
+    assert_eq!(changes.len(), 1);
+    let commit = changes[0];
+    assert_eq!(commit.get("ref"), detail.get("ref"));
+    assert_eq!(commit.get("comparedTo"), layer.get("comparedTo"));
+    assert_eq!(commit.get_text("message"), Some("first version"));
+    assert_eq!(commit.get_int("candidateIndex"), Some(2));
+    assert_eq!(commit.get("recordedAt"), detail.get("time"));
+    assert_eq!(commit.get_text("timeStatus"), Some("recorded"));
+    f.cleanup();
+}
+
+#[test]
+fn a_known_missing_origin_does_not_trigger_another_lookup() {
+    use layerfs_store_service::{history::saved, lookup};
+
+    let f = Fixture::new("saved-reference-origin", |_| 0);
+    f.fork("work");
+    let reply = f.apply("work", vec![write("/f", "one")]);
+    let store = &f.service.store;
+    let node = lookup::node(id(&reply)).unwrap();
+    let record = lookup::node_record(store, node).unwrap();
+    let before = f.work();
+    let missing = saved::reference_of(store, node, &record, Some(&None)).unwrap();
+    assert_eq!(f.since(before).statements, 0);
+    assert_eq!(missing.get("branch"), Some(&SdkValue::Null));
+    let found = saved::reference_of(store, node, &record, None).unwrap();
+    assert_eq!(found.get_text("branch"), Some("work"));
+    f.cleanup();
+}
+
+#[test]
 fn supporting_reads_return_pins_and_numbered_queries_do_not_skip_matches() {
     let f = Fixture::new("file-numbered-reads", |source| {
         for name in ["a", "b", "c"] {
@@ -244,6 +310,136 @@ fn a_bounded_blame_window_does_not_refuse_a_large_total_file() {
 }
 
 #[test]
+fn blame_keeps_interleaved_owners_after_their_rows_are_evicted() {
+    use layerfs_store_service::{history::saved, lookup};
+
+    let f = Fixture::new("blame-owner-order", |source| {
+        fs::write(source.join("target"), "base\n").unwrap();
+        1
+    });
+    let fork = f.call("branch.fork", vec![("name", t("work"))]);
+    let base = fork.get_text("base").unwrap();
+    let edit = |content: &str, message: &str| {
+        let reply = f.call(
+            "file.write",
+            vec![
+                ("branch", t("work")),
+                ("path", t("/target")),
+                ("content", t(content)),
+                ("message", t(message)),
+            ],
+        );
+        id(&reply).to_owned()
+    };
+    let first = edit("left\nbase\nright\n", "first");
+    for n in 0..10 {
+        f.apply("work", vec![write("/other", n.to_string())]);
+    }
+    let last = edit("top\nleft\nbase\nright\nend\n", "last");
+
+    let page = f.call(
+        "file.blame",
+        vec![("branch", t("work")), ("path", t("/target"))],
+    );
+    let Some(SdkValue::List(lines)) = page.get("lines") else {
+        panic!("{page:?}");
+    };
+    let mut expected = std::collections::BTreeMap::new();
+    for origin in [base, &first, &last] {
+        let record = saved::record(&f.service.store, lookup::node(origin).unwrap()).unwrap();
+        let owner = SdkValue::map([
+            ("ref", record.get("ref").unwrap().clone()),
+            ("message", record.get("message").unwrap().clone()),
+            ("time", record.get("time").unwrap().clone()),
+        ]);
+        expected.insert(origin, owner);
+    }
+    let ids = [last.as_str(), &first, base, &first, &last];
+    assert_eq!(lines.len(), ids.len());
+    for (line, origin) in lines.iter().zip(ids) {
+        assert_eq!(line.get_text("commit"), Some(origin));
+        assert_eq!(line.get("owner"), Some(&expected[origin]));
+        assert_eq!(line.get("message"), expected[origin].get("message"));
+    }
+    assert_eq!(
+        page.get("origins"),
+        Some(&SdkValue::List(expected.into_values().collect()))
+    );
+
+    // The scan tracks every line, but the long escaped message fills the
+    // reply before it reaches any of the older owners.
+    let front = edit(
+        "a\nb\nc\nd\ntop\nleft\nbase\nright\nend\n",
+        &"\"".repeat(4096),
+    );
+    let short = f.call(
+        "file.blame",
+        vec![("branch", t("work")), ("path", t("/target"))],
+    );
+    let Some(SdkValue::List(origins)) = short.get("origins") else {
+        panic!("{short:?}");
+    };
+    assert_eq!(origins.len(), 1);
+    assert_eq!(
+        origins[0].get("ref").unwrap().get_text("id"),
+        Some(front.as_str())
+    );
+    assert!((2..=5).contains(&short.get_int("nextLine").unwrap()));
+    f.cleanup();
+}
+
+#[test]
+fn blame_leaves_unresolved_lines_unowned_at_the_history_limit() {
+    use layerfs_store_service::filesystem::{
+        cache::Cached, root, text::blame, tree::visibility::Visibility, versions::Batching,
+    };
+    use layerfs_store_service::{history::rows::Rows, lookup};
+
+    let f = Fixture::new("blame-unknown-owner", |source| {
+        fs::write(source.join("target"), "old\n").unwrap();
+        1
+    });
+    f.fork("work");
+    let head = f.apply("work", vec![write("/target", "new\nold\n")]);
+    let store = &f.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "work").unwrap();
+    let page = blame::blame(
+        &mut Rows::new(store),
+        &Cached::new(&reader).unwrap(),
+        &snap,
+        "/target",
+        &Visibility::for_snap(store, &snap).unwrap(),
+        blame::Window {
+            from: Ok(1),
+            count: Ok(2),
+        },
+        &mut blame::Limits {
+            versions: 1,
+            bytes: 64 * 1024 * 1024,
+        },
+        Batching::Provider,
+    )
+    .unwrap();
+    assert_eq!(
+        page.get("coverage").unwrap().get_text("status"),
+        Some("partial")
+    );
+    let Some(SdkValue::List(lines)) = page.get("lines") else {
+        panic!("{page:?}");
+    };
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].get_text("commit"), Some(id(&head)));
+    for field in ["owner", "commit", "message"] {
+        assert_eq!(lines[1].get(field), Some(&SdkValue::Null));
+    }
+    let known = lines[0].get("owner").unwrap().clone();
+    assert_eq!(page.get("origins"), Some(&SdkValue::List(vec![known])));
+    drop(reader);
+    f.cleanup();
+}
+
+#[test]
 fn blame_reply_admits_duplicated_owner_messages_and_json_escaping() {
     let f = Fixture::new("file-blame-owner-budget", |source| {
         fs::write(source.join("target"), "old\n").unwrap();
@@ -296,6 +492,15 @@ fn history_and_commit_list_cursors_resume_in_constant_work() {
         );
     }
 
+    // The walk outlives the recent rows. Every page must still name the
+    // exact snapshot a direct read pinned before the walk.
+    let stat = f.call(
+        "file.stat",
+        vec![("branch", t("work")), ("path", t("/f.txt"))],
+    );
+    let anchor = stat.get("at").unwrap();
+    assert_eq!(anchor.get_text("branch"), Some("work"));
+
     // Every page of ten, from the cursor of the page before, against one page
     // of all the rows: `next` gives the arguments a page's cursor adds.
     type Next = fn(&SdkValue) -> Option<Vec<(&'static str, SdkValue)>>;
@@ -338,6 +543,9 @@ fn history_and_commit_list_cursors_resume_in_constant_work() {
             let before = f.work();
             let page = f.call(method, args);
             works.push(f.since(before));
+            if method == "file.history" {
+                assert_eq!(page.get("at"), Some(anchor));
+            }
             paged.extend(items(&page).iter().cloned());
             cursor = next(&page);
         }

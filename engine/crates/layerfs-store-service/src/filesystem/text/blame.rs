@@ -13,15 +13,15 @@ use super::{
     window,
 };
 use crate::{
-    history::rows::Rows,
+    history::rows::{RevisionInfo, Rows},
     lookup::{self as args, Answer, Arg},
 };
 use layerfs_content::{
     compare::text::match_lines_with_exactness, filesystem::tree::entries::EntryFacts,
     object::inode_leaf::InodeKind,
 };
+use layerfs_history::NodeId;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::collections::HashMap;
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
 fn range(reader: &Cached<'_>, file: EntryFacts, offset: u64, count: u64) -> Result<Vec<u8>> {
@@ -42,7 +42,8 @@ struct Track {
     number: u64,
     text: String,
     clipped: bool,
-    owner: Option<SdkValue>,
+    /// Index in this page's owners. Unresolved lines have no index.
+    owner: Option<usize>,
 }
 /// Whether the unowned tracks' numbers strictly increase; both comparison paths keep it.
 fn pending_in_order(tracks: &[Track]) -> bool {
@@ -146,25 +147,31 @@ pub struct Window {
     pub count: Arg<u64>,
 }
 
-/// Keeps `node`'s reference for its owner id when a line was just
-/// attributed to `value`, from the row `rows` holds (#818 H1).
-fn owners(
-    refs: &mut HashMap<String, SdkValue>,
-    rows: &mut Rows<'_>,
-    node: layerfs_history::NodeId,
-    value: &SdkValue,
-    tracks: &[Track],
-) -> Result<()> {
-    let Some(id) = value.get_text("id") else {
-        return Ok(());
-    };
-    let owned = tracks
-        .iter()
-        .any(|t| t.owner.as_ref().and_then(|o| o.get_text("id")) == Some(id));
-    if owned && !refs.contains_key(id) {
-        refs.insert(id.to_owned(), rows.reference(node)?);
+/// One origin per revision that actually owns a tracked line. Its value
+/// has exactly the three fields shared by the line and the origins list.
+struct Owner {
+    id: String,
+    value: SdkValue,
+    admitted: bool,
+}
+
+impl Owner {
+    fn read(rows: &mut Rows<'_>, node: NodeId) -> Result<Self> {
+        let (message, time) = match RevisionInfo::of(rows.record(node)?) {
+            Some(info) => (SdkValue::opt_text(info.message), SdkValue::Int(info.time)),
+            None => (SdkValue::Null, SdkValue::Null),
+        };
+        let value = SdkValue::map([
+            ("ref", rows.reference(node)?),
+            ("message", message),
+            ("time", time),
+        ]);
+        Ok(Self {
+            id: args::node_text(node),
+            value,
+            admitted: false,
+        })
     }
-    Ok(())
 }
 
 /// The origin Commit of each line of the regular file at `path`, from line
@@ -249,8 +256,8 @@ pub fn blame(
     }
     let at = rows.reference(snap.node)?;
     let (mut node, mut current, mut versions, mut coarse) = (snap.node, tip, 0i64, false);
-    // Owners' references by id, from the rows held when assigned (#818 H1).
-    let mut refs: HashMap<String, SdkValue> = HashMap::new();
+    let mut owners = Vec::new();
+    let mut pending_lines = tracks.len();
     // The older side's text of the last comparison, by its content root.
     let mut carried: Option<(layerfs_content::ObjectId, Text)> = None;
 
@@ -258,16 +265,13 @@ pub fn blame(
     // One parent row a version, in windows where the Store batches reads
     // (#818 H4).
     rows.walk(usize::try_from(limits.versions).unwrap_or(usize::MAX));
-    loop {
-        if tracks.iter().all(|t| t.owner.is_some()) {
-            break;
-        }
+    while pending_lines != 0 {
         if limits.versions == 0 {
             history_limited = true;
             break;
         }
         limits.versions -= 1;
-        let (_, parent, value) = rows.revision(node)?;
+        let parent = rows.previous(node, true)?;
         versions += 1;
         // §4.3: a hidden older version is absent; blame stops there and
         // attributes the remaining lines to the newest visible version.
@@ -288,9 +292,13 @@ pub fn blame(
             }
             None => None,
         };
-        if tracks.iter().all(|t| t.owner.is_some()) {
-            break;
-        }
+        // A first-parent walk visits this revision once. All lines it
+        // claims share the next slot, filled only after comparison succeeds.
+        let mut assigned = 0;
+        let mut assign = |track: &mut Track| {
+            track.owner = Some(owners.len());
+            assigned += 1;
+        };
         if let Some(older) = older {
             if current.value.content_root == older.value.content_root {
                 node = parent.expect("parent");
@@ -333,7 +341,7 @@ pub fn blame(
                     if let Some((old, _)) = matches.next_if(|&(_, new)| new == target) {
                         t.number = old as u64 + 1;
                     } else {
-                        t.owner = Some(value.clone());
+                        assign(t);
                     }
                 }
             } else {
@@ -369,53 +377,47 @@ pub fn blame(
                             .try_into()
                             .map_err(args::failed)?;
                     } else {
-                        t.owner = Some(value.clone());
+                        assign(t);
                     }
                 }
             }
-            owners(&mut refs, rows, node, &value, &tracks)?;
             carried = Some((older.value.content_root, old));
-
-            node = parent.expect("parent");
             current = older;
         } else {
             for t in tracks.iter_mut().filter(|t| t.owner.is_none()) {
-                t.owner = Some(value.clone());
+                assign(t);
             }
-            owners(&mut refs, rows, node, &value, &tracks)?;
-            break;
+        }
+        if assigned != 0 {
+            owners.push(Owner::read(rows, node)?);
+            pending_lines -= assigned;
+        }
+        if pending_lines != 0 {
+            node = parent.expect("lines still tracking an older file");
         }
     }
     // Admit complete line records together with their deduplicated origin facts.
     let display_clipped = tracks.iter().any(|t| t.clipped);
     let (mut lines, mut bytes) = (Vec::new(), 2048usize + path.len());
-    let mut origins = std::collections::BTreeMap::new();
     for (i, t) in tracks.into_iter().enumerate() {
-        let owner = t.owner.unwrap_or_default();
-        let typed_owner = match owner.get_text("id") {
-            Some(id) => SdkValue::map([
-                (
-                    "ref",
-                    match refs.get(id) {
-                        Some(reference) => reference.clone(),
-                        None => rows.reference(args::node(id)?)?,
-                    },
-                ),
-                ("message", owner.get("message").cloned().unwrap_or_default()),
-                ("time", owner.get("time").cloned().unwrap_or_default()),
-            ]),
-            None => SdkValue::Null,
-        };
-        let origin = owner.get_text("id").filter(|id| !origins.contains_key(*id));
-        let origin_cost = origin.map_or(0, |_| super::super::facts::value_bytes(&typed_owner));
+        let owner = t.owner.map(|index| &owners[index]);
+        let origin_cost = owner
+            .filter(|o| !o.admitted)
+            .map_or(0, |o| super::super::facts::value_bytes(&o.value));
         let line = SdkValue::map([
             ("n", SdkValue::Int((from + i as u64) as i64)),
-            ("owner", typed_owner.clone()),
+            ("owner", owner.map(|o| o.value.clone()).unwrap_or_default()),
             ("text", SdkValue::text(t.text.trim_end_matches('\n'))),
             ("lineTruncated", SdkValue::Bool(t.clipped)),
             ("clipped", SdkValue::Bool(t.clipped)),
-            ("commit", owner.get("id").cloned().unwrap_or_default()),
-            ("message", owner.get("message").cloned().unwrap_or_default()),
+            ("commit", SdkValue::opt_text(owner.map(|o| &o.id))),
+            (
+                "message",
+                owner
+                    .and_then(|o| o.value.get("message"))
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
         ]);
         let cost = super::super::facts::value_bytes(&line) + origin_cost;
         if bytes + cost > window::BYTES {
@@ -428,11 +430,15 @@ pub fn blame(
             break;
         }
         bytes += cost;
-        if let Some(id) = origin {
-            origins.insert(id.to_owned(), typed_owner);
+        if let Some(index) = t.owner {
+            owners[index].admitted = true;
         }
         lines.push(line);
     }
+    // A line that did not fit must not introduce an origin on this page.
+    owners.retain(|o| o.admitted);
+    owners.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let origins = owners.into_iter().map(|o| o.value).collect();
     let mut fields = root::header(snap, path);
     fields.extend([
         ("at", at),
@@ -455,7 +461,7 @@ pub fn blame(
             ),
         ),
         ("lines", SdkValue::List(lines)),
-        ("origins", SdkValue::List(origins.into_values().collect())),
+        ("origins", SdkValue::List(origins)),
         ("versions", SdkValue::Int(versions)),
         ("comparisonCoarse", SdkValue::Bool(coarse)),
         (

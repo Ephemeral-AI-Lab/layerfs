@@ -8,27 +8,14 @@ use super::{
     query,
 };
 use crate::store::{Store, StorePorts};
-use crate::{history::rows::Rows, lookup as args};
+use crate::{
+    history::{rows::Rows, saved::Anchor},
+    lookup as args,
+};
 use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_history::{LayerStackId, NodeId};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use std::sync::Arc;
-
-fn parent(
-    rows: &mut Rows<'_>,
-    node: NodeId,
-    provenance: bool,
-) -> Result<Option<NodeId>, SdkRefusal> {
-    if provenance {
-        return Ok(rows.revision(node)?.1);
-    }
-    Ok(match rows.record(node)? {
-        args::NodeRecord::Commit(r) => {
-            Some(r.parent.map_or(NodeId::Layer(r.base_layer), NodeId::Commit))
-        }
-        args::NodeRecord::Layer(r) => r.parent.map(NodeId::Layer),
-    })
-}
 
 /// The bytes of one page's rows: the reply budget less room for the
 /// header and the continuation. A page that reaches it ends early with a
@@ -83,10 +70,10 @@ pub fn list(
     // (#818 H3).
     let reader = &super::super::cache::Cached::new(reader)?;
     let mut lookups = Versions::new(store, reader, path, batching);
-    let anchor = rows.record(start)?.clone();
+    let anchor = Anchor::new(start, rows.record(start)?);
     // The walk's Commits in windows where the Store batches reads (#818 H4).
     rows.walk(query::MAXIMUM_QUERY_WORK as usize + 1);
-    if reader.entry(anchor.root(), path)?.is_some() {
+    if reader.entry(anchor.root, path)?.is_some() {
         if let Some(frontier) = visibility.hidden_at(path, visibility.serial()) {
             return Err(Visibility::refusal(path, frontier));
         }
@@ -128,7 +115,7 @@ pub fn list(
             ));
         }
         examined += 1;
-        let previous = parent(&mut rows, node, provenance)?;
+        let previous = rows.previous(node, provenance)?;
         let (now, serial) = match carried.take() {
             Some((held, found, serial)) if held == node => (found, serial),
             _ => {
@@ -181,7 +168,14 @@ pub fn list(
             boundary = Some((node, candidate + examined as u64 - 1));
             break;
         }
-        let record = rows.details(node)?;
+        let (message, recorded_at, status) = match rows.revision_info(node)? {
+            Some(info) => (
+                SdkValue::opt_text(info.message),
+                SdkValue::Int(info.time),
+                "recorded",
+            ),
+            None => (SdkValue::Null, SdkValue::Null, "unavailable"),
+        };
         let item = SdkValue::map([
             (
                 "candidateIndex",
@@ -206,18 +200,9 @@ pub fn list(
             ("before", facts::facts(reader, before)?),
             ("after", facts::facts(reader, now)?),
             ("changes", facts::flags(content, metadata, identity, None)),
-            (
-                "message",
-                record.get("message").cloned().unwrap_or_default(),
-            ),
-            (
-                "recordedAt",
-                record.get("time").cloned().unwrap_or_default(),
-            ),
-            (
-                "timeStatus",
-                record.get("timeStatus").cloned().unwrap_or_default(),
-            ),
+            ("message", message),
+            ("recordedAt", recorded_at),
+            ("timeStatus", SdkValue::text(status)),
         ]);
         let cost = facts::value_bytes(&item);
         if !items.is_empty() && spent + cost > ROW_BYTES {
@@ -248,10 +233,7 @@ pub fn list(
     let answer = root::answer(vec![
         ("continuation", continuation),
         ("kind", SdkValue::text("ok")),
-        ("at", {
-            rows.hold(start, anchor, None);
-            rows.reference(start)?
-        }),
+        ("at", anchor.value(|id| rows.name(id))?),
         ("path", SdkValue::text(path)),
         ("traversal", SdkValue::text(traversal)),
         ("items", SdkValue::List(items)),

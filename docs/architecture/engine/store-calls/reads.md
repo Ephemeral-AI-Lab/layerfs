@@ -29,10 +29,15 @@ and the root come from the same record. A read call (`stat`, `read`, `list`,
 `glob`, `grep`, `blame`, through `snapshot_full`) also keeps that record and
 reads the node's `history_serial` together with the project's
 `project.remove_file` markers in one statement (`node_path_removals`) where
-the serial alone was read (#818 R2). The record builds the answer's `at`
-without a second read; the markers reach the visibility filter at the place
-the marker read used to be, so its failure still refuses there: a failed
-serial read refuses instead of falling back to serial 0 (an order change
+the serial alone was read (#818 R2). To build `at`, `ref` and `comparedTo`,
+`saved::Anchor` takes only the node id, root and originating Branch id.
+A file read uses the resolved record directly. A history page keeps this
+small anchor even if the starting row leaves the eight-row cache. Both
+resolve the Branch name at reply construction, reusing a known name or
+known absence. A Layer always names `main`.
+
+The markers reach the visibility filter at the original marker read step.
+A failed serial read refuses there instead of falling back to serial 0 (a change
 approved by the owner, 2026-11-27). A node with
 no row, or a provider without the combined read, reads the markers alone.
 
@@ -152,6 +157,15 @@ args.page present?  no  -> offset paging: pagePos skipped by walking
 Boundary caches hold immutable positions keyed by immutable ids, so
 eviction changes only how far a page walks, never what it answers.
 
+`file.history` follows ids from the saved row. A Commit leads to its
+parent or base Layer. At a publication, provenance follows the source
+Commit when present and branch traversal stays on the Layer chain.
+Provenance checks the originating Branch before examining the path.
+Only a matching item admitted by the page count needs its message and
+time. It checks the same related records and Branch names in the same
+order as saved details, without building a full SDK Commit or its merge
+fields. A Layer has no message or recorded time of its own.
+
 ## Blame and attribution
 
 ```text
@@ -163,9 +177,20 @@ file.blame(path, fromLine, lineCount <= 2000)
     same content root               -> step back
     both texts complete             -> one diff gives matches and exactness
     else                            -> equal byte prefix/suffix only (coarse)
-  answer: lines[{n, text, commit, message}], versions, comparisonCoarse,
-          nextLine   (within 48 KiB)
+  answer: lines[{n, text, owner, commit, message, ...}], origins, versions,
+          comparisonCoarse, nextLine   (within 48 KiB)
 ```
+
+Each tracked line holds an optional index into this page's owners. When
+a revision first claims lines, blame saves its reference, message and
+time once from the held row. Revisions that claim no lines need no owner
+and the walk builds no full SDK Commit. The number of owners cannot
+exceed the number of tracked lines, regardless of history depth.
+
+The reply repeats the owner on each admitted line. It also charges the
+first admitted line for that owner's entry in `origins`. Only owners
+represented on the page appear there, sorted by id. If the history
+budget runs out, unresolved lines keep null owner, commit and message.
 
 When both texts are complete, matched line pairs and lines still awaiting
 an owner are each in increasing order. Blame walks them together once per
@@ -223,6 +248,14 @@ followed). A Commit pin on a named Branch must be on the current head's
 first-parent chain. The Store checks a historical Commit through the indexed
 first-parent runs as the start of a one-record history page
 ([`project.rs`](../../../../engine/crates/layerfs-store-service/src/families/project.rs)).
+The pin's saved row supplies the ownership check, root and project for
+the visibility filter. Before the walk, the call keeps a reference anchor
+and, for a whole-tree count, the logical total and related node and Branch
+ids. It releases the row, including any merge details. After the walk it
+checks those links in saved-detail order and resolves the anchor's recorded
+Branch last. A subtree needs only the anchor. Neither path constructs SDK
+Commit details or reads the pin again to produce `at`.
+
 The tree walk is bounded by `MAXIMUM_QUERY_WORK`; when it runs out the
 answer says `complete: false` with a reason. The pin's
 [logical size](../../core/filesystem-trees/updates.md#statisticsrs)

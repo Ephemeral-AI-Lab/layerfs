@@ -1,6 +1,7 @@
 //! `project.stats` and `project.hide_path`.
 use crate::families::args::{invalid, project, text, Answer};
 use crate::{
+    filesystem::{root, tree::stats},
     history::{resolve, saved, MAIN},
     lookup,
     store::{PortError, Store},
@@ -24,18 +25,14 @@ pub fn stats(service: &StoreService, args: &SdkValue) -> Answer {
     let path = crate::families::args::optional_path(args)?;
     let stack = project(service, args)?;
     let branch = args.get_text("branch").unwrap_or(MAIN);
-    let node = stats_pin(&service.store, &stack, branch, args.get_text("commit"))?;
-    let reader = crate::filesystem::root::reader(&service.store, &stack);
-    let snap = crate::filesystem::root::resolve(
-        &service.store,
-        &stack,
-        &reader,
-        &layerfs_protocol::sdk::node_text(node),
-    )?;
-    crate::filesystem::tree::stats::count(
+    let record = stats_pin(&service.store, &stack, branch, args.get_text("commit"))?;
+    let reader = root::reader(&service.store, &stack);
+    let snap = root::pinned(&service.store, &stack, &*reader, &record)?;
+    stats::count_resolved(
         &service.store,
         &reader,
         &snap,
+        record,
         crate::families::args::text(args, "project")?,
         &path,
     )
@@ -46,17 +43,27 @@ fn stats_pin(
     stack: &LayerStackRecord,
     branch: &str,
     pin: Option<&str>,
-) -> Result<NodeId, SdkRefusal> {
-    let pin = pin
-        .map(|text| resolve::commit(store, stack, text))
-        .transpose()?;
-    let id = match pin {
-        Some(resolve::Saved::Commit(record)) if branch != MAIN => record.id,
+) -> Result<lookup::NodeRecord, SdkRefusal> {
+    let Some(text) = pin else {
+        let head = saved::resolve_context(store, stack, branch, None)?;
+        return lookup::node_record(store, head);
+    };
+    let pin = resolve::commit(store, stack, text)?;
+    let record = match pin {
+        resolve::Saved::Commit(record) if branch != MAIN => record,
+        // Resolution already checked the Layer's project. A named Branch
+        // still has to reach it, and main never admits a Commit.
         other => {
-            let pin = other.map(|saved| saved.text());
-            return saved::resolve_context(store, stack, branch, pin.as_deref());
+            if branch != MAIN || matches!(other, resolve::Saved::Commit(_)) {
+                saved::resolve_context(store, stack, branch, Some(&other.text()))?;
+            }
+            return Ok(match other {
+                resolve::Saved::Layer(layer) => lookup::NodeRecord::Layer(*layer),
+                resolve::Saved::Commit(commit) => lookup::NodeRecord::Commit(commit),
+            });
         }
     };
+    let id = record.id;
     let branch = lookup::branch(store, stack, branch)?;
     if branch.head_commit != Some(id) {
         // A Commit's recorded Branch describes where it was written. The
@@ -83,7 +90,7 @@ fn stats_pin(
                 _ => lookup::published(error),
             })?;
     }
-    Ok(NodeId::Commit(id))
+    Ok(lookup::NodeRecord::Commit(record))
 }
 
 /// The trees a read of the project sees: the heads to check the path
