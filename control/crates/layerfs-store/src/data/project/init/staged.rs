@@ -408,7 +408,13 @@ pub fn remove(dir: &Path) -> Result<()> {
     // each folder's path below `dir`, and whether it was emptied
     let mut pending = vec![(Vec::new(), false)];
     while let Some((path, emptied)) = pending.pop() {
-        let at = dir.join(OsStr::from_bytes(&path));
+        // Joining an empty path adds a slash, which can put the staging
+        // folder itself over the system path limit.
+        let at = if path.is_empty() {
+            dir.to_path_buf()
+        } else {
+            dir.join(OsStr::from_bytes(&path))
+        };
         let refusal = |e: Errno| io_refusal(&at, e.into());
         let (folder, name) = split(&path);
         if !path.is_empty() {
