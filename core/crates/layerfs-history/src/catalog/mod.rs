@@ -4,6 +4,7 @@
 
 mod batch;
 pub mod contract;
+pub mod listing;
 pub mod path;
 pub mod query;
 

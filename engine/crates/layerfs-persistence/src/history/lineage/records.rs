@@ -19,6 +19,7 @@ use super::super::statement::rows::{
     cell, commit_column, commit_row, layer_column, many, one, required, sql, stack_column, unsigned,
 };
 use super::super::statement::transaction::{Asked, Transaction};
+use layerfs_history::catalog::listing::BranchWindow;
 use layerfs_history::error::{HistoryError, HistoryResult, Missing};
 use layerfs_history::identity::{CommitId, LayerId, LayerStackId, NodeId};
 use layerfs_history::records::CommitRecord;
@@ -156,6 +157,29 @@ pub(crate) fn commit_at(
     })
 }
 
+const CHAIN_CONTAINS: &str = "lineage_chain_contains";
+
+/// One statement follows the head's first-parent runs. A missing Commit
+/// or lineage row leaves the walk without a terminal row.
+pub(crate) fn chain_contains(
+    tx: &Transaction<'_>,
+    head: CommitId,
+    target: CommitId,
+) -> HistoryResult<bool> {
+    one(
+        tx,
+        CHAIN_CONTAINS,
+        [head.as_slice(), target.as_slice()],
+        |row| {
+            if cell::<i64>(row, 0)? == 0 {
+                return Err(HistoryError::Integrity("Commit lineage"));
+            }
+            Ok(cell::<i64>(row, 1)? != 0)
+        },
+    )?
+    .ok_or(HistoryError::Missing(Missing::Commit))
+}
+
 /// Up to `count` Commits along first parents from `head`, in one statement
 /// (#818 H4): PostgreSQL's
 /// [`layerfs_history::HistoryCatalog::first_parent_window`]. The statement
@@ -168,17 +192,30 @@ pub(crate) fn commit_at(
 /// that Commit itself and meets exactly what `commit` and
 /// `node_history_serial` answer today. A Commit row that is the next one
 /// but fails to decode is that row's error, as `commit` reports it.
+///
+/// For a list, the fork holds each run up to the greater of the depth
+/// absorbed by its newest Layer and the depth reached through its local
+/// merge and parent edges. Each step takes the last unabsorbed merge
+/// and the run prefix before it, or jumps to the run's parent. UNION
+/// deduplicates these prefixes even when many merges revisit one run.
+/// A missing edge contributes a NULL run so a broken fork history is
+/// refused instead of exposing inherited rows. Stop before decoding the
+/// inherited suffix.
 pub(crate) fn chain_window(
     tx: &Transaction<'_>,
     head: CommitId,
     count: usize,
-) -> HistoryResult<Vec<HistoryResult<ChainRow>>> {
+    fork: Option<NodeId>,
+) -> HistoryResult<BranchWindow> {
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok(BranchWindow::default());
     }
     let limit = i64::try_from(count).unwrap_or(i64::MAX);
     let rows = tx
-        .query(CHAIN_WINDOW, params![head.as_slice(), limit])
+        .query(
+            CHAIN_WINDOW,
+            params![head.as_slice(), limit, fork.map(|f| f.as_slice().to_vec())],
+        )
         .map_err(sql)?;
     let mut ordered = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -189,11 +226,24 @@ pub(crate) fn chain_window(
     }
     ordered.sort_by_key(|(key, _)| *key);
     let mut window = Vec::with_capacity(ordered.len());
+    let mut reached_fork = false;
     let mut next = Some(head);
     for (_, row) in ordered {
         let Some(id) = next else { break };
         if !matches!(commit_column(row, 0), Ok(Some(found)) if found == id) {
             break;
+        }
+        if let Some(fork) = fork {
+            if cell::<i64>(row, 22)? != 0 {
+                return Err(HistoryError::Missing(match fork {
+                    NodeId::Commit(_) => Missing::Commit,
+                    NodeId::Layer(_) => Missing::Layer,
+                }));
+            }
+            if cell::<i64>(row, 23)? != 0 {
+                reached_fork = true;
+                break;
+            }
         }
         let Ok(serial) = unsigned(row, 19) else { break };
         match commit_row(row) {
@@ -207,7 +257,10 @@ pub(crate) fn chain_window(
             }
         }
     }
-    Ok(window)
+    Ok(BranchWindow {
+        rows: window,
+        reached_fork,
+    })
 }
 
 /// Records a new Commit's lineage from its parents' rows.

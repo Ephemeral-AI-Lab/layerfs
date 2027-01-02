@@ -535,6 +535,16 @@ one Commit and serial at a time, is not sent there). Statements outside a transa
 schema (`{s}` in [`postgresql/history`](../../../../engine/crates/layerfs-persistence/sql/postgresql/history)).
 Writes are never `SERIALIZABLE` and never retried.
 
+For `commit.list`, a positioned page reads the Branch and both named
+records together in one transaction after any prefix lookups. The
+[`lineage_chain_contains`](../../../../engine/crates/layerfs-persistence/sql/postgresql/history/node/lineage_chain_contains.sql)
+statement skips from one run to the next along first parents only. In a
+Branch window the fork holds a prefix of each run, through the deepest
+Commit absorbed by its newest Layer or reached through its local parents
+and merges. The [window query](../../../../engine/crates/layerfs-persistence/sql/postgresql/history/node/lineage_chain_window.sql)
+marks that suffix of inherited rows in the same read. A window without a
+fork, as in file history, does no fork traversal.
+
 **One plan per statement.** The server plans a prepared statement for the
 values it is given, at each execution, while it judges that cheaper than one
 plan for any values. Planning a read of a few ids took several times as long

@@ -14,8 +14,9 @@ use super::{saved::reply_cost, MAIN};
 use crate::lookup::{self as args, hex, invalid, node_text, refuse, Answer};
 use crate::store::Store;
 use layerfs_history::{
-    BranchId, BranchRecord, CommitRecord, CommitVia, LayerRecord, LayerStackRecord, NodeId,
-    ReadContext, MAXIMUM_PAGE_RECORDS,
+    catalog::listing::{CommitList, ListPosition, ListStart},
+    BranchId, BranchRecord, CommitRecord, CommitVia, HistoryName, LayerRecord, LayerStackRecord,
+    NodeId, ReadContext, MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::BTreeMap;
@@ -603,12 +604,57 @@ fn parent(saved: &Saved) -> Option<NodeId> {
     }
 }
 
+/// Keep the existing refusal order: Branch, limit, pin, then previous row.
+/// A malformed argument must not hide a missing Branch or displaced pin.
+fn page_position(
+    store: &Arc<Store>,
+    stack: &LayerStackRecord,
+    branch: &str,
+    from: From<'_>,
+    limit: args::Arg<usize>,
+) -> Result<(ListStart, usize)> {
+    let name = match branch {
+        MAIN => None,
+        _ => Some(HistoryName::new(branch).map_err(|_| args::no_branch(branch))?),
+    };
+    let resolve = |text| resolve::commit_id(store, stack, text);
+    let (limit, at) = limit
+        .and_then(|n| Ok((n, from.at.map(resolve).transpose()?)))
+        .or_else(|error| {
+            if name.is_some() {
+                args::branch(store, stack, branch)?;
+            }
+            Err(error)
+        })?;
+    let after = from.after.map(resolve).transpose();
+    let list = CommitList {
+        stack,
+        branch: name.as_ref(),
+        at,
+        after: after.as_ref().ok().copied().flatten(),
+    };
+    match store
+        .published(|history| history.list_position(list))
+        .map_err(args::published)?
+    {
+        ListPosition::Found(page) => {
+            after?;
+            Ok((page, limit))
+        }
+        ListPosition::Missing(id) => Err(args::absent(id)),
+        ListPosition::OtherProject(id) => Err(resolve::no_commit(&node_text(id))),
+        ListPosition::Outside(id) => Err(not_in_history(&node_text(id), branch)),
+        ListPosition::NoBranch => Err(args::no_branch(branch)),
+    }
+}
+
 /// One page of the Commits of `branch`, newest first, along first parents;
 /// on `main`, of its publications. The answer's `at` is the Commit the
 /// first page started at, which a later page names as `at` beside `after`:
 /// it then lists what that Commit's history holds even if the Branch has
-/// moved, and is refused `NoSuchCommit` when that Commit is gone. A
-/// Branch's list holds only its own Commits, so its last page also answers
+/// advanced. A missing pin is refused `NoSuchCommit`, a displaced one
+/// outside the Branch history `NotInHistory`. A Branch lists only its
+/// own Commits, so its last page also answers
 /// `forkedFrom`, the node the Branch was forked at: a fresh fork lists no
 /// Commit, and its head is that node.
 pub fn commits(
@@ -618,37 +664,15 @@ pub fn commits(
     from: From<'_>,
     limit: args::Arg<usize>,
 ) -> Answer {
-    let record = match branch == MAIN {
-        true => None,
-        false => Some(args::branch(store, stack, branch)?),
-    };
-    let head = match &record {
-        Some(record) => args::branch_node(record),
-        None => NodeId::Layer(stack.head_layer),
-    };
-    let limit = limit?;
-    // a Branch's own Commits end where it was forked, also when that is
-    // another Branch's Commit
-    let fork = record.as_ref().and_then(|record| record.forked_from);
-    let chain = |node: NodeId| match (node, branch == MAIN) {
-        _ if fork == Some(node) => None,
-        (NodeId::Layer(_), true) | (NodeId::Commit(_), false) => Some(node),
-        _ => None,
-    };
-    let (start, mut current) = match (from.at, from.after) {
-        (at, Some(after)) => {
-            // a later page: its pin must still exist, and so must its place
-            let pin = at.map(|at| resolve::commit(store, stack, at)).transpose()?;
-            let last = resolve::commit(store, stack, after)?;
-            (pin.map(|pin| pin.node()), parent(&last).and_then(chain))
-        }
-        (Some(at), None) => {
-            let start = resolve::commit(store, stack, at)?.node();
-            let start = held(store, branch, head, start)?;
-            (Some(start), chain(start))
-        }
-        (None, None) => (chain(head), chain(head)),
-    };
+    let (position, limit) = page_position(store, stack, branch, from, limit)?;
+    let ListStart {
+        branch: record,
+        start,
+        next: mut current,
+    } = position;
+    let fork = record
+        .as_ref()
+        .map(|r| r.forked_from.unwrap_or(NodeId::Layer(r.base_layer)));
     let mut page = Page::new(limit);
     let mut names = BranchNames::default();
     if let Some(record) = &record {
@@ -656,26 +680,29 @@ pub fn commits(
     }
     let want = |page: &Page| (limit.saturating_sub(page.items.len()) + 1).clamp(1, 128);
     'walk: while let Some(node) = current {
+        if Some(node) == fork {
+            break;
+        }
         // #274 WS3B: fetch Commit first-parent chains in one lineage_chain_window
         // query per window instead of one `resolve::saved()` round trip per Commit.
-        if let NodeId::Commit(head_id) = node {
+        if let (Some(fork), NodeId::Commit(head_id)) = (fork, node) {
             let window = store
-                .published(|history| history.first_parent_window(head_id, want(&page)))
+                .published(|history| history.branch_window(head_id, want(&page), fork))
                 .map_err(args::published)?;
-            if !window.is_empty() {
-                for entry in window {
+            if window.reached_fork || !window.rows.is_empty() {
+                for entry in window.rows {
                     let record = entry.map_err(args::history)?.record;
                     if record.stack != stack.id {
                         return Err(not_of_project());
                     }
-                    if fork == Some(NodeId::Commit(record.id)) {
-                        break 'walk;
-                    }
                     let saved = Saved::Commit(Box::new(record));
-                    current = parent(&saved).and_then(chain);
+                    current = parent(&saved);
                     if !page.add(row(store, &mut names, &saved, Use::List)?) {
                         break 'walk;
                     }
+                }
+                if window.reached_fork {
+                    break;
                 }
                 continue;
             }
@@ -693,7 +720,7 @@ pub fn commits(
                 if record.stack != stack.id {
                     return Err(not_of_project());
                 }
-                current = record.parent.map(NodeId::Layer).and_then(chain);
+                current = record.parent.map(NodeId::Layer);
                 let source = Source {
                     branch: publication.branch.as_ref().map(|name| name.as_str()),
                     message: publication.message.as_deref(),
@@ -707,7 +734,16 @@ pub fn commits(
             }
         }
         let saved = resolve::saved(store, stack, node)?;
-        current = parent(&saved).and_then(chain);
+        if let (Some(fork), Saved::Commit(record)) = (fork, &saved) {
+            if NodeId::Layer(record.base_layer) != fork
+                && store
+                    .published(|history| history.is_ancestor(saved.node(), fork))
+                    .map_err(args::published)?
+            {
+                break;
+            }
+        }
+        current = parent(&saved);
         if !page.add(row(store, &mut names, &saved, Use::List)?) {
             break;
         }
@@ -715,8 +751,7 @@ pub fn commits(
     let last = !page.more;
     let mut fields = page.answer("commit");
     fields.push(("at", SdkValue::opt_text(start.map(node_text))));
-    if let (Some(record), true) = (&record, last) {
-        let fork = (record.forked_from).unwrap_or(NodeId::Layer(record.base_layer));
+    if let (Some(fork), true) = (fork, last) {
         fields.push(("forkedFrom", SdkValue::text(node_text(fork))));
     }
     crate::filesystem::root::answer(fields)

@@ -17,6 +17,7 @@
 //!   semantic conflict and not a silent retry.
 
 use super::batch::RecordedBindings;
+use super::listing::{BranchWindow, CommitList, ListPosition};
 use crate::error::HistoryResult;
 use crate::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerId, LayerStackId, NodeId};
 use crate::records::{
@@ -307,6 +308,45 @@ pub trait HistoryCatalog: Send + Sync {
         target: &ContextTarget,
     ) -> HistoryResult<ReadContext> {
         read_context_serial(self, project, target)
+    }
+
+    /// Locate a Commit page, including its Branch, pin and previous row.
+    fn list_position(&self, list: CommitList<'_>) -> HistoryResult<ListPosition> {
+        list.serial(self)
+    }
+
+    /// The first-parent window before the fork's reachable history.
+    fn branch_window(
+        &self,
+        head: CommitId,
+        count: usize,
+        fork: NodeId,
+    ) -> HistoryResult<BranchWindow> {
+        BranchWindow::trim(self.first_parent_window(head, count)?, head, fork, |id| {
+            self.is_ancestor(NodeId::Commit(id), fork)
+        })
+    }
+
+    /// Whether walking first parents from `head` visits `target`.
+    /// A merge's second parent is not a step.
+    /// A missing endpoint is a missing Commit. Providers with a
+    /// lineage index can skip whole runs of Commits.
+    fn on_first_parent_chain(&self, head: CommitId, target: CommitId) -> HistoryResult<bool> {
+        use crate::error::{HistoryError, Missing};
+
+        self.commit(target)?
+            .ok_or(HistoryError::Missing(Missing::Commit))?;
+        let mut next = Some(head);
+        while let Some(id) = next {
+            if id == target {
+                return Ok(true);
+            }
+            next = self
+                .commit(id)?
+                .ok_or(HistoryError::Missing(Missing::Commit))?
+                .parent;
+        }
+        Ok(false)
     }
 
     /// Up to `count` Commits along first parents from `head`, newest first

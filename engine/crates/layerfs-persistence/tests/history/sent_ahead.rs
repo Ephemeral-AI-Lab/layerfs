@@ -661,7 +661,7 @@ fn postgresql_round_trips_of_a_relation() {
     assert_eq!(
         seen,
         [
-            (0, [4, 3], [6, 3], None, 12),
+            (0, [4, 3], [3, 3], None, 12),
             (3, [4, 3], [10, 8], Some(13), 19),
             (30, [4, 3], [10, 8], Some(13), 73),
         ]
@@ -699,6 +699,7 @@ fn postgresql_round_trips_of_a_relation() {
             })
             .unwrap();
         let mut cur_head = pg::commit_with(history, cur_branch, root_of(5_100)).id;
+        let first = cur_head;
         let mut chain_commits = vec![cur_head.as_slice().to_vec()];
         for r in 0..extra_runs {
             let next = branch_of(300 + r);
@@ -732,6 +733,14 @@ fn postgresql_round_trips_of_a_relation() {
             1 + extra_runs as i64,
             "absorbed-target fixture must span 1 + {extra_runs} distinct runs"
         );
+        // A page checks first-parent membership in one statement, however
+        // many run boundaries separate the endpoints.
+        assert!(history.on_first_parent_chain(cur_head, first).unwrap());
+        let before = handles.diagnostics().unwrap();
+        assert!(history.on_first_parent_chain(cur_head, first).unwrap());
+        let chain = handles.diagnostics().unwrap().since(&before);
+        assert_eq!((chain.round_trips, chain.statements), (1, 1));
+        assert!(!history.on_first_parent_chain(cur_head, target).unwrap());
         // Warm prepared statements (including lineage_absorbed_height) once.
         history
             .fork(&ForkRequest {
@@ -1100,6 +1109,13 @@ fn postgresql_fork_off_lane_dag_contention_and_read_failure() {
             &[&side_c2.as_slice()],
         )
         .unwrap();
+    // A missing merge edge must not make the older side look like
+    // a Commit belonging to a Branch forked at the merge.
+    let fork = history.branch(work).unwrap().unwrap().head_commit.unwrap();
+    assert_eq!(
+        history.branch_window(side_c1, 1, NodeId::Commit(fork)),
+        Err(HistoryError::Missing(Missing::Commit))
+    );
     let dest_missing = branch_of(53);
     let before = handles.diagnostics().unwrap();
     let missing = history.fork(&ForkRequest {

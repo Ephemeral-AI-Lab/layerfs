@@ -156,6 +156,9 @@ pub(crate) fn qualified(key: &str) -> Option<&'static str> {
             "../../../../sql/postgresql/history/node/read_context_node.sql"
         )),
         // First-parent Commits in windows (#818 H4); PostgreSQL only.
+        "lineage_chain_contains" => Some(include_str!(
+            "../../../../sql/postgresql/history/node/lineage_chain_contains.sql"
+        )),
         "lineage_chain_window" => Some(include_str!(
             "../../../../sql/postgresql/history/node/lineage_chain_window.sql"
         )),
