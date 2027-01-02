@@ -1,5 +1,6 @@
 //! Linux FUSE mount tests of the daemon's `mounted_commit` area, one module per topic.
 #![cfg(target_os = "linux")]
+mod agent_search;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/complete/bytes.rs"]
