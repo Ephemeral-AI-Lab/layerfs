@@ -1,16 +1,18 @@
 //! Authenticated canonical acquisition and exact immutable cache keys.
 use crate::base::streams::{batch, is_small, Binding, SIBLING_PREFETCH_MIN_CACHE};
 pub(super) use crate::cache::CANONICAL_BYTES;
-use crate::cache::{check_verified, owned, CanonicalCache};
+use crate::cache::{check_verified, owned, CanonicalCache, Intent};
 use layerfs_content::file::mapping::CHUNK_MAGIC;
 use layerfs_content::filesystem::tree::attribute::{
     read_portable, AttributeReadWork, PortableMetadata,
 };
+use layerfs_content::filesystem::tree::pages::decoded::DecodedPages;
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata};
 use layerfs_content::object::{deferred, AheadBatch, AheadResult};
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, ObjectId, SharedSlice, VerifiedObject,
 };
+use layerfs_telemetry::timer::TimingScope;
 use std::ops::Range;
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -309,13 +311,10 @@ impl CanonicalClient {
         };
         // One attempt, outside the cache lock. A demand-wide failure cannot
         // be attributed to a sibling and is returned without resending.
-        let fallbacks_before = layerfs_content::object::default_verified_fallbacks();
-        let values = match &self.sibling_reads {
-            Some(reads) => reads.read_siblings_verified(&batch)?,
-            None => self.source.read_verified_each(&batch)?,
-        };
-        let fallbacks =
-            layerfs_content::object::default_verified_fallbacks().saturating_sub(fallbacks_before);
+        let (values, fallbacks) = count_fallbacks(|| match &self.sibling_reads {
+            Some(reads) => reads.read_siblings_verified(&batch),
+            None => self.source.read_verified_each(&batch),
+        })?;
         if values.len() != batch.len() {
             return Err(ContentError::BatchCardinality {
                 requested: batch.len(),
@@ -351,16 +350,20 @@ impl CanonicalClient {
         let canonical = Arc::new(canonical.into_bytes());
         observed.add(&canonical);
         let kept = Arc::clone(&canonical);
-        let evictions = match whole {
-            true => state.cache.insert_ahead(root, kept, long, true),
-            false => state.cache.insert(root, kept),
+        let mut place = |id, body, whole: bool, used: bool| {
+            let intent = if !whole || (long && state.cache.probation_over_limit()) {
+                Intent::Demand
+            } else if used {
+                Intent::Scan
+            } else {
+                Intent::Prefetch
+            };
+            state.admit(id, body, intent);
         };
-        state.work.evictions = state.work.evictions.saturating_add(evictions);
+        place(root, kept, whole, true);
         for (id, value) in siblings {
             observed.add(value.as_bytes());
-            let value = Arc::new(value.into_bytes());
-            let evictions = state.cache.insert_ahead(id, value, long, false);
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
+            place(id, Arc::new(value.into_bytes()), true, false);
         }
         observed.default_verified_fallbacks = fallbacks;
         observed.record(&mut state.work);
@@ -397,20 +400,21 @@ impl CanonicalClient {
             return Ok(None);
         }
         let mut state = self.state()?;
-        let found = state
-            .cache
-            .visit_resident(root, RESIDENT_BYTES, |canonical| {
-                let Some(payload) = layerfs_content::file::whole_file_payload(canonical)? else {
-                    return Ok(None);
-                };
-                let total = payload.len() as u64;
-                let at = canonical.len() - payload.len();
-                let start = offset.min(total) as usize;
-                let end = offset.saturating_add(u64::from(length)).min(total) as usize;
-                SharedSlice::new(Arc::clone(canonical), at + start..at + end)
-                    .map(|slice| Some((slice, total)))
-                    .ok_or(ContentError::InvalidRecord("whole-file range"))
-            })?;
+        let found = state.cache.consume(root, Intent::Demand, |canonical| {
+            if canonical.len() > RESIDENT_BYTES {
+                return Ok(None);
+            }
+            let Some(payload) = layerfs_content::file::whole_file_payload(canonical)? else {
+                return Ok(None);
+            };
+            let total = payload.len() as u64;
+            let at = canonical.len() - payload.len();
+            let start = offset.min(total) as usize;
+            let end = offset.saturating_add(u64::from(length)).min(total) as usize;
+            SharedSlice::new(Arc::clone(canonical), at + start..at + end)
+                .map(|slice| Some((slice, total)))
+                .ok_or(ContentError::InvalidRecord("whole-file range"))
+        })?;
         if found.is_some() {
             state.work.cache_hits = state.work.cache_hits.saturating_add(1);
             if offset == 0 && length > 0 {
@@ -420,12 +424,7 @@ impl CanonicalClient {
         Ok(found)
     }
     pub(super) fn state(&self) -> ContentResult<std::sync::MutexGuard<'_, crate::cache::State>> {
-        self.cache
-            .state
-            .lock()
-            .map_err(|_| ContentError::ProviderFailure {
-                what: "base cache owner",
-            })
+        self.cache.lock()
     }
     /// The checked portable mode and mtime of one inode's metadata root. It
     /// is a pure function of that immutable root and the inode kind, so an
@@ -473,10 +472,9 @@ impl AuthenticatedObjects for CanonicalClient {
         Ok(self
             .cached(ids, bytes)?
             .into_iter()
-            .map(|value| value.map(owned))
+            .map(|v| v.map(owned))
             .collect())
     }
-
     fn cached_canonical_shared_batch(
         &self,
         ids: &[ObjectId],
@@ -484,29 +482,19 @@ impl AuthenticatedObjects for CanonicalClient {
     ) -> ContentResult<Vec<Option<Arc<Vec<u8>>>>> {
         self.cached(ids, bytes)
     }
-
-    fn decoded_pages(
-        &self,
-    ) -> Option<&layerfs_content::filesystem::tree::pages::decoded::DecodedPages> {
+    fn decoded_pages(&self) -> Option<&DecodedPages> {
         Some(&self.cache.decoded)
     }
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
-        Ok(self
-            .read_canonical_shared_batch(ids)?
-            .into_iter()
-            .map(owned)
-            .collect())
+        Ok(owned_batch(self.read_canonical_shared_batch(ids)?))
     }
     fn read_canonical_shared_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
-        self.demand(ids, DEMAND_BYTES, |misses, _| {
-            self.source.read_verified_batch(misses)
-        })
+        WithIntent(self, Intent::Demand).read_canonical_shared_batch(ids)
     }
-
     fn read_canonical_shared_batch_scoped(
         &self,
         ids: &[ObjectId],
-        _scope: layerfs_telemetry::timer::TimingScope<'_>,
+        _: TimingScope<'_>,
     ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
         self.read_canonical_shared_batch(ids)
     }
@@ -541,25 +529,19 @@ impl AuthenticatedObjects for CanonicalClient {
         &self,
         ids: &[ObjectId],
         bytes: usize,
-        scope: layerfs_telemetry::timer::TimingScope<'_>,
+        scope: TimingScope<'_>,
     ) -> ContentResult<Vec<Vec<u8>>> {
-        Ok(self
-            .read_canonical_shared_batch_within(ids, bytes, scope)?
-            .into_iter()
-            .map(owned)
-            .collect())
+        Ok(owned_batch(
+            self.read_canonical_shared_batch_within(ids, bytes, scope)?,
+        ))
     }
-
     fn read_canonical_shared_batch_within(
         &self,
         ids: &[ObjectId],
         bytes: usize,
-        scope: layerfs_telemetry::timer::TimingScope<'_>,
+        scope: TimingScope<'_>,
     ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
-        let limit = bytes.min(DEMAND_BYTES);
-        self.demand(ids, limit, |misses, left| {
-            self.source.read_verified_batch_within(misses, left, scope)
-        })
+        WithIntent(self, Intent::Demand).read_canonical_shared_batch_within(ids, bytes, scope)
     }
 
     fn batches_read_ahead(&self) -> bool {
@@ -575,20 +557,53 @@ impl AuthenticatedObjects for CanonicalClient {
     }
 }
 
+/// Borrows [`CanonicalClient`] with one call's access [`Intent`], avoiding a client clone.
+pub(crate) struct WithIntent<'a>(pub(super) &'a CanonicalClient, pub(super) Intent);
+
+impl AuthenticatedObjects for WithIntent<'_> {
+    fn decoded_pages(&self) -> Option<&DecodedPages> {
+        self.0.decoded_pages()
+    }
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        self.0.canonical_lengths(ids)
+    }
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        Ok(owned_batch(self.read_canonical_shared_batch(ids)?))
+    }
+    fn read_canonical_shared_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        self.0.demand_intent(ids, DEMAND_BYTES, self.1, |m, _| {
+            self.0.source.read_verified_batch(m)
+        })
+    }
+    fn read_canonical_shared_batch_scoped(
+        &self,
+        ids: &[ObjectId],
+        _: TimingScope<'_>,
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        self.read_canonical_shared_batch(ids)
+    }
+    fn read_canonical_shared_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        self.0
+            .demand_intent(ids, bytes.min(DEMAND_BYTES), self.1, |m, l| {
+                self.0.source.read_verified_batch_within(m, l, scope)
+            })
+    }
+}
+
 impl CanonicalClient {
     fn cached(&self, ids: &[ObjectId], bytes: usize) -> ContentResult<Vec<Option<Arc<Vec<u8>>>>> {
         let mut state = self.state()?;
         let mut remaining = bytes;
         let mut values = Vec::with_capacity(ids.len());
         for id in ids {
-            if !state.cache.within(*id, remaining) {
-                values.push(None);
-                continue;
-            }
-            let value = state.cache.get(*id, remaining)?;
+            let value = state.hit_within(*id, remaining)?;
             if let Some(value) = &value {
                 remaining -= value.len();
-                state.work.cache_hits = state.work.cache_hits.saturating_add(1);
             }
             values.push(value);
         }
@@ -600,10 +615,11 @@ impl CanonicalClient {
     /// what the hits left of it. A miss is hashed where `upstream` read it
     /// and only compared with the identity demanded for it here. A hit is
     /// the cached body itself, shared and not copied (#393).
-    fn demand(
+    pub(super) fn demand_intent(
         &self,
         ids: &[ObjectId],
         limit: usize,
+        intent: Intent,
         upstream: impl FnOnce(&[ObjectId], usize) -> ContentResult<Vec<VerifiedObject>>,
     ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
         if ids.len() > DEMAND_IDS {
@@ -617,28 +633,18 @@ impl CanonicalClient {
         let mut misses = Vec::new();
         let mut cached_bytes = 0;
         {
-            let mut state = self
-                .cache
-                .state
-                .lock()
-                .map_err(|_| ContentError::ProviderFailure {
-                    what: "base cache owner",
-                })?;
+            let mut state = self.state()?;
             for (index, id) in ids.iter().enumerate() {
                 if self.resident && !state.cache.within(*id, RESIDENT_BYTES) {
                     return Err(NOT_RESIDENT);
                 }
-                if let Some(value) = state.cache.get(*id, limit.saturating_sub(cached_bytes))? {
+                let remaining = limit.saturating_sub(cached_bytes);
+                if let Some(value) = state.demand_hit(*id, remaining, intent)? {
                     cached_bytes += value.len();
                     values[index] = Some(value);
-                    state.work.cache_hits = state.work.cache_hits.saturating_add(1);
                 } else {
                     misses.push((index, *id));
-                    state.work.cache_misses = state.work.cache_misses.saturating_add(1);
-                    if state.cache.take_evicted_normal(*id) {
-                        state.work.metadata_redemands =
-                            state.work.metadata_redemands.saturating_add(1);
-                    }
+                    state.miss(*id, intent != Intent::Prefetch);
                 }
             }
             if !misses.is_empty() {
@@ -649,10 +655,9 @@ impl CanonicalClient {
         let mut fallbacks = 0_u64;
         if !misses.is_empty() {
             let demand: Vec<_> = misses.iter().map(|(_, id)| *id).collect();
-            let fallbacks_before = layerfs_content::object::default_verified_fallbacks();
-            let fetched = upstream(&demand, limit.saturating_sub(cached_bytes))?;
-            fallbacks = layerfs_content::object::default_verified_fallbacks()
-                .saturating_sub(fallbacks_before);
+            let (fetched, seen) =
+                count_fallbacks(|| upstream(&demand, limit.saturating_sub(cached_bytes)))?;
+            fallbacks = seen;
             if fetched.len() != misses.len() {
                 return Err(ContentError::BatchCardinality {
                     requested: misses.len(),
@@ -683,17 +688,10 @@ impl CanonicalClient {
             }
             result.push(value);
         }
-        let mut state = self
-            .cache
-            .state
-            .lock()
-            .map_err(|_| ContentError::ProviderFailure {
-                what: "base cache owner",
-            })?;
+        let mut state = self.state()?;
         let mut observed = Acquired::default();
         for (index, id) in misses {
-            let evictions = state.cache.insert(id, Arc::clone(&result[index]));
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
+            state.admit(id, Arc::clone(&result[index]), intent);
             observed.add(&result[index]);
         }
         observed.default_verified_fallbacks = fallbacks;
@@ -724,46 +722,33 @@ impl CanonicalClient {
         let mut cached_bytes = 0_usize;
         {
             let mut state = self.state()?;
-            if let Some(value) = state.cache.get(demanded, DEMAND_BYTES)? {
-                state.work.cache_hits = state.work.cache_hits.saturating_add(1);
+            if let Some(value) = state.demand_hit(demanded, DEMAND_BYTES, Intent::Demand)? {
                 return Ok((value, results));
             }
             misses.push((None, demanded));
-            state.work.cache_misses = state.work.cache_misses.saturating_add(1);
-            if state.cache.take_evicted_normal(demanded) {
-                state.work.metadata_redemands = state.work.metadata_redemands.saturating_add(1);
-            }
+            state.miss(demanded, true);
             for (index, &id) in ahead.iter().enumerate() {
                 let remaining = DEMAND_BYTES.saturating_sub(cached_bytes);
-                if state.cache.within(id, remaining) {
-                    if let Some(value) = state.cache.get(id, remaining)? {
-                        cached_bytes += value.len();
-                        results[index] = Some(Ok(value));
-                        state.work.cache_hits = state.work.cache_hits.saturating_add(1);
-                        continue;
-                    }
+                if let Some(value) = state.hit_within(id, remaining)? {
+                    cached_bytes += value.len();
+                    results[index] = Some(Ok(value));
+                    continue;
                 }
                 misses.push((Some(index), id));
-                state.work.cache_misses = state.work.cache_misses.saturating_add(1);
-                if state.cache.take_evicted_normal(id) {
-                    state.work.metadata_redemands = state.work.metadata_redemands.saturating_add(1);
-                }
+                state.miss(id, true);
             }
             state.work.upstream_batches = state.work.upstream_batches.saturating_add(1);
         }
         let demand: Vec<ObjectId> = misses.iter().map(|(_, id)| *id).collect();
-        let fallbacks_before = layerfs_content::object::default_verified_fallbacks();
-        let fetched = match &self.sibling_reads {
-            Some(reads) => reads.read_ahead_verified(&demand)?,
-            None => self
+        let (fetched, fallbacks) = count_fallbacks(|| match &self.sibling_reads {
+            Some(reads) => reads.read_ahead_verified(&demand),
+            None => Ok(self
                 .source
                 .read_verified_each(&demand)?
                 .into_iter()
                 .map(|r| r.map_err(deferred))
-                .collect(),
-        };
-        let fallbacks =
-            layerfs_content::object::default_verified_fallbacks().saturating_sub(fallbacks_before);
+                .collect()),
+        })?;
         if fetched.len() != demand.len() {
             return Err(ContentError::BatchCardinality {
                 requested: demand.len(),
@@ -807,18 +792,29 @@ impl CanonicalClient {
         }
         let mut state = self.state()?;
         let mut observed = Acquired::default();
-        let evictions = state.cache.insert(demanded, Arc::clone(&first_bytes));
-        state.work.evictions = state.work.evictions.saturating_add(evictions);
+        state.admit(demanded, Arc::clone(&first_bytes), Intent::Demand);
         observed.add(&first_bytes);
         for (id, body) in insert_ahead {
-            let evictions = state.cache.insert(id, Arc::clone(&body));
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
+            state.admit(id, Arc::clone(&body), Intent::Demand);
             observed.add(&body);
         }
         observed.default_verified_fallbacks = fallbacks;
         observed.record(&mut state.work);
         Ok((first_bytes, results))
     }
+}
+
+fn owned_batch(values: Vec<Arc<Vec<u8>>>) -> Vec<Vec<u8>> {
+    values.into_iter().map(owned).collect()
+}
+
+pub(super) fn count_fallbacks<T>(f: impl FnOnce() -> ContentResult<T>) -> ContentResult<(T, u64)> {
+    let before = layerfs_content::object::default_verified_fallbacks();
+    let out = f()?;
+    Ok((
+        out,
+        layerfs_content::object::default_verified_fallbacks().saturating_sub(before),
+    ))
 }
 
 pub(super) fn is_canonical_metadata(bytes: &[u8]) -> bool {

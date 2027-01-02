@@ -26,6 +26,57 @@ pub(crate) struct State {
     pub(crate) scans: crate::base::walk::DirScans,
 }
 impl State {
+    pub(crate) fn admit(&mut self, id: ObjectId, body: Arc<Vec<u8>>, intent: Intent) {
+        let ev = self.cache.admit(id, body, intent);
+        self.work.evictions = self.work.evictions.saturating_add(ev);
+    }
+    pub(crate) fn remember_length(&mut self, id: ObjectId, length: u64) -> bool {
+        let Some(ev) = self.cache.remember_length(id, length) else {
+            return false;
+        };
+        self.work.evictions = self.work.evictions.saturating_add(ev);
+        true
+    }
+    pub(crate) fn hit_within(
+        &mut self,
+        id: ObjectId,
+        remaining: usize,
+    ) -> ContentResult<Option<Arc<Vec<u8>>>> {
+        let hit = self.cache.consume(id, Intent::Demand, |b| {
+            Ok((b.len() <= remaining).then(|| Arc::clone(b)))
+        })?;
+        if hit.is_some() {
+            self.work.cache_hits = self.work.cache_hits.saturating_add(1);
+        }
+        Ok(hit)
+    }
+    pub(crate) fn demand_hit(
+        &mut self,
+        id: ObjectId,
+        remaining: usize,
+        intent: Intent,
+    ) -> ContentResult<Option<Arc<Vec<u8>>>> {
+        let hit = self.cache.consume(id, intent, |b| {
+            if b.len() > remaining {
+                return Err(ContentError::BoundedCapacityExceeded {
+                    what: "base cached demand bytes",
+                    limit: remaining as u64,
+                    actual: b.len() as u64,
+                });
+            }
+            Ok(Some(Arc::clone(b)))
+        })?;
+        if hit.is_some() {
+            self.work.cache_hits = self.work.cache_hits.saturating_add(1);
+        }
+        Ok(hit)
+    }
+    pub(crate) fn miss(&mut self, id: ObjectId, track_ghost: bool) {
+        self.work.cache_misses = self.work.cache_misses.saturating_add(1);
+        if track_ghost && self.cache.take_evicted_normal(id) {
+            self.work.metadata_redemands = self.work.metadata_redemands.saturating_add(1);
+        }
+    }
     /// `ids`, counted as one demand, when they are a batch for `root`: itself
     /// first, and others with it.
     pub(crate) fn demanded(&mut self, root: ObjectId, ids: Vec<ObjectId>) -> Option<Vec<ObjectId>> {
@@ -86,13 +137,15 @@ impl CanonicalCache {
     }
     /// Cumulative shared-owner counters and current logical cache charge.
     /// Charges and counters are not a measured allocation or residency bound.
-    pub fn diagnostics(&self) -> ContentResult<crate::ClientWork> {
-        let state = self
-            .state
+    pub(crate) fn lock(&self) -> ContentResult<std::sync::MutexGuard<'_, State>> {
+        self.state
             .lock()
             .map_err(|_| ContentError::ProviderFailure {
                 what: "base cache owner",
-            })?;
+            })
+    }
+    pub fn diagnostics(&self) -> ContentResult<crate::ClientWork> {
+        let state = self.lock()?;
         let mut work = state.work;
         work.charged_cache_bytes = state.cache.charged();
         work.cached_objects = state.cache.entries();
@@ -111,46 +164,32 @@ impl CanonicalCache {
         let ConstructedObjects {
             mut objects, order, ..
         } = constructed;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ContentError::ProviderFailure {
-                what: "base cache owner",
-            })?;
+        let mut state = self.lock()?;
         // Emission order: the root and the pages above the changed leaves
         // are placed last and are evicted last.
         for id in order {
-            let evictions = match objects.remove(&id) {
+            match objects.remove(&id) {
                 Some(Constructed::Object(value)) => {
                     let length = value.len() as u64;
-                    let placed = state.cache.place(id, value.len(), || Arc::new(value));
-                    if placed.is_some() {
+                    if let Some(ev) = state.cache.place(id, value.len(), || Arc::new(value)) {
                         state.work.seeded_objects = state.work.seeded_objects.saturating_add(1);
                         state.work.seeded_bytes = state.work.seeded_bytes.saturating_add(length);
+                        state.work.evictions = state.work.evictions.saturating_add(ev);
                     }
-                    placed
                 }
                 Some(Constructed::Length(length)) => {
-                    let placed = state.cache.remember_length(id, length);
-                    if placed.is_some() {
+                    if state.remember_length(id, length) {
                         state.work.seeded_lengths = state.work.seeded_lengths.saturating_add(1);
                     }
-                    placed
                 }
-                None => None,
-            };
-            state.work.evictions = state.work.evictions.saturating_add(evictions.unwrap_or(0));
+                None => {}
+            }
         }
         Ok(())
     }
     /// An empty staging set bounded by a fixed share of this allowance.
     pub fn constructed(&self) -> ContentResult<ConstructedObjects> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ContentError::ProviderFailure {
-                what: "base cache owner",
-            })?;
+        let state = self.lock()?;
         Ok(ConstructedObjects {
             objects: BTreeMap::new(),
             order: VecDeque::new(),
@@ -294,9 +333,9 @@ const fn portable_tag(kind: InodeKind) -> u8 {
 /// allowance is at least `SIBLING_PREFETCH_MIN_CACHE`).
 const EVICTED_GHOST_LIMIT: usize = 4_096;
 const EVICTED_GHOST_CHARGE: usize = 32;
-/// The share of a full cache allowance speculative sibling prefetches may
-/// keep (`capacity / 4`: 16 MiB on a 64 MiB daemon, 4 MiB on a 16 MiB
-/// Store-service cache). Room nobody else needs they use beyond it (#412).
+/// Share of a full cache allowance probation (speculative sibling prefetches
+/// and continuing mounted chunk scans) keeps (`capacity / 4`: 16 MiB on 64 MiB
+/// daemon, 4 MiB on 16 MiB Store-service). Idle room may be borrowed (#412).
 const PROBATION_DIVISOR: usize = 4;
 /// What a table of 2,048 places holds, about 100 KiB: it keeps its size.
 const KEPT_ENTRIES: usize = 1_792;
@@ -311,15 +350,21 @@ fn give_back<V>(entries: &mut IdentityMap<V>) {
     }
 }
 
+/// Access intent for the duration of a single cache consumption or admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Intent {
+    Demand,
+    Scan,
+    Prefetch,
+}
+
 pub(crate) struct Cache {
     /// Each body and its place in `order`.
     objects: IdentityMap<(Arc<Vec<u8>>, u32)>,
-    /// Speculative small-file sibling prefetches: `(bytes, fifo_seq, used)`.
-    /// They may use the allowance's free room; what they hold past
-    /// `probation_limit` (`capacity / 4`) leaves first when anything needs
-    /// it. Evicted in insertion FIFO order; 1st demand hit marks
-    /// `used = true` in place, 2nd demand hit promotes into normal LRU
-    /// (`objects`).
+    /// Speculative prefetches and continuing mounted scans: `(bytes, fifo_seq, used)`.
+    /// May borrow free room; entries past `probation_limit` (`capacity / 4`)
+    /// leave first in FIFO order. `Demand` marks `used` then promotes to normal
+    /// LRU; `Scan` marks `used` without promoting; `Prefetch` leaves state intact.
     probation: IdentityMap<(Arc<Vec<u8>>, u64, bool)>,
     probation_order: BTreeMap<u64, ObjectId>,
     probation_charged: usize,
@@ -549,98 +594,85 @@ impl Cache {
     pub(crate) fn portables(&self) -> usize {
         self.portable.len()
     }
-    /// The body of a cached object, lent to its reader (#393).
-    pub(crate) fn get(
+    /// Consumes a cached object with `visit` and updates residency only after
+    /// `visit` returns `Ok(Some(_))`. `Demand` touches normal LRU, marks unused
+    /// probation used, and promotes used probation to normal LRU. `Scan` marks
+    /// unused probation used without promoting. `Prefetch` leaves state intact.
+    pub(crate) fn consume<T>(
         &mut self,
         id: ObjectId,
-        remaining: usize,
-    ) -> ContentResult<Option<Arc<Vec<u8>>>> {
-        if let Some((value, place)) = self.objects.get(&id) {
-            if value.len() > remaining {
-                return Err(ContentError::BoundedCapacityExceeded {
-                    what: "base cached demand bytes",
-                    limit: remaining as u64,
-                    actual: value.len() as u64,
-                });
-            }
-            self.order.touch(*place);
-            return Ok(Some(Arc::clone(value)));
-        }
-        let promote = match self.probation.get_mut(&id) {
-            Some((value, _, used)) => {
-                if value.len() > remaining {
-                    return Err(ContentError::BoundedCapacityExceeded {
-                        what: "base cached demand bytes",
-                        limit: remaining as u64,
-                        actual: value.len() as u64,
-                    });
-                }
-                if !*used {
-                    // 1st demand hit: mark used in place; keep original FIFO order.
-                    *used = true;
-                    return Ok(Some(Arc::clone(value)));
-                }
-                true
-            }
-            None => false,
-        };
-        if promote {
-            let (value, seq, _) = self.probation.remove(&id).expect("probation entry");
-            self.probation_order.remove(&seq);
-            let charge = value.len() + OBJECT_CHARGE;
-            self.probation_charged = self.probation_charged.saturating_sub(charge);
-            let out = Arc::clone(&value);
-            self.objects
-                .insert(id, (value, self.order.add((OBJECT, id))));
-            return Ok(Some(out));
-        }
-        Ok(None)
-    }
-    /// Borrows a resident cached object no larger than `limit`, running `read`
-    /// with its body, which `read` may keep a reference to. When `read`
-    /// returns `Ok(Some(_))`, counts as a demand hit (refreshing normal LRU,
-    /// marking probation used on 1st hit, and promoting probation to normal
-    /// LRU on 2nd hit). Errors from `read` propagate without altering cache
-    /// state.
-    pub(crate) fn visit_resident<T>(
-        &mut self,
-        id: ObjectId,
-        limit: usize,
-        read: impl FnOnce(&Arc<Vec<u8>>) -> ContentResult<Option<T>>,
+        intent: Intent,
+        visit: impl FnOnce(&Arc<Vec<u8>>) -> ContentResult<Option<T>>,
     ) -> ContentResult<Option<T>> {
         if let Some((value, place)) = self.objects.get(&id) {
-            if value.len() > limit {
-                return Ok(None);
-            }
-            let Some(out) = read(value)? else {
+            let Some(out) = visit(value)? else {
                 return Ok(None);
             };
-            self.order.touch(*place);
-            return Ok(Some(out));
-        }
-        let outcome = match self.probation.get_mut(&id) {
-            Some((value, _, used)) if value.len() <= limit => {
-                let Some(out) = read(value)? else {
-                    return Ok(None);
-                };
-                if !*used {
-                    *used = true;
-                    return Ok(Some(out));
-                }
-                Some(out)
+            if intent != Intent::Prefetch {
+                self.order.touch(*place);
             }
-            _ => None,
-        };
-        if let Some(out) = outcome {
-            let (value, seq, _) = self.probation.remove(&id).expect("probation entry");
-            self.probation_order.remove(&seq);
-            let charge = value.len() + OBJECT_CHARGE;
-            self.probation_charged = self.probation_charged.saturating_sub(charge);
-            self.objects
-                .insert(id, (value, self.order.add((OBJECT, id))));
             return Ok(Some(out));
         }
-        Ok(None)
+        let Some((value, _, used)) = self.probation.get_mut(&id) else {
+            return Ok(None);
+        };
+        let Some(out) = visit(value)? else {
+            return Ok(None);
+        };
+        if intent == Intent::Prefetch || !std::mem::replace(used, true) || intent == Intent::Scan {
+            return Ok(Some(out));
+        }
+        let (value, seq, _) = self.probation.remove(&id).expect("probation entry");
+        self.probation_order.remove(&seq);
+        self.probation_charged = self
+            .probation_charged
+            .saturating_sub(value.len() + OBJECT_CHARGE);
+        let place = self.order.add((OBJECT, id));
+        self.objects.insert(id, (value, place));
+        Ok(Some(out))
+    }
+    /// Whether probation currently holds more than its pressure limit.
+    pub(crate) fn probation_over_limit(&self) -> bool {
+        self.probation_charged > self.probation_limit
+    }
+    /// Room probation may use without evicting normal entries (at least its limit).
+    pub(crate) fn probation_available(&self) -> usize {
+        self.capacity
+            .saturating_sub(self.charged.saturating_sub(self.probation_charged))
+            .max(self.probation_limit)
+    }
+    /// Admits a verified body according to `intent`, returning evicted entries.
+    /// Existing normal entries are untouched; competing fills do not consume.
+    pub(crate) fn admit(&mut self, id: ObjectId, value: Arc<Vec<u8>>, intent: Intent) -> u64 {
+        if self.objects.contains_key(&id) {
+            return 0;
+        }
+        let used = match intent {
+            Intent::Demand => return self.place(id, value.len(), || value).unwrap_or(0),
+            Intent::Scan => true,
+            Intent::Prefetch => false,
+        };
+        if self.probation.contains_key(&id) {
+            return 0;
+        }
+        let Some(charge) = value.len().checked_add(OBJECT_CHARGE) else {
+            return 0;
+        };
+        if !self.fits_entries(charge) || charge > self.probation_limit {
+            return 0;
+        }
+        let _ = self.take_evicted_normal(id);
+        let mut evicted = self.shrink_probation(charge, self.probation_limit - charge);
+        evicted = evicted.saturating_add(self.make_room(charge));
+        if self.charged + charge > self.capacity {
+            return evicted;
+        }
+        self.epoch = self.epoch.saturating_add(1);
+        self.probation_charged += charge;
+        self.charged += charge;
+        self.probation.insert(id, (value, self.epoch, used));
+        self.probation_order.insert(self.epoch, id);
+        evicted
     }
     /// A cached object's canonical length, without a copy or a recency
     /// update (#272).
@@ -670,71 +702,9 @@ impl Cache {
     }
     /// Whether the object is cached and no longer than `limit`.
     pub(crate) fn within(&self, id: ObjectId, limit: usize) -> bool {
-        self.objects
-            .get(&id)
-            .is_some_and(|(value, _)| value.len() <= limit)
-            || self
-                .probation
-                .get(&id)
-                .is_some_and(|(value, _, _)| value.len() <= limit)
+        self.canonical_len(id).is_some_and(|len| len <= limit)
     }
-    pub(crate) fn insert(&mut self, id: ObjectId, value: Arc<Vec<u8>>) -> u64 {
-        let length = value.len();
-        self.place(id, length, || value).unwrap_or(0)
-    }
-    /// Places one speculative small-file prefetch into the FIFO probation
-    /// segment: into free room, or in a full allowance within its limit
-    /// (`capacity / 4`). Returns the number evicted.
-    pub(crate) fn insert_probation(
-        &mut self,
-        id: ObjectId,
-        value: Arc<Vec<u8>>,
-        used: bool,
-    ) -> u64 {
-        let Some(charge) = value.len().checked_add(OBJECT_CHARGE) else {
-            return 0;
-        };
-        if !self.fits_entries(charge)
-            || charge > self.probation_limit
-            || self.objects.contains_key(&id)
-            || self.probation.contains_key(&id)
-        {
-            return 0;
-        }
-        let _ = self.take_evicted_normal(id);
-        // In a full allowance and at its limit, probation makes room for
-        // itself, so speculative payloads never displace more than that limit
-        // of what is used; below it, the least recently used entries do.
-        let mut evicted = self.shrink_probation(charge, self.probation_limit - charge);
-        evicted = evicted.saturating_add(self.make_room(charge));
-        if self.charged + charge > self.capacity {
-            return evicted;
-        }
-        self.epoch = self.epoch.saturating_add(1);
-        self.probation_charged += charge;
-        self.charged += charge;
-        self.probation.insert(id, (value, self.epoch, used));
-        self.probation_order.insert(self.epoch, id);
-        evicted
-    }
-    /// Places one small file a batch fetched, in probation. One that a `long`
-    /// run fetched is placed like a file read alone while probation holds more
-    /// than its limit and gives the room: so a part of a tree larger than the
-    /// allowance stays from one pass to the next, and nothing in use leaves for
-    /// it (#412). A shorter run may end before it reads what it fetched, so
-    /// that stays a guess and is the first to leave.
-    pub(crate) fn insert_ahead(
-        &mut self,
-        id: ObjectId,
-        value: Arc<Vec<u8>>,
-        long: bool,
-        used: bool,
-    ) -> u64 {
-        if long && self.probation_charged > self.probation_limit {
-            return self.insert(id, value);
-        }
-        self.insert_probation(id, value, used)
-    }
+
     /// Sibling metadata is reserved by the stream owner and cannot be evicted
     /// by an object, length or decoded portable attribute admission.
     fn fits_entries(&self, charge: usize) -> bool {

@@ -80,8 +80,7 @@ impl CanonicalClient {
         let mut state = self.state()?;
         for (id, length) in wanted.into_iter().zip(values) {
             let Some(length) = length else { continue };
-            let evictions = state.cache.remember_length(id, length).unwrap_or(0);
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
+            state.remember_length(id, length);
         }
         Ok(())
     }
@@ -140,8 +139,7 @@ impl crate::FileLengths for CanonicalClient {
         }
         let length = self.provided_length(id)?;
         let mut state = self.state()?;
-        let evictions = state.cache.remember_length(id, length).unwrap_or(0);
-        state.work.evictions = state.work.evictions.saturating_add(evictions);
+        state.remember_length(id, length);
         Ok(length)
     }
 }

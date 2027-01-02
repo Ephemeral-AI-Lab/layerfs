@@ -14,10 +14,12 @@
 //! again, over the pages the cache keeps decoded (#412).
 //!
 //! [`Streams`]: super::streams::Streams
-use super::cache::{check_verified, CanonicalCache};
-use super::fetch::{Acquired, CanonicalClient, DEMAND_BYTES, DEMAND_IDS};
+use super::cache::{check_verified, CanonicalCache, Intent};
+use super::fetch::{
+    count_fallbacks, Acquired, CanonicalClient, WithIntent, DEMAND_BYTES, DEMAND_IDS,
+};
 use super::fetchers::Listing;
-use super::streams::{Fetching, Owner};
+use super::streams::{Fetching, Owner, LEAST_AHEAD};
 use layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
 use layerfs_content::file::mapping::{
     chunk_canonical_len, ExtentNode, FileState, ReadCounters, ReadStream, READ_NAVIGATION_WAVE,
@@ -32,31 +34,19 @@ use std::sync::{atomic::Ordering, Arc, PoisonError};
 /// objects in the cache. The chunks a window lacks are demanded in one
 /// upstream batch, not one read wave at a time.
 const READ_AHEAD: u64 = 8 * 1024 * 1024;
-/// Smallest cache allowance that reads ahead: two windows, the one being
-/// read and what is fetched ahead, so a fetch never evicts the window it
-/// fetched. A stream has at most two steps fetched past its last read (at
-/// most two windows, 16 MiB): a step is a window ([`BEHIND_STEP`]) for a
-/// whole-file stream of a large file, three quarters of a window for a
-/// shorter whole file or a stream that began inside its file, and a quarter
-/// window for a short-read file (`streams::SHORT_STEP`) until it has served
-/// 33 MiB. So it holds no more than these two windows
-/// (owner cap: 16 MiB); an allowance lets at most one fetch per two windows
-/// run at once, and many streams share its room ([`Streams`], #412).
+/// Smallest cache allowance that reads ahead: two windows (`16 MiB`). An
+/// allowance lets at most one background fetch per two windows run at once.
+/// On mounted reads (`self.fresh.is_some()`, #1958), continuing chunk reads
+/// enter FIFO probation and never promote on `Intent::Scan`; both background
+/// steps and inline fallbacks size against `probation_available()` (`avail`,
+/// at least `capacity / 4`): background `step` is `(avail * 7 / 16).clamp(LEAST_AHEAD, BEHIND_STEP)`,
+/// inline fallback reach is `(avail * 7 / 8).clamp(LEAST_AHEAD, READ_AHEAD)`,
+/// and two-step shared room is `avail * 7 / 8`.
 const READ_AHEAD_CACHE: usize = 2 * READ_AHEAD as usize;
-/// Bytes one fetch behind the reads fetches, and how little a stream has
-/// fetched past its read before the next one starts (#413): one window
-/// ([`READ_AHEAD`]) for a whole-file stream of a large file, and three
-/// quarters of a window for a whole-file stream of a file of at most 64 MiB
-/// or for a stream that began inside its file. A fetch starts as soon as the
-/// reads pass what the one before it fetched (a short-read file starts it with
-/// no more than one step left), so a fetch-bound reader never waits on an idle
-/// Store.
-/// A short-read file (at most 64 MiB, until it has served 33 MiB, with at
-/// most four streams followed) uses a quarter window instead, so a reader
-/// stopping near 32 MiB wastes at most that step; a larger file or a busier
-/// cache keeps the larger step, which keeps the Store busy.
-/// With the leaf pages ahead riding along ([`CanonicalClient::read_ahead`])
-/// a fetch is one demand, so the step's size sets the demands.
+/// Upper bound on one background fetch step behind the reads (#413, #1958).
+/// Reduced by `probation_available()` on mounted reads, to `THREE_QUARTERS`
+/// (`6 MiB`) for files `<= 64 MiB` or mid-file starts, and to `SHORT_STEP`
+/// (`2 MiB`) for a lone short-read file until `33 MiB` served.
 const BEHIND_STEP: u64 = READ_AHEAD;
 /// Bytes a stream's first read-ahead fetches past the read that continues
 /// it, with a fresh source (#413): that fetch is on the read's own path,
@@ -115,12 +105,13 @@ impl CanonicalClient {
         state: FileState,
         root: ObjectId,
         range: Range<u64>,
-        read: impl FnOnce(&mut ReadStream) -> ContentResult<ReadCounters>,
+        read: impl FnOnce(&mut ReadStream, &WithIntent<'_>) -> ContentResult<ReadCounters>,
     ) -> ContentResult<()> {
-        let (waits, ahead) = self.read_through(root, range.clone(), state.logical_len);
+        let (waits, ahead, continued) = self.read_through(root, range.clone(), state.logical_len);
         for fetching in waits {
             fetching.wait();
         }
+        let scan = self.fresh.is_some() && continued;
         if let Some(fetching) = ahead {
             // Ends the stream's fetch however this one ends, even by a
             // failure or a panic: the reads waiting for it go on.
@@ -128,14 +119,16 @@ impl CanonicalClient {
                 cache: self.cache.clone(),
                 fetching,
                 listing: None,
+                count_failure: false,
             };
             let ahead = ended.fetching.range.clone();
             let planned = ahead.end;
-            let stop = self.read_ahead(state, ahead, None)?;
+            let stop = self.read_ahead(state, ahead, None, scan.then_some(range.end))?;
             self.read_ahead_stopped(&self.owner(), root, planned, range.end, stop);
             drop(ended);
         }
-        self.read_walked(state, root, range.clone(), read)?;
+        let reader = WithIntent(self, if scan { Intent::Scan } else { Intent::Demand });
+        self.read_walked(state, root, range.clone(), |walk| read(walk, &reader))?;
         self.start_behind(state, root, range.end);
         Ok(())
     }
@@ -150,8 +143,8 @@ impl CanonicalClient {
     /// window here, in the read's own demand, as without a fresh source; it
     /// would otherwise cost one demand more: the read's own wave, then the
     /// window behind it (#413). With a fresh source that first fetch reaches
-    /// [`FIRST_RAMP`] past the read, not a window; a later one made here,
-    /// because as many fetches as may run behind the reads do, is a window.
+    /// `FIRST_RAMP.min(avail * 7 / 8)` past the read; a later inline fallback
+    /// reaches `(avail * 7 / 8).clamp(LEAST_AHEAD, READ_AHEAD)` using probation.
     /// What it fetches is registered as the stream's running fetch before it
     /// starts.
     fn read_through(
@@ -159,41 +152,50 @@ impl CanonicalClient {
         root: ObjectId,
         range: Range<u64>,
         length: u64,
-    ) -> (Vec<Arc<Fetching>>, Option<Arc<Fetching>>) {
+    ) -> (Vec<Arc<Fetching>>, Option<Arc<Fetching>>, bool) {
         let (start, end) = (range.start, range.end);
         if self.resident {
-            return (Vec::new(), None);
+            return (Vec::new(), None, false);
         }
         let Ok(mut state) = self.state() else {
-            return (Vec::new(), None);
+            return (Vec::new(), None, false);
         };
         let capacity = state.cache.capacity();
         if capacity < READ_AHEAD_CACHE {
-            return (Vec::new(), None);
+            return (Vec::new(), None, false);
         }
         let most = capacity / READ_AHEAD_CACHE;
         let waits = state.streams.running_over(&self.owner(), root, &range);
-        let (read, limits) = ((start, end, length), (BEHIND_STEP, most));
-        let followed = state.streams.follow(&self.owner(), root, read, limits);
-        let Some((until, first, allowed)) = followed.filter(|(until, ..)| end > *until) else {
-            return (waits, None);
+        let fresh = self.fresh.is_some();
+        let avail = state.cache.probation_available() as u64;
+        let avail_room = if fresh {
+            avail.saturating_mul(7) / 8
+        } else {
+            u64::MAX
         };
-        if self.fresh.is_some() && until > start && state.streams.running() < most {
-            return (waits, None);
-        }
+        let (read, limits) = ((start, end, length), (BEHIND_STEP, most, avail_room));
+        let (continued, followed) = state
+            .streams
+            .follow(&self.owner(), root, read, limits, fresh);
+        let Some((until, first, allowed)) = followed else {
+            return (waits, None, continued);
+        };
         // A stream's first fetch with a fresh source ramps; a later one made
-        // here, because no fetch behind the reads could run, is a whole window.
-        // Neither is more than the stream may have now (#412).
+        // here, because no fetch behind the reads could run, is bounded by
+        // available probation room (#1958). Neither exceeds earned/shared room.
         let reach = match (&self.fresh, first) {
-            (Some(_), true) => allowed.of(FIRST_RAMP),
-            (Some(_), false) => allowed.of(READ_AHEAD),
+            (Some(_), true) => allowed.of(FIRST_RAMP.min(avail.saturating_mul(7) / 8)),
+            (Some(_), false) => {
+                allowed.of((avail.saturating_mul(7) / 8).clamp(LEAST_AHEAD, READ_AHEAD))
+            }
             (None, _) => allowed.window(READ_AHEAD),
         };
         let through = end.saturating_add(reach).min(length).max(end);
         // At most one window of the read itself: a larger read fetches the
         // rest of its own range on demand.
         let from = until.max(start).max(end.saturating_sub(READ_AHEAD));
-        (waits, Some(state.streams.fetch_inline(root, from..through)))
+        let ahead = state.streams.fetch_inline(root, from..through);
+        (waits, Some(ahead), continued)
     }
     /// Makes the read of `range` through the walk its stream kept when the
     /// stream's previous read ended at `range.start`, else through a new
@@ -265,9 +267,16 @@ impl CanonicalClient {
                 return;
             }
             let most = capacity / READ_AHEAD_CACHE;
-            cache
-                .streams
-                .start_fetching(&owner, root, end, state.logical_len, (BEHIND_STEP, most))
+            let avail = cache.cache.probation_available() as u64;
+            let step = (avail.saturating_mul(7) / 16).clamp(LEAST_AHEAD, BEHIND_STEP);
+            let avail_room = avail.saturating_mul(7) / 8;
+            cache.streams.start_fetching(
+                &owner,
+                root,
+                end,
+                state.logical_len,
+                (step, most, avail_room),
+            )
         };
         let Some(fetching) = planned else {
             return;
@@ -277,43 +286,33 @@ impl CanonicalClient {
             cache: self.cache.clone(),
             fetching,
             listing: None,
+            count_failure: true,
         };
-        let cache = self.cache.clone();
-        // A thread that cannot start drops its fetch and `Ended` with it,
-        // and the caller counts the failure: nothing was fetched and its
-        // reads read on their own demand.
-        let started = self.cache.fetchers.run(Box::new(move |listing| {
+        // A thread that cannot start drops its closure and `Ended` with it,
+        // counting the failure before removing the fetch or waking waiters.
+        let _ = self.cache.fetchers.run(Box::new(move |listing| {
             ended.listing = Some(listing);
-            // The fetch is counted once its thread runs it.
             if let Ok(mut state) = client.state() {
                 state.work.background_read_aheads =
                     state.work.background_read_aheads.saturating_add(1);
             }
-            // Count a failure, or a panic, before the thread is listed idle.
-            let mut failure = FailureOnDrop { cache, armed: true };
             let range = ended.fetching.range.clone();
             let planned = range.end;
-            let fetched = client.read_ahead(state, range, Some(&ended.fetching));
+            let fetched = client.read_ahead(state, range, Some(&ended.fetching), None);
             match fetched {
                 // Cancelled: its stream was dropped or its Workspace is closing.
-                _ if ended.fetching.cancelled() => failure.armed = false,
+                _ if ended.fetching.cancelled() => ended.count_failure = false,
                 Ok(stop) => {
                     client.read_ahead_stopped(&owner, root, planned, end, stop);
-                    failure.armed = false;
+                    ended.count_failure = false;
                 }
                 Err(_) => {}
             }
-            drop(failure);
-            // Before the thread is listed: this may be the last use of a
-            // closing Workspace, and the next fetch may be another one's.
+            // Drop before the thread is listed idle: this may be the last use
+            // of a closing Workspace, and the next fetch may be another one's.
             drop(client);
             drop(ended);
         }));
-        if !started {
-            if let Ok(mut cache) = self.state() {
-                cache.work.read_ahead_failures = cache.work.read_ahead_failures.saturating_add(1);
-            }
-        }
     }
     /// Places the chunks of `range` of chunked content `state` that the
     /// cache lacks in the cache, demanded in one upstream batch, and returns
@@ -345,7 +344,15 @@ impl CanonicalClient {
         state: FileState,
         range: Range<u64>,
         cancel: Option<&Fetching>,
+        scan_end: Option<u64>,
     ) -> ContentResult<u64> {
+        let (first_intent, rest_intent, page_intent) = match (cancel.is_some(), scan_end.is_some())
+        {
+            (true, _) => (Intent::Prefetch, Intent::Prefetch, Intent::Scan),
+            (false, true) => (Intent::Scan, Intent::Prefetch, Intent::Scan),
+            (false, false) => (Intent::Demand, Intent::Demand, Intent::Demand),
+        };
+        let page_reader = WithIntent(self, page_intent);
         let cancelled = || cancel.is_some_and(Fetching::cancelled);
         let mut level = vec![Page {
             id: state.mapping_root,
@@ -382,7 +389,7 @@ impl CanonicalClient {
             }
             let wanted: Vec<(ObjectId, bool)> =
                 pages.iter().map(|page| (page.id, page.root)).collect();
-            let nodes = mapping_pages(self, &wanted)?;
+            let nodes = mapping_pages(&page_reader, &wanted)?;
             level = Vec::new();
             for (page, node) in pages.iter().zip(nodes) {
                 if node.level() != page.level
@@ -421,10 +428,7 @@ impl CanonicalClient {
                             level.push(Page {
                                 id: child.child_object_id,
                                 root: false,
-                                base: page
-                                    .base
-                                    .checked_add(bytes)
-                                    .ok_or(ContentError::LengthOverflow)?,
+                                base: child_base,
                                 bytes: child
                                     .cumulative_logical_end
                                     .checked_sub(bytes)
@@ -443,8 +447,10 @@ impl CanonicalClient {
             }
         }
         let mut chunks = Vec::new();
+        let mut first_count = 0usize;
+        let mut seen = std::collections::BTreeSet::new();
         {
-            let (mut cached, mut seen) = (self.state()?, std::collections::BTreeSet::new());
+            let mut cached = self.state()?;
             for (at, id) in reached {
                 if cached.cache.hold(id) || !seen.insert(id) {
                     continue;
@@ -453,32 +459,32 @@ impl CanonicalClient {
                     end = at;
                     break;
                 }
+                first_count +=
+                    usize::from(first_intent == rest_intent || scan_end.is_some_and(|l| at < l));
                 chunks.push(id);
             }
         }
-        // Filtered by where this fetch finally stopped: the leaves before it
-        // were walked here (and are kept), those after it are the next
-        // read-ahead's.
         let next = end..end.saturating_add(READ_AHEAD);
-        next_leaves.retain(|(base, _)| next.contains(base));
-        let next_leaves = next_leaves.into_iter().map(|(_, id)| id).collect();
+        let next_leaves = next_leaves
+            .into_iter()
+            .filter(|(b, _)| next.contains(b))
+            .map(|(_, id)| id)
+            .collect();
         let next_leaves = self.cache.decoded.lacks_mappings(next_leaves)?;
-        {
-            let (mut cached, mut seen) = (self.state()?, std::collections::BTreeSet::new());
-            for id in next_leaves {
-                if cached.cache.hold(id) || !seen.insert(id) {
-                    continue;
-                }
-                if chunks.len() == AHEAD_IDS {
-                    break;
-                }
+        let mut cached = self.state()?;
+        for id in next_leaves {
+            if chunks.len() == AHEAD_IDS {
+                break;
+            }
+            if !cached.cache.hold(id) && seen.insert(id) {
                 chunks.push(id);
             }
         }
+        drop(cached);
         if cancelled() {
             return Ok(range.start);
         }
-        self.fetch_ahead(&chunks)?;
+        self.fetch_ahead_intents(&chunks, first_count, first_intent, rest_intent)?;
         Ok(end)
     }
     /// Whose streams this client's reads continue.
@@ -506,28 +512,35 @@ impl CanonicalClient {
     /// them, each checked against the identity demanded for it, as any
     /// demanded object is; a failed batch caches none.
     pub(super) fn fetch_ahead(&self, ids: &[ObjectId]) -> ContentResult<()> {
-        let wanted: Vec<ObjectId> = {
+        self.fetch_ahead_intents(ids, ids.len(), Intent::Demand, Intent::Demand)
+    }
+    fn fetch_ahead_intents(
+        &self,
+        ids: &[ObjectId],
+        first_count: usize,
+        first: Intent,
+        rest: Intent,
+    ) -> ContentResult<()> {
+        let (mut wanted, mut first_wanted) = (Vec::new(), 0usize);
+        {
             let mut state = self.state()?;
-            let wanted: Vec<ObjectId> = ids
-                .iter()
-                .copied()
-                .filter(|id| !state.cache.within(*id, usize::MAX))
-                .collect();
+            for (i, &id) in ids.iter().enumerate() {
+                if !state.cache.within(id, usize::MAX) {
+                    first_wanted += usize::from(i < first_count);
+                    wanted.push(id);
+                }
+            }
             if !wanted.is_empty() {
                 state.work.cache_misses =
                     state.work.cache_misses.saturating_add(wanted.len() as u64);
                 state.work.upstream_batches = state.work.upstream_batches.saturating_add(1);
             }
-            wanted
-        };
+        }
         if wanted.is_empty() {
             return Ok(());
         }
         // No cache lock spans transport, provider service or authentication.
-        let fallbacks_before = layerfs_content::object::default_verified_fallbacks();
-        let fetched = self.source.read_verified_batch(&wanted)?;
-        let fallbacks =
-            layerfs_content::object::default_verified_fallbacks().saturating_sub(fallbacks_before);
+        let (fetched, fallbacks) = count_fallbacks(|| self.source.read_verified_batch(&wanted))?;
         if fetched.len() != wanted.len() {
             return Err(ContentError::BatchCardinality {
                 requested: wanted.len(),
@@ -550,10 +563,13 @@ impl CanonicalClient {
         }
         let mut state = self.state()?;
         let mut observed = Acquired::default();
-        for (id, value) in wanted.into_iter().zip(fetched) {
+        for (i, (id, value)) in wanted.into_iter().zip(fetched).enumerate() {
             let body = Arc::new(value.into_bytes());
-            let evictions = state.cache.insert(id, Arc::clone(&body));
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
+            state.admit(
+                id,
+                Arc::clone(&body),
+                if i < first_wanted { first } else { rest },
+            );
             observed.add(&body);
         }
         observed.default_verified_fallbacks = fallbacks;
@@ -570,6 +586,7 @@ struct Ended {
     cache: Arc<CanonicalCache>,
     fetching: Arc<Fetching>,
     listing: Option<Listing>,
+    count_failure: bool,
 }
 impl Drop for Ended {
     fn drop(&mut self) {
@@ -578,30 +595,12 @@ impl Drop for Ended {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if self.count_failure {
+            state.work.read_ahead_failures = state.work.read_ahead_failures.saturating_add(1);
+        }
         drop(self.listing.take());
         state.streams.ended(&self.fetching);
         drop(state);
         self.fetching.finish();
-    }
-}
-
-/// Counts a background fetch as a failure as it leaves its closure unused:
-/// on an error (the `armed` flag was left on) or on a panic. It is dropped
-/// before the thread is listed idle, so a read that waits for the fetch to
-/// end sees the count.
-struct FailureOnDrop {
-    cache: Arc<CanonicalCache>,
-    armed: bool,
-}
-impl Drop for FailureOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut state = self
-                .cache
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.work.read_ahead_failures = state.work.read_ahead_failures.saturating_add(1);
-        }
     }
 }

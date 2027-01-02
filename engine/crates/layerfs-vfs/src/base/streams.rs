@@ -14,7 +14,7 @@ use std::{
 
 /// A step behind the reads that would leave less than this of its file
 /// reaches the end of the file instead (#413); a step shorter than this
-/// leaves less than itself. The fold is `min(this, step)`.
+/// leaves less than itself. The fold is `min(this, step / 4)`.
 const LAST_STEP_FOLD: u64 = 1024 * 1024;
 /// What a stream that began inside its file may have fetched at once (#412):
 /// this many times what it has read, and at least [`LEAST_AHEAD`]. The steps
@@ -22,7 +22,7 @@ const LAST_STEP_FOLD: u64 = 1024 * 1024;
 /// build reads in its libraries, fetched 2.6 times what the build read. A
 /// smaller least saves few bytes and makes the reads wait for more demands.
 const EARNED: u64 = 2;
-const LEAST_AHEAD: u64 = 256 * 1024;
+pub(crate) const LEAST_AHEAD: u64 = 256 * 1024;
 /// Streams followed for each fetch that may run at once (#412), about 130
 /// bytes each. A stream forgotten between two of its reads starts again and
 /// waits for the Store at every read, as those of eight files read at once
@@ -289,13 +289,38 @@ impl Streams {
     /// continue it, and how much one fetch may bring ahead of it now, with
     /// steps of `step` in a file of `length`. [`FOLLOWED`] streams are kept
     /// for each of the `most` fetches that may run at once.
+    /// Drops cursors and kept walks whose owners are closing (cancelling any
+    /// attached fetch) and reports whether `owner` is still open.
+    fn prune_live(&mut self, owner: &Owner) -> bool {
+        self.prune_closed();
+        !owner.closing()
+    }
+    fn prune_closed(&mut self) {
+        self.ahead.retain(|s| {
+            if !s.owner.closing() {
+                return true;
+            }
+            if let Some(f) = &s.fetching {
+                f.cancel();
+            }
+            false
+        });
+        self.walks.retain(|(o, _, _)| !o.closing());
+    }
+    /// Records a read by `owner` of `start..end` of `root`. Returns whether it
+    /// continued a followed stream and, when an inline read-ahead is needed,
+    /// `(until, first, allowed)`. Closed owners never create cursors.
     pub(crate) fn follow(
         &mut self,
         owner: &Owner,
         root: ObjectId,
         (start, end, length): (u64, u64, u64),
-        (step, most): (u64, usize),
-    ) -> Option<(u64, bool, Allowed)> {
+        (step, most, avail_room): (u64, usize, u64),
+        has_fresh: bool,
+    ) -> (bool, Option<(u64, bool, Allowed)>) {
+        if !self.prune_live(owner) {
+            return (false, None);
+        }
         self.reads += 1;
         let found = self
             .ahead
@@ -323,29 +348,38 @@ impl Streams {
                 fetching.cancel();
             }
         }
-        let (until, first) = followed?;
-        let share = self.share(step, most);
-        let earned = self.ahead.last()?.earned();
-        Some((until, first, Allowed { share, earned }))
+        let Some((until, first)) = followed else {
+            return (false, None);
+        };
+        if end <= until || (has_fresh && until > start && self.running.len() < most) {
+            return (true, None);
+        }
+        let share = self.share(step, most, avail_room);
+        let earned = self.ahead.last().map_or(LEAST_AHEAD, Ahead::earned);
+        (true, Some((until, first, Allowed { share, earned })))
     }
-    /// The part of its earned step that each stream gets now (#412): all of
-    /// it while the streams that programs go on reading have earned no more
-    /// in all than `most` whole steps, as up to `most` files read whole have.
-    /// More would push out of the cache what was fetched and not read yet, so
-    /// all steps are then cut alike, to half of `most` whole ones in all:
-    /// what was read lately takes room as well. A stream at the end of its
-    /// file, or that none of the last [`RECENT_READS`] reads was of, takes no
-    /// room.
-    fn share(&self, step: u64, most: usize) -> Share {
+    /// The part of its earned step that each stream gets now (#412, #1958):
+    /// a solo stream keeps `Share(1, 1)` (already bounded by `2 * step <=
+    /// avail_room` behind or one inline window `<= avail_room`). When multiple
+    /// active streams exceed `base_room = step * most`, steps scale to
+    /// `base_room.min(avail_room / 2) / (2 * wanted)`; when `active > 1` and
+    /// `2 * wanted > avail_room`, steps scale to `avail_room / (2 * wanted)`,
+    /// floored at [`LEAST_AHEAD`]. Streams at EOF, closed, or idle for
+    /// [`RECENT_READS`] reads take no room.
+    fn share(&self, step: u64, most: usize, avail_room: u64) -> Share {
         let goes_on = |stream: &&Ahead| {
             stream.continued && !stream.ended && self.reads - stream.at < RECENT_READS
         };
-        let room = step.saturating_mul(most.max(1) as u64);
-        let wanted = (self.ahead.iter().filter(goes_on))
-            .map(|stream| stream.earned().min(step))
-            .sum::<u64>();
-        if wanted > room {
-            Share(room, 2 * wanted)
+        let base_room = step.saturating_mul(most.max(1) as u64);
+        let (mut active, mut wanted) = (0usize, 0u64);
+        for stream in self.ahead.iter().filter(goes_on) {
+            active += 1;
+            wanted += stream.earned().min(step);
+        }
+        if wanted > base_room {
+            Share(base_room.min(avail_room / 2), 2 * wanted)
+        } else if active > 1 && 2 * wanted > avail_room {
+            Share(avail_room, 2 * wanted)
         } else {
             Share(1, 1)
         }
@@ -374,10 +408,6 @@ impl Streams {
             .map(|(_, fetching)| fetching.clone())
             .collect()
     }
-    /// Fetches still running.
-    pub(crate) fn running(&self) -> usize {
-        self.running.len()
-    }
     /// Starts the background fetch of `owner`'s stream of `root` that a read
     /// ending at `end` continued, when its last one has ended and less than
     /// `step` is fetched past `end`: `step` bytes from where it fetched (or
@@ -395,59 +425,47 @@ impl Streams {
         root: ObjectId,
         end: u64,
         length: u64,
-        (step, most): (u64, usize),
+        (step, most, avail_room): (u64, usize, u64),
     ) -> Option<Arc<Fetching>> {
-        if self.running.len() >= most.max(1) {
+        if !self.prune_live(owner) || self.running.len() >= most.max(1) {
             return None;
         }
-        let (short, begins_inside) = match self.ahead.iter().find(|ahead| {
+        let index = self.ahead.iter().position(|ahead| {
             ahead.owner == *owner && ahead.root == root && ahead.next == end && ahead.continued
-        }) {
-            Some(ahead) => (
-                ahead.begin == 0
-                    && length <= SHORT_FILE
-                    && end.saturating_sub(ahead.begin) <= SHORT_SERVED
-                    && self.ahead.len() <= SHORT_STREAMS,
-                ahead.begin != 0,
-            ),
-            None => (false, false),
-        };
+        })?;
+        let a = &self.ahead[index];
+        let (begin, until, earned) = (a.begin, a.until, a.earned());
+        if a.fetching.as_deref().is_some_and(Fetching::running) || until.max(end) >= length {
+            return None;
+        }
+        let short = begin == 0
+            && length <= SHORT_FILE
+            && end.saturating_sub(begin) <= SHORT_SERVED
+            && self.ahead.len() <= SHORT_STREAMS;
         let step = if short {
             step.min(SHORT_STEP)
-        } else if begins_inside || length <= SHORT_FILE {
+        } else if begin != 0 || length <= SHORT_FILE {
             step.min(THREE_QUARTERS)
         } else {
             step
         };
-        let share = self.share(step, most);
-        let ahead = self.ahead.iter_mut().find(|ahead| {
-            ahead.owner == *owner && ahead.root == root && ahead.next == end && ahead.continued
-        })?;
-        let step = share.of(step.min(ahead.earned()));
-        let ahead_by = ahead.until.saturating_sub(end);
-        let waiting = if short {
-            ahead_by > step
-        } else {
-            ahead_by >= step
-        };
-        if ahead
-            .fetching
-            .as_ref()
-            .is_some_and(|fetching| fetching.running())
-            || waiting
-        {
+        let share = self.share(step, most, avail_room);
+        let step = share.of(step.min(earned));
+        let ahead_by = until.saturating_sub(end);
+        if (short && ahead_by > step) || (!short && ahead_by >= step) {
             return None;
         }
-        let from = ahead.until.max(end);
+        let from = until.max(end);
         let mut through = from.saturating_add(step).min(length);
-        if length.saturating_sub(through) < LAST_STEP_FOLD.min(step) {
+        if length.saturating_sub(through) < LAST_STEP_FOLD.min(step / 4) {
             through = length;
         }
         if from >= through {
             return None;
         }
-        ahead.until = through;
         let fetching = Fetching::new(owner.clone(), from..through);
+        let ahead = &mut self.ahead[index];
+        ahead.until = through;
         ahead.fetching = Some(fetching.clone());
         self.running.push((root, fetching.clone()));
         Some(fetching)
@@ -467,10 +485,15 @@ impl Streams {
         self.running.push((root, fetching.clone()));
         fetching
     }
-    /// A fetch ended: it no longer runs.
+    /// A fetch ended: remove its running record, clear a cursor reference only
+    /// when it still names this exact attempt, and prune closing hints.
     pub(crate) fn ended(&mut self, fetching: &Arc<Fetching>) {
         self.running
             .retain(|(_, running)| !Arc::ptr_eq(running, fetching));
+        for ahead in &mut self.ahead {
+            ahead.fetching.take_if(|c| Arc::ptr_eq(c, fetching));
+        }
+        self.prune_closed();
     }
     /// The walk kept by `owner`'s stream of `root` whose last read ended at
     /// `next`.
@@ -480,6 +503,7 @@ impl Streams {
         root: ObjectId,
         next: u64,
     ) -> Option<ReadStream> {
+        self.prune_live(owner).then_some(())?;
         let at = self
             .walks
             .iter()
@@ -487,7 +511,7 @@ impl Streams {
         self.walks.remove(at).map(|(_, _, walk)| walk)
     }
     /// Keeps `owner`'s `walk` of `root` for the read that continues it; the least
-    /// recently kept walk beyond `most` is dropped.
+    /// recently kept walk beyond `most` is dropped. Closed owners drop theirs.
     pub(crate) fn keep_walk(
         &mut self,
         owner: &Owner,
@@ -495,6 +519,9 @@ impl Streams {
         walk: ReadStream,
         most: usize,
     ) {
+        if !self.prune_live(owner) {
+            return;
+        }
         self.walks.push_back((owner.clone(), root, walk));
         while self.walks.len() > most.max(1) {
             self.walks.pop_front();
@@ -510,6 +537,7 @@ impl Streams {
         read: u64,
         stop: u64,
     ) {
+        self.prune_closed();
         if let Some(ahead) = self.ahead.iter_mut().find(|ahead| {
             ahead.owner == *owner
                 && ahead.root == root

@@ -59,8 +59,7 @@ impl CanonicalClient {
             }
             let mut state = self.state()?;
             for (id, length) in window.iter().zip(&values) {
-                let evictions = state.cache.remember_length(*id, *length).unwrap_or(0);
-                state.work.evictions = state.work.evictions.saturating_add(evictions);
+                state.remember_length(*id, *length);
             }
             drop(state);
             lengths.extend(values);

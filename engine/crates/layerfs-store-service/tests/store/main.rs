@@ -1,3 +1,4 @@
+mod cache_isolation;
 mod counted_short;
 mod install_directory;
 #[allow(dead_code)]
