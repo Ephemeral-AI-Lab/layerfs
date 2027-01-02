@@ -365,6 +365,7 @@ fn commit_from(service: &StoreService, args: &SdkValue, changes: run::Changes<'_
             show_changes: args.get_bool("showChanges"),
             parent_floor: args.get_text("parentFloor"),
             create_parents: args.get_bool("createParents"),
+            unified_patch: args.get_bool("unifiedPatch"),
         },
     )
 }

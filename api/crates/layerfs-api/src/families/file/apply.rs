@@ -1,7 +1,7 @@
 //! `file.apply`: apply a list of changes; one Commit, all or none.
 use super::write::{EXPECTED, UNCHANGED_SINCE};
 use super::{guard, text};
-use crate::dispatch::guard::scope::Rule;
+use crate::dispatch::guard::scope::{Rule, UNIFIED_PATCH};
 use crate::dispatch::table::Kind::{Json, Name, Project};
 use crate::dispatch::table::{a, call, Call, MESSAGE};
 use crate::dispatch::{Context, Form, Policy};
@@ -57,6 +57,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         project: text(args, "project").unwrap_or_default(),
         branch: text(args, "branch").unwrap_or_default(),
         changes: changes(args.get("changes"))?,
+        unified_patch: args.get_text("changes").is_some() || args.get_bool(UNIFIED_PATCH),
         guard: guard(args),
     };
     let (home, events) = context.parts();

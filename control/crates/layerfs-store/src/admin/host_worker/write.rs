@@ -193,6 +193,7 @@ fn materialize(input: Input, args: &mut Vec<(String, SdkValue)>) -> Result<(), S
             drop(text);
             let value = match value {
                 SdkValue::Text(patch) => {
+                    args.push(("unifiedPatch".to_owned(), SdkValue::Bool(true)));
                     layerfs_store_service::filesystem::change::patch::changes(&patch)?
                 }
                 other => other,

@@ -322,3 +322,201 @@ fn postgresql_edits_in_twelve_directories_cost_the_trips_of_four() {
         "twelve as four: {trips:?}"
     );
 }
+
+/// Unified sections describe one before/after pair per file. A list of
+/// explicit operations still describes a sequence, even across aliases.
+fn patch_links(store: &mut Store) {
+    use layerfs_store_service::filesystem::change::patch;
+    let source = store.dir.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("a"), "old\n").unwrap();
+    std::fs::hard_link(source.join("a"), source.join("z")).unwrap();
+    std::fs::write(source.join("b"), "old\n").unwrap();
+    std::fs::write(source.join("x"), "old\n").unwrap();
+    for name in ["y", "extra"] {
+        std::fs::hard_link(source.join("x"), source.join(name)).unwrap();
+    }
+    std::fs::write(source.join("m"), "one\ntwo\nthree\nlast").unwrap();
+    std::fs::hard_link(source.join("m"), source.join("n")).unwrap();
+    store.init(&source, &mut |_, _| {});
+    let opened = store.open_sdk("patch-links");
+    let fork = |name: &str| {
+        opened.call("branch.fork", vec![("name", t(name))]).unwrap();
+    };
+    let read = |name: &str, at: &str| {
+        opened
+            .call("file.read", vec![("branch", t(name)), path(at)])
+            .unwrap()
+            .get_text("text")
+            .unwrap()
+            .to_owned()
+    };
+    let apply = |name: &str, diff: &str, stream: bool| {
+        let SdkValue::List(changes) = patch::changes(diff).unwrap() else {
+            unreachable!()
+        };
+        let mut fields = vec![("unifiedPatch", SdkValue::Bool(true))];
+        if stream {
+            families::call_streamed(
+                &opened.service,
+                &call(name, fields),
+                &mut Script::new(items(&changes)),
+            )
+        } else {
+            fields.push(("changes", SdkValue::List(changes)));
+            families::call(&opened.service, &call(name, fields))
+        }
+    };
+    let section = |name: &str, body: &str| format!("--- /{name}\n+++ /{name}\n{body}");
+    let append = "@@ -1 +1,2 @@\n old\n+new\n";
+    let replace = "@@ -1 +1 @@\n-old\n+new\n";
+    let both = section("a", append) + &section("b", append);
+    for (name, stream) in [("listed", false), ("streamed", true)] {
+        fork(name);
+        let before = opened.work();
+        let result = apply(name, &(both.clone() + &section("z", append)), stream);
+        let work = rt::since(&opened.work(), &before);
+        println!("PATCH_LINKS {name} {}", rt::roles_json(&work));
+        result.unwrap();
+        for at in ["/a", "/b", "/z"] {
+            assert_eq!(read(name, at), "old\nnew\n");
+        }
+    }
+    // A replacement would no longer match the already updated text.
+    fork("replace");
+    apply(
+        "replace",
+        &(section("z", replace) + &section("a", replace)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(read("replace", "/a"), "new\n");
+    // A different amount of context can describe the same output.
+    fork("context");
+    apply(
+        "context",
+        &(section("a", append) + &section("z", "@@ -1,0 +2 @@\n+new\n")),
+        true,
+    )
+    .unwrap();
+    assert_eq!(read("context", "/z"), "old\nnew\n");
+    // Non-identical hunks can move line numbers and change the final
+    // newline. Validate the second name against the recovered original.
+    fork("hunks");
+    let split =
+        "@@ -1 +1,2 @@\n one\n+insert\n@@ -4 +5 @@\n-last\n\\ No newline at end of file\n+end\n";
+    let whole =
+        "@@ -1,4 +1,5 @@\n one\n+insert\n two\n three\n-last\n\\ No newline at end of file\n+end\n";
+    apply(
+        "hunks",
+        &(section("m", split) + &section("n", whole)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(read("hunks", "/n"), "one\ninsert\ntwo\nthree\nend\n");
+    fork("empty");
+    let clear = "@@ -1 +0,0 @@\n-old\n";
+    apply(
+        "empty",
+        &(section("a", clear) + &section("z", "@@ -1 +0,0 @@ clear\n-old\n")),
+        false,
+    )
+    .unwrap();
+    assert_eq!(read("empty", "/z"), "");
+    fork("sequence");
+    let combined = "@@ -1 +1,3 @@\n old\n+new\n+new\n";
+    apply(
+        "sequence",
+        &(section("a", append).repeat(2) + &section("z", combined)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(read("sequence", "/z"), "old\nnew\nnew\n");
+    fork("refused");
+    let head = || {
+        opened
+            .call("commit.list", vec![("branch", t("refused"))])
+            .unwrap()
+    };
+    let initial = head();
+    for other in [
+        "@@ -1 +1,2 @@\n old\n+other\n",
+        "@@ -2 +2 @@\n-new\n+other\n",
+    ] {
+        let refusal = apply("refused", &(both.clone() + &section("z", other)), false).unwrap_err();
+        assert_eq!(refusal.code, "Conflict");
+        assert_eq!(refusal.detail.get_int("index"), Some(2));
+        assert_eq!(refusal.detail.get_text("op"), Some("patch"));
+        assert_eq!(refusal.detail.get_text("path"), Some("/z"));
+        assert_eq!(head(), initial);
+        assert_eq!(read("refused", "/b"), "old\n");
+        assert_eq!(read("refused", "/a"), "old\n");
+    }
+    // Removing a name is distinct from modifying its shared contents.
+    fork("remove");
+    let delete = "--- /z\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+    apply("remove", &(section("a", append) + delete), false).unwrap();
+    assert_eq!(read("remove", "/a"), "old\nnew\n");
+    assert!(opened
+        .call("file.read", vec![("branch", t("remove")), path("/z")])
+        .is_err());
+
+    // Removing a different name must not disrupt edits to the same path,
+    // regardless of whether another, unmentioned hard link still exists.
+    fork("unlink");
+    for (file, alias) in [("a", "z"), ("x", "y")] {
+        let edit = section(file, append);
+        let patch = edit.clone() + &delete.replace("/z", &format!("/{alias}")) + &edit;
+        apply("unlink", &patch, false).unwrap();
+        assert_eq!(read("unlink", &format!("/{file}")), "old\nnew\nnew\n");
+    }
+
+    fork("shared");
+    let append_both = section("a", append) + &section("z", append);
+    apply(
+        "shared",
+        &(append_both + delete + &section("a", append)),
+        true,
+    )
+    .unwrap();
+    assert_eq!(read("shared", "/a"), "old\nnew\n");
+    fork("remove_after_sequence");
+    let repeated = section("a", append).repeat(2);
+    apply("remove_after_sequence", &(repeated + delete), false).unwrap();
+    assert_eq!(read("remove_after_sequence", "/a"), "old\nnew\nnew\n");
+    let invalid_delete = delete.replace("-old", "-wrong");
+    let refusal = apply("refused", &(both + &invalid_delete), false).unwrap_err();
+    assert_eq!(refusal.code, "Conflict");
+    assert_eq!(refusal.detail.get_int("index"), Some(2));
+    assert_eq!(head(), initial);
+    fork("repeated");
+    let twice = section("a", append).repeat(2);
+    apply("repeated", &twice, false).unwrap();
+    assert_eq!(read("repeated", "/z"), "old\nnew\nnew\n");
+    let mismatch = apply("refused", &(twice + &section("z", append)), false).unwrap_err();
+    assert_eq!(mismatch.code, "Conflict");
+    assert_eq!(head(), initial);
+    fork("ordered");
+    let op = |name: &str| {
+        change(
+            "patch",
+            &[("path", name), ("action", "modify"), ("patch", append)],
+        )
+    };
+    listed(&opened, "ordered", &[op("/a"), op("/z")]).unwrap();
+    assert_eq!(read("ordered", "/a"), "old\nnew\nnew\n");
+    opened.stop();
+}
+
+#[test]
+fn sqlite_patch_links() {
+    patch_links(&mut Store::sqlite("patch-links"));
+}
+
+#[test]
+fn postgresql_patch_links() {
+    let _turn = rt::postgresql_turn();
+    if let Some(mut store) = Store::postgresql("patchlinks") {
+        patch_links(&mut store);
+    }
+}

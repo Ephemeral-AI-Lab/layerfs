@@ -38,6 +38,9 @@ pub(crate) fn bound_workspaces(args: &SdkValue) -> Option<WorkspaceScope> {
     })
 }
 
+/// Set only when the scope has already split unified text for path checks.
+pub(crate) const UNIFIED_PATCH: &str = "unified_patch";
+
 /// The minimum directory a scoped file write may create.
 pub const FILE_PARENT_FLOOR: &str = "file_parent_floor";
 
@@ -282,6 +285,7 @@ impl Scope {
                         let changes =
                             layerfs_store_service::filesystem::change::patch::changes(patch)?;
                         args = with_field(args, "changes", changes);
+                        args = with_field(args, UNIFIED_PATCH, SdkValue::Bool(true));
                     }
                     let changes = match &mut args {
                         SdkValue::Map(fields) => fields.iter_mut().find(|(n, _)| n == "changes"),
