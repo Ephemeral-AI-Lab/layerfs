@@ -1,0 +1,11 @@
+name = "protocol-proofs"
+version = "0.1.0"
+defaultTargets = ["ProtocolProofs"]
+
+[[require]]
+name = "flowlean"
+git = "https://github.com/eunomia-bpf/flowlean.git"
+rev = "f611d917de9742395ef4939b24c6ce2595a3d128"
+
+[[lean_lib]]
+name = "ProtocolProofs"

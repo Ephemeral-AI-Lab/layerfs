@@ -1,0 +1,95 @@
+# Fused Commit and generation fence spec: one atomic Commit publication, the
+# monotone project_epoch fence, stale-generation refusal, and crash rollback.
+# Matches ProtocolProofs/FusedCommit.lean (history/graph/fused.rs,
+# gc/fence.rs, generation/capture.rs, generation/install.rs).
+[protocol]
+name = "fused-commit-fence"
+
+[state]
+head = { type = "int", initial = 0 }
+prev_head = { type = "int", initial = 0 }
+staged = { type = "bool", initial = false }
+pending_root = { type = "int", initial = 0 }
+epoch = { type = "int", initial = 0 }
+observed = { type = "int", initial = 0 }
+epoch_bumps = { type = "int", initial = 0 }
+crashed = { type = "bool", initial = false }
+stale_observed = { type = "bool", initial = false }
+
+# A writer opens its write transaction and reads project_epoch (gen arg).
+[[transition]]
+event = "open"
+guard = "not staged"
+update = { observed = "gen", crashed = "false" }
+
+[[transition]]
+event = "stage"
+guard = "not staged and not crashed and root != head"
+update = { staged = "true", pending_root = "root", prev_head = "head" }
+
+# A removal marker bumps project_epoch in its own transaction.
+[[transition]]
+event = "bump"
+update = { epoch = "epoch + 1", epoch_bumps = "epoch_bumps + 1" }
+
+# Atomic fused commit: the publication, hints and commit_branch commit
+# together at the observed generation (gc/fence.rs re-check before COMMIT).
+[[transition]]
+event = "commit"
+guard = "staged and observed == epoch"
+update = { head = "pending_root", prev_head = "pending_root", staged = "false", stale_observed = "false" }
+
+# A write that commits with a stale generation past the fence is refused and
+# leaves the visible head at the previous root.
+[[transition]]
+event = "stale_commit"
+guard = "staged and observed != epoch"
+update = { staged = "false", pending_root = "prev_head", stale_observed = "true" }
+
+# A bug: a stale-generation write advances the visible head past the fence.
+[[transition]]
+event = "stale_commit_advance"
+guard = "staged and observed != epoch"
+update = { head = "pending_root", staged = "false", stale_observed = "true" }
+
+# A partial publication that exposes the staged root before commit.
+[[transition]]
+event = "publish_partial"
+guard = "staged"
+update = { head = "pending_root" }
+
+[[transition]]
+event = "rollback"
+update = { staged = "false", pending_root = "prev_head" }
+
+[[transition]]
+event = "crash"
+update = { staged = "false", pending_root = "prev_head", crashed = "true" }
+
+[[transition]]
+event = "recover"
+update = { crashed = "false" }
+
+[[invariant]]
+name = "stale_generation_write_rejected"
+expr = "not stale_observed or head == prev_head"
+
+[[invariant]]
+name = "no_partial_commit_visible"
+expr = "not staged or head == prev_head"
+
+[[invariant]]
+name = "committed_head_consistent"
+expr = "head == prev_head"
+
+[[invariant]]
+name = "staged_root_invisible"
+expr = "not staged or pending_root != head"
+
+[[invariant]]
+name = "epoch_monotone"
+expr = "epoch <= epoch_bumps"
+
+[[invariant]]
+name = "crashed_clears_stage"
+expr = "not crashed or not staged"
