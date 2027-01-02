@@ -139,6 +139,79 @@ def _is_world_traversable(home):
     return all(p.stat().st_mode & stat.S_IXOTH for p in (home, *home.parents))
 
 
+def _open_dir_writable(name, *, dir_fd=None, missing_ok=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    except PermissionError:
+        o_path = getattr(os, "O_PATH", 0)
+        if not o_path:
+            raise
+        try:
+            pfd = os.open(name, o_path | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise
+        try:
+            proc_fd = f"/proc/self/fd/{pfd}"
+            os.chmod(proc_fd, 0o700)
+            return os.open(proc_fd, os.O_RDONLY | os.O_DIRECTORY)
+        finally:
+            os.close(pfd)
+    try:
+        if (os.fstat(fd).st_mode & 0o700) != 0o700:
+            os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _empty_dir_fd(fd):
+    first_error = None
+    # os.listdir(fd) never closes fd and keeps only one descriptor open per depth level.
+    for name in os.listdir(fd):
+        try:
+            st = os.lstat(name, dir_fd=fd)
+            if stat.S_ISDIR(st.st_mode):
+                child_fd = _open_dir_writable(name, dir_fd=fd)
+                try:
+                    _empty_dir_fd(child_fd)
+                finally:
+                    os.close(child_fd)
+                os.rmdir(name, dir_fd=fd)
+            else:
+                os.unlink(name, dir_fd=fd)
+        except OSError as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
+def _rmtree_fd(path):
+    parent, name = os.path.split(os.path.normpath(path))
+    if not name or name in (".", ".."):
+        raise ValueError(f"refusing to remove {path!r}")
+    parent_fd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        top_fd = _open_dir_writable(name, dir_fd=parent_fd, missing_ok=True)
+        if top_fd is None:
+            return
+        try:
+            _empty_dir_fd(top_fd)
+        finally:
+            os.close(top_fd)
+        os.rmdir(name, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def _disk_tmpdir(stack, shared):
     if sys.platform != "linux" or os.environ.get("TMPDIR") or not os.environ.get("HOME"):
         return None
@@ -154,11 +227,18 @@ def _disk_tmpdir(stack, shared):
     if fs not in {"ext4", "xfs", "btrfs"}:
         return None
 
-    path = stack.enter_context(tempfile.TemporaryDirectory(prefix=".lt-", dir=home))
+    path = tempfile.mkdtemp(prefix=".lt-", dir=home)
+    stack.callback(_rmtree_fd, path)
     os.chmod(path, 0o1777 if shared else 0o711)
     # Leave room for test-specific socket names in Linux's 108-byte sun_path.
     if len(os.fsencode(path)) > MAX_TMPDIR_BYTES:
-        wrapper = stack.enter_context(tempfile.TemporaryDirectory(prefix=".l-", dir="/tmp"))
+        tmp_dir = Path(os.path.realpath("/tmp", strict=True))
+        if not tmp_dir.is_dir() or not _is_world_traversable(tmp_dir):
+            return None
+        if len(os.fsencode(os.path.join(str(tmp_dir), ".l-xxxxxxxx", "t"))) > MAX_TMPDIR_BYTES:
+            return None
+        wrapper = tempfile.mkdtemp(prefix=".l-", dir=tmp_dir)
+        stack.callback(_rmtree_fd, wrapper)
         os.chmod(wrapper, 0o711)
         link = os.path.join(wrapper, "t")
         os.symlink(path, link)
