@@ -169,8 +169,9 @@ unknown outcome is `Unknown`, naming its operation
 ([`gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs)
 `release_landed`). PostgreSQL still deletes the row of a merge or publish
 if the lost backend is proven gone. On SQLite
-a row refused `Busy` is deleted by the next write of the same Store handle. Any
-other refused row stays, marked uncertain if the mark is accepted, and refuses
+a Busy release leaves its label for the next admission on the same
+handle. A changed or uncertain label remains protected. Other handles still
+need evidence of death or explicit repair. A surviving label refuses
 the removals it covers. `project.delete` still answers the refusal of its
 release after the project is deleted.
 

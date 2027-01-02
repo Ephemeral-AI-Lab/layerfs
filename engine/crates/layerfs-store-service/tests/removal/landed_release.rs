@@ -79,6 +79,7 @@ impl HistoryCatalog for Locked {
         path_removals(stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>>;
         node_history_serial(node: NodeId) -> HistoryResult<Option<u64>>;
         gc_register(intent: &GcIntent) -> HistoryResult<()>;
+        gc_register_writer(intent: GcIntent, markers: Option<(LayerStackId, NodeId)>) -> HistoryResult<(WriterLabel, MountMarkers)>;
         gc_remove_branch(branch: BranchId, removed_ms: i64, intent: &GcIntent) -> HistoryResult<()>;
         gc_remove_path(request: &PathRemovalRequest, checked: &[NodeId], intent: &GcIntent) -> HistoryResult<PathRemovalOutcome>;
     }

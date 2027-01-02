@@ -279,7 +279,7 @@ pub(crate) fn bind_intent(
 /// How a Workspace's close releases its intent.
 pub(crate) type Release = fn(&dyn HistoryCatalog, &[u8; 16]) -> HistoryResult<()>;
 
-/// SQLite keeps its existing Busy queue until this handle's next write.
+/// On SQLite, Busy ends ownership. The next admission can retire the label.
 pub fn release_owner(catalog: &dyn HistoryCatalog, op_id: &[u8; 16]) -> HistoryResult<()> {
     catalog.gc_release(op_id)
 }
