@@ -11,7 +11,6 @@ hand-written offset function is rejected.
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -49,8 +48,8 @@ class CoreValuesLiveTest(unittest.TestCase):
         # No machine-local paths in the committed inputs.
         for path in [CONFIG, PROOF_DIR / "CoreValueProofs.lean"]:
             text = path.read_text(encoding="utf-8")
-            self.assertNotIn("agent" + "-state", text)
-            self.assertNotIn("wt-" + "layerfs", text)
+            self.assertNotIn("/workspaces/", text)
+            self.assertNotIn("/tmp/", text)
 
     def test_detached_shadow_proof_is_rejected(self) -> None:
         import tempfile

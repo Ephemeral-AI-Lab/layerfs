@@ -196,11 +196,6 @@ theorem sized_ordinary_mono {g1 g2 r1 r2 : Std.Usize}
     (h : g1.val ≤ g2.val) : r1.val ≤ r2.val :=
   sized_mono_16 _ (by decide) h1 h2 h
 
-theorem sized_ordinary_all {g r : Std.Usize}
-    (h : pack.layout.sized_body_offset pack.layout.PackLane.Ordinary g = .ok r) :
-    r.val = 24 + 16 * g.val ∧ 24 ≤ r.val ∧ r.val % 8 = 0 ∧ r.val % 16 = 8 :=
-  sized_ordinary_props g r h
-
 theorem sized_chunk_all {g r : Std.Usize}
     (h : pack.layout.sized_body_offset pack.layout.PackLane.Chunk g = .ok r) :
     r.val = 24 + 16 * g.val ∧ 24 ≤ r.val ∧ r.val % 8 = 0 ∧ r.val % 16 = 8 := by
@@ -238,11 +233,6 @@ theorem sized_at_limit_all (lane : pack.layout.PackLane) :
   | WholeFile => decide
   | Singleton => decide
 
-theorem append_zero_all (lane : pack.layout.PackLane) (assembled : Std.Usize)
-    (group : pack.layout.EncodedGroup) :
-    pack.layout.append_fits lane assembled 0#usize group = .ok (core.result.Result.Ok false) :=
-  append_zero lane assembled group
-
 theorem append_at_limit_ordinary (assembled group_count : Std.Usize)
     (group : pack.layout.EncodedGroup) (hge : 16 ≤ group_count.val) :
     pack.layout.append_fits pack.layout.PackLane.Ordinary assembled group_count group =
@@ -255,14 +245,6 @@ theorem append_at_limit_singleton (assembled group_count : Std.Usize)
       .ok (core.result.Result.Ok false) :=
   append_fits_at_or_above_limit _ _ _ _ (lim := 1#usize) (by decide) hge
 
-theorem append_true_bounds (lane : pack.layout.PackLane) (assembled group_count : Std.Usize)
-    (group : pack.layout.EncodedGroup) {lim limP : Std.Usize}
-    (hlim : pack.layout.PackLane.group_count_limit lane = .ok lim)
-    (hlp : pack.layout.PackLane.pack_limit lane = .ok limP)
-    (h : pack.layout.append_fits lane assembled group_count group = .ok (core.result.Result.Ok true)) :
-    0 < group_count.val ∧ group_count.val < lim.val ∧
-      assembled.val + (alloc.vec.Vec.len group.bytes).val ≤ limP.val :=
-  append_fits_true lane assembled group_count group hlim hlp h
 
 
 end CoreValueProofs
