@@ -941,3 +941,86 @@ fn churned_row_capacity_stays_bounded() {
     rb.end();
     assert!(names(t_a.path()).is_empty());
 }
+
+#[test]
+fn ordered_serial_tail_distinguishes_equal_keys_prefixes_and_kinds() {
+    let mut records = MergeRecords::memory(RESIDENT_BYTES);
+    let serial = |n: u64| {
+        let mut key = [0; 32];
+        key[24..].copy_from_slice(&n.to_be_bytes());
+        EditRecordKey { kind: 7, key }
+    };
+    for n in 0..130 {
+        let change = EditRecordChange {
+            key: serial(n),
+            expected: EditRecordExpected::Missing,
+            value: Some(vec![n as u8]),
+        };
+        assert_eq!(
+            records.apply(vec![change]).unwrap(),
+            EditRecordApply::Applied
+        );
+    }
+    let last = serial(129);
+    assert_eq!(records.get(last).unwrap(), Some(vec![129]));
+    assert_eq!(records.get(serial(130)).unwrap(), None);
+    let prefixed = put_kind(7, 1, vec![200]);
+    let full = prefixed.key;
+    assert_eq!(records.get(full).unwrap(), None);
+    assert_eq!(
+        records.apply(vec![prefixed]).unwrap(),
+        EditRecordApply::Applied
+    );
+    assert_eq!(records.get(full).unwrap(), Some(vec![200]));
+    assert_eq!(records.get(last).unwrap(), Some(vec![129]));
+    assert_eq!(
+        records.get(EditRecordKey { kind: 8, ..last }).unwrap(),
+        None
+    );
+    assert_eq!(records.get(serial(63)).unwrap(), Some(vec![63]));
+    assert_eq!(
+        records.keys_after(7, Some(serial(128).key)).unwrap(),
+        vec![last.key, full.key]
+    );
+}
+
+#[test]
+fn ordered_full_windows_check_guards_and_charge_capacity() {
+    let batch = |start: u64| {
+        (start..start + 64)
+            .map(|n| {
+                let mut change = put_kind(9, 0, vec![n as u8; n as usize % 7]);
+                change.key.key[24..].copy_from_slice(&n.to_be_bytes());
+                change
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut records = MergeRecords::memory(RESIDENT_BYTES);
+    for start in [1, 65] {
+        assert_eq!(
+            records.apply(batch(start)).unwrap(),
+            EditRecordApply::Applied
+        );
+    }
+    assert_eq!(records.work().keys_read, 128);
+    assert_eq!(records.work().buffer_hits, 0);
+    for change in batch(1).into_iter().chain(batch(65)) {
+        assert_eq!(records.get(change.key).unwrap(), change.value);
+    }
+    assert!(matches!(
+        records.apply(batch(128)).unwrap(),
+        EditRecordApply::NotApplied { index: 0, .. }
+    ));
+    let mut denied = batch(129);
+    denied[33].expected = EditRecordExpected::ExactBytes(vec![]);
+    assert!(matches!(
+        records.apply(denied).unwrap(),
+        EditRecordApply::NotApplied { index: 33, .. }
+    ));
+    assert_eq!(records.get(batch(129)[0].key).unwrap(), None);
+    let mut short = MergeRecords::memory(900);
+    assert!(short.apply(batch(1)).is_err());
+    assert_eq!(short.work().pending_allocated_bytes, 0);
+    assert!(short.failure().is_some());
+    assert!(short.apply(batch(1)).is_err());
+}

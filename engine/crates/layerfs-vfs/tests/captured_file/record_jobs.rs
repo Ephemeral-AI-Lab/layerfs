@@ -42,7 +42,8 @@ fn scattered(shift: usize, length: usize) {
         expected[at..at + length].copy_from_slice(&block);
         edits.push(Edit::overwrite(at as u64, (at + length) as u64));
     }
-    let (reader, scope) = case.captured(93);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let attempt = case.construct(reader, scope, 8);
     let result = attempt.result.as_ref().unwrap();
     case.oracle(
@@ -70,7 +71,7 @@ fn scattered(shift: usize, length: usize) {
     assert!(work.source_steps <= EDITS as u64 / blocks + 2, "{work:?}");
     // Every record job is the plan's: its context and its numbered edits, 64 to
     // a job, written once and read once. The edit itself has none.
-    let jobs = attempt.custody.records.work.calls;
+    let jobs = scope.borrow().calls;
     println!("record jobs: {jobs} for {EDITS} edits");
     assert!(jobs <= 16, "{jobs} record jobs");
     case.release(attempt.custody, false);

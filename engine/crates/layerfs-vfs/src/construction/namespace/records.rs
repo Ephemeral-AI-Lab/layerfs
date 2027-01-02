@@ -1,16 +1,14 @@
 //! One first-original-failure owner, the sealed record kinds and their codecs.
 use crate::construction::outcome::{nanos, CapturedNamespaceWork};
-use crate::{
-    CapturedFileCustody, IndexedConstructionRecords, OperationRecordWindow,
-    OverlayOperationRecords, WorkspaceError,
-};
+use crate::construction::records::VALUE_BYTES;
+use crate::{CapturedFileCustody, WorkspaceError};
 use layerfs_content::{
     filesystem::{FilesystemRootId, InodeScope},
     object::inode_leaf::{decode_inode_value, encode_inode_value, InodeValue},
     ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
     EditRecordKey, IndexedEditBacking, ObjectId,
 };
-use layerfs_overlay::{CapturedReader, OperationOwner, OPERATION_RECORD_BYTES};
+use layerfs_overlay::CapturedReader;
 use std::{cell::RefCell, ops::Deref, time::Instant};
 
 // Producer kinds 0x434E_0000..=0x434E_000F share the operation's file scope 0
@@ -25,7 +23,6 @@ pub(crate) const VALUE: u32 = 0x434E_0002;
 #[derive(Clone, Copy)]
 pub(crate) struct Facts {
     pub reader: CapturedReader,
-    pub operation: OperationOwner,
     pub scope: InodeScope,
     pub profile: ObjectId,
     pub root: FilesystemRootId,
@@ -40,25 +37,25 @@ pub(crate) struct Totals {
     pub fresh: u64,
     pub first_fresh: u64,
 }
-pub(crate) struct State<'a, P: OverlayOperationRecords + ?Sized> {
-    pub records: IndexedConstructionRecords<'a, P>,
+pub(crate) struct State<'a> {
+    pub notes: &'a std::cell::RefCell<dyn crate::CommitNotes + 'a>,
     pub failure: Option<WorkspaceError>,
     pub file: Option<Box<CapturedFileCustody>>,
     pub work: CapturedNamespaceWork,
     /// Running time of this adapter's record jobs; the driver splits it by phase.
     pub record_ns: u64,
 }
-pub(crate) struct Shared<'a, P: OverlayOperationRecords + ?Sized>(RefCell<State<'a, P>>);
-impl<'a, P: OverlayOperationRecords + ?Sized> Shared<'a, P> {
-    pub fn new(state: State<'a, P>) -> Self {
+pub(crate) struct Shared<'a>(RefCell<State<'a>>);
+impl<'a> Shared<'a> {
+    pub fn new(state: State<'a>) -> Self {
         Self(RefCell::new(state))
     }
-    pub fn into_inner(self) -> State<'a, P> {
+    pub fn into_inner(self) -> State<'a> {
         self.0.into_inner()
     }
 }
-impl<'a, P: OverlayOperationRecords + ?Sized> Deref for Shared<'a, P> {
-    type Target = RefCell<State<'a, P>>;
+impl<'a> Deref for Shared<'a> {
+    type Target = RefCell<State<'a>>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -67,9 +64,9 @@ impl<'a, P: OverlayOperationRecords + ?Sized> Deref for Shared<'a, P> {
 pub(crate) fn add(counter: &mut u64, value: u64) {
     *counter = counter.saturating_add(value);
 }
-impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
+impl State<'_> {
     fn vacant(&self) -> bool {
-        self.failure.is_none() && self.file.is_none() && self.records.failure().is_none()
+        self.failure.is_none() && self.file.is_none()
     }
     pub fn ready(&self) -> ContentResult<()> {
         if self.vacant() {
@@ -107,7 +104,7 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         self.ready()?;
         add(&mut self.work.record_jobs, 1);
         let started = Instant::now();
-        let applied = self.records.apply(changes);
+        let applied = self.notes.borrow_mut().records(0).apply(changes);
         add(&mut self.record_ns, nanos(started));
         match applied {
             Ok(EditRecordApply::Applied) => Ok(()),
@@ -121,14 +118,14 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         self.ready()?;
         add(&mut self.work.record_jobs, 1);
         let started = Instant::now();
-        let result = self.records.get(key);
+        let result = self.notes.borrow_mut().records(0).get(key);
         add(&mut self.record_ns, nanos(started));
         let value = result.map_err(|error| self.content(error))?;
         if let Some(value) = &value {
-            if value.capacity() > OPERATION_RECORD_BYTES {
+            if value.capacity() > VALUE_BYTES {
                 return Err(self.content(ContentError::BoundedCapacityExceeded {
                     what: "captured record returned capacity",
-                    limit: OPERATION_RECORD_BYTES as u64,
+                    limit: VALUE_BYTES as u64,
                     actual: value.capacity() as u64,
                 }));
             }
@@ -141,7 +138,7 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         self.ready()?;
         add(&mut self.work.record_jobs, 1);
         let started = Instant::now();
-        let result = self.records.get_many(keys);
+        let result = self.notes.borrow_mut().records(0).get_many(keys);
         add(&mut self.record_ns, nanos(started));
         let values = result.map_err(|error| self.content(error))?;
         self.bounded(values)
@@ -149,11 +146,11 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
     /// The values, unless one of them was returned with too much capacity.
     fn bounded(&mut self, values: Vec<Option<Vec<u8>>>) -> ContentResult<Vec<Option<Vec<u8>>>> {
         let mut capacities = values.iter().flatten().map(Vec::capacity);
-        match capacities.find(|capacity| *capacity > OPERATION_RECORD_BYTES) {
+        match capacities.find(|capacity| *capacity > VALUE_BYTES) {
             None => Ok(values),
             Some(actual) => Err(self.content(ContentError::BoundedCapacityExceeded {
                 what: "captured record returned capacity",
-                limit: OPERATION_RECORD_BYTES as u64,
+                limit: VALUE_BYTES as u64,
                 actual: actual as u64,
             })),
         }
@@ -162,13 +159,13 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
     fn backing<T>(
         &mut self,
         keys: usize,
-        call: impl FnOnce(&mut IndexedConstructionRecords<'_, P>) -> ContentResult<T>,
+        call: impl FnOnce(&mut dyn IndexedEditBacking) -> ContentResult<T>,
     ) -> ContentResult<T> {
         self.ready()?;
         add(&mut self.work.backing_calls, 1);
         add(&mut self.work.backing_keys, keys as u64);
         let started = Instant::now();
-        let result = call(&mut self.records);
+        let result = call(self.notes.borrow_mut().records(0));
         add(&mut self.work.backing_ns, nanos(started));
         result.map_err(|error| self.content(error))
     }
@@ -177,23 +174,28 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         &mut self,
         kind: u32,
         after: Option<[u8; 32]>,
-    ) -> ContentResult<OperationRecordWindow> {
+    ) -> ContentResult<layerfs_content::IndexedRecordPage> {
         self.ready()?;
         add(&mut self.work.record_jobs, 1);
         add(&mut self.work.window_jobs, 1);
         let started = Instant::now();
-        let result = self.records.entries_after(kind, after);
+        let result = self
+            .notes
+            .borrow_mut()
+            .records(0)
+            .entries_after(kind, after)
+            .and_then(|page| page.ok_or(ContentError::InvalidRecord("missing private note page")));
         add(&mut self.record_ns, nanos(started));
         let window = result.map_err(|error| self.content(error))?;
         if let Some(actual) = window
             .0
             .iter()
             .map(|(_, value)| value.capacity())
-            .find(|capacity| *capacity > OPERATION_RECORD_BYTES)
+            .find(|capacity| *capacity > VALUE_BYTES)
         {
             return Err(self.content(ContentError::BoundedCapacityExceeded {
                 what: "captured record returned capacity",
-                limit: OPERATION_RECORD_BYTES as u64,
+                limit: VALUE_BYTES as u64,
                 actual: actual as u64,
             }));
         }
@@ -288,10 +290,7 @@ pub(crate) fn context(facts: Facts, totals: Totals, sealed: bool) -> Vec<u8> {
     value.extend_from_slice(facts.profile.as_bytes());
     value
 }
-pub(crate) fn verify<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
-    expected: &[u8],
-) -> ContentResult<()> {
+pub(crate) fn verify(shared: &Shared<'_>, expected: &[u8]) -> ContentResult<()> {
     let mut owner = shared.borrow_mut();
     let actual = owner.get(key(CONTEXT, 0))?;
     if actual.as_deref() != Some(expected) {
@@ -300,16 +299,16 @@ pub(crate) fn verify<P: OverlayOperationRecords + ?Sized>(
     Ok(())
 }
 /// Content's filesystem state over the same scope and the same single owner.
-pub(crate) struct Backing<'s, 'a, P: OverlayOperationRecords + ?Sized>(pub &'s Shared<'a, P>);
-impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for Backing<'_, '_, P> {
+pub(crate) struct Backing<'s, 'a>(pub &'s Shared<'a>);
+impl IndexedEditBacking for Backing<'_, '_> {
     fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         let mut owner = self.0.borrow_mut();
         let value = owner.backing(1, |records| records.get(key))?;
         if let Some(value) = &value {
-            if value.capacity() > OPERATION_RECORD_BYTES {
+            if value.capacity() > VALUE_BYTES {
                 return Err(owner.content(ContentError::BoundedCapacityExceeded {
                     what: "captured record returned capacity",
-                    limit: OPERATION_RECORD_BYTES as u64,
+                    limit: VALUE_BYTES as u64,
                     actual: value.capacity() as u64,
                 }));
             }
@@ -335,10 +334,12 @@ impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for Backing<'_, '_,
             .backing(keys, |records| records.apply(changes))
     }
     fn release_kinds(&mut self, first: u32, last: u32) -> ContentResult<()> {
-        if let Some(notes) = self.0.borrow().records.notes {
-            notes.borrow_mut().records(0).release_kinds(first, last)?;
-        }
-        Ok(())
+        self.0
+            .borrow()
+            .notes
+            .borrow_mut()
+            .records(0)
+            .release_kinds(first, last)
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.0

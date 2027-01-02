@@ -12,7 +12,7 @@ use crate::producer;
 use harness::Bench;
 use layerfs_content::filesystem::tree::attribute::{read_portable, AttributeReadWork};
 use layerfs_content::{ConstructionPolicy, ContentError};
-use layerfs_overlay::{IndexedOperationRecordScope, Inode};
+use layerfs_overlay::Inode;
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::CapturedFileEdits;
 use oracle::{absent, value};
@@ -248,10 +248,7 @@ fn a_fresh_file_is_constructed_from_its_captured_runs() {
     // these files, so the tree's objects are the same with or without F2.
     for serial in fresh {
         let (_, value) = sealed(&b, &built.taken, serial).unwrap();
-        let scope = IndexedOperationRecordScope {
-            owner: built.taken.operation,
-            file_scope: 10_000 + serial,
-        };
+        let scope = &std::cell::RefCell::new(crate::notes::Notes::default());
         let prepared =
             CapturedFileEdits::prepare(&b.workspace, &b.overlay, built.taken.reader, serial, scope)
                 .unwrap();

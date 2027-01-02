@@ -2,19 +2,28 @@
 use crate::OwnerClient;
 use layerfs_overlay::{CapturedReader, DirectoryEntry, Inode, PAGE_ROWS};
 use layerfs_vfs::{OverlayCapturedNamespace, WorkspaceError, WorkspaceResult};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 /// The rows of a page that one job reads. A job holds the Workspace lock, and
 /// a page of `PAGE_ROWS` rows would hold it for about a millisecond.
 const JOB_ROWS: usize = 256;
 
-/// One page of at most `limit` sealed rows, read in jobs of `JOB_ROWS`: whoever
-/// waits for the Workspace comes in between them, and changes none of them.
+/// One page of at most `limit` sealed rows, read in jobs of `JOB_ROWS`.
+/// Other callers can run between jobs without changing the sealed rows.
 /// `read` is given the last row so far and the number of rows to read.
 fn in_jobs<T>(
     limit: usize,
     mut read: impl FnMut(Option<&T>, usize) -> WorkspaceResult<Vec<T>>,
 ) -> WorkspaceResult<Vec<T>> {
-    let mut page = Vec::new();
+    let first = limit.min(JOB_ROWS);
+    let mut page = read(None, first)?;
+    if page.len() < first || page.len() >= limit {
+        return Ok(page);
+    }
+    page.reserve_exact(limit.min(PAGE_ROWS).saturating_sub(page.len()));
     loop {
         let rows = (limit - page.len()).min(JOB_ROWS);
         let next = read(page.last(), rows)?;
@@ -35,6 +44,21 @@ impl OwnerClient {
         command: impl FnOnce(&crate::OwnerClient, layerfs_vfs::Route) -> Result<T, crate::OwnerError>
             + Send,
     ) -> WorkspaceResult<T> {
+        // A yield alone can return before a woken caller runs on another
+        // CPU. Give it up to one typical page job to take the lock. No lock
+        // is held here. The bound limits yielding, not the subsequent
+        // wait for the lock.
+        if let Ok(shared) = self.connection() {
+            let waiting = shared.waiting.load(Ordering::Acquire);
+            if waiting != 0 {
+                let start = Instant::now();
+                while shared.waiting.load(Ordering::Acquire) >= waiting
+                    && start.elapsed() < Duration::from_micros(100)
+                {
+                    std::thread::yield_now();
+                }
+            }
+        }
         command(
             self,
             self.bound_route()
@@ -64,9 +88,10 @@ impl OverlayCapturedNamespace for OwnerClient {
         after: Option<(u64, Vec<u8>)>,
         limit: usize,
     ) -> WorkspaceResult<Vec<DirectoryEntry>> {
+        let mut after = after;
         in_jobs(limit, |last: Option<&DirectoryEntry>, rows| {
             let last = last.map(|last| (last.parent, last.name.clone()));
-            let after = last.or_else(|| after.clone());
+            let after = last.or_else(|| after.take());
             self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
                 job_client.reader_directory_entries(route, reader, after, rows)
             })
@@ -79,9 +104,10 @@ impl OverlayCapturedNamespace for OwnerClient {
         parent: u64,
         after: Option<Vec<u8>>,
     ) -> WorkspaceResult<Vec<DirectoryEntry>> {
+        let mut after = after;
         in_jobs(PAGE_ROWS, |last: Option<&DirectoryEntry>, rows| {
             let last = last.map(|last| last.name.clone());
-            let after = last.or_else(|| after.clone());
+            let after = last.or_else(|| after.take());
             self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
                 job_client.reader_parent_directory_entries(route, reader, parent, after, rows)
             })

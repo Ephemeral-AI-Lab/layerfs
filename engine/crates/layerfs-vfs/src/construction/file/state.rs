@@ -1,12 +1,12 @@
 //! One first-original-failure owner shared by all short record/read methods.
 use super::owner::CapturedFileWork;
-use crate::{IndexedConstructionRecords, OverlayOperationRecords, WorkspaceError};
+use crate::construction::records::VALUE_BYTES;
+use crate::WorkspaceError;
 use layerfs_content::file::edit::EDITS_AHEAD;
 use layerfs_content::{
     ContentError, ContentResult, Edit, EditRecordApply, EditRecordChange, EditRecordExpected,
-    EditRecordKey, IndexedEditBacking,
+    EditRecordKey,
 };
-use layerfs_overlay::OPERATION_RECORD_BYTES;
 use std::{cell::RefCell, collections::VecDeque, ops::Deref};
 
 pub(super) const CONTEXT: u32 = 0x4346_0000;
@@ -17,33 +17,34 @@ pub(super) const RECORD_EDITS: usize = 64;
 const EDIT_BYTES: usize = 24;
 /// Edits of the plan kept in memory: those the construction looks ahead at and
 /// the rest of the records the last job read for them.
-const HELD_EDITS: usize = EDITS_AHEAD + OPERATION_RECORD_BYTES / EDIT_BYTES;
-pub(super) struct State<'a, P: OverlayOperationRecords + ?Sized> {
-    pub records: IndexedConstructionRecords<'a, P>,
+const HELD_EDITS: usize = EDITS_AHEAD + VALUE_BYTES / EDIT_BYTES;
+pub(super) struct State<'a> {
+    pub notes: &'a std::cell::RefCell<dyn crate::CommitNotes + 'a>,
+    pub serial: u64,
     pub failure: Option<WorkspaceError>,
     pub work: CapturedFileWork,
     /// The edits of the plan read last, in order, and the index of the first
     /// of them: at most [`HELD_EDITS`].
     pub window: (usize, VecDeque<Edit>),
 }
-pub(super) struct Shared<'a, P: OverlayOperationRecords + ?Sized>(RefCell<State<'a, P>>);
-impl<'a, P: OverlayOperationRecords + ?Sized> Shared<'a, P> {
-    pub fn new(state: State<'a, P>) -> Self {
+pub(super) struct Shared<'a>(RefCell<State<'a>>);
+impl<'a> Shared<'a> {
+    pub fn new(state: State<'a>) -> Self {
         Self(RefCell::new(state))
     }
-    pub fn into_inner(self) -> State<'a, P> {
+    pub fn into_inner(self) -> State<'a> {
         self.0.into_inner()
     }
 }
-impl<'a, P: OverlayOperationRecords + ?Sized> Deref for Shared<'a, P> {
-    type Target = RefCell<State<'a, P>>;
+impl<'a> Deref for Shared<'a> {
+    type Target = RefCell<State<'a>>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
+impl State<'_> {
     pub fn ready(&self) -> ContentResult<()> {
-        if self.failure.is_some() || self.records.failure().is_some() {
+        if self.failure.is_some() {
             Err(ContentError::ProviderFailure {
                 what: "captured file terminal",
             })
@@ -52,7 +53,7 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         }
     }
     pub fn original(&mut self, original: WorkspaceError) -> ContentError {
-        if self.failure.is_none() && self.records.failure().is_none() {
+        if self.failure.is_none() {
             self.failure = Some(original);
         }
         ContentError::ProviderFailure {
@@ -60,14 +61,14 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         }
     }
     pub fn content(&mut self, original: ContentError) -> ContentError {
-        if self.failure.is_none() && self.records.failure().is_none() {
+        if self.failure.is_none() {
             self.failure = Some(WorkspaceError::Content(original.clone()));
         }
         original
     }
     pub fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<()> {
         self.ready()?;
-        match self.records.apply(changes) {
+        match self.notes.borrow_mut().records(self.serial).apply(changes) {
             Ok(EditRecordApply::Applied) => Ok(()),
             Ok(EditRecordApply::NotApplied { .. }) => Err(ContentError::ProviderFailure {
                 what: "captured file deciding record refusal",
@@ -77,13 +78,13 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
     }
     pub fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.ready()?;
-        let result = self.records.get(key);
+        let result = self.notes.borrow_mut().records(self.serial).get(key);
         let value = result.map_err(|error| self.content(error))?;
         if let Some(value) = &value {
-            if value.capacity() > OPERATION_RECORD_BYTES {
+            if value.capacity() > VALUE_BYTES {
                 return Err(self.content(ContentError::BoundedCapacityExceeded {
                     what: "captured record returned capacity",
-                    limit: OPERATION_RECORD_BYTES as u64,
+                    limit: VALUE_BYTES as u64,
                     actual: value.capacity() as u64,
                 }));
             }
@@ -97,7 +98,12 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         after: Option<EditRecordKey>,
     ) -> ContentResult<Vec<([u8; 32], Vec<u8>)>> {
         self.ready()?;
-        let result = self.records.entries_after(kind, after.map(|key| key.key));
+        let result = self
+            .notes
+            .borrow_mut()
+            .records(self.serial)
+            .entries_after(kind, after.map(|key| key.key))
+            .and_then(|page| page.ok_or(ContentError::InvalidRecord("missing private note page")));
         result
             .map(|(rows, _)| rows)
             .map_err(|error| self.content(error))

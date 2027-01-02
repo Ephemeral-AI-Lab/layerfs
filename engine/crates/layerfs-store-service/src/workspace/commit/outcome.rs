@@ -9,7 +9,7 @@ use layerfs_content::{
 use layerfs_history::{
     BranchSnapshot, CommitId, CommitOutcome, CommitRequest, HistoryError, WorkspaceId,
 };
-use layerfs_overlay::{Capture, CapturedReader, OperationOwner};
+use layerfs_overlay::{Capture, CapturedReader};
 use layerfs_storage::{Diagnostics, StorageError, WriteOutcome};
 use layerfs_vfs::Route;
 use layerfs_vfs::{CapturedNamespaceCustody, CapturedNamespaceWork, PreparedBase, WorkspaceError};
@@ -87,7 +87,7 @@ pub enum CommitError {
     },
 }
 /// What the product constructor's one namespace attempt acquired, counted and
-/// released. A named reader or owner here was acquired and is not known
+/// released. A named reader here was acquired and is not known
 /// released: it is the caller's exact custody, never released on Drop.
 #[derive(Debug, Default)]
 pub struct CapturedConstruction {
@@ -96,13 +96,11 @@ pub struct CapturedConstruction {
     /// Content's filesystem work of a successful update.
     pub counters: Option<FilesystemUpdateCounters>,
     pub reader: Option<CapturedReader>,
-    pub operation: Option<OperationOwner>,
-    /// A failed attempt's record and file custody while its owners are kept.
+    /// A failed attempt's file custody while its reader is kept.
     pub custody: Option<Box<CapturedNamespaceCustody>>,
-    /// Releases known done, in attempt order: reader, then owner. Each
-    /// receipt is dropped once read.
-    pub released: Vec<ReleasedOwner>,
-    /// The submission failure that ended the release sequence.
+    /// Receipt of a successful captured reader release.
+    pub reader_released: bool,
+    /// The submission failure on reader release.
     pub release_error: Option<OwnerError>,
     /// Both threads' hand-over walls of the pipeline, once it ran.
     pub handoff: CommitHandoff,
@@ -124,16 +122,10 @@ pub struct CommitHandoff {
     /// Producer wall waiting for the Save thread to answer a same-Save read.
     pub read_wait_ns: u64,
 }
-/// One owner of a namespace attempt whose release is known done.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReleasedOwner {
-    Reader,
-    Operation,
-}
 impl CapturedConstruction {
-    /// True while an acquired reader or operation owner is not known released.
+    /// True while an acquired reader is not known released.
     pub const fn retained(&self) -> bool {
-        self.reader.is_some() || self.operation.is_some()
+        self.reader.is_some()
     }
 }
 /// What one Workspace Commit asks for besides the Workspace itself.

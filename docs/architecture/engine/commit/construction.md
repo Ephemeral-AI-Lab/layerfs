@@ -14,29 +14,28 @@ How one captured generation becomes one canonical filesystem root in the Commit'
  BoundWorkspace::commit_captured(options)
    admit_commit
    commit_admitted( construct = |save, capture, _| {
-       acquire_captured_reader, acquire_operation      (two owner jobs)
+       acquire_captured_reader
        ConstructPool::construct(save, Staging{save.sink()}, |objects, sink|
-           CapturedNamespace::new(workspace, overlay, reader, owner)
-               .with_notes(private notes)
+           CapturedNamespace::new(workspace, overlay, reader, private_notes)
                .with_digests(StoreDigests)          (Store construct pool)
                .construct(policy, capacities, objects, sink))
        classify(result, first original cause)
    })
-   release_captured   (reader, then operation owner; their reclamation
+   release_captured   (reader only, reclamation
                        stays queued; handed to the reclaim thread
                        after the answer)
 ```
 
 | Piece | What it does | Source |
 | --- | --- | --- |
-| `commit_captured`, `commit_captured_via` | Product constructor: the driver plus owner acquisition and release | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+| `commit_captured`, `commit_captured_via` | Product constructor: the driver plus reader acquisition and release | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 | `commit` | Same driver with a caller-supplied constructor (driver tests, `Service::execute`) | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs) |
 | `Staging` | On the Commit thread, forwards each `FinalizedObject` to the Save's sink and offers it to `ConstructedObjects` for the shared cache | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 | `classify` | Turns a Content label back into the first original cause (`Owner`, `Content` with provider, `Workspace`) | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 | Policy | `store.policy().construction()`: the same policy Init uses | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 
-The request number of both owners is the capture's generation number; only
-Commit acquires them, one capture at a time, so it is unique.
+The request number of the reader is the capture's generation number; only
+Commit acquires it, one capture at a time, so it is unique.
 
 ## Namespace construction (`construction/namespace`, `driver.rs`)
 
@@ -229,8 +228,7 @@ selected before and after roots match the construction roots. It resolves
 lengths through the authoritative Storage reader, including for a held
 Save. Merge and whiteout rewrites with different roots use the immutable
 inode-table difference. Small captured Commits and Namespace Init retain
-their existing count paths. The Commit retains the operation
-owner through accounting and its existing outcome and release boundaries.
+their existing count paths. The Commit keeps its namespace index through accounting and name hints.
 A record or length refusal ends that attempt before history publication.
 
 ### Captured directory binding hints
@@ -249,7 +247,7 @@ A binding uses 17 bytes plus the full name. An
 end-of-parent marker uses 41 bytes. The reader checks order across records
 and carries one write batch of at most 4,096 hints. An indexed keyset
 read holds up to 64 record blocks and 64 KiB of encoded bytes. Writes group
-up to three record blocks under the existing operation envelope. An exact root-pair match
+up to three record blocks under the 64 KiB batch limit. An exact root-pair match
 allows Commit to use the certified rows after Save completion. For a larger
 batch, Commit acknowledges the held Save before opening the ordered record
 reader. A different root pair selects the canonical directory comparison.
@@ -333,7 +331,7 @@ Project Init.
 | --- | --- | --- |
 | Changes per guarded job | At most `RECORD_ROWS` = 64, ordered by kind then serial | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs), [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
 | Cursor windows held | `WINDOWS` = 16 per record kind, each at most `RECORD_ROWS` (64) rows; of the names the last pages read, `PAGE_ROWS` (1,024) names in all. A page that goes on over several directories has at most `NAMES_ACROSS` (128) names, because the job that reads it holds the Workspace lock. A pass goes on from a held window or page, and a held page also answers the check of each of its names: a change within them is read once, whatever the number of passes. A pass that comes to the next changed directory reads its page on over the directories after it, so many small ones share a page; a directory asked for out of its turn (the parent of a renamed directory) is read alone | [`cursor.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/cursor.rs) |
-| Rows of one page job | A captured page (inodes, names) has up to `PAGE_ROWS` (1,024) rows and is read in jobs of `JOB_ROWS` (256): a job holds the Workspace lock, and whoever waits for it comes in between them | [`captured_namespace.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/ports/captured_namespace.rs) |
+| Rows of one page job | A captured page (inodes, names) has up to `PAGE_ROWS` (1,024) rows and is read in jobs of `JOB_ROWS` (256). Each job releases the Workspace lock. Before each captured namespace job, including lookups and digest jobs, the constructor yields to waiting callers until their count drops or 100 µs have elapsed. The budget covers voluntary yielding. Scheduling and lock acquisition can take longer | [`captured_namespace.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/ports/captured_namespace.rs) |
 | Second attempt in the same scope | Refused by the existing `CONTEXT` record | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
 | Digest lookups | `FILE_DIGEST_WINDOW` = 1,024: one `file_roots` and one `record_file_digests` call per captured inode page | [`digests.rs`](../../../../engine/crates/layerfs-vfs/src/ports/digests.rs) |
 
@@ -355,11 +353,10 @@ serial then permits the private index to reclaim complete VALUE pages through
 that key in batches. The iterator can hold later rows. A final sweep releases
 both the remaining values and headers, keeping CONTEXT for the attempt. The remaining notes move to the accounting
 and hint readers only for the matching roots. A moved head releases it before Merge starts.
-The Overlay owner still governs capture and release. Construction never
-sends its private notes to that owner. Standalone VFS callers can still
-supply an Overlay-backed scope for `CapturedFileEdits::prepare` and
-`CapturedNamespace::new`. The single-threaded reference test exercises
-that contract. Every Store Commit supplies `with_notes` unconditionally.
+The overlay supplies the captured input and releases the reader.
+Both the Store and standalone VFS callers must pass private `CommitNotes`
+to the constructor. Reading and writing notes takes no Workspace lock.
+The overlay has no table, owner or cleanup job for these notes.
 New files stream complete runs without building an edit index.
 
 ## Outcome (`outcome.rs`)
@@ -367,12 +364,13 @@ New files stream complete runs without building an edit index.
 | Type | Holds | Source |
 | --- | --- | --- |
 | `CapturedNamespaceAttempt` | `result` (`FilesystemResult` or a Content label) and `custody` | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs) |
-| `CapturedNamespaceCustody` | `reader`, `operation`, `records`, failing `file`, first `failure`, `work` | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs) |
+| `CapturedNamespaceCustody` | `reader`, failing `file`, first `failure`, `work` | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs) |
 | `CapturedNamespaceWork` | Counted work: rows, pages, headers, values, files, reuse, record jobs, phase times, and `file_chunk_ns`: the consumer's wall on the changed files' whole-file runs, after each run and after the last (chunking, hashing, mapping and accepting), inside `file_ns`. A file built from indexed edits, or from bytes read with its neighbours, reads no whole-file run and adds nothing | [`outcome.rs`](../../../../engine/crates/layerfs-vfs/src/construction/outcome.rs), [`file/source.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/source.rs), [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
-| `CapturedConstruction` | Store-side receipt: work, counters, unreleased owners, release error, and `CommitHandoff`, both threads' hand-off walls | [`outcome.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/outcome.rs) |
+| `CapturedConstruction` | Store-side receipt: work, counters, reader and release receipt, release error, and `CommitHandoff`, both threads' hand-off walls | [`outcome.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/outcome.rs) |
 
-Exactly one of `file`, `failure` and `records.failure` holds the first
-failure. `construct` consumes the attempt, so a failed attempt cannot run
+The first construction error stays in `file` or `failure`. The Store checks
+the private indexes for an original allocation failure before classifying
+a construction error. `construct` consumes the attempt, so a failed attempt cannot run
 again; the custody value releases nothing on `Drop`.
 
 ## One producer (`store/pipeline.rs`, `store/producer.rs`)
@@ -388,7 +386,7 @@ again; the custody value releases nothing on `Drop`.
 | Rule | How the source holds it | Source |
 | --- | --- | --- |
 | Small construct pool per Store | `ConstructPool` starts `layerfs-commit-construct` threads lazily as concurrent Commits need them, up to `MAX_CONSTRUCT_THREADS` (4), and joins them when the Store drops (an `UpToDate` Commit starts none; sequential work keeps one thread). Every Commit's producer is one job in the shared FIFO queue, so up to 4 Workspaces construct in parallel without head-of-line blocking while thread count stays bounded. The pool's lock is held only to enqueue, pop, start a thread lazily, or signal teardown, never while a job runs, waits on its Save pipe, or is joined | [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs), [`handle.rs`](../../../../engine/crates/layerfs-store-service/src/store/handle.rs) |
-| A job owns its Commit and nothing else | Each job carries what its producer reads (`StoreOperation`, captured reader, operation owner, and `Arc<dyn HistoryCatalog>` for digests) with a queue and a completion channel of its own. `Pipe`, `CapturedNamespace`, `StoreDigests` and the history handle drop on the construct thread before the answer reaches the Commit thread; `StoreOperation` returns with the attempt for `classify` (or drops on unwind). Nothing of a Commit stays for the next, a refused or unwinding one included | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs), [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs) |
+| A job owns its Commit and nothing else | Each job carries what its producer reads (`StoreOperation`, captured reader and `Arc<dyn HistoryCatalog>` for digests) with a queue and a completion channel of its own. `Pipe`, `CapturedNamespace`, `StoreDigests` and the history handle drop on the construct thread before the answer reaches the Commit thread; `StoreOperation` returns with the attempt for `classify` (or drops on unwind). Nothing of a Commit stays for the next, a refused or unwinding one included | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs), [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs) |
 | One `Storage` handle per Commit | `Producer::take` returns the Workspace's idle handle, else the Store's idle one, else a new one (`keeping_ordinals`); a taken handle is in no slot. A completed Commit keeps its handle for the next. A handle dropped in order first returns the ordinals it kept (`release_kept_ordinals`, one write, never retried): a Workspace close whose handle finds the Store's idle slot taken (the one of the two whose kept ordinals end later is released, the other kept) or whose overlay close fails (the handle stays idle), a Store close (`Store::release_producer`, also when an SDK release finds a call still running) and a Commit that failed definitely, with the unused rest of a Save that failed; a Commit refused `Busy` or by a lock timeout keeps its handle for the next Commit instead; an unknown outcome leaves them lost (#768). `branch.merge` and `branch.publish` save without a Workspace: they take the Store's idle handle the same way for the length of the call and return it when the call ends, however it ends (`Store::lend_producer`), so they need no reservation of ids for a few new pages | [`producer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/producer.rs) |
 | One file under construction | The values pass builds each changed file in turn on the one producer thread | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
 | Objects in emission order | One FIFO queue; the Commit thread, which owns the `!Send` Save, accepts each batch in order | [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs) |
@@ -408,8 +406,8 @@ again; the custody value releases nothing on `Drop`.
 | A construct thread cannot be started | `CommitError::Context`, before queueing the job; no thread is added, and later Commits may still start one |
 | The construct pool is closed when a Commit queues its job | `CommitError::Context`, before any construction; it cannot be while the Store lives, since only the Store's drop closes it |
 
-Nothing is retried or replayed. Each wait polls its queue for `POLL` (200 µs)
-before it parks, because a small Commit makes only about a dozen hand-overs.
+Nothing is retried or replayed. Each receiver polls for up to 24 µs to catch a quick
+hand-over. On longer waits it parks so other Workspaces can run.
 Commit has no deadline or cancellation of its own; the no-change `UpToDate`
 shortcut runs before any construct thread is started, so a Store whose
 Commits were all `UpToDate` has none. Traced, the producer's own
@@ -432,6 +430,6 @@ drops. Project Init keeps its own parallel profile
 ## Related
 
 - [Commit](README.md): capture before, publish and install after.
-- [Overlay](../overlay/README.md): captured generations and operation records.
+- [Overlay](../overlay/README.md): captured generations and reader lifetime.
 - [Core: Files](../../core/files/README.md), [Core: Filesystem trees](../../core/filesystem-trees/README.md): the Content algorithms called here.
 - [Core: Physical storage](../../core/physical-storage/README.md): the Save the objects go to.

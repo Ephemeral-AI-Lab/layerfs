@@ -283,11 +283,8 @@ source serial to copied serial, holding only regular files with
 single-file root. `HashMap::entry` links an occupied key at once and
 creates, streams and then records a vacant one, without re-reading mode
 or symlink target or streaming bytes on a hit. The map is a local
-variable of `copy` or `copy_at`, so it is dropped on success or error,
-creates no overlay operation owner for link bookkeeping (the per-copy
-`linking` owner and its `acquire_operation` / `release_operation` pair are
-gone, moving whole-call owner acquire/release counts from 2 to 1 while
-normal copy/Commit work keeps its 1) and touches no overlay record.
+variable of `copy` or `copy_at`. It drops on success or error and never
+uses the overlay for hard-link bookkeeping.
 Each change runs as short locked jobs on the
 private overlay; serials come from the Store's pooled reservation
 ([`store/ports.rs`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs)).

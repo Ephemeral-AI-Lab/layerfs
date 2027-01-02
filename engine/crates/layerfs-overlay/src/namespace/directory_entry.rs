@@ -49,31 +49,7 @@ impl Overlay {
             return Err(OverlayError::Invalid("source name"));
         }
         let state = self.source_state(source)?;
-        let parent_key = integer(parent)?;
-        if !self.touched.borrow().parent(parent_key) {
-            return Ok(None);
-        }
-        self.query(
-            StatementKind::DirectoryEntry,
-            sql::DIRECTORY_ENTRY_LOOKUP,
-            &[&parent_key, &name, &state.active.0, &state.installed],
-            32 + name.len() as u64,
-            |row| {
-                Ok(DirectoryEntry {
-                    inherited: row.get(1)?,
-                    parent,
-                    name: name.to_vec(),
-                    serial: row
-                        .get::<_, Option<i64>>(0)?
-                        .map(|v| {
-                            u64::try_from(v)
-                                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, v))
-                        })
-                        .transpose()?,
-                })
-            },
-        )
-        .map(|mut rows| rows.pop())
+        self.latest_name(&state, parent, name)
     }
     pub fn source_directory_entries(
         &self,

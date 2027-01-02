@@ -14,7 +14,7 @@ use layerfs_content::{
     ConstructionPolicy, ContentError, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId,
     ObjectRole,
 };
-use layerfs_overlay::{ClaimedRange, IndexedOperationRecordScope, WriteClaims, READ_WINDOW};
+use layerfs_overlay::{ClaimedRange, WriteClaims, READ_WINDOW};
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{CapturedFileEdits, Operation, Position, WriteData};
 
@@ -99,10 +99,7 @@ fn change(b: &Bench, model: &mut Model, random: &mut Random, known: &[(ObjectId,
 }
 /// The root the edit plan gives for the same capture.
 fn planned(b: &Bench, taken: &Taken) -> ObjectId {
-    let scope = IndexedOperationRecordScope {
-        owner: taken.operation,
-        file_scope: 10_000 + FILE,
-    };
+    let scope = &std::cell::RefCell::new(crate::notes::Notes::default());
     let prepared =
         CapturedFileEdits::prepare(&b.workspace, &b.overlay, taken.reader, FILE, scope).unwrap();
     let policy = ConstructionPolicy::frozen_default();
@@ -305,8 +302,7 @@ fn new_small_files_read_together_give_what_their_own_runs_give() {
         assert_tree(&b.fixture.store, root, &d.model, &what);
 
         let second = Taken {
-            operation: b.overlay.acquire_operation(1 << 40).unwrap(),
-            operation_request: 1 << 40,
+            rows: Default::default(),
             ..taken
         };
         let recording = Recording::new(&b.overlay);
@@ -326,7 +322,6 @@ fn new_small_files_read_together_give_what_their_own_runs_give() {
             (asked, given, jobs) = (asked + files.len(), given + read, jobs + 1);
         }
         drop(attempt);
-        b.overlay.release_operation(second.operation).unwrap();
         release(&b, taken, first.custody);
     }
     assert!(

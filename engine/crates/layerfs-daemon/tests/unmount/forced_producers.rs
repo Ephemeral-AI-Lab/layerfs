@@ -55,7 +55,7 @@ use history_gate::Point;
 use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
 use layerfs_daemon::{
     bootstrap::open_store,
-    store::{CommitError, CommitPhase, ReleasedOwner, Store, StoreReader},
+    store::{CommitError, CommitPhase, Store, StoreReader},
     workspace::{Failure, Service},
 };
 use layerfs_fuse::session::SessionObserver;
@@ -438,7 +438,7 @@ impl Drop for Hold {
 struct Finished {
     /// The Commit's own reply, or its failure.
     outcome: Result<CommitOutcome, String>,
-    /// The product constructor's receipt: reader, then owner, both released
+    /// The product constructor's receipt: reader released
     /// and nothing retained. Absent when a caller's constructor ran.
     released: Option<bool>,
 }
@@ -484,8 +484,7 @@ fn commit(
                     .and_then(|commit| commit.namespace.as_ref())
                     .map(|namespace| {
                         !namespace.retained()
-                            && namespace.released
-                                == [ReleasedOwner::Reader, ReleasedOwner::Operation]
+                            && namespace.reader_released
                             && namespace.release_error.is_none()
                             && namespace.release_error.is_none()
                             && namespace.custody.is_none()

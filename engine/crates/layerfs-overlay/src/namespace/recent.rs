@@ -13,7 +13,7 @@
 //! (`put_inode_domain`, `reference_layer`, `bind_name`, `unbind_name`) renew
 //! its entry. A failed job, a view of other generations and every other write
 //! of a row of the view drop what they may have changed.
-use crate::{Inode, NameLayers, Overlay};
+use crate::{Inode, Overlay};
 
 /// Places for inode rows and for names, about 26 KiB together, made for the
 /// first entry of each. A client of the Workspace goes back to a few files,
@@ -43,20 +43,27 @@ pub(crate) struct LocalRow {
 /// second.
 type View = (i64, i64);
 
+/// Keep inheritance with each row. A point lookup may see the lower
+/// row during a capture, including when that row is a whiteout.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LocalName {
+    pub active: Option<(Option<u64>, bool)>,
+    pub lower: Option<(Option<u64>, bool)>,
+}
+
 /// The rows of one name. A parent of zero marks a free place.
 #[derive(Clone, Copy)]
 struct Name {
     parent: i64,
     length: u8,
     bytes: [u8; NAME_BYTES],
-    layers: NameLayers,
+    layers: LocalName,
 }
 const NO_NAME: Name = Name {
     parent: 0,
     length: 0,
     bytes: [0; NAME_BYTES],
-    layers: NameLayers {
-        active_inherited: None,
+    layers: LocalName {
         active: None,
         lower: None,
     },
@@ -175,14 +182,14 @@ impl Overlay {
         recent.rows[place] = row;
     }
     /// What the statement for the rows of one name would answer, if known.
-    pub(crate) fn recent_name(&self, parent: i64, name: &[u8], view: View) -> Option<NameLayers> {
+    pub(crate) fn recent_name(&self, parent: i64, name: &[u8], view: View) -> Option<LocalName> {
         let mut recent = self.recent.borrow_mut();
         recent.enter(view);
         let place = recent.name_place(parent, name)?;
         recent.name_uses.mark(place);
         Some(recent.names[place].layers)
     }
-    pub(crate) fn keep_name(&self, parent: i64, name: &[u8], view: View, layers: NameLayers) {
+    pub(crate) fn keep_name(&self, parent: i64, name: &[u8], view: View, layers: LocalName) {
         if name.len() > NAME_BYTES {
             return;
         }
@@ -219,8 +226,8 @@ impl Overlay {
         let current = recent.view.0 == gen;
         let held = &mut recent.names[place];
         if current {
-            held.layers.active = active.map(|(target, _)| target.map(|serial| serial as u64));
-            held.layers.active_inherited = active.map(|(_, inherited)| inherited);
+            held.layers.active =
+                active.map(|(target, inherited)| (target.map(|serial| serial as u64), inherited));
         } else {
             held.parent = 0;
         }

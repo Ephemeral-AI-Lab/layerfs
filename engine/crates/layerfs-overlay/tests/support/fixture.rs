@@ -25,17 +25,6 @@ impl Temp {
         Overlay::create(&self.0.join("overlay.sqlite"), ProfileConfig::default()).unwrap()
     }
 }
-/// The plans of the indexed operation_record statements
-/// ([`super::explain::plans`]) on a closed overlay the engine just created.
-pub fn explain_indexed_operation_record(
-    scope: IndexedOperationRecordScope,
-    key: IndexedOperationRecordKey,
-    after: [u8; 32],
-) -> Vec<String> {
-    let temp = Temp::new();
-    drop(temp.db());
-    super::explain::plans(&temp.0.join("overlay.sqlite"), scope, key, after)
-}
 impl Drop for Temp {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();

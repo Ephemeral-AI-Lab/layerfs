@@ -7,13 +7,12 @@ use layerfs_content::{
     ContentResult, Edit, EditSequence, FileRun, FileView, IndexedEditRequest, IndexedEditSource,
     ObjectId,
 };
-use layerfs_overlay::{CapturedReader, IndexedOperationRecordScope, OperationOwner, ProfileConfig};
+use layerfs_overlay::{CapturedReader, ProfileConfig};
 use layerfs_store_service::{Owner, OwnerClient, OwnerConfig};
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
     BaseView, CanonicalClient, CapturedFileAttempt, CapturedFileCustody, CapturedFileEdits,
-    InodeSerials, Operation, Outcome, OverlayOperationRecords, Position, Time, Workspace,
-    WorkspaceResult,
+    InodeSerials, Operation, Outcome, Position, Time, Workspace, WorkspaceResult,
 };
 use std::{
     cell::Cell,
@@ -33,13 +32,16 @@ pub const CONTEXT: u32 = 0x4346_0000;
 pub const EDITS: u32 = 0x4346_0001;
 /// The sealed edit plan, read from its records: 64 edits to a record, which has
 /// the number of its first edit as its key.
-pub fn plan(client: &OwnerClient, scope: IndexedOperationRecordScope) -> Vec<Edit> {
+pub type Scope = std::cell::RefCell<crate::notes::Notes<'static>>;
+pub fn plan(scope: &Scope) -> Vec<Edit> {
     let (mut edits, mut after) = (Vec::new(), None);
     loop {
-        let (rows, _) = client
-            .operation_record_entries_after(scope, EDITS, after)
+        use layerfs_content::IndexedEditBacking;
+        let (rows, _) = scope
+            .borrow_mut()
+            .entries_after(EDITS, after)
             .unwrap()
-            .value;
+            .unwrap();
         let Some((last, _)) = rows.last() else {
             return edits;
         };
@@ -154,12 +156,11 @@ impl Case {
         job(&self.client, self.route, command)
     }
     pub fn mutate(&self, operation: Operation) -> Option<layerfs_vfs::ViewStat> {
-        let acquired = self.job(
+        let source = self.job(
             |job_client: &layerfs_store_service::OwnerClient, job_route| {
                 job_client.acquire_base_source(job_route, self.request())
             },
         );
-        let source = acquired;
         let view = self.workspace.view_for_source(source).unwrap();
         let outcome = self
             .workspace
@@ -196,31 +197,23 @@ impl Case {
             size: Some(size),
         });
     }
-    pub fn captured(&self, file_scope: u64) -> (CapturedReader, IndexedOperationRecordScope) {
+    pub fn captured(&self) -> CapturedReader {
         let captured = self.job(
             |job_client: &layerfs_store_service::OwnerClient, job_route| {
                 job_client.capture(job_route)
             },
         );
         let capture = captured;
-        let acquired = self.job(
+        self.job(
             |job_client: &layerfs_store_service::OwnerClient, job_route| {
                 job_client.acquire_captured_reader(job_route, capture, self.request())
             },
-        );
-        let reader = acquired;
-        let acquired = self.job(
-            |job_client: &layerfs_store_service::OwnerClient, job_route| {
-                job_client.acquire_operation(job_route, self.request())
-            },
-        );
-        let owner = acquired;
-        (reader, IndexedOperationRecordScope { owner, file_scope })
+        )
     }
     pub fn construct(
         &self,
         reader: CapturedReader,
-        scope: IndexedOperationRecordScope,
+        scope: &Scope,
         serial: u64,
     ) -> CapturedFileAttempt {
         let prepared =
@@ -240,7 +233,6 @@ impl Case {
     }
     pub fn release(&self, custody: CapturedFileCustody, reader_released: bool) {
         let reader = custody.reader;
-        let operation = custody.records.scope.owner;
         drop(custody); // First drop original credited outcomes, not their engine owners.
         if !reader_released {
             self.job(
@@ -249,7 +241,6 @@ impl Case {
                 },
             );
         }
-        release_operation(self, operation);
     }
     pub fn oracle(&self, root: ObjectId, expected: &[u8], edits: Option<&Model>) {
         let mut bytes = Vec::new();
@@ -305,13 +296,6 @@ pub fn job<T>(
     ) -> Result<T, layerfs_store_service::OwnerError>,
 ) -> T {
     command(client, route).unwrap_or_else(|error| panic!("{error:?}"))
-}
-pub fn release_operation(case: &Case, owner: OperationOwner) {
-    case.job(
-        |job_client: &layerfs_store_service::OwnerClient, job_route| {
-            job_client.release_operation(job_route, owner)
-        },
-    );
 }
 pub struct Model {
     pub root: ObjectId,

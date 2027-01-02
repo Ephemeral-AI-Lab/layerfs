@@ -3,12 +3,12 @@ use super::inodes::Builder;
 use super::records::add;
 use crate::base::BaseFiles;
 use crate::construction::file::kept;
-use crate::{OverlayCapturedNamespace, OverlayOperationRecords};
+use crate::OverlayCapturedNamespace;
 use layerfs_content::{
     object::inode_leaf::{InodeKind as CanonicalKind, InodeValue},
     ContentError, ContentResult,
 };
-use layerfs_overlay::{IndexedOperationRecordScope, Inode, InodeKind, OverlayError, RECORD_ROWS};
+use layerfs_overlay::{Inode, InodeKind, OverlayError, RECORD_ROWS};
 
 /// What one page's live base regular files need. `kept` are the serials
 /// whose bytes the capture left as the base holds them, sorted: their base
@@ -32,7 +32,7 @@ impl Window {
 /// size is the base file's length: remembered for that immutable root, or
 /// else asked of the provider with the files to open, in one demand.
 /// The files to open are then fetched ahead in bounded batches.
-pub(crate) fn window<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+pub(crate) fn window<P: OverlayCapturedNamespace + ?Sized>(
     builder: &Builder<'_, '_, P>,
     rows: &[Inode],
     bases: &[(u64, Option<InodeValue>)],
@@ -64,9 +64,7 @@ pub(crate) fn window<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
     }
     // The checks each file's own binding makes before it reads anything.
     let route = builder.workspace.route();
-    if route.engine() != facts.reader.capture().engine()
-        || facts.operation.engine() != route.engine()
-    {
+    if route.engine() != facts.reader.capture().engine() {
         return Err(shared.borrow_mut().original(OverlayError::Stale.into()));
     }
     let mut written = Vec::with_capacity(candidates.len());
@@ -101,18 +99,7 @@ pub(crate) fn window<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
         let inherited = match answer {
             Ok(inherited) => inherited,
             Err(original) => {
-                let scope = IndexedOperationRecordScope {
-                    owner: facts.operation,
-                    file_scope: serial,
-                };
-                let custody = kept::refused(
-                    provider,
-                    facts.reader,
-                    serial,
-                    scope,
-                    builder.base,
-                    original,
-                );
+                let custody = kept::refused(facts.reader, serial, builder.base, original);
                 return Err(shared.borrow_mut().file(custody));
             }
         };

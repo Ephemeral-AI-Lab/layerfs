@@ -7,7 +7,7 @@ use layerfs_overlay::*;
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, sync::Arc};
 
-const KIND_SWEEP: i64 = 4;
+const KIND_SWEEP: i64 = 3;
 const ORPHAN_DOMAIN: i64 = -1;
 const TURNS: usize = 2000;
 
@@ -201,18 +201,26 @@ fn setup_unlinked_open_file(
 }
 
 #[test]
-fn schema_is_v43_with_four_cleanup_kinds_and_bound_column() {
+fn schema_is_v44_with_three_cleanup_kinds_and_bound_column() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([1; 32]).unwrap();
-    assert_eq!(db.profile().schema_version, 43);
+    assert_eq!(db.profile().schema_version, 44);
     db.close_database().unwrap();
 
     let conn = open_ro(&db_path(&temp));
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_version, 43);
+    assert_eq!(user_version, 44);
+    let records: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='commit_record'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(records, 0);
 
     let columns: Vec<String> = conn
         .prepare("PRAGMA table_info(cleanup_task)")
@@ -243,13 +251,13 @@ fn schema_is_v43_with_four_cleanup_kinds_and_bound_column() {
         )
         .unwrap();
     assert!(
-        ddl.contains("BETWEEN 1 AND 4"),
+        ddl.contains("BETWEEN 1 AND 3"),
         "unexpected cleanup_task CHECK constraint: {ddl}"
     );
 
     let mem = Connection::open_in_memory().unwrap();
     mem.execute_batch(&ddl).unwrap();
-    for kind in 1..=4_i64 {
+    for kind in 1..=3_i64 {
         mem.execute(
             "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name)
              VALUES(?1,1,0,0,-1,-1,0,X'')",
@@ -257,7 +265,7 @@ fn schema_is_v43_with_four_cleanup_kinds_and_bound_column() {
         )
         .unwrap();
     }
-    for invalid in [0_i64, 5, 6, 7, 8, 9, 12] {
+    for invalid in [0_i64, 4, 5, 6, 7, 8, 9, 12] {
         assert!(
             mem.execute(
                 "INSERT INTO cleanup_task(kind,resource,target) VALUES(?1,1,1)",
@@ -468,7 +476,14 @@ fn unified_sweep_covers_hidden_shrink_and_layer_removal_within_bounds() {
     let temp = Temp::new();
     let db = temp.db();
     let (source, mut many_inode, mut pieces_inode, _pieces_serial) = setup(&db);
+    let before = db.diagnostics();
     let steps = maintain_all(&db);
+    // These are the numeric slots consumed by tools/decode_observations.py.
+    let sql = db.diagnostics().since(&before);
+    assert_eq!(sql.statements.len(), 12);
+    assert_eq!(sql.statements[9].attempts, 0);
+    assert_eq!(StatementKind::Explain as usize, 10);
+    assert!(sql.statements[11].executions > 0);
     assert!(steps >= 3, "expected multi-step bounded sweep, got {steps}");
     let after_shrink = db.resources().unwrap().counts;
     assert_eq!(after_shrink.payload_cells, 0);

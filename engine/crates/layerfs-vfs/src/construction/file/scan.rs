@@ -1,7 +1,7 @@
 //! One preserved forward metadata cursor, one pending bounded window/gap and
 //! the units after it that came with the same job.
 use super::state::Shared;
-use crate::{OverlayCapturedRuns, OverlayOperationRecords};
+use crate::OverlayCapturedRuns;
 use layerfs_content::{ContentError, ContentResult, FileRun};
 use layerfs_overlay::{
     mask_runs, CapturedGap, CapturedReader, CapturedRunCursor, CapturedRunReply, CapturedRunStep,
@@ -148,10 +148,10 @@ impl Scan {
         Ok(())
     }
     /// The next unit from the cursor: a ready one, or the first of another job.
-    fn unit<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized>(
+    fn unit<P: OverlayCapturedRuns + ?Sized>(
         &mut self,
         provider: &P,
-        shared: &Shared<'_, P>,
+        shared: &Shared<'_>,
         normalization: bool,
     ) -> ContentResult<CapturedRunReply> {
         if let Some(reply) = self.ready.pop_front() {
@@ -174,10 +174,10 @@ impl Scan {
             .pop_front()
             .ok_or(ContentError::InvalidRecord("captured file run job"))
     }
-    fn ensure<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized>(
+    fn ensure<P: OverlayCapturedRuns + ?Sized>(
         &mut self,
         provider: &P,
-        shared: &Shared<'_, P>,
+        shared: &Shared<'_>,
         at: u64,
         normalization: bool,
     ) -> ContentResult<()> {
@@ -323,10 +323,10 @@ impl Scan {
             }
         }
     }
-    pub fn span<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized>(
+    pub fn span<P: OverlayCapturedRuns + ?Sized>(
         &mut self,
         provider: &P,
-        shared: &Shared<'_, P>,
+        shared: &Shared<'_>,
         at: u64,
         normalization: bool,
     ) -> ContentResult<Span> {
@@ -408,10 +408,10 @@ impl Scan {
     /// The bytes of a span of new content at `at`, at most `limit` of them.
     /// A span the base or a reference supplies names its committed source;
     /// the caller reads it.
-    pub fn read<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized>(
+    pub fn read<P: OverlayCapturedRuns + ?Sized>(
         &mut self,
         provider: &P,
-        shared: &Shared<'_, P>,
+        shared: &Shared<'_>,
         at: u64,
         limit: u64,
         output: &mut [u8],

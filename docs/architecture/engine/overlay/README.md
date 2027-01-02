@@ -2,7 +2,7 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-Each mounted Workspace's own disposable SQLite file of changed names, inodes, bytes and operation records, plus the in-memory open state beside it, served one short job at a time under one lock.
+Each mounted Workspace's own disposable SQLite file of changed names, inodes and bytes, plus the in-memory open state beside it, served one short job at a time under one lock.
 
 | | |
 | --- | --- |
@@ -34,7 +34,7 @@ Each mounted Workspace's own disposable SQLite file of changed names, inodes, by
                                                                    v
           <dir>/<n>.sqlite  fs_inode fs_entry fs_data fs_truncate
                             fs_data_ref fs_digest fs_predecessor
-                            fs_place cleanup_task commit_record
+                            fs_place cleanup_task
 ```
 
 A caller thread locks one Workspace's `State`, runs one typed job on its
@@ -83,10 +83,9 @@ Workspaces share no connection, file, pager or lock.
 | `fs_data`, `fs_truncate`, `fs_data_ref`, `fs_digest` | Changed bytes, shrink staircase, reference pieces and append digests: see [Payload](payload.md) | same |
 | `fs_predecessor` | The file a rename put this one in place of: an advisory delta base, never a fact about bytes. Kept only for a file with an inode row and deleted with its last one (`drop_inode`), as `fs_digest` rows are with theirs | [`predecessor.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/predecessor.rs) |
 | `cleanup_task` | Queued reclamation: see [Lifetimes](lifetimes.md) | [`schema.sql`](../../../../engine/crates/layerfs-overlay/sql/schema.sql) |
-| `commit_record` | Indexed operation records, value at most 65 536 bytes | same |
 
 All tables are `STRICT`; the file carries `application_id` 1279676210 and
-`user_version` 43, read back at open. No Workspace row exists: the bound
+`user_version` 44, read back at open. No Workspace row exists: the bound
 Workspace's `WorkspaceState` lives in memory.
 
 | Profile setting | Value | Source |
@@ -104,7 +103,7 @@ Every value is read back; a difference is `Invalid("profile readback differs")`.
 | --- | --- |
 | A job that writes nothing begins no transaction. A job whose only write is one inode row (a mode or time change) runs it as its last step in autocommit, which is one transaction of its own. Any other first write begins `BEGIN IMMEDIATE`; success commits SQL and the open-state journal together | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) `transaction` |
 | A failed job rolls back once and restores open state, `WorkspaceState`, hints (`orphan_seen`, `pieces_seen`) and its reply tickets; the marks of touched paths it set stay, unless there was none before it; a nested job is refused | same |
-| SQL text is a fixed set of constants under a 256-entry prepared cache; every statement is counted under one of twelve `StatementKind` families, and its time, VM steps and value sizes are recorded while a call is traced (`measure`) | [`statements.rs`](../../../../engine/crates/layerfs-overlay/src/backing/statements.rs), [`startup.rs`](../../../../engine/crates/layerfs-overlay/src/backing/startup.rs), [`metrics.rs`](../../../../engine/crates/layerfs-overlay/src/backing/metrics.rs) |
+| SQL text is a fixed set of constants under a 256-entry prepared cache; every statement is counted under one of eleven live `StatementKind` families (of the twelve observation slots, 9 stays zero for old decoders), and its time, VM steps and value sizes are recorded while a call is traced (`measure`) | [`statements.rs`](../../../../engine/crates/layerfs-overlay/src/backing/statements.rs), [`startup.rs`](../../../../engine/crates/layerfs-overlay/src/backing/startup.rs), [`metrics.rs`](../../../../engine/crates/layerfs-overlay/src/backing/metrics.rs) |
 | `resources()` projects row counts, bytes, open-state counts, pages, freelist and `debt_upper_bytes` (an upper bound, not exclusive debt) on demand; ordinary jobs keep no accounting row | [`accounting.rs`](../../../../engine/crates/layerfs-overlay/src/backing/accounting.rs) |
 
 ### Namespace
@@ -125,7 +124,7 @@ no row = the committed base decides (merged by Workspace, outside SQL)
 | Created serials | A `created` serial was reserved by the caller; an existing row fails the whole job | [`compound.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/compound.rs) |
 | Untouched paths | `Touched` holds one bit per serial that may have an inode row, one per directory that may have a name row or was moved and, in a filter of 32 KiB, two per name that may have one, set before the row is inserted. A read of an unmarked one is answered "no row" with no statement, so one change does not slow down every other path, a new name included. The filter mistakes one unchanged name in ten for a changed one at 50,000 changed names; it then costs its statement. The marks leave together when both tables are empty, which the maintenance step that finds its queue empty checks. At most 4,096 bitmaps of 1,024 serials (about 1 MB) per Workspace; beyond that every path counts as marked. The first time the tables are found empty after a Commit, SQLite's page cache (at most the profile's `pager_kib`) is given back too | [`touched.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/touched.rs), [`empty_overlay.rs`](../../../../engine/crates/layerfs-overlay/tests/custody/empty_overlay.rs) |
 | Recent rows | `RecentRows` keeps copies of the last inode rows and name entries this connection read or wrote, absent rows included, so the jobs of one request and of the next few read a row once, also when eight clients take turns in one Workspace. 128 inode rows and 32 names of every length: the serial or the name gives a set of four places, and a new entry takes the one unused for longest. About 26 KiB per Workspace, made for the first entry and given back with SQLite's page cache when the tables are found empty after a Commit. The writers of the active row renew an entry; a failed job, another view (capture, install) and every other write of a row drop what they may have changed | [`recent.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/recent.rs), [`recent_rows.rs`](../../../../engine/crates/layerfs-overlay/tests/custody/recent_rows.rs) |
-| Name reads | While one generation is in the view, `NAME_AND_INODE` returns the name's row with the row of the inode it binds, which the next question asks for; else `NAME_LAYERS` returns the active row and the newest lower row in one seek; a window returns at most the names its caller asks for, up to `PAGE_ROWS` (1,024), of one parent, active and captured | [`directory_entry.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/directory_entry.rs), [`statements.rs`](../../../../engine/crates/layerfs-overlay/src/backing/statements.rs) |
+| Name reads | Point lookups share the recent rows with kernel jobs. They take the active row or, if absent, the newest lower row, keeping that row’s inheritance even for a whiteout. For a kernel job with one generation in view, `NAME_AND_INODE` returns the name's row with the row of the inode it binds, which the next question asks for; else `NAME_LAYERS` returns the active row and the newest lower row in one seek; a window returns at most the names its caller asks for, up to `PAGE_ROWS` (1,024), of one parent, active and captured | [`directory_entry.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/directory_entry.rs), [`statements.rs`](../../../../engine/crates/layerfs-overlay/src/backing/statements.rs) |
 | Captured reads | A `CapturedReader` sees only the sealed generation, through the capture indexes; it stays valid across install and failure until its exact release | [`names.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/names.rs), [`reader.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/reader.rs) |
 | Changed windows | `listed_changes` lists what the installed base lacks, each change with its path, for `workspace status`: at most `CHANGED_ROWS` (512) rows in one job, half as many while a sealed generation lies below the active one, whose rows are merged in, the upper row of two counting. It reads rows and memory only | [`listed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/listed.rs), [`changed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/changed.rs) |
 | Places | `fs_place` keeps the names of each changed inode of the base, written with its first row in a generation from the names the kernel was given, and the place of each folder above it. They follow every binding and every installed merge, and go with the last changed row. From the install of a merge until its moves were followed (`installed_merge`, `rebind_places`) no change is named. The names in a folder that the merge made or removed are not among those moves, so a folder that lost its place and got none is at no known one until a LOOKUP finds it. A folder that was moved keeps its former places too, so what it held when it was removed is listed where the base has it | [`places.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/places.rs) |
@@ -142,7 +141,7 @@ commits or rolls back with that job's SQL through undo journals.
 | `files`, `directories`, `cookies` | Open descriptors, open directories and published READDIR cookie pages | same, [`open/directories.rs`](../../../../engine/crates/layerfs-overlay/src/open/directories.rs) |
 | `kernel_writers` | Writeback writable descriptors counted by `(mount, serial)`. Opens and closes update the count in the descriptor's job. The name-change check seeks by inode and the drain lists writable inodes in serial order. | [`open/files.rs`](../../../../engine/crates/layerfs-overlay/src/open/files.rs), [`kernel/writeback.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/writeback.rs) |
 | `names`, `naming` | The names of the files the kernel references, on every mount, and whether it is a writeback one, which keeps those of regular files only. About 77 bytes per referenced file with names of 20 bytes, without a cap, freed with its FORGET. A per-file entry can remain empty until then. Alias edits roll back with the owner job. Detached multi-alias sets are freed after the owner releases the Workspace lock. | [`kernel/names.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/names.rs), [`open/directories.rs`](../../../../engine/crates/layerfs-overlay/src/open/directories.rs) |
-| `operations`, `captured` | Operation owners, captured readers | [`open/state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs) |
+| `captured` | Captured readers | [`open/state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs) |
 | `custody`, `sources`, `orphans` | Open-descriptor references by serial, for files that have any; held `BaseSource` windows; orphans | same, [`open/files.rs`](../../../../engine/crates/layerfs-overlay/src/open/files.rs) `references` |
 
 | Rule | Source |
@@ -152,26 +151,6 @@ commits or rolls back with that job's SQL through undo journals.
 | A kernel visit records nothing of its own; a mutation's reply custody (`KernelEffect`) is acquired in the publishing transaction | [`visit.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/visit.rs), [`mutation.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/mutation.rs) |
 | FORGET below zero is `Invalid`; a foreign mount is `Stale`; nothing compensates a lost send | [`kernel/references.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/references.rs) |
 | Cookies 1 and 2 are the dot entries; an offset from before the last rewind lists nothing; detached listings are freed after the lock is released | [`kernel_directory.rs`](../../../../engine/crates/layerfs-overlay/src/contract/kernel_directory.rs), [`open/directories.rs`](../../../../engine/crates/layerfs-overlay/src/open/directories.rs) |
-
-### Operation records
-
-```text
-commit_record (operation, file_scope[8], kind u32, key[32]) -> value
-acquire_operation(request) -> OperationOwner   (memory, never reused)
-  get / get_many / keys / entries   fenced reads, <= RECORD_ROWS (64)
-  apply(scope, [change...])         guarded, one atomic job
-release_operation(owner) -> OPERATION_RECORD cleanup, one envelope a step
-                            (or all at once, see Lifetimes)
-```
-
-| Rule | Source |
-| --- | --- |
-| The overlay gives records no meaning; Content and Workspace own every value (Commit construction scratch) | [`ports/operation_record.rs`](../../../../engine/crates/layerfs-vfs/src/ports/operation_record.rs) |
-| `apply` checks every expected value (`Missing` or `ExactBytes`) before changing a row; a mismatch is `NotApplied { index, key, actual }` and changes nothing | [`custody/operation_record.rs`](../../../../engine/crates/layerfs-overlay/src/custody/operation_record.rs) |
-| Values are written seven to a statement. A change that keeps its record as it is only checks it, and a batch of checks begins no transaction | [`custody/operation_record.rs`](../../../../engine/crates/layerfs-overlay/src/custody/operation_record.rs) `indexed_writes` |
-| Keys of one kind that are at most 4 apart are read, and checked before a write, as one range; any other key by itself. A construction works on inodes in serial order, so a window of its records is about one range for each kind. Answers and refusals are those of one key at a time | same, `indexed_values` |
-| One batch is strictly ordered and fits `OPERATION_RECORD_BYTES` (65 536); key and entry windows hold at most `RECORD_ROWS` (64) rows | [`contract/operation_record.rs`](../../../../engine/crates/layerfs-overlay/src/contract/operation_record.rs) |
-| Every key, range and cleanup statement searches the primary key and sorts in no temporary B-tree; the tests read their `EXPLAIN QUERY PLAN` (the statements are re-exported `#[doc(hidden)]` for that, no product path explains them) | [`statements.rs`](../../../../engine/crates/layerfs-overlay/src/backing/statements.rs), [`tests/support/explain.rs`](../../../../engine/crates/layerfs-overlay/tests/support/explain.rs) |
 
 ## Invariants
 
@@ -189,7 +168,7 @@ release_operation(owner) -> OPERATION_RECORD cleanup, one envelope a step
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| Job windows (bound one job, not a file or Workspace) | `WRITE_WINDOW` 256 KiB, `READ_WINDOW` 128 KiB, `PAGE_ROWS` 1,024, `RECORD_ROWS` 64, `OPERATION_RECORD_BYTES` 65 536 | [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
+| Job windows (bound one job, not a file or Workspace) | `WRITE_WINDOW` 256 KiB, `READ_WINDOW` 128 KiB, `PAGE_ROWS` 1,024, `RECORD_ROWS` 64 | [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
 | Open state | Grows with open files, lookups and other kernel references; no cap (the overlay's one resident exception). A file the kernel references and nobody has open is one lookup row: 24 bytes, about 50 with the tree around it. Deferred lookup-only orphan payloads inside `open.orphans` are capped at `MAX_DEFERRED_ORPHANS` (4,096 per Workspace; ~360 KiB extra); unlinks past the cap materialize their `fs_inode (generation = -1)` row immediately | [`open/state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs), [`custody/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
 | Admitted Workspaces | `OwnerConfig.namespaces` (daemon: `DaemonLimits.namespaces`; library default 16); one more is `AdmissionFull` | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
 | Full device | Job rolled back, then `OverlayError::NoSpace`. Near full, a mutation first runs queued reclamation ([Lifetimes](lifetimes.md#maintenance)) | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs), [`physical.rs`](../../../../engine/crates/layerfs-overlay/src/backing/physical.rs) |
@@ -207,8 +186,6 @@ public API; none needs root, Docker or an environment variable.
 | --- | --- | --- | --- |
 | [`layers.rs`](../../../../engine/crates/layerfs-overlay/tests/payload/layers.rs) | `cargo +1.85.1 test --locked -p layerfs-overlay --test payload` | Linux, macOS | Layered reads match a model across writes, shrinks, capture and install; holes cost no rows |
 | [`mixed.rs`](../../../../engine/crates/layerfs-overlay/tests/payload/mixed.rs) | same | Linux, macOS | Files changed at random in every way at once, with cleanup steps, captures and installs in between, read like plain files with the same history after each change; a job a full overlay refuses changes no byte |
-| [`identity.rs`](../../../../engine/crates/layerfs-overlay/tests/operation_record/identity.rs) | `cargo +1.85.1 test --locked -p layerfs-overlay --test operation_record identity` | Linux, macOS | Keys never alias; guarded apply; records reclaim in windows after release |
-| [`windows.rs`](../../../../engine/crates/layerfs-overlay/tests/operation_record/windows.rs) | `cargo +1.85.1 test --locked -p layerfs-overlay --test operation_record windows` | Linux, macOS | Neighbouring records are read, checked and written together; order, sizes and refusals stay those of one key at a time |
 | [`captured_namespace.rs`](../../../../engine/crates/layerfs-overlay/tests/custody/captured_namespace.rs) | `cargo +1.85.1 test --locked -p layerfs-overlay --test custody captured_namespace` | Linux, macOS | A captured reader sees sealed rows only |
 | [`kernel_memory.rs`](../../../../engine/crates/layerfs-overlay/tests/standalone/kernel_memory.rs) | `cargo +1.85.1 test --locked -p layerfs-overlay --test kernel_memory` | Linux, macOS | Requested allocation of kernel-reference and custody maps for 5,000 remembered files |
 

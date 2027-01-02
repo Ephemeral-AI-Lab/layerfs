@@ -1,6 +1,6 @@
 //! The small new files of one captured inode page, read several to a job.
 use super::records::{Facts, Shared};
-use crate::{OverlayCapturedNamespace, OverlayOperationRecords};
+use crate::OverlayCapturedNamespace;
 use layerfs_content::{ConstructionPolicy, ContentError, ContentResult};
 use layerfs_overlay::{Inode, InodeKind, READ_WINDOW};
 use std::collections::VecDeque;
@@ -65,10 +65,10 @@ impl SmallFiles {
     /// The complete bytes of the new file `serial`, asked in serial order, with
     /// one job for the first file of each group. None for a file its captured
     /// runs must give.
-    pub fn take<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+    pub fn take<P: OverlayCapturedNamespace + ?Sized>(
         &mut self,
         provider: &P,
-        shared: &Shared<'_, P>,
+        shared: &Shared<'_>,
         facts: Facts,
         serial: u64,
     ) -> ContentResult<Option<Vec<u8>>> {

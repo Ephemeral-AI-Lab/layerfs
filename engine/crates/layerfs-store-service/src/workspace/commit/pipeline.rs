@@ -62,7 +62,7 @@ pub(super) const QUEUE_SLOTS_SQLITE: usize = 8;
 pub(super) const QUEUE_SLOTS_PG: usize = 32;
 
 /// How long a wait polls before it parks its thread.
-const POLL: Duration = Duration::from_micros(200);
+const POLL: Duration = Duration::from_micros(24);
 
 type Reply = ContentResult<Vec<Vec<u8>>>;
 /// The job's result with the producer's walls: its sends, and its waits for

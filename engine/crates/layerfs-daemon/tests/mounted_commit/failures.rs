@@ -1,6 +1,6 @@
 //! Real kernel mounts: the failure matrix of the product control Commit
 //! (R5-6) and what each failure does with the constructor's captured reader
-//! and operation owner (R5-7). Every case changes the mount with externally
+//! (R5-7). Every case changes the mount with externally
 //! launched bash under the command identity, then attempts
 //! `execute_control(Request::Commit)` once. No caller constructor is used.
 //!
@@ -55,16 +55,13 @@ use history_boundary::{Boundary, ObservedHistory};
 use layerfs_content::{ContentError, ObjectId};
 use layerfs_daemon::{
     bootstrap::open_store,
-    store::{
-        CapturedConstruction, CommitError, CommitFailure, CommitPhase, ReleasedOwner, Store,
-        StoreReader,
-    },
+    store::{CapturedConstruction, CommitError, CommitFailure, CommitPhase, Store, StoreReader},
     workspace::{Failure, Success},
 };
 use layerfs_history::{
     CommitId, CommitOutcome, CommitRecord, HistoryCatalog, HistoryError, WorkspaceId,
 };
-use layerfs_overlay::{Capture, CapturedReader, OperationOwner};
+use layerfs_overlay::{Capture, CapturedReader};
 use layerfs_persistence::{SqliteHandles, SqlitePersistenceProfile};
 use layerfs_protocol::daemon::{
     AbortDisposition, Activity, CommitKnowledge, ControlCode, ForcedCleanup, ReadyMount, Reply,
@@ -509,10 +506,9 @@ fn answer<T>(value: &Option<T>) -> &'static str {
 /// The constructor's receipt, copied out of an outcome.
 struct Owners {
     reader: Option<CapturedReader>,
-    operation: Option<OperationOwner>,
     retained: bool,
     /// Releases known done, in attempt order.
-    released: Vec<ReleasedOwner>,
+    released: bool,
     release_error: Option<String>,
     custody: bool,
     work: bool,
@@ -522,9 +518,8 @@ impl Debug for Owners {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "reader={} operation={} retained={} released={:?} release_error={:?} custody={} work={} counters={}",
+            "reader={} retained={} released={:?} release_error={:?} custody={} work={} counters={}",
             answer(&self.reader),
-            answer(&self.operation),
             self.retained,
             self.released,
             self.release_error,
@@ -538,31 +533,25 @@ impl Owners {
     fn of(namespace: &CapturedConstruction) -> Self {
         Self {
             reader: namespace.reader,
-            operation: namespace.operation,
             retained: namespace.retained(),
-            released: namespace.released.clone(),
+            released: namespace.reader_released,
             release_error: namespace.release_error.as_ref().map(brief),
             custody: namespace.custody.is_some(),
             work: namespace.work.is_some(),
             counters: namespace.counters.is_some(),
         }
     }
-    /// R5-7: the reader released, then the operation owner; nothing kept.
+    /// R5-7: the reader released; nothing kept.
     fn released(&self) -> bool {
         !self.retained
             && self.reader.is_none()
-            && self.operation.is_none()
-            && self.released == [ReleasedOwner::Reader, ReleasedOwner::Operation]
+            && self.released
             && self.release_error.is_none()
             && !self.custody
     }
-    /// R5-7: nothing released; the failure names the reader and the owner.
+    /// R5-7: nothing released; the failure names the reader.
     fn kept(&self) -> bool {
-        self.retained
-            && self.reader.is_some()
-            && self.operation.is_some()
-            && self.released.is_empty()
-            && self.release_error.is_none()
+        self.retained && self.reader.is_some() && !self.released && self.release_error.is_none()
     }
 }
 
@@ -878,7 +867,7 @@ impl Case {
             expect!(
                 self.checks,
                 left.namespace.as_ref().is_some_and(Owners::released),
-                "{name}: a definite, locally settled failure releases the reader, then the operation owner, by two completions: {:?}",
+                "{name}: a definite, locally settled failure releases the reader: {:?}",
                 left.namespace
             );
         } else {
@@ -962,7 +951,7 @@ impl Case {
                     .namespace
                     .as_ref()
                     .is_some_and(CapturedConstruction::retained),
-            "{name}: an unsettled failure keeps the reader and the operation owner: {:?}",
+            "{name}: an unsettled failure keeps the reader: {:?}",
             left.namespace
         );
         drop(failure);
@@ -1084,9 +1073,9 @@ fn f1_store_busy_before_save_is_settled_and_a_later_commit_is_exact() {
 }
 
 /// F2. Real Store Busy at publication, after the Save finished: definite, so
-/// the driver resolves it and the constructor releases both owners.
+/// the driver resolves it and the constructor releases its reader.
 #[test]
-fn f2_store_busy_at_publication_is_settled_and_releases_both_owners() {
+fn f2_store_busy_at_publication_is_settled_and_releases_the_reader() {
     let mut case = Case::start(
         "F2",
         "external python3 process holds the Store SQLite writer around the real commit_branch (support/history_boundary.rs Boundary::HeldWriter)",
@@ -1142,7 +1131,7 @@ fn f3_unknown_history_outcome_stops_the_mount_without_later_repair() {
 /// construction; the storage boundary lets a real external process hold the
 /// Store writer around that first real publication. Not a missing dependency.
 #[test]
-fn f5_store_busy_inside_the_producer_is_settled_and_releases_both_owners() {
+fn f5_store_busy_inside_the_producer_is_settled_and_releases_the_reader() {
     let mut case = Case::start(
         "F5",
         "external python3 process holds the Store SQLite writer around the Save's first real publish, which a 6 MiB new file makes happen during construction (storage boundary, every call forwarded)",

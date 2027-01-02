@@ -3,8 +3,7 @@ use super::records::{add, key, read_number, Facts, Shared, HEADER};
 use crate::construction::file::{kept, Paged, Predecessor};
 use crate::construction::outcome::nanos;
 use crate::{
-    BaseView, CapturedFileEdits, FileDigests, OverlayCapturedNamespace, OverlayOperationRecords,
-    Workspace, WorkspaceError,
+    BaseView, CapturedFileEdits, FileDigests, OverlayCapturedNamespace, Workspace, WorkspaceError,
 };
 use layerfs_content::{
     construct_bytes_with_predecessor,
@@ -20,15 +19,15 @@ use layerfs_content::{
     AuthenticatedObjects, ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult,
     FileView, FinalizedConsumer, ObjectId, PredecessorBase,
 };
-use layerfs_overlay::{IndexedOperationRecordScope, Inode, InodeKind};
+use layerfs_overlay::{Inode, InodeKind};
 use layerfs_telemetry::timer::{Active, TimingScope};
 use std::time::Instant;
 
 /// Exact inputs of every value this attempt builds. Canonical bytes come only
 /// from Content's constructors; this adapter selects their inputs.
-pub(crate) struct Builder<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+pub(crate) struct Builder<'s, 'a, P: OverlayCapturedNamespace + ?Sized> {
     pub provider: &'a P,
-    pub shared: &'s Shared<'a, P>,
+    pub shared: &'s Shared<'a>,
     pub facts: Facts,
     /// The immutable base at exactly the reader's root.
     pub base: &'s BaseView,
@@ -58,7 +57,7 @@ fn canonical(kind: InodeKind) -> CanonicalKind {
         InodeKind::Symlink => CanonicalKind::Symlink,
     }
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_, '_, P> {
+impl<P: OverlayCapturedNamespace + ?Sized> Builder<'_, '_, P> {
     /// `stored` is the immutable base record of a live base inode and None for
     /// a fresh one; `known` is what the page gave of a fresh file's content;
     /// `predecessor` is the file a rename put a fresh file in place
@@ -202,17 +201,14 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
         self.shared.borrow().ready()?;
         let started = Instant::now();
         let serial = inode.serial;
-        let scope = IndexedOperationRecordScope {
-            owner: self.facts.operation,
-            file_scope: serial,
-        };
+        let notes = self.shared.borrow().notes;
         let attempt = if fresh {
             CapturedFileEdits::construct_replacing(
                 self.workspace,
                 self.provider,
                 self.facts.reader,
                 serial,
-                scope,
+                notes,
                 Some(inode),
                 predecessor,
                 self.policy,
@@ -221,13 +217,11 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                 timing.child("file"),
             )
         } else {
-            let notes = self.shared.borrow().records.notes;
             let prepared = match CapturedFileEdits::prepare_in(
                 self.workspace,
                 self.provider,
                 self.facts.reader,
                 serial,
-                scope,
                 Paged {
                     inode: Some(inode),
                     window: Some(files),
@@ -240,7 +234,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
             };
             let attempt =
                 prepared.construct(self.policy, self.capacities, consumer, timing.child("file"));
-            if let (Ok(_), Some(notes)) = (&attempt.result, notes) {
+            if attempt.result.is_ok() {
                 notes.borrow_mut().finish_file();
             }
             attempt
@@ -310,13 +304,8 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                 Ok(file.root)
             }
             Err(original) => {
-                let scope = IndexedOperationRecordScope {
-                    owner: self.facts.operation,
-                    file_scope: serial,
-                };
                 let reader = self.facts.reader;
-                let custody =
-                    kept::refused(self.provider, reader, serial, scope, self.base, original);
+                let custody = kept::refused(reader, serial, self.base, original);
                 Err(owner.file(custody))
             }
         }

@@ -6,7 +6,7 @@ use super::{
     state::Shared,
 };
 use crate::construction::outcome::nanos;
-use crate::{BaseContent, BaseView, OverlayCapturedRuns, OverlayOperationRecords};
+use crate::{BaseContent, BaseView, OverlayCapturedRuns};
 use layerfs_content::{
     ContentError, ContentResult, Edit, EditSequence, FileRun, FileRuns, FileView, IndexedEditSource,
 };
@@ -15,9 +15,9 @@ use std::{
     time::Instant,
 };
 
-pub(super) struct Input<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> {
+pub(super) struct Input<'s, 'a, P: OverlayCapturedRuns + ?Sized> {
     pub provider: &'a P,
-    pub shared: &'s Shared<'a, P>,
+    pub shared: &'s Shared<'a>,
     pub facts: Facts,
     pub count: usize,
     pub context: &'s [u8],
@@ -30,10 +30,10 @@ pub(super) struct Input<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords
     /// The committed content last read for a span that could not be retained.
     committed: RefCell<Option<BaseContent>>,
 }
-impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s, 'a, P> {
+impl<'s, 'a, P: OverlayCapturedRuns + ?Sized> Input<'s, 'a, P> {
     pub fn new(
         provider: &'a P,
-        shared: &'s Shared<'a, P>,
+        shared: &'s Shared<'a>,
         facts: Facts,
         count: usize,
         context: &'s [u8],
@@ -172,7 +172,7 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s
         Ok(run)
     }
 }
-impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> EditSequence for Input<'_, '_, P> {
+impl<P: OverlayCapturedRuns + ?Sized> EditSequence for Input<'_, '_, P> {
     fn base_len(&self) -> u64 {
         self.facts.base_size
     }
@@ -186,9 +186,7 @@ impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> EditSequence for
         self.edit(index)
     }
 }
-impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> IndexedEditSource
-    for Input<'_, '_, P>
-{
+impl<P: OverlayCapturedRuns + ?Sized> IndexedEditSource for Input<'_, '_, P> {
     fn replacement_len(&self, index: usize) -> ContentResult<u64> {
         Ok(self.edit(index)?.replacement_len())
     }
@@ -209,7 +207,7 @@ impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> IndexedEditSourc
         self.run(at, edit.replacement_len() - offset, output)
     }
 }
-pub(super) struct Complete<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> {
+pub(super) struct Complete<'s, 'a, P: OverlayCapturedRuns + ?Sized> {
     pub input: Input<'s, 'a, P>,
     pub position: u64,
     /// Whether the runs follow a sealed context record, checked again before
@@ -222,7 +220,7 @@ pub(super) struct Complete<'s, 'a, P: OverlayCapturedRuns + OverlayOperationReco
     /// Wall the consumer spent outside this source after each run and the end.
     pub gap_ns: u64,
 }
-impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Complete<'_, '_, P> {
+impl<P: OverlayCapturedRuns + ?Sized> Complete<'_, '_, P> {
     /// `gap_ns` once the construction returned, with the consumer's work since
     /// its last call: a small file is hashed and accepted, and a chunked one
     /// finishes its last chunk and mapping, only after the end.
@@ -233,7 +231,7 @@ impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Complete<'_, '_,
         self.gap_ns
     }
 }
-impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> FileRuns for Complete<'_, '_, P> {
+impl<P: OverlayCapturedRuns + ?Sized> FileRuns for Complete<'_, '_, P> {
     fn read_run(&mut self, output: &mut [u8]) -> ContentResult<FileRun> {
         if let Some(exited) = self.exited.take() {
             self.gap_ns = self.gap_ns.saturating_add(nanos(exited));

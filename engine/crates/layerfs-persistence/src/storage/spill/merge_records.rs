@@ -156,6 +156,29 @@ impl MergeRecords {
         Ok(())
     }
 
+    fn charged<T>(&mut self, result: Option<T>) -> ContentResult<T> {
+        let Some(value) = result else {
+            self.rows = MemoryRows::default();
+            self.left = self.budget;
+            self.failure = Some(PersistenceError::Refused {
+                status: if self.budget == RESIDENT_BYTES {
+                    "Capacity: cannot allocate memory for private construction records".into()
+                } else {
+                    format!(
+                        "Capacity: private construction records cannot fit within {} bytes",
+                        self.budget
+                    )
+                },
+            });
+            return Err(refused());
+        };
+        self.work.peak_allocated_bytes = self
+            .work
+            .peak_allocated_bytes
+            .max((self.budget - self.left) as u64);
+        Ok(value)
+    }
+
     fn lookup(&mut self, key: &EditRecordKey) -> Option<&[u8]> {
         let value = self.rows.get(key);
         self.work.keys_read += 1;
@@ -204,19 +227,22 @@ impl IndexedEditBacking for MergeRecords {
 
     fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.check()?;
-        if !changes.windows(2).all(|pair| pair[0].key < pair[1].key)
-            || changes
-                .iter()
-                .map(|c| c.value.as_ref().map_or(0, Vec::len))
-                .sum::<usize>()
-                > BATCH_BYTES
-        {
+        let bytes = changes
+            .iter()
+            .map(|c| c.value.as_ref().map_or(0, Vec::len))
+            .sum::<usize>();
+        if bytes > BATCH_BYTES || !changes.windows(2).all(|pair| pair[0].key < pair[1].key) {
             return Err(ContentError::ProviderFailure {
                 what: "merge record batch",
             });
         }
         self.work.batches += 1;
         self.work.changes += changes.len() as u64;
+        let packed = self.rows.append_window(&changes, bytes, &mut self.left);
+        if self.charged(packed)? {
+            self.work.keys_read += changes.len() as u64;
+            return Ok(EditRecordApply::Applied);
+        }
         // Compare in place. Only a guard mismatch needs an owned copy.
         for (index, change) in changes.iter().enumerate() {
             let actual = self.lookup(&change.key);
@@ -233,29 +259,10 @@ impl IndexedEditBacking for MergeRecords {
             }
         }
         for change in changes {
-            if self
+            let result = self
                 .rows
-                .put(change.key, change.value.as_deref(), &mut self.left)
-                .is_none()
-            {
-                self.rows = MemoryRows::default();
-                self.left = self.budget;
-                self.failure = Some(PersistenceError::Refused {
-                    status: if self.budget == RESIDENT_BYTES {
-                        "Capacity: cannot allocate memory for private construction records".into()
-                    } else {
-                        format!(
-                            "Capacity: private construction records cannot fit within {} bytes",
-                            self.budget
-                        )
-                    },
-                });
-                return Err(refused());
-            }
-            self.work.peak_allocated_bytes = self
-                .work
-                .peak_allocated_bytes
-                .max((self.budget - self.left) as u64);
+                .put(change.key, change.value.as_deref(), &mut self.left);
+            self.charged(result)?;
         }
         Ok(EditRecordApply::Applied)
     }

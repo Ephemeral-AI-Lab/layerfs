@@ -36,7 +36,7 @@ use crate::model;
 use crate::mounted;
 use crate::rig;
 use layerfs_daemon::{
-    store::{ReaderFactory, ReleasedOwner, Store, StoreReader},
+    store::{ReaderFactory, Store, StoreReader},
     workspace::Service,
 };
 use layerfs_history::CommitOutcome;
@@ -329,7 +329,7 @@ fn gated(label: &str) -> (installed::Fixture, Arc<Store>, history_gate::Hold) {
 }
 
 /// What the Commit thread reports: its outcome, and whether the constructor's
-/// reader and operation owner were released in that order with nothing kept.
+/// reader was released with nothing kept.
 struct Finished {
     outcome: Result<CommitOutcome, String>,
     released: bool,
@@ -374,8 +374,7 @@ fn commit(service: Arc<Service>, token: WorkspaceToken) -> JoinHandle<Finished> 
                     .and_then(|commit| commit.namespace.as_ref())
                     .is_some_and(|namespace| {
                         !namespace.retained()
-                            && namespace.released
-                                == [ReleasedOwner::Reader, ReleasedOwner::Operation]
+                            && namespace.reader_released
                             && namespace.release_error.is_none()
                     }),
             },

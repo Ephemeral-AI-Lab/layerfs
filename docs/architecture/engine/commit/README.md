@@ -134,8 +134,8 @@ is a different install, placing a sealed Store file into a project volume; see
 
 ```text
  capture --> acquire_captured_reader(capture, request = generation)
-         --> acquire_operation(request) --> construct ... outcome known
-         --> release reader, then operation owner --> answer --> reclaim
+         --> construct with private notes ... outcome known
+         --> release reader --> answer --> reclaim
 
  failure --> unsafe local state or unknown publication? --yes--> Broken
          --> publication known and no safe writeback fold? --yes--> Broken
@@ -148,12 +148,12 @@ is a different install, placing a sealed Store file into a project volume; see
 
 | Owner | Released when | Source |
 | --- | --- | --- |
-| Admission flag | Success, or a `locally_settled` failure with no retained owner | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
-| `CapturedReader`, then `OperationOwner` | After the outcome is known, in that order; nothing is released on `Drop` | [`reader.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/reader.rs), [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+| Admission flag | Success, or a `locally_settled` failure with no retained reader | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+| `CapturedReader` | After the outcome is known. Nothing is released on `Drop` | [`reader.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/reader.rs), [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 | Captured generation | Install, or `resolve_failed` after a definite nonpublication or safe writeback refusal: it becomes the consolidating generation and maintenance folds its rows back under the active one; an active row for the same name or inode wins | [`failed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/failed.rs) |
-| Readied maintenance | Not run by the releases; the daemon calls `BoundWorkspace::reclaim` after it sent the answer, else the Workspace's next job that is no observation hands it over. Either way the [reclaim thread](../overlay/lifetimes.md#maintenance) runs it and no call waits for it | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
+| Readied maintenance | Deferred by reader release. The daemon calls `BoundWorkspace::reclaim` after it sent the answer, else the Workspace's next job that is no observation hands it over. Either way the [reclaim thread](../overlay/lifetimes.md#maintenance) runs it and no call waits for it | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 
-`CapturedConstruction` is the receipt: the reader or owner not known released,
+`CapturedConstruction` is the receipt: the reader still held,
 the work counted and the release error that stopped the sequence
 ([`outcome.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/outcome.rs)).
 `CommitFailure` carries `phase`, `intent`, `capture`, `prepared`, `saved`,
@@ -161,8 +161,8 @@ the work counted and the release error that stopped the sequence
 
 | Failure kind | Daemon activity | Next Commit | Source |
 | --- | --- | --- | --- |
-| Definite, settled, owners released | `Idle` | Admitted | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
-| Published writeback merge, installation definitely refused and capture folded back | `Idle` after releases | Admitted with the second merge base | [settle.rs](../../../../engine/crates/layerfs-store-service/src/workspace/commit/settle.rs) |
+| Definite, settled, reader released | `Idle` | Admitted | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+| Published writeback merge, installation definitely refused and capture folded back | `Idle` after reader release | Admitted with the second merge base | [settle.rs](../../../../engine/crates/layerfs-store-service/src/workspace/commit/settle.rs) |
 | Publication known but local settlement unsafe | Broken | Refused | Same |
 | Unknown publication | Broken | Refused | Same |
 | Control reply lost: the daemon expired or reclaimed the request, or the socket closed, before the reply was delivered ([Daemon](../daemon/README.md#connections)) | `Committing` while running; the Commit route settles the entry per the rows above before building and attempting to deliver the reply | Another Commit is refused `Busy`. Unmount can revoke publication authority while an authorized transaction may still publish. | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs) |
@@ -183,7 +183,7 @@ own failure (`Save::take_failure`) as its first cause when there is one.
 
 The original Commit alone owns its local result. No later Commit or writeback
 unmount reads an old request or installs its root. Unknown publication,
-uncertain local state and incomplete owner release close the bound overlay
+uncertain local state and incomplete reader release close the bound overlay
 connection. The Workspace is Broken. Kernel pages and uncommitted edits can
 be lost. Check the attempt ID in project history before discarding. A missing
 row does not establish nonpublication. PostgreSQL writer quarantine and
@@ -272,4 +272,4 @@ Run each under a wall timeout of at most 120 s.
 
 | Page | What it covers |
 | --- | --- |
-| [Construction](construction.md) | The captured namespace constructor, its operation records and outcome, and the one-producer pipeline into the Save. |
+| [Construction](construction.md) | The captured namespace constructor, its private notes and outcome, and the one-producer pipeline into the Save. |

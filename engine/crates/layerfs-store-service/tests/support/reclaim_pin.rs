@@ -172,9 +172,9 @@ fn drain_turns(client: &OwnerClient) -> (u64, u64) {
         .maintenance_jobs;
     client
         .call(helper, ServiceClass::General, None, move |db| {
-            for request in 1..=DRAIN_STEPS {
-                let owner = db.acquire_operation(request)?;
-                db.release_operation(owner)?;
+            // Each empty installed generation queues exactly one retirement.
+            for _ in 0..DRAIN_STEPS {
+                db.install(db.capture()?, [9; 32])?;
             }
             Ok(())
         })

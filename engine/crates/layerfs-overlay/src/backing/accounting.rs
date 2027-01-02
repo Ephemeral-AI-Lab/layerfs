@@ -14,8 +14,6 @@ pub struct StoredCounts {
     pub digest_rows: u64,
     /// Files recorded as put in place of another by a rename.
     pub predecessor_rows: u64,
-    pub operation_record_rows: u64,
-    pub operation_record_bytes: u64,
     pub owner_rows: u64,
     pub source_rows: u64,
     pub owner_details: u64,
@@ -41,8 +39,6 @@ const COUNTS: &str = "SELECT
     (SELECT count(*) FROM fs_data),
     (SELECT coalesce(sum(length(data)+ifnull(length(validity),0)),0) FROM fs_data),
     (SELECT count(*) FROM fs_truncate),
-    (SELECT count(*) FROM commit_record),
-    (SELECT coalesce(sum(length(value)),0) FROM commit_record),
     ?2,
     ?3,
     ?4,
@@ -59,7 +55,7 @@ impl Overlay {
         // never payload values. Ordinary mutations maintain no accounting row.
         let (pins, sources, details) = {
             let open = self.open.borrow();
-            let details = open.captured.len() + open.operations.len();
+            let details = open.captured.len();
             (details, open.sources.rows.len(), details)
         };
         let counts = self
@@ -81,20 +77,18 @@ impl Overlay {
                         payload_cells: unsigned(r, 3)?,
                         payload_bytes: unsigned(r, 4)?,
                         shrink_rows: unsigned(r, 5)?,
-                        reference_rows: unsigned(r, 12)?,
-                        digest_rows: unsigned(r, 13)?,
-                        predecessor_rows: unsigned(r, 14)?,
-                        operation_record_rows: unsigned(r, 6)?,
-                        operation_record_bytes: unsigned(r, 7)?,
-                        owner_rows: unsigned(r, 8)?,
-                        source_rows: unsigned(r, 9)?,
-                        owner_details: unsigned(r, 10)?,
+                        reference_rows: unsigned(r, 10)?,
+                        digest_rows: unsigned(r, 11)?,
+                        predecessor_rows: unsigned(r, 12)?,
+                        owner_rows: unsigned(r, 6)?,
+                        source_rows: unsigned(r, 7)?,
+                        owner_details: unsigned(r, 8)?,
                         reply_tickets: 0,
-                        maintenance_targets: unsigned(r, 11)?,
+                        maintenance_targets: unsigned(r, 9)?,
                         ready_targets: if self.maintenance_held() {
                             0
                         } else {
-                            unsigned(r, 11)?
+                            unsigned(r, 9)?
                         },
                     })
                 },
@@ -114,7 +108,6 @@ impl Overlay {
             .saturating_add(counts.payload_cells)
             .saturating_add(counts.shrink_rows)
             .saturating_add(counts.reference_rows)
-            .saturating_add(counts.operation_record_rows)
             .saturating_add(counts.owner_rows)
             .saturating_add(counts.source_rows)
             .saturating_add(counts.owner_details)
@@ -125,7 +118,6 @@ impl Overlay {
         } else {
             counts
                 .payload_bytes
-                .saturating_add(counts.operation_record_bytes)
                 .saturating_add(metadata.saturating_mul(1024))
         };
         Ok(Resources {

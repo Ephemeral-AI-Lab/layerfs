@@ -3,7 +3,6 @@ use super::{
     owner::Facts,
     state::{decode, key, Shared, CONTEXT, EDITS, RECORD_EDITS},
 };
-use crate::OverlayOperationRecords;
 use layerfs_content::{ContentError, ContentResult, Edit};
 
 /// Offset of the byte that says the sealed edits are a script: edits that
@@ -25,7 +24,6 @@ pub(super) fn encode(facts: Facts, count: usize, sealed: Option<bool>) -> Conten
         facts.reader.installed_floor(),
         facts.reader.capture().generation.number() as u64,
         facts.reader.capture().revision as u64,
-        facts.records_scope.file_scope,
         facts.serial,
         facts.base_size,
         facts.final_size,
@@ -40,10 +38,7 @@ pub(super) fn encode(facts: Facts, count: usize, sealed: Option<bool>) -> Conten
     value.extend_from_slice(&facts.file_root.map_or([0; 32], |root| root.to_bytes()));
     Ok(value)
 }
-pub(super) fn verify<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
-    expected: &[u8],
-) -> ContentResult<()> {
+pub(super) fn verify(shared: &Shared<'_>, expected: &[u8]) -> ContentResult<()> {
     let mut owner = shared.borrow_mut();
     let actual = owner.get(key(CONTEXT, 0))?;
     if actual.as_deref() != Some(expected) {
@@ -54,8 +49,8 @@ pub(super) fn verify<P: OverlayOperationRecords + ?Sized>(
 /// One edit of the sealed plan. A job reads as many of the plan's records as
 /// one envelope holds: a source that goes through the plan in order asks for
 /// a job per thousands of edits, not per edit.
-pub(super) fn edit<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
+pub(super) fn edit(
+    shared: &Shared<'_>,
     expected: &[u8],
     facts: Facts,
     count: usize,

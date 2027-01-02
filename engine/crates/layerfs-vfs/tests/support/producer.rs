@@ -6,26 +6,25 @@
 use super::common::{name, Store};
 use super::harness::Bench;
 use super::oracle::{self, Model, Stamp, Walked};
+use crate::notes::{Notes, Observer, Rows, Visit};
 use layerfs_content::object::inode_leaf::{
     decode_inode_value, InodeKind as CanonicalKind, InodeValue,
 };
+use layerfs_content::EditRecordKey;
 use layerfs_content::{
     filesystem::{FilesystemRootId, FilesystemUpdateCounters, SymlinkTarget},
     ConstructionPolicy, ContentError, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId,
     ObjectRole,
 };
 use layerfs_overlay::{
-    Capture, CapturedReader, CapturedRunCursor, CapturedRunReply, DirectoryEntry,
-    IndexedOperationRecordChange, IndexedOperationRecordKey, IndexedOperationRecordScope, Inode,
-    InodeKind, KernelDecision, KernelMount, MaintenanceCursor, OpenFile, OperationOwner, Overlay,
-    PAGE_ROWS, WRITE_WINDOW,
+    Capture, CapturedReader, CapturedRunCursor, CapturedRunReply, DirectoryEntry, Inode, InodeKind,
+    KernelDecision, KernelMount, MaintenanceCursor, OpenFile, Overlay, PAGE_ROWS, WRITE_WINDOW,
 };
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
     CapturedNamespace, CapturedNamespaceAttempt, CapturedNamespaceCustody, CapturedNamespaceWork,
-    Operation, OperationRecordApply, OperationRecordReply, OperationRecordWindow, Outcome,
-    OverlayCapturedNamespace, OverlayCapturedRuns, OverlayOperationRecords, Position, Time,
-    ViewStat, WorkspaceError, WorkspaceResult,
+    Operation, Outcome, OverlayCapturedNamespace, OverlayCapturedRuns, Position, Time, ViewStat,
+    WorkspaceError, WorkspaceResult,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -56,14 +55,13 @@ fn request() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// One sealed capture with its independently retained reader and operation.
-#[derive(Clone, Copy, Debug)]
+/// One sealed capture with its independently retained reader and private notes.
+#[derive(Clone, Debug)]
 pub struct Taken {
     pub capture: Capture,
     pub reader: CapturedReader,
-    pub operation: OperationOwner,
+    pub rows: RefCell<Rows>,
     pub reader_request: u64,
-    pub operation_request: u64,
 }
 pub fn take(b: &Bench) -> Taken {
     let capture = b.overlay.capture().unwrap();
@@ -72,26 +70,28 @@ pub fn take(b: &Bench) -> Taken {
         .overlay
         .acquire_captured_reader(capture, reader_request)
         .unwrap();
-    let operation_request = request();
-    let operation = b.overlay.acquire_operation(operation_request).unwrap();
     Taken {
         capture,
         reader,
-        operation,
+        rows: Default::default(),
         reader_request,
-        operation_request,
     }
 }
 /// The one attempt, with the frozen default policy and its own capacities.
-pub fn construct<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+pub fn construct<P: OverlayCapturedNamespace + Observer>(
     b: &Bench,
     provider: &P,
     taken: &Taken,
     consumer: &mut dyn FinalizedConsumer,
 ) -> CapturedNamespaceAttempt {
     let policy = ConstructionPolicy::frozen_default();
-    let producer = CapturedNamespace::new(&b.workspace, provider, taken.reader, taken.operation);
-    Timing::disabled("captured-namespace", |timing| {
+    let notes = RefCell::new(Notes {
+        namespace: taken.rows.take(),
+        observer: Some(provider),
+        ..Default::default()
+    });
+    let producer = CapturedNamespace::new(&b.workspace, provider, taken.reader, &notes);
+    let attempt = Timing::disabled("captured-namespace", |timing| {
         Ok::<CapturedNamespaceAttempt, ContentError>(producer.construct(
             policy,
             &policy.capacities(),
@@ -101,40 +101,25 @@ pub fn construct<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>
         ))
     })
     .0
-    .unwrap()
+    .unwrap();
+    taken.rows.replace(notes.into_inner().namespace);
+    attempt
 }
-/// Both engine owners of this attempt are still exactly retained.
+/// The reader stays retained until the caller releases it.
 pub fn retained(b: &Bench, taken: &Taken) {
     b.overlay
         .reader_inode(taken.reader, 1)
         .expect("the captured reader was released");
-    OverlayOperationRecords::operation_record_get(
-        &b.overlay,
-        IndexedOperationRecordScope {
-            owner: taken.operation,
-            file_scope: 0,
-        },
-        IndexedOperationRecordKey {
-            kind: 0,
-            key: [0; 32],
-        },
-    )
-    .expect("the operation owner was released");
 }
-/// One record of the namespace's own scope, read through the port.
-pub fn record(b: &Bench, taken: &Taken, kind: u32, serial: u64) -> Option<Vec<u8>> {
+/// One record of the namespace's own scope, read from the test map.
+pub fn record(_b: &Bench, taken: &Taken, kind: u32, serial: u64) -> Option<Vec<u8>> {
     let mut key = [0; 32];
     key[24..].copy_from_slice(&serial.to_be_bytes());
-    OverlayOperationRecords::operation_record_get(
-        &b.overlay,
-        IndexedOperationRecordScope {
-            owner: taken.operation,
-            file_scope: 0,
-        },
-        IndexedOperationRecordKey { kind, key },
-    )
-    .unwrap()
-    .value
+    taken
+        .rows
+        .borrow()
+        .get(&EditRecordKey { kind, key })
+        .cloned()
 }
 /// Decode the embedded or appended rank with the sealed value. Zero marks a
 /// base inode. Fresh inodes are numbered from one.
@@ -156,14 +141,10 @@ pub fn sealed(b: &Bench, taken: &Taken, serial: u64) -> Option<(Option<u64>, Ino
 }
 /// The caller's real fences after every consumer of the custody has ended.
 pub fn release(b: &Bench, taken: Taken, custody: CapturedNamespaceCustody) {
-    assert_eq!(
-        (custody.reader, custody.operation),
-        (taken.reader, taken.operation)
-    );
+    assert_eq!(custody.reader, taken.reader);
     retained(b, &taken);
     drop(custody);
     b.overlay.release_captured_reader(taken.reader).unwrap();
-    b.overlay.release_operation(taken.operation).unwrap();
 }
 /// The current fact of one inode: its local row, or its base record restated
 /// the way the Workspace restates it before a first local row exists.
@@ -308,12 +289,12 @@ pub fn root_of(attempt: &CapturedNamespaceAttempt, what: &str) -> FilesystemRoot
 }
 pub fn clean(custody: &CapturedNamespaceCustody, what: &str) {
     assert!(
-        custody.failure.is_none() && custody.file.is_none() && custody.records.failure.is_none(),
+        custody.failure.is_none() && custody.file.is_none(),
         "{what}: a successful attempt holds a failure: {custody:#?}"
     );
 }
 /// Capture, construct over `provider` and compare with `model`.
-pub fn build_over<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+pub fn build_over<P: OverlayCapturedNamespace + Observer>(
     b: &Bench,
     provider: &P,
     model: &Model,
@@ -322,7 +303,7 @@ pub fn build_over<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized
     let taken = take(b);
     build_taken(b, provider, taken, model, what)
 }
-pub fn build_taken<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+pub fn build_taken<P: OverlayCapturedNamespace + Observer>(
     b: &Bench,
     provider: &P,
     taken: Taken,
@@ -337,10 +318,7 @@ pub fn build_taken<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Size
         .map(|result| result.counters)
         .unwrap();
     clean(&attempt.custody, what);
-    assert_eq!(
-        (attempt.custody.reader, attempt.custody.operation),
-        (taken.reader, taken.operation)
-    );
+    assert_eq!(attempt.custody.reader, taken.reader);
     retained(b, &taken);
     let walked = oracle::assert_tree(&b.fixture.store, root, model, what);
     Built {
@@ -687,16 +665,12 @@ pub fn injected(slot: &Option<WorkspaceError>) -> Option<Call> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Slot {
     Failure,
-    Records,
     File,
 }
 pub fn slots(custody: &CapturedNamespaceCustody) -> Vec<Slot> {
     let mut held = Vec::new();
     if custody.failure.is_some() {
         held.push(Slot::Failure);
-    }
-    if custody.records.failure.is_some() {
-        held.push(Slot::Records);
     }
     if custody.file.is_some() {
         held.push(Slot::File);
@@ -733,7 +707,7 @@ pub struct KeyWindow {
 pub struct Applied {
     pub seq: u64,
     pub file_scope: u64,
-    pub keys: Vec<IndexedOperationRecordKey>,
+    pub keys: Vec<EditRecordKey>,
 }
 /// Everything the producer asked of its provider, in order.
 #[derive(Default)]
@@ -753,7 +727,7 @@ pub struct Log {
     pub small_files: Vec<(Vec<(u64, u64)>, usize)>,
     pub applies: Vec<Applied>,
     pub key_windows: Vec<KeyWindow>,
-    pub gets: Vec<IndexedOperationRecordKey>,
+    pub gets: Vec<EditRecordKey>,
     pub largest_page: usize,
     pub failed: Option<Call>,
     pub after_failure: u64,
@@ -842,9 +816,8 @@ impl Log {
     pub fn applied(&self) -> BTreeMap<(u32, u64), u64> {
         let mut all = BTreeMap::new();
         for job in self.applies.iter().filter(|job| job.file_scope == 0) {
-            let own = |key: &&IndexedOperationRecordKey| {
-                PRODUCER_KINDS.contains(&key.kind) && key.kind != CONTEXT
-            };
+            let own =
+                |key: &&EditRecordKey| PRODUCER_KINDS.contains(&key.kind) && key.kind != CONTEXT;
             for key in job.keys.iter().filter(own) {
                 let serial = u64::from_be_bytes(key.key[24..].try_into().unwrap());
                 assert!(
@@ -1057,93 +1030,6 @@ impl OverlayCapturedNamespace for Recording<'_> {
         OverlayCapturedNamespace::captured_written_files(self.overlay, reader, serials)
     }
 }
-fn own(scope: IndexedOperationRecordScope) -> bool {
-    scope.file_scope == 0
-}
-impl OverlayOperationRecords for Recording<'_> {
-    fn operation_record_get(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<Option<Vec<u8>>>> {
-        self.enter(if own(scope) {
-            Call::NamespaceGet
-        } else {
-            Call::FileRead
-        })?;
-        if own(scope) {
-            self.log.borrow_mut().gets.push(key);
-        }
-        OverlayOperationRecords::operation_record_get(self.overlay, scope, key)
-    }
-    fn operation_record_apply(
-        &self,
-        scope: IndexedOperationRecordScope,
-        changes: Vec<IndexedOperationRecordChange>,
-    ) -> WorkspaceResult<OperationRecordReply<OperationRecordApply>> {
-        let seq = self.enter(if own(scope) {
-            Call::NamespaceApply
-        } else {
-            Call::FileApply
-        })?;
-        self.log.borrow_mut().applies.push(Applied {
-            seq,
-            file_scope: scope.file_scope,
-            keys: changes.iter().map(|change| change.key).collect(),
-        });
-        OverlayOperationRecords::operation_record_apply(self.overlay, scope, changes)
-    }
-    fn operation_record_keys_after(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        after: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.enter(if own(scope) {
-            Call::NamespaceKeys
-        } else {
-            Call::FileRead
-        })?;
-        let reply =
-            OverlayOperationRecords::operation_record_keys_after(self.overlay, scope, kind, after)?;
-        self.page(reply.value.len());
-        if own(scope) {
-            self.log.borrow_mut().key_windows.push(KeyWindow {
-                kind,
-                after,
-                keys: reply.value.clone(),
-            });
-        }
-        Ok(reply)
-    }
-    fn operation_record_entries_after(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        after: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<OperationRecordWindow>> {
-        self.enter(if own(scope) {
-            Call::NamespaceKeys
-        } else {
-            Call::FileRead
-        })?;
-        let reply = OverlayOperationRecords::operation_record_entries_after(
-            self.overlay,
-            scope,
-            kind,
-            after,
-        )?;
-        self.page(reply.value.0.len());
-        if own(scope) {
-            self.log.borrow_mut().key_windows.push(KeyWindow {
-                kind,
-                after,
-                keys: reply.value.0.iter().map(|(key, _)| *key).collect(),
-            });
-        }
-        Ok(reply)
-    }
-}
 
 /// Changes rows, not calls: name rows a Workspace never writes are added to
 /// what the capture really holds, consistently in the whole-capture sequence,
@@ -1282,39 +1168,6 @@ impl OverlayCapturedNamespace for Perturbed<'_> {
         self.inner.captured_symlink(reader, serial)
     }
 }
-impl OverlayOperationRecords for Perturbed<'_> {
-    fn operation_record_get(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<Option<Vec<u8>>>> {
-        self.inner.operation_record_get(scope, key)
-    }
-    fn operation_record_apply(
-        &self,
-        scope: IndexedOperationRecordScope,
-        changes: Vec<IndexedOperationRecordChange>,
-    ) -> WorkspaceResult<OperationRecordReply<OperationRecordApply>> {
-        self.inner.operation_record_apply(scope, changes)
-    }
-    fn operation_record_keys_after(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        after: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.inner.operation_record_keys_after(scope, kind, after)
-    }
-    fn operation_record_entries_after(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        after: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<OperationRecordWindow>> {
-        self.inner
-            .operation_record_entries_after(scope, kind, after)
-    }
-}
 
 /// Accepts everything and records each offered object's role with the number
 /// of provider calls made before it, so an offer can be placed in the order.
@@ -1392,5 +1245,47 @@ impl FinalizedConsumer for Reject {
         }
         self.accepted += 1;
         self.store.accept(object)
+    }
+}
+
+impl Observer for Overlay {}
+impl Observer for Recording<'_> {
+    fn visit(&self, serial: u64, visit: Visit<'_>) -> ContentResult<()> {
+        let own = serial == 0;
+        let call = match visit {
+            Visit::Get(_) if own => Call::NamespaceGet,
+            Visit::Window(..) if own => Call::NamespaceKeys,
+            Visit::Apply(_) if own => Call::NamespaceApply,
+            Visit::Apply(_) => Call::FileApply,
+            _ => Call::FileRead,
+        };
+        let seq = self
+            .enter(call)
+            .map_err(|_| ContentError::ProviderFailure { what: BACKING })?;
+        match visit {
+            Visit::Get(key) if own => self.log.borrow_mut().gets.push(key),
+            Visit::Apply(changes) => self.log.borrow_mut().applies.push(Applied {
+                seq,
+                file_scope: serial,
+                keys: changes.iter().map(|change| change.key).collect(),
+            }),
+            Visit::Window(kind, after, keys) => {
+                self.page(keys.len());
+                if own {
+                    self.log.borrow_mut().key_windows.push(KeyWindow {
+                        kind,
+                        after,
+                        keys: keys.to_vec(),
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+impl Observer for Perturbed<'_> {
+    fn visit(&self, serial: u64, visit: Visit<'_>) -> ContentResult<()> {
+        self.inner.visit(serial, visit)
     }
 }
