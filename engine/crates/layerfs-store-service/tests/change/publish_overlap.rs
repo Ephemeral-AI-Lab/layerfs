@@ -209,3 +209,60 @@ fn a_held_write_is_busy_names_the_holder_and_lands_after() {
     assert_eq!(read(&fixture, "vm", "/edit.txt"), "counter 1\n");
     fixture.cleanup();
 }
+
+#[test]
+fn file_apply_keeps_the_total_when_a_concurrent_write_fills_the_commit_window() {
+    use layerfs_store_service::telemetry::{mark_phases, Recording};
+    use std::sync::mpsc;
+
+    const COUNT: usize = 80;
+    let fixture = Fixture::new("apply-merge-count", |source| {
+        std::fs::write(source.join(".lww"), "*.gen\n").unwrap();
+        for i in 0..COUNT {
+            std::fs::write(source.join(format!("p{i:02}.gen")), "base\n").unwrap();
+        }
+        COUNT + 1
+    });
+    fixture.fork("left");
+    let changes = |text: &str| {
+        (0..COUNT)
+            .map(|i| write(&format!("/p{i:02}.gen"), text))
+            .collect::<Vec<_>>()
+    };
+    let answer = std::thread::scope(|scope| {
+        let (go, start) = mpsc::channel();
+        let (done, landed) = mpsc::channel();
+        let other = &fixture;
+        scope.spawn(move || {
+            start.recv_timeout(BOUND).unwrap();
+            other.apply("left", changes("theirs\n"));
+            done.send(()).unwrap();
+        });
+        // The private Workspace has bound its head. Advance it before capture.
+        let _recording = Recording::start();
+        mark_phases(Some(Box::new(move |name, end| {
+            if name == "capture" && !end {
+                go.send(()).unwrap();
+                landed.recv_timeout(BOUND).unwrap();
+            }
+        })));
+        let mut ours = changes("ours\n");
+        // Guarantee a new Commit even if the other writer wins every rule.
+        ours.push(write("/only-ours", "keep\n"));
+        let answer = fixture.try_call(
+            "file.apply",
+            vec![
+                ("branch", SdkValue::text("left")),
+                ("changes", SdkValue::List(ours)),
+            ],
+        );
+        mark_phases(None);
+        answer.unwrap()
+    });
+    let commit = answer.get("commit").expect("new Commit");
+    assert!(commit.get_bool("lwwTruncated"));
+    assert!(matches!(commit.get("lww"), Some(SdkValue::List(rows)) if rows.len() < COUNT));
+    assert_eq!(commit.get_int("overwrittenCount"), Some(COUNT as i64));
+    assert_eq!(read(&fixture, "left", "/only-ours"), "keep\n");
+    fixture.cleanup();
+}
