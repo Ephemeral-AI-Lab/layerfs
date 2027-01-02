@@ -18,7 +18,7 @@ pub use ahead::below;
 pub use bytes::{same_content, same_file_bytes, same_file_bytes_within};
 pub use changes::{BindingHints, ChangeWalk, Pair, Plan, MAXIMUM_CHANGED};
 pub use memo::{Memo, MEMO_PAGES};
-pub use named::{name_from_hints, NamingWork};
+pub use named::{name_from_hints, paths_from_hints, NamingWork};
 pub use pages::DifferenceWork;
 pub use text::{
     as_text, line_diff, lines, DiffLine, LineOp, MAXIMUM_DIFF_CELLS, MAXIMUM_TEXT_BYTES,

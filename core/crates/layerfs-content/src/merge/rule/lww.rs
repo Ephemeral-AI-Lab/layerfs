@@ -146,13 +146,33 @@ impl Rules {
 
     /// The deciding rule for an absolute path, if any.
     pub fn matching(&self, path: &str) -> Option<&Rule> {
+        self.matching_indexed(path).map(|(_, rule)| rule)
+    }
+
+    fn matching_indexed(&self, path: &str) -> Option<(usize, &Rule)> {
         let path: Vec<char> = path.trim_start_matches('/').chars().collect();
         // One pair of state rows serves every rule of the lookup (#273).
         let mut rows = Rows::default();
         self.rules
             .iter()
-            .rfind(|rule| rule.matches_path_or_parent(&path, &mut rows))
-            .filter(|rule| !rule.negated)
+            .enumerate()
+            .rfind(|(_, rule)| rule.matches_path_or_parent(&path, &mut rows))
+            .filter(|(_, rule)| !rule.negated)
+    }
+
+    /// The deciding path and rule across all `paths` of one inode: the
+    /// highest-precedence (last in `/.lww`) positive match, breaking ties by
+    /// the order of `paths`.
+    pub fn matching_any<'a, 'b>(&'a self, paths: &'b [String]) -> Option<(&'b str, &'a Rule)> {
+        let mut best: Option<(usize, &'b str, &'a Rule)> = None;
+        for path in paths {
+            if let Some((index, rule)) = self.matching_indexed(path) {
+                if best.is_none_or(|(best_index, _, _)| index > best_index) {
+                    best = Some((index, path.as_str(), rule));
+                }
+            }
+        }
+        best.map(|(_, path, rule)| (path, rule))
     }
 }
 

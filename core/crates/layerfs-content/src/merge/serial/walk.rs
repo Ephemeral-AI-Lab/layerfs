@@ -110,6 +110,7 @@ pub(crate) struct Ctx<'a, 'r> {
     pub(crate) writer: Writer<'a>,
     pub(crate) objects: &'a mut FilesystemObjects<'a>,
     pub(crate) paths: std::collections::HashMap<(usize, u64), String>,
+    pub(crate) multi_paths: std::collections::HashMap<(usize, u64), std::rc::Rc<[String]>>,
     /// Changed serials decided, and the caller's bound on them.
     pub(crate) decided: usize,
     /// Of them, the files whose inline metadata alone the walked side changed.
@@ -429,7 +430,7 @@ impl Ctx<'_, '_> {
                     }
                     return Ok(());
                 }
-                let path = self.path(self.namer(c), c.serial)?;
+                let path = self.decision_path(self.namer(c), c.serial)?;
                 let entry = |value| {
                     Some(EntryFacts {
                         serial: c.serial,

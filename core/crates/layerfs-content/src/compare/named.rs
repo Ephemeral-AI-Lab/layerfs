@@ -100,17 +100,45 @@ impl Climb<'_> {
         if bindings.len() > PATHS {
             return Ok(None);
         }
-        let mut first: Option<Vec<PathName>> = None;
+        let mut best: Option<Vec<PathName>> = None;
         for (parent, name) in bindings.iter() {
             let Some(mut path) = self.folder(*parent)? else {
                 return Ok(None);
             };
             path.push(name.clone());
-            if (first.as_ref()).is_none_or(|first| (path.len(), &path) < (first.len(), first)) {
-                first = Some(path);
+            let earlier = best.as_ref().is_none_or(|best| {
+                path.len() < best.len() || (path.len() == best.len() && path < *best)
+            });
+            if earlier {
+                best = Some(path);
             }
         }
-        Ok(first)
+        Ok(best)
+    }
+
+    /// Every path of `serial`, in breadth-first order (fewest components, then
+    /// name order component by component), or `None` when its bindings, or a
+    /// folder's above it, are not all recorded, or past the bounds.
+    fn paths(&mut self, serial: u64) -> ContentResult<Option<Vec<Vec<PathName>>>> {
+        if serial == self.tree.root_serial() {
+            return Ok(Some(vec![Vec::new()]));
+        }
+        let Some(bindings) = self.bindings_of(serial)? else {
+            return Ok(None);
+        };
+        if bindings.len() > PATHS {
+            return Ok(None);
+        }
+        let mut paths = Vec::with_capacity(bindings.len());
+        for (parent, name) in bindings.iter() {
+            let Some(mut path) = self.folder(*parent)? else {
+                return Ok(None);
+            };
+            path.push(name.clone());
+            paths.push(path);
+        }
+        paths.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+        Ok(Some(paths))
     }
 
     /// The components of the only path of a folder. Each folder met keeps its
@@ -195,6 +223,51 @@ pub fn name_from_hints(
     named
 }
 
+/// Every path [`locate_all`](crate::filesystem::tree::entries::locate_all)
+/// would give `serial` in `tree`, in breadth-first order, found from `hints`;
+/// `None` when the inode cannot be named completely from `hints`.
+pub fn paths_from_hints(
+    reader: &dyn AuthenticatedObjects,
+    hints: &dyn BindingHints,
+    tree: &TreeTable,
+    serial: u64,
+    work: &mut NamingWork,
+) -> ContentResult<Option<Vec<String>>> {
+    let counted = Counted {
+        inner: reader,
+        reads: Cell::new(0),
+    };
+    let mut climb = Climb {
+        reader: &counted,
+        hints,
+        tree,
+        known: HashMap::new(),
+        climbed: 0,
+        bindings: 0,
+    };
+    let named = climb
+        .paths(serial)
+        .map(|paths| paths.map(|paths| paths.iter().map(|parts| format_path(parts)).collect()));
+    work.add(&NamingWork {
+        inodes: 1,
+        climbed: climb.climbed,
+        bindings: climb.bindings,
+        reads: counted.reads.get(),
+    });
+    named
+}
+
+fn format_path(parts: &[PathName]) -> String {
+    if parts.is_empty() {
+        return "/".to_owned();
+    }
+    parts.iter().fold(String::new(), |mut path, name| {
+        path.push('/');
+        path.push_str(name.as_str());
+        path
+    })
+}
+
 fn name_all(
     climb: &mut Climb<'_>,
     wanted: &BTreeSet<u64>,
@@ -204,16 +277,7 @@ fn name_all(
         let Some(first) = climb.path(*serial)? else {
             return Ok(None);
         };
-        let path = if first.is_empty() {
-            "/".to_owned()
-        } else {
-            first.iter().fold(String::new(), |mut path, name| {
-                path.push('/');
-                path.push_str(name.as_str());
-                path
-            })
-        };
-        named.insert(*serial, path);
+        named.insert(*serial, format_path(&first));
     }
     Ok(Some(named))
 }

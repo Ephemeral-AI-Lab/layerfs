@@ -309,6 +309,15 @@ impl Ctx<'_, '_> {
                     && !is_directory(Values::get(&values.f, f));
                 let deleted = Values::get(&values.f, Some(c)).is_none();
                 if deleted && files && !same(changed, Values::get(&values.b, Some(c))) {
+                    if !self.decider.rules.is_empty()
+                        && changed.is_some_and(|v| v.namespace_ref_count > 1)
+                    {
+                        let into_path = join(&self.path(self.into, listing.target)?, name);
+                        if self.rule_path(self.into, c, &into_path)? != into_path {
+                            self.name_decided(listing.target, name, f)?;
+                            return Ok(());
+                        }
+                    }
                     return self.collide(listing, name, [b, f, i], values, false);
                 }
                 let target = self.target(listing.target)?;
