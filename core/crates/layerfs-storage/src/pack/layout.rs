@@ -564,75 +564,14 @@ fn visit_directory(
     header: PackHeader,
     visit: &mut impl FnMut(usize, GroupView),
 ) -> StorageResult<()> {
-    match header.lane {
-        PackLane::WholeFile => whole_file_directory(bytes, header, visit),
-        _ => ordinary_directory(bytes, header, visit),
+    if header.lane == PackLane::WholeFile && header.used > header.lane.pack_limit() {
+        return Err(StorageError::Integrity("compact pack length"));
     }
-}
-
-fn ordinary_directory(
-    bytes: &[u8],
-    header: PackHeader,
-    visit: &mut impl FnMut(usize, GroupView),
-) -> StorageResult<()> {
     let mut offset = header.body_offset;
     for index in 0..header.group_count {
-        let start = HEADER_LEN + DIRECTORY_ENTRY_LEN * index;
-        let entry = bytes
-            .get(start..start + DIRECTORY_ENTRY_LEN)
-            .ok_or(StorageError::Integrity("group directory"))?;
-        let body_start = u32::from_le_bytes(
-            entry[0..4]
-                .try_into()
-                .map_err(|_| StorageError::Integrity("group start"))?,
-        ) as usize;
-        let encoded = u32::from_le_bytes(
-            entry[4..8]
-                .try_into()
-                .map_err(|_| StorageError::Integrity("group encoded length"))?,
-        ) as usize;
-        let decoded = u32::from_le_bytes(
-            entry[8..12]
-                .try_into()
-                .map_err(|_| StorageError::Integrity("group decoded length"))?,
-        ) as usize;
-        if entry[12..16] != [0, 0, 0, 0] && entry[13..16] != [0, 0, 0] {
-            return Err(StorageError::Integrity("group directory flags"));
-        }
-        if body_start != offset {
-            return Err(StorageError::Integrity("group directory continuity"));
-        }
-        let end = body_start
-            .checked_add(encoded)
-            .ok_or(StorageError::Integrity("group end"))?;
-        if encoded == 0 || decoded == 0 || end > header.used {
-            return Err(StorageError::Integrity("group extent"));
-        }
-        let codec = match entry[12] {
-            0 if encoded == decoded => GroupCodec::Raw,
-            1 if encoded <= decoded && decoded <= header.lane.body_limit() => GroupCodec::Zstandard,
-            _ => return Err(StorageError::Integrity("group codec")),
-        };
-        if matches!(header.lane, PackLane::Chunk | PackLane::Singleton) && codec != GroupCodec::Raw
-        {
-            return Err(StorageError::Integrity("lane group codec"));
-        }
-        if decoded > header.lane.body_limit() {
-            return Err(StorageError::Integrity("group decoded length"));
-        }
-        if header.lane == PackLane::Singleton && header.group_count != 1 {
-            return Err(StorageError::Integrity("singleton pack group count"));
-        }
-        visit(
-            index,
-            GroupView {
-                start: body_start,
-                end,
-                decoded_length: decoded,
-                codec,
-            },
-        );
-        offset = end;
+        let view = directory_entry(bytes, header, index, Some(offset))?;
+        visit(index, view);
+        offset = view.end;
     }
     if offset != header.used {
         return Err(StorageError::Integrity("pack trailing bytes"));
@@ -640,43 +579,35 @@ fn ordinary_directory(
     Ok(())
 }
 
-fn whole_file_directory(
+/// Only a previously validated immutable body can omit the continuity walk.
+pub(super) fn directory_entry(
     bytes: &[u8],
     header: PackHeader,
-    visit: &mut impl FnMut(usize, GroupView),
-) -> StorageResult<()> {
-    if header.used > header.lane.pack_limit() {
-        return Err(StorageError::Integrity("compact pack length"));
+    index: usize,
+    expected: Option<usize>,
+) -> StorageResult<GroupView> {
+    if index >= header.group_count {
+        return Err(StorageError::Integrity("group ordinal"));
     }
-    let mut start = header.body_offset;
-    for index in 0..header.group_count {
-        let entry = bytes
-            .get(
-                HEADER_LEN + WHOLE_FILE_ENTRY_LEN * index
-                    ..HEADER_LEN + WHOLE_FILE_ENTRY_LEN * (index + 1),
-            )
-            .ok_or(StorageError::Integrity("compact directory"))?;
-        let declared = u32::from_le_bytes(
-            entry
-                .try_into()
-                .map_err(|_| StorageError::Integrity("compact start"))?,
-        ) as usize;
-        if declared != start {
+    if header.lane == PackLane::WholeFile {
+        let offset = |i| {
+            let at = HEADER_LEN + WHOLE_FILE_ENTRY_LEN * i;
+            let word = bytes
+                .get(at..at + WHOLE_FILE_ENTRY_LEN)
+                .ok_or(StorageError::Integrity("compact directory"))?;
+            Ok::<_, StorageError>(u32::from_le_bytes(
+                word.try_into()
+                    .map_err(|_| StorageError::Integrity("compact start"))?,
+            ) as usize)
+        };
+        let start = offset(index)?;
+        if expected.is_some_and(|prior| prior != start) {
             return Err(StorageError::Integrity("compact directory continuity"));
         }
         let end = if index + 1 == header.group_count {
             header.used
         } else {
-            let next = bytes
-                .get(
-                    HEADER_LEN + WHOLE_FILE_ENTRY_LEN * (index + 1)
-                        ..HEADER_LEN + WHOLE_FILE_ENTRY_LEN * (index + 2),
-                )
-                .ok_or(StorageError::Integrity("compact directory"))?;
-            u32::from_le_bytes(
-                next.try_into()
-                    .map_err(|_| StorageError::Integrity("compact start"))?,
-            ) as usize
+            offset(index + 1)?
         };
         let size = end
             .checked_sub(start)
@@ -684,18 +615,64 @@ fn whole_file_directory(
         if size < 2 || end > header.used {
             return Err(StorageError::Integrity("compact group extent"));
         }
-        visit(
-            index,
-            GroupView {
-                start,
-                end,
-                decoded_length: size,
-                codec: GroupCodec::Raw,
-            },
-        );
-        start = end;
+        return Ok(GroupView {
+            start,
+            end,
+            decoded_length: size,
+            codec: GroupCodec::Raw,
+        });
     }
-    Ok(())
+    let start = HEADER_LEN + DIRECTORY_ENTRY_LEN * index;
+    let entry = bytes
+        .get(start..start + DIRECTORY_ENTRY_LEN)
+        .ok_or(StorageError::Integrity("group directory"))?;
+    let body_start = u32::from_le_bytes(
+        entry[0..4]
+            .try_into()
+            .map_err(|_| StorageError::Integrity("group start"))?,
+    ) as usize;
+    let encoded = u32::from_le_bytes(
+        entry[4..8]
+            .try_into()
+            .map_err(|_| StorageError::Integrity("group encoded length"))?,
+    ) as usize;
+    let decoded = u32::from_le_bytes(
+        entry[8..12]
+            .try_into()
+            .map_err(|_| StorageError::Integrity("group decoded length"))?,
+    ) as usize;
+    if entry[12..16] != [0, 0, 0, 0] && entry[13..16] != [0, 0, 0] {
+        return Err(StorageError::Integrity("group directory flags"));
+    }
+    if expected.is_some_and(|prior| prior != body_start) {
+        return Err(StorageError::Integrity("group directory continuity"));
+    }
+    let end = body_start
+        .checked_add(encoded)
+        .ok_or(StorageError::Integrity("group end"))?;
+    if encoded == 0 || decoded == 0 || end > header.used {
+        return Err(StorageError::Integrity("group extent"));
+    }
+    let codec = match entry[12] {
+        0 if encoded == decoded => GroupCodec::Raw,
+        1 if encoded <= decoded && decoded <= header.lane.body_limit() => GroupCodec::Zstandard,
+        _ => return Err(StorageError::Integrity("group codec")),
+    };
+    if matches!(header.lane, PackLane::Chunk | PackLane::Singleton) && codec != GroupCodec::Raw {
+        return Err(StorageError::Integrity("lane group codec"));
+    }
+    if decoded > header.lane.body_limit() {
+        return Err(StorageError::Integrity("group decoded length"));
+    }
+    if header.lane == PackLane::Singleton && header.group_count != 1 {
+        return Err(StorageError::Integrity("singleton pack group count"));
+    }
+    Ok(GroupView {
+        start: body_start,
+        end,
+        decoded_length: decoded,
+        codec,
+    })
 }
 
 /// Index of the record whose end offset equals `offset` in a group directory.

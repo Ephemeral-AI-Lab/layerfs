@@ -8,8 +8,8 @@
 //! that every import label is dead.
 //!
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
-use crate::compact::{begin_init, store_advisory_key};
-use crate::support;
+use crate::compact::store_advisory_key;
+use crate::{old_import, support};
 use layerfs_history::records::{GcIntent, GcIntentKind, GcScopeKind, StackInitialization};
 use layerfs_history::{CatalogId, HistoryCatalog, HistoryError};
 use layerfs_persistence::{CompactPath, CompactRequest, PostgresHandles};
@@ -19,7 +19,7 @@ use support::{branch_id, name, root, stack};
 
 const CURSOR: [u8; 32] = [54; 32];
 
-/// The project whose rows `begin_init` writes.
+/// The project whose import left rows.
 const APP: u8 = 3;
 
 fn op(tag: u8) -> [u8; 16] {
@@ -76,6 +76,17 @@ impl Store {
         assert!(ended[0].get::<_, bool>(0));
     }
 
+    /// The rows an import of an older version has written of 4 files; the
+    /// number its operation took.
+    fn import_rows(&self) -> i64 {
+        let mut admin = self.0.admin();
+        admin
+            .batch_execute(&old_import::rows(true, [APP; 16], 4))
+            .unwrap();
+        let sql = "SELECT max(operation_id) FROM init_operation";
+        admin.query_one(sql, &[]).unwrap().get(0)
+    }
+
     /// Waits until a statement of the Store waits for a lock on `table`.
     fn wait_for_waiter(&self, table: &str) {
         let mut admin = self.0.admin();
@@ -89,7 +100,7 @@ impl Store {
     }
 
     fn rows(&self) -> [i64; 3] {
-        ["init_operation", "init_entry", "init_host_file"].map(|table| {
+        old_import::TABLES.map(|table| {
             let sql = format!("SELECT count(*) FROM {table}");
             self.0.admin().query_one(&sql, &[]).unwrap().get(0)
         })
@@ -144,7 +155,7 @@ fn a_compaction_that_died_in_its_mark_refuses_only_while_it_lives() {
         let killed = store.open();
         killed.history.gc_register(&compaction(&store, 1)).unwrap();
         if uncertain {
-            assert!(killed.history.gc_mark_uncertain(&op(1)).unwrap());
+            crate::legacy(&mut store.0.admin(), &op(1), "uncertain", "");
         }
         let refused = compact(&handles, 10);
         let expected = match uncertain {
@@ -171,7 +182,7 @@ fn a_dead_imports_rows_go_with_its_label() {
     let (store, handles) = Store::new(url, "dead_rows");
     let killed = store.open();
     killed.history.gc_register(&import(APP)).unwrap();
-    let first = begin_init(&killed.acquisition, 4);
+    let first = store.import_rows();
     assert_eq!(store.rows(), [1, 5, 4]);
     store.kill();
 
@@ -179,8 +190,7 @@ fn a_dead_imports_rows_go_with_its_label() {
     assert_eq!(store.labels(), [""; 0]);
     assert_eq!(store.rows(), [0; 3]);
     // The numbers of operations go on: none is ever given twice.
-    let next = begin_init(&store.open().acquisition, 1);
-    assert!(next.operation > first.operation);
+    assert!(store.import_rows() > first);
 }
 
 #[test]
@@ -188,8 +198,11 @@ fn a_live_import_refuses_until_its_connection_ends_and_then_publishes_nothing() 
     let Some(url) = url() else { return };
     let (store, handles) = Store::new(url, "live_import");
     let importing = store.open();
-    importing.history.gc_register(&import(APP)).unwrap();
-    begin_init(&importing.acquisition, 4);
+    let (label, _) = importing
+        .history
+        .gc_register_writer(import(APP), None)
+        .unwrap();
+    store.import_rows();
 
     assert_busy_with_import(compact(&handles, 10), APP);
     assert_eq!(store.labels(), ["init live"]);
@@ -205,7 +218,7 @@ fn a_live_import_refuses_until_its_connection_ends_and_then_publishes_nothing() 
         profile: root(201),
         genesis_root: root(1),
     };
-    let published = (importing.history.held_by(Some(op(APP)))).initialize_project(
+    let published = (importing.history.held_by(Some(label))).initialize_project(
         &project,
         branch_id(APP),
         name("main"),
@@ -221,7 +234,7 @@ fn an_import_marked_uncertain_refuses_until_its_connection_ends() {
     let (store, handles) = Store::new(url, "uncertain");
     let importing = store.open();
     importing.history.gc_register(&import(APP)).unwrap();
-    assert!(importing.history.gc_mark_uncertain(&op(APP)).unwrap());
+    crate::legacy(&mut store.0.admin(), &op(APP), "uncertain", "");
 
     let refused = compact(&handles, 10);
     assert!(
@@ -262,8 +275,7 @@ fn labels_of_mounts_and_merges_and_settled_imports_stay() {
     let killed = store.open();
     killed.history.gc_register(&elsewhere(merge)).unwrap();
     killed.history.gc_register(&import(3)).unwrap();
-    assert!(killed.history.gc_mark_uncertain(&op(3)).unwrap());
-    assert!(killed.history.gc_release_done(&op(3), "operator").unwrap());
+    crate::legacy(&mut store.0.admin(), &op(3), "done", "operator");
     killed.history.gc_register(&import(4)).unwrap();
     store.kill();
 
@@ -289,17 +301,14 @@ fn an_import_of_the_compactions_own_session_refuses() {
     let Some(url) = url() else { return };
     let (store, handles) = Store::new(url, "own_import");
     handles.history.gc_register(&import(APP)).unwrap();
-    begin_init(&handles.acquisition, 4);
+    store.import_rows();
 
     assert_busy_with_import(compact(&handles, 10), APP);
     assert_eq!(store.labels(), ["init live"]);
     assert_eq!(store.rows(), [1, 5, 4]);
 
     // An operator settled the label; the import still runs and needs its rows.
-    let operator = store.open();
-    assert!((operator.history)
-        .gc_release_done(&op(APP), "operator")
-        .unwrap());
+    crate::legacy(&mut store.0.admin(), &op(APP), "done", "operator");
     assert_eq!(compact(&handles, 11), Ok(CompactPath::None));
     assert_eq!(store.rows(), [1, 5, 4]);
 }
@@ -353,7 +362,7 @@ fn a_reader_of_the_working_tables_refuses_within_the_lock_timeout() {
     drop(handles);
     let killed = store.open();
     killed.history.gc_register(&import(APP)).unwrap();
-    begin_init(&killed.acquisition, 4);
+    store.import_rows();
     store.kill();
 
     let mut selection = store.0.selection();

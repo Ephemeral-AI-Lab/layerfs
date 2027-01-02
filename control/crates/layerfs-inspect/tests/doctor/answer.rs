@@ -59,18 +59,19 @@ fn report(root: Walked) -> Report {
     }
 }
 
-/// The #748 remedy's shape, built by hand (no proof is in the table yet).
+/// A synthetic mixed-safety sequence to test quoting and safety rollup.
 fn remedy() -> Remedy {
     Remedy {
-        id: "store.mount_holders.settle",
+        id: "test.drop_then_list",
         steps: vec![
             Step {
                 call: "store.repair-mount-holders",
                 args: SdkValue::map([
                     ("project", text("lab/app")),
                     ("branch", text("main")),
-                    ("action", text("settle")),
+                    ("action", text("drop")),
                     ("op", text("op 1")),
+                    ("expect_dead", SdkValue::Bool(true)),
                 ]),
                 safety: Safety::Disruptive,
             },
@@ -79,14 +80,13 @@ fn remedy() -> Remedy {
                 args: SdkValue::map([
                     ("project", text("lab/app")),
                     ("branch", text("main")),
-                    ("action", text("release")),
-                    ("op", text("op 1")),
+                    ("action", text("list")),
                 ]),
                 safety: Safety::Safe,
             },
         ],
         impact: "ends admission op 1".to_owned(),
-        proven_by: "tests/standalone/doctor_remedy_proofs.rs::settle_release",
+        proven_by: "test::drop_then_list",
     }
 }
 
@@ -96,24 +96,26 @@ fn argv(step: &Step) -> Option<Vec<String>> {
         return None;
     }
     let arg = |key: &str| step.args.get_text(key).map(str::to_owned);
-    Some(vec![
+    let mut words = vec![
         "layerfs".to_owned(),
         "store".to_owned(),
         "repair-mount-holders".to_owned(),
         arg("project")?,
         arg("branch")?,
         arg("action")?,
-        "--op".to_owned(),
-        arg("op")?,
-    ])
+    ];
+    if let Some(op) = arg("op") {
+        words.extend(["--op".to_owned(), op, "--expect-dead".to_owned()]);
+    }
+    Some(words)
 }
 
 fn no_argv(_: &Step) -> Option<Vec<String>> {
     None
 }
 
-const FIX: &str = "layerfs store repair-mount-holders lab/app main settle --op 'op 1' \
-                   && layerfs store repair-mount-holders lab/app main release --op 'op 1'";
+const FIX: &str = "layerfs store repair-mount-holders lab/app main drop --op 'op 1' --expect-dead \
+                   && layerfs store repair-mount-holders lab/app main list";
 
 /// home ok
 ///   machine:docker   warning, no remedy
@@ -416,38 +418,38 @@ fn long_fields_follow_the_status() {
         SdkValue::List(words.collect())
     };
     let step = |action: &str, safety: &str| {
+        let mut command = format!("layerfs store repair-mount-holders lab/app main {action}");
+        let project = ("project", text("lab/app"));
+        let branch = ("branch", text("main"));
+        let verb = ("action", text(action));
+        let args = if action == "drop" {
+            command.push_str(" --op op_1 --expect-dead");
+            SdkValue::map([
+                project,
+                branch,
+                verb,
+                ("op", text("op 1")),
+                ("expect_dead", SdkValue::Bool(true)),
+            ])
+        } else {
+            SdkValue::map([project, branch, verb])
+        };
         SdkValue::map([
             ("call", text("store.repair-mount-holders")),
-            (
-                "args",
-                SdkValue::map([
-                    ("project", text("lab/app")),
-                    ("branch", text("main")),
-                    ("action", text(action)),
-                    ("op", text("op 1")),
-                ]),
-            ),
-            (
-                "argv",
-                words(&format!(
-                    "layerfs store repair-mount-holders lab/app main {action} --op op_1"
-                )),
-            ),
+            ("args", args),
+            ("argv", words(&command)),
             ("safety", text(safety)),
         ])
     };
     let expected = SdkValue::map([
-        ("id", text("store.mount_holders.settle")),
+        ("id", text("test.drop_then_list")),
         (
             "steps",
-            SdkValue::List(vec![step("settle", "disruptive"), step("release", "safe")]),
+            SdkValue::List(vec![step("drop", "disruptive"), step("list", "safe")]),
         ),
         ("safety", text("disruptive")),
         ("impact", text("ends admission op 1")),
-        (
-            "proven_by",
-            text("tests/standalone/doctor_remedy_proofs.rs::settle_release"),
-        ),
+        ("proven_by", text("test::drop_then_list")),
     ]);
     assert_eq!(daemon.get("remedy"), Some(&expected));
 

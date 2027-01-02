@@ -1,7 +1,7 @@
 //! A folder that holds a named pipe, a socket or a name LayerFS cannot store
 //! is refused by `project.init` in the same words, naming the entry, whether
 //! the Store's calls run in this process or on another machine, and the
-//! refusal leaves no project behind.
+//! refusal leaves no project behind. So does a folder that holds its Store.
 use super::worker::{call, home_with_box, init_args, place_store, t, tempdir};
 use layerfs_protocol::sdk::SdkValue;
 use std::net::TcpListener;
@@ -63,6 +63,31 @@ fn refused_alike(tag: &str, cases: &[(PathBuf, PathBuf, &str)]) {
     std::fs::remove_dir_all(&home).unwrap();
     for (folder, ..) in cases {
         std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+/// The home holds the Store's file: imported, the Store would hold itself.
+#[test]
+fn a_folder_that_holds_its_store_is_refused_and_leaves_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = home_with_box("holds-store", &listener);
+    store(&home, "here");
+    let init = |folder: &Path| {
+        let args = init_args("here/web", folder);
+        call(&home, "project.init", args, &mut |_| {})
+    };
+    let refused = init(&home).unwrap_err();
+    assert_eq!(refused.0, "Failed", "{}", refused.1);
+    let words = "the Store lies inside the folder it would import";
+    assert!(refused.1.contains(words), "{}", refused.1);
+    assert_eq!(projects(&home), SdkValue::List(Vec::new()));
+
+    // The name is free for a folder beside the Store.
+    let folder = tempdir("beside-store");
+    std::fs::write(folder.join("README.md"), "a file\n").unwrap();
+    init(&folder).unwrap_or_else(|e| panic!("project.init beside the Store: {e:?}"));
+    for path in [&home, &folder] {
+        std::fs::remove_dir_all(path).unwrap();
     }
 }
 

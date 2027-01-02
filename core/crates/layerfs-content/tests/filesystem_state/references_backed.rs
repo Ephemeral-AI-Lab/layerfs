@@ -194,9 +194,15 @@ fn folded(store: &TreeStore, emitted: &TreeStore) -> TreeStore {
 /// The bindings the row of `serial` says it gained and lost.
 fn tally(records: &Records, serial: u64) -> (u64, u64) {
     let row = &records.values[&key(ROW, serial)];
-    assert_eq!((row.len(), row[0]), (17, 1), "a version and two sums");
+    match row.as_slice() {
+        [2] => return (1, 0),
+        [3] => return (0, 1),
+        _ => assert_eq!((row.len(), row[0]), (17, 1), "a version and two sums"),
+    }
     let sum = |at: usize| u64::from_be_bytes(row[at..at + 8].try_into().unwrap());
-    (sum(1), sum(9))
+    let sums = (sum(1), sum(9));
+    assert!(!matches!(sums, (1, 0) | (0, 1)));
+    sums
 }
 
 #[test]

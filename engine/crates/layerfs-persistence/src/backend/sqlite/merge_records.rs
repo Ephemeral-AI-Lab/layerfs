@@ -1,7 +1,7 @@
 //! Merge build records an older process left in a SQLite Store file's
 //! `merge_*` tables, and the lease sweep a writable open runs to remove them.
 //! No merge writes these tables any more: a merge's records stay in its
-//! process and spill to a private local file (`storage/spill/merge_rows.rs`).
+//! process in a paged index that grows on demand (`storage/spill/merge_records.rs`).
 //! The tables, this sweep, the doctor's check and compaction's checks go
 //! together with the next Store format step; until then the sweep keeps
 //! rows a merge of an older process left from blocking compaction.

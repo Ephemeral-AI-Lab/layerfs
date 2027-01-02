@@ -1,6 +1,7 @@
 //! A folder scope confines `branch.fork` and `branch.publish` references
-//! (#30, #33): Branch names are composed into the namespace and checked by
-//! the scope, and a Commit given as `at` must be in the history of the
+//! (#30, #33), and the `from` a `file.cp` or a `file.apply` `cp` copies
+//! from (#1585): Branch names are composed into the namespace and checked
+//! by the scope, and a Commit given as `at` must be in the history of the
 //! namespace's Branch, which the Store checks. Every refusal comes before
 //! any effect.
 use layerfs_api::home;
@@ -98,13 +99,15 @@ fn main_head(home: &Path) -> String {
     main.get_text("commit").unwrap().to_owned()
 }
 
-/// A home with project `shop/api`; Branch `other` (outside the scope's
+/// A home with project `shop/api`, `/web/f` on `main` holding `main`; Branch `other` (outside the scope's
 /// namespace `agent`) and `agent.work` (inside) each hold one Commit.
 fn project() -> (PathBuf, PathBuf) {
     let home = tempdir("home");
     home::open(&home).unwrap();
     let folder = tempdir("folder");
     std::fs::write(folder.join("README.md"), "hello\n").unwrap();
+    std::fs::create_dir(folder.join("web")).unwrap();
+    std::fs::write(folder.join("web/f"), "main\n").unwrap();
     ok(&home, "store.create", &[("name", t("shop"))]);
     ok(
         &home,
@@ -325,5 +328,178 @@ fn the_json_form_refuses_like_the_table_call() {
     assert!(answer.contains("out of scope: branch"), "{answer}");
     assert!(direct.1.contains("out of scope: branch"), "{direct:?}");
     assert!(!branches(&home).iter().any(|n| n == "agent.x"));
+    cleanup(home, folder);
+}
+
+/// `/web/f` on `branch`, written unscoped, as `<branch>\n`.
+fn web(home: &Path, branch: &str) {
+    ok(
+        home,
+        "file.write",
+        &[
+            p(),
+            ("branch", t(branch)),
+            ("path", t("/web/f")),
+            ("content", t(&format!("{branch}\n"))),
+        ],
+    );
+}
+
+fn read(home: &Path, branch: &str, path: &str) -> Result<String, (String, String)> {
+    let read = call(
+        home,
+        None,
+        "file.read",
+        &[p(), ("branch", t(branch)), ("path", t(path))],
+    )?;
+    Ok(read.get_text("text").unwrap().to_owned())
+}
+
+/// [`project`], with the namespace's own `main`, and `/web/f` on each
+/// other Branch holding its Branch's name.
+fn copy_project() -> (PathBuf, PathBuf) {
+    let (home, folder) = project();
+    ok(
+        &home,
+        "branch.fork",
+        &[p(), ("name", t("agent.main")), ("from", t("main"))],
+    );
+    for branch in ["agent.main", "other", "agent.work"] {
+        web(&home, branch);
+    }
+    (home, folder)
+}
+
+#[test]
+fn file_cp_from_is_composed_into_the_namespace() {
+    let (home, folder) = copy_project();
+    let scoped = scope();
+    let cp = |branch: &str, to: &str, from: &str| {
+        let given = [
+            p(),
+            ("branch", t(branch)),
+            ("path", t("/web/f")),
+            ("to", t(to)),
+            ("from", t(from)),
+        ];
+        call(&home, Some(&scoped), "file.cp", &given)
+    };
+    // `main` is the namespace's `main`, not the project's
+    cp("work", "/web/m", "main").unwrap();
+    assert_eq!(read(&home, "agent.work", "/web/m").unwrap(), "agent.main\n");
+    // a sibling of the namespace by its relative name
+    cp("main", "/web/w", "work").unwrap();
+    assert_eq!(read(&home, "agent.main", "/web/w").unwrap(), "agent.work\n");
+    // a full Commit id stays as it is
+    let at = main_head(&home);
+    let head = ok(&home, "branch.get", &[p(), ("branch", t("agent.work"))]);
+    let head = head.get_text("commit").unwrap().to_owned();
+    cp("main", "/web/c", &head).unwrap();
+    assert_eq!(read(&home, "agent.main", "/web/c").unwrap(), "agent.work\n");
+    // a prefix is composed as a Branch name, as `branch.fork`'s `from` is
+    let refused = cp("work", "/web/o", &head[..12]).unwrap_err();
+    assert_eq!(refused.0, "NotFound", "{refused:?}");
+    // a Branch outside the namespace is composed, so it names no Branch
+    let refused = cp("work", "/web/o", "other").unwrap_err();
+    assert_eq!(refused.0, "NotFound", "{refused:?}");
+    let refused = cp("work", "/web/o", "../other").unwrap_err();
+    assert!(refused.1.contains("out of scope: branch"), "{refused:?}");
+    assert!(read(&home, "agent.work", "/web/o").is_err(), "copied");
+    assert_eq!(main_head(&home), at, "main moved");
+    cleanup(home, folder);
+}
+
+#[test]
+fn file_apply_composes_a_cp_from_and_checks_a_mv_from_as_a_path() {
+    let (home, folder) = copy_project();
+    let scoped = scope();
+    let change = |fields: &[(&str, SdkValue)]| map(fields);
+    let apply = |changes: Vec<SdkValue>| {
+        let given = [
+            p(),
+            ("branch", t("work")),
+            ("changes", SdkValue::List(changes)),
+        ];
+        call(&home, Some(&scoped), "file.apply", &given)
+    };
+    let cp = |from: &str, to: &str| {
+        change(&[
+            ("op", t("cp")),
+            ("path", t("/web/f")),
+            ("to", t(to)),
+            ("from", t(from)),
+        ])
+    };
+    let mv = |from: &str| change(&[("op", t("mv")), ("from", t(from)), ("to", t("/web/m"))]);
+    // a `mv` `from` is a path, still checked against the folder
+    let refused = apply(vec![cp("main", "/web/c"), mv("/f")]).unwrap_err();
+    assert!(refused.1.contains("out of scope: path"), "{refused:?}");
+    let given = [
+        p(),
+        ("branch", t("work")),
+        ("from", t("/f")),
+        ("to", t("/web/m")),
+    ];
+    let refused = call(&home, Some(&scoped), "file.mv", &given).unwrap_err();
+    assert!(refused.1.contains("out of scope: path"), "{refused:?}");
+    let refused = apply(vec![cp("../other", "/web/c"), mv("/web/f")]).unwrap_err();
+    assert!(refused.1.contains("out of scope: branch"), "{refused:?}");
+    let refused = apply(vec![cp("other", "/web/c"), mv("/web/f")]).unwrap_err();
+    assert_eq!(refused.0, "NotFound", "{refused:?}");
+    assert!(read(&home, "agent.work", "/web/c").is_err(), "copied");
+    // a `cp` `from` is the namespace's `main`
+    apply(vec![cp("main", "/web/c"), mv("/web/f")]).unwrap();
+    assert_eq!(read(&home, "agent.work", "/web/c").unwrap(), "agent.main\n");
+    assert_eq!(read(&home, "agent.work", "/web/m").unwrap(), "agent.work\n");
+    assert!(read(&home, "agent.work", "/web/f").is_err(), "not moved");
+    // a full Commit id stays as it is
+    let head = ok(&home, "branch.get", &[p(), ("branch", t("agent.main"))]);
+    let head = head.get_text("commit").unwrap().to_owned();
+    apply(vec![cp(&head, "/web/i")]).unwrap();
+    assert_eq!(read(&home, "agent.work", "/web/i").unwrap(), "agent.main\n");
+    cleanup(home, folder);
+}
+
+#[test]
+fn file_cp_from_needs_a_namespace() {
+    let (home, folder) = copy_project();
+    // `branch` as a full Commit id passes a scope without a namespace, so
+    // only `from` can refuse
+    let at = main_head(&home);
+    let scoped = Scope::parse(&map(&[("project", t("shop/api")), ("folder", t("/web"))])).unwrap();
+    let cp = [
+        ("op", t("cp")),
+        ("path", t("/web/f")),
+        ("to", t("/web/c")),
+        ("from", t("main")),
+    ];
+    let calls: [(&str, Vec<(&str, SdkValue)>); 2] = [
+        (
+            "file.cp",
+            vec![
+                p(),
+                ("branch", t(&at)),
+                ("path", t("/web/f")),
+                ("to", t("/web/c")),
+                ("from", t("main")),
+            ],
+        ),
+        (
+            "file.apply",
+            vec![
+                p(),
+                ("branch", t(&at)),
+                ("changes", SdkValue::List(vec![map(&cp)])),
+            ],
+        ),
+    ];
+    for (name, given) in calls {
+        let refused = call(&home, Some(&scoped), name, &given).unwrap_err();
+        assert!(
+            refused.1.contains("out of scope: branch"),
+            "{name}: {refused:?}"
+        );
+    }
+    assert!(read(&home, "main", "/web/c").is_err(), "copied");
     cleanup(home, folder);
 }

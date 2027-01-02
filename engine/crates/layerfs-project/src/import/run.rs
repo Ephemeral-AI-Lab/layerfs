@@ -1,14 +1,17 @@
 //! Scan, construct/save, consume inode identities and publish one genesis stack.
 use crate::import::observe::InitCounters;
 #[cfg(unix)]
-use crate::import::observe::InitStep;
+use crate::import::observe::{ImportProgress, InitStep};
 #[cfg(unix)]
 use crate::{
-    backing::Backing,
-    error::{acquisition, storage},
+    error::storage,
     files,
-    import::git_index::{CommandUser, GitIndexes},
-    namespace::{self, ImportProgress},
+    import::{
+        git_index::{CommandUser, GitIndexes},
+        publish::record_bindings,
+        rows::Rows,
+        tree::build_tree,
+    },
     scan,
 };
 use crate::{ProjectError, ProjectResult};
@@ -21,9 +24,6 @@ use layerfs_history::{
 };
 #[cfg(unix)]
 use layerfs_history::{ReserveRequest, StackInitialization};
-use layerfs_storage::port::acquisition::Acquisition;
-#[cfg(unix)]
-use layerfs_storage::port::acquisition::Begin;
 #[cfg(unix)]
 use layerfs_storage::Save;
 use layerfs_storage::{read::Diagnostics, Storage};
@@ -41,12 +41,11 @@ use std::{
 pub struct InitRequest<'a> {
     /// Host-visible regular directory, checked before construction.
     pub source: &'a Path,
-    /// Provider-owned working state for the acquisition's input-sized rows.
-    ///
-    /// Where the provider reports a host placement, that directory must lie
-    /// outside `source` through every path alias; one that is the source or
-    /// inside it is refused before the operation begins.
-    pub acquisition: &'a dyn Acquisition,
+    /// The folder of a Store that is a file on this host: `source` must not
+    /// be it or hold it, through any path alias, for the import writes there
+    /// while it reads. Copies of git indexes go there too, in a file without
+    /// a name; without a Store folder they go to the temporary one.
+    pub store_folder: Option<&'a Path>,
     /// LayerStack authority identity selected by the application.
     pub stack: LayerStackId,
     /// Checked portable name for the new LayerStack.
@@ -69,7 +68,7 @@ pub struct Initialized {
     pub entries: u64,
     /// Cumulative actual storage counts for the supplied handle; diagnostics.
     pub diagnostics: Diagnostics,
-    /// Backed row and unit counts with resident window high-water marks; not a
+    /// Counts of the entries and the memory their rows took; not a
     /// whole-importer bound.
     pub namespace_work: crate::NamespaceWork,
 }
@@ -94,12 +93,10 @@ pub fn init(
 /// Initializes one directory, updating `counters` as it runs so another
 /// thread can show how far it has come.
 ///
-/// Input-sized acquisition state is held as one operation's rows behind
-/// `acquisition`. Those rows and the operation record are removed, with a
-/// checked result, before the tree save is finished or any history is
-/// published. A failure of that removal is [`ProjectError::Cleanup`]; an
-/// unknown Store, history or backing outcome is [`ProjectError::Uncertain`]
-/// and leaves the operation untouched for its owner.
+/// What it notes of each entry stays in this process's memory, about 120
+/// bytes a file. A source that needs more than 1 GB of it is refused as
+/// [`ProjectError::TooManyEntries`]. The Store gets only finished objects,
+/// then the names, then the history that publishes them.
 #[cfg(unix)]
 pub fn init_observed(
     store: &Storage,
@@ -143,10 +140,9 @@ pub(crate) fn import<T>(
     counters: Arc<InitCounters>,
     publish: impl FnOnce(
         &StackInitialization,
-        Option<[u8; 16]>,
+        Option<layerfs_history::WriterLabel>,
     ) -> layerfs_history::HistoryResult<(LayerStackRecord, T)>,
 ) -> ProjectResult<(Initialized, T)> {
-    use std::os::unix::fs::MetadataExt;
     if stop
         .as_ref()
         .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -168,107 +164,80 @@ pub(crate) fn import<T>(
     .named(Some(request.name.as_str()), None)
     .with_phase(Some("init"))
     .owned(Some(&runtime), Some(&boot));
-    let admitted = match catalog.gc_register(&intent) {
-        Ok(()) => true,
+    let admitted = match catalog.gc_register_writer(intent, None) {
+        Ok((label, _)) => Some(label),
         // A catalog without admission cannot exclude a removal; Init still
         // proceeds, as it did before #41 T6. A real provider's own
         // `Unsupported` (a pooled connection) refuses Init (#776 C1).
-        Err(error) if error.no_admission() => false,
+        Err(error) if error.no_admission() => None,
         Err(error) => {
             return Err(ProjectError::History(
                 error.with_unknown(init_unknown_state(request.name.as_str(), Some(op))),
             ))
         }
     };
-    let mut admission = InitAdmission {
-        catalog,
-        op_id: op,
-        admitted,
-        released: false,
-    };
+    let mut admission = InitAdmission { catalog, admitted };
     counters.step(InitStep::Scan);
     let mut progress = ImportProgress::observed_with_stop(request.deadline, stop, counters);
     progress.tick()?;
     let source = scan::check_root(request.source)?;
-    let placement = request.acquisition.placement();
-    if let Some(placement) = &placement {
-        super::source::outside_source(&source, placement)?;
+    if let Some(folder) = request.store_folder {
+        super::source::outside_source(&source, folder)?;
     }
-    let beside = placement.unwrap_or_else(std::env::temp_dir);
+    let beside = (request.store_folder).map_or_else(std::env::temp_dir, Path::to_owned);
     let indexes = GitIndexes::new(request.source, user, beside);
     let scope = scope_for_seed(request.scope_seed);
-    let mut stack = [0; 16];
-    stack.copy_from_slice(&request.stack.to_bytes()[1..]);
-    let begun = request.acquisition.begin(&Begin {
-        source_device: source.dev(),
-        source_inode: source.ino(),
-        stack,
-        scope: scope.object(),
-    });
-    let backing = Backing::new(request.acquisition, begun.map_err(acquisition)?);
-    let acquired = acquire(
+    let mut rows = Rows::new(request.source);
+    let built = build(
         store,
         catalog,
         &request,
         op,
         &source,
-        &backing,
+        &mut rows,
         indexes,
         &mut progress,
         timer,
-    );
-    let (root, root_serial, entries, logical, save) = match acquired {
-        Ok(value) => value,
-        Err(error) => return Err(backing.settle(error, &mut progress.work)),
-    };
+    )?;
+    progress.work.rows_bytes = rows.most_bytes();
     progress.counters.step(InitStep::Publish);
-    // Nothing final exists until the working rows and their record are gone.
-    timer
-        .child("history.discard_acquisition")
-        .run(|_| backing.finish(&mut progress.work))
-        .map_err(|cleanup| cleanup.after(None))?;
     progress.tick()?;
     timer
         .child("history.finish_tree_save")
-        .run(|_| save.finish().map_err(storage))?;
+        .run(|_| built.save.finish().map_err(storage))?;
     progress.tick()?;
     // The logical bytes the file construction summed from the scan: each
     // regular identity's length once per path, as `logical_size` counts the
     // built root (#818 I1), without reading the roots back.
-    let logical = u64::try_from(logical).map_err(|_| {
+    let logical = u64::try_from(built.logical).map_err(|_| {
         ProjectError::Content(layerfs_content::ContentError::InvalidRecord(
             "logical byte overflow",
         ))
     })?;
-    let reader = store.reader().map_err(storage)?;
     // The binding hints, the publication and the release below run after
     // `request.name` moves into the Stack; name the project and operation now
     // (F43R4-2, F43R5-1).
     let unknown = init_unknown_state(request.name.as_str(), Some(op));
     timer.child("history.record_bindings").run(|_| {
-        super::hints::record_new_bindings(
-            &reader,
-            catalog,
-            None,
-            layerfs_content::filesystem::FilesystemRootId(root),
-        )
-        .map_err(|error| match error {
+        record_bindings(catalog, built.root_serial, &rows).map_err(|error| match error {
             ProjectError::History(error) => {
                 ProjectError::History(error.with_unknown(unknown.clone()))
             }
             other => other,
         })
     })?;
+    let entries = u64::from(rows.len());
+    drop(rows);
     let (stack, first) = timer.child("history.initialize_layerstack").run(|_| {
         let created = StackInitialization {
             stack: request.stack,
             name: request.name,
             scope: scope.object(),
             profile: profile_id(),
-            genesis_root: root,
+            genesis_root: built.root,
             logical,
         };
-        publish(&created, admission.admitted.then_some(op))
+        publish(&created, admission.admitted)
             .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
     })?;
     admission
@@ -277,8 +246,8 @@ pub(crate) fn import<T>(
     Ok((
         Initialized {
             stack,
-            root,
-            root_serial,
+            root: built.root,
+            root_serial: built.root_serial,
             entries,
             diagnostics: store.diagnostics(),
             namespace_work: progress.work,
@@ -287,56 +256,67 @@ pub(crate) fn import<T>(
     ))
 }
 
-/// Scans with attributes, constructs each file once, consumes serials and
-/// builds the tree. The returned tree save is unfinished.
+/// Each of an import's two Saves: of the files and of the tree. They publish
+/// through the provider's fenced flight where eligible: one message per
+/// publication on PostgreSQL, with the ordinary publication's custody (#818
+/// I3c), and have an import's bounds.
+#[cfg(unix)]
+pub(crate) fn begin_save(store: &Storage) -> ProjectResult<Save<'_>> {
+    Ok(store.begin_save().map_err(storage)?.for_import())
+}
+
+/// A tree whose save its caller finishes.
+#[cfg(unix)]
+struct Built<'a> {
+    root: ObjectId,
+    root_serial: u64,
+    /// Bytes of the regular files, once for each of their names.
+    logical: u128,
+    save: Save<'a>,
+}
+
+/// Scans the source into `rows`, constructs each file once, consumes serials
+/// and builds the tree. One Save takes the link targets and the files. The
+/// tree has its own: the serials are reserved between them, in the lane a
+/// Save has given back once it is finished.
 // Nine arguments: the run's op id is already `init_observed`'s, but the
 // `reserve_inodes` failure here needs it for the retained Unknown state
-// (F43R6-1), so it is passed beside the acquisition it names.
+// (F43R6-1), so it is passed beside the request it names.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-fn acquire<'a>(
+fn build<'a>(
     store: &'a Storage,
     catalog: &dyn HistoryCatalog,
     request: &InitRequest<'_>,
     op: [u8; 16],
     source: &std::fs::Metadata,
-    backing: &Backing<'_>,
+    rows: &mut Rows,
     mut indexes: GitIndexes,
     progress: &mut ImportProgress,
     timer: &TimingScope<'_, Active>,
-) -> ProjectResult<(ObjectId, u64, u64, u128, Save<'a>)> {
-    let scanned = {
-        let provider = store.reader().map_err(storage)?;
-        // Init's three Saves publish through the provider's fenced flight
-        // where eligible: one message per publication on PostgreSQL, with
-        // the ordinary publication's custody (#818 I3c).
-        let save = store.begin_save().map_err(storage)?.publishing_in_flights();
-        let built = timer.child("history.import_scan").run(|_| {
-            let mut sink = save.sink();
-            let mut objects = FilesystemObjects::new(&provider, &mut sink);
-            scan::scan(
-                request.source,
-                source,
-                backing,
-                &mut objects,
-                &mut indexes,
-                progress,
-            )
-        });
-        let scanned = match save.take_failure() {
-            Some(error) => Err(storage(error)),
-            None => built,
-        }?;
-        progress.tick()?;
-        timer
-            .child("history.finish_prerequisite_save")
-            .run(|_| save.finish().map_err(storage))?;
-        scanned
-    };
-    let save = store.begin_save().map_err(storage)?.publishing_in_flights();
+) -> ProjectResult<Built<'a>> {
+    let provider = store.reader().map_err(storage)?;
+    let save = begin_save(store)?;
+    let scanned = timer.child("history.import_scan").run(|_| {
+        let mut sink = save.sink();
+        let mut objects = FilesystemObjects::new(&provider, &mut sink);
+        scan::scan(
+            request.source,
+            source,
+            rows,
+            &mut objects,
+            &mut indexes,
+            progress,
+        )
+    });
+    match save.take_failure() {
+        Some(error) => Err(storage(error)),
+        None => scanned,
+    }?;
+    progress.tick()?;
     let logical = timer
         .child("history.import_files")
-        .run(|_| files::save_files(backing, scanned.aliases, store, &save, &indexes, progress))?;
+        .run(|_| files::save_files(rows, store, &save, &indexes, progress))?;
     progress.tick()?;
     timer
         .child("history.import_finish_save")
@@ -347,7 +327,7 @@ fn acquire<'a>(
         catalog
             .reserve_inodes(&ReserveRequest {
                 scope: scope.object(),
-                count: scanned.entries,
+                count: u64::from(rows.len()),
             })
             .map_err(|error| {
                 ProjectError::History(
@@ -355,20 +335,17 @@ fn acquire<'a>(
                 )
             })
     })?;
+    let serials = (scope, reservation.start);
     let provider = store.reader().map_err(storage)?;
-    let (root, save) = timer.child("history.import_tree").run(|_| {
-        namespace::build_namespace(
-            store,
-            &provider,
-            scope,
-            reservation.start,
-            &scanned,
-            backing,
-            indexes,
-            progress,
-        )
-    })?;
-    Ok((root, reservation.start, scanned.entries, logical, save))
+    let (root, save) = timer
+        .child("history.import_tree")
+        .run(|_| build_tree(store, &provider, serials, rows, indexes, progress))?;
+    Ok(Built {
+        root,
+        root_serial: reservation.start,
+        logical,
+        save,
+    })
 }
 
 /// Refuses host Init where the required Unix metadata contract is unavailable.
@@ -449,39 +426,27 @@ pub(crate) fn init_unknown_state(name: &str, op: Option<[u8; 16]>) -> UnknownOut
 /// failure (best effort: the original failure is the reported one).
 struct InitAdmission<'a> {
     catalog: &'a dyn HistoryCatalog,
-    op_id: [u8; 16],
-    admitted: bool,
-    released: bool,
+    admitted: Option<layerfs_history::WriterLabel>,
 }
 
 impl InitAdmission<'_> {
     /// Releases the intent of an Init that is published: only a release whose
     /// outcome is unknown is reported, as the project exists either way.
     fn release(&mut self) -> Result<(), layerfs_history::HistoryError> {
-        self.released = true;
-        if !self.admitted {
+        let Some(label) = self.admitted.take() else {
             return Ok(());
-        }
-        match self.catalog.gc_release(&self.op_id) {
-            Ok(()) | Err(layerfs_history::HistoryError::Unsupported(_)) => Ok(()),
-            Err(error) => {
-                // The owner cannot settle its row; mark it uncertain so a
-                // later call reports `Unresolved` and its owner can adopt it.
-                let _ = self.catalog.gc_mark_uncertain(&self.op_id);
-                if error.unknown() {
-                    Err(error)
-                } else {
-                    Ok(())
-                }
-            }
+        };
+        match self.catalog.gc_release(&label.op) {
+            Err(error) if error.unknown() => Err(error),
+            _ => Ok(()),
         }
     }
 }
 
 impl Drop for InitAdmission<'_> {
     fn drop(&mut self) {
-        if !self.released && self.admitted && self.catalog.gc_release(&self.op_id).is_err() {
-            let _ = self.catalog.gc_mark_uncertain(&self.op_id);
+        if let Some(label) = self.admitted {
+            let _ = self.catalog.gc_release(&label.op);
         }
     }
 }

@@ -89,7 +89,7 @@ Patch refusals from `file apply --patch` ([format](cli.md#files-and-history)):
 | Slow commits | `workspace commit` takes long | the mount holds too much: prune first, unmount to drop throwaway output |
 | Disk full | `Capacity`; `machine stats <machine> --with space` near full | unmount your Workspaces (an overlay keeps its peak size until unmount); delete caches in your own Sandbox's `$HOME`; tell the user what takes the space. Removing images, Branches or compaction is the user's call |
 | `publish` refused `Conflict` | `main` gained a publication | [deliver again](deliver.md#when-delivery-fails); never `--force` |
-| `branch remove` says mounts are active, but `workspace list` has none | a lost Sandbox left a holder | report it to the user; the repair (`store repair-mount-holders <project> <branch> preview`, then `settle`/`release --op <hex>`) is an operator's |
+| `branch remove` says mounts are active, but `workspace list` has none | a lost Sandbox left a holder | report it to the user; the repair (`store repair-mount-holders <project> <branch> preview`, then `drop --op <hex> --expect-dead` for a proven-dead holder) is an operator's |
 | An image refused for its architecture | `Unsupported` with `architecture` | an image built for the machine's architecture |
 
 ## What a run did

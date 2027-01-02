@@ -2426,6 +2426,10 @@ fn path_exports_one_folder_file_or_symlink() {
         std::fs::write(nested.join(format!("entry-{n:02}")), [n as u8]).unwrap();
     }
     std::fs::write(nested.join("z"), "last").unwrap();
+    // names that are too long where the destination below still fits
+    let long = ["f", "l"].map(|name| name.repeat(200));
+    std::fs::write(source.join(&long[0]), "long\n").unwrap();
+    std::os::unix::fs::symlink("run.sh", source.join(&long[1])).unwrap();
     ok(
         &home,
         "project.init",
@@ -2524,10 +2528,28 @@ fn path_exports_one_folder_file_or_symlink() {
     assert_eq!(res.get_int("size"), Some(0));
     assert_same_tree(&source.join("link_to_bin"), &link);
 
+    // a long name of its own, to a short one near the limit for a path
+    let limit = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    let mut deep = out_parent.join("deep");
+    while deep.as_os_str().len() + 160 < limit {
+        deep.push("p".repeat(99));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    for name in &long {
+        let dest = deep.join(&name[..1]);
+        export(&dest, &format!("/{name}"), &mut Vec::new()).unwrap();
+        assert_same_tree(&source.join(name), &dest);
+    }
+    assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 2);
+
     // `/` is the whole tree
     let whole = out_parent.join("whole");
     let res = export(&whole, "/", &mut Vec::new()).unwrap();
-    assert_eq!(res.get_int("file_count"), Some(9 + 67));
+    assert_eq!(res.get_int("file_count"), Some(9 + 67 + 1));
     assert_same_tree(&source, &whole);
 
     // nothing but the destinations: no staging folder is left

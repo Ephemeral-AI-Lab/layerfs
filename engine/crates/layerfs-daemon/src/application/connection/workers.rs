@@ -313,26 +313,26 @@ impl Application {
                             && matches!(call.request, Request::Hello(_))
                             && outcome.is_ok());
                     let ready = reported_ready(&outcome);
-                    let committed = committed_token(&call.request);
-                    let frees = frees_memory(&call.request);
-                    let served = match crate::workspace::answer_call(
-                        &mut connection,
-                        call,
-                        outcome,
-                        telemetry,
-                    ) {
+                    let request = unobserved(&call.request);
+                    let committed = match request {
+                        Request::Commit(control, _) => Some(control.token),
+                        _ => None,
+                    };
+                    let detached = matches!(request, Request::DetachRevoked(_, _));
+                    let answer =
+                        crate::workspace::answer_call(&mut connection, call, outcome, telemetry);
+                    if let Some(token) = committed {
+                        self.reclaim_after_commit(token);
+                    } else if detached {
+                        self.quiet.note();
+                    }
+                    let served = match answer {
                         Ok(served) if ready => {
                             self.reader_after_ready();
                             served
                         }
                         Ok(served) => served,
                         Err(cause) => {
-                            if let Some(token) = committed {
-                                self.reclaim_after_commit(token);
-                            }
-                            if frees {
-                                self.quiet.note();
-                            }
                             return Err(ConnectionFailure {
                                 slot,
                                 received: None,
@@ -343,12 +343,6 @@ impl Application {
                             });
                         }
                     };
-                    if let Some(token) = committed {
-                        self.reclaim_after_commit(token);
-                    }
-                    if frees {
-                        self.quiet.note();
-                    }
                     if let Some(error) = diagnostic_error {
                         return Err(ConnectionFailure {
                             slot,
@@ -445,6 +439,7 @@ impl Application {
         if let Some(service) = service {
             service.reclaim_after_commit(token);
         }
+        self.quiet.after_commit();
     }
 
     pub(crate) fn control_operation(
@@ -520,23 +515,12 @@ fn capacity_report(counts: SlotCounts) -> layerfs_protocol::daemon::CapacityMode
     }
 }
 
-/// The Workspace of a Commit request, observed or not.
-fn committed_token(request: &Request) -> Option<layerfs_protocol::daemon::WorkspaceToken> {
-    match request {
-        Request::Commit(control, _) => Some(control.token),
-        Request::Observed { request, .. } => committed_token(request),
-        _ => None,
+/// The request whose reply may release memory, even under observation.
+fn unobserved(mut request: &Request) -> &Request {
+    while let Request::Observed { request: inner, .. } = request {
+        request = inner;
     }
-}
-
-/// Whether `request` is a Commit or an unmount, after which the daemon
-/// process gives freed heap memory back once quiet (layerfs-project#352).
-fn frees_memory(request: &Request) -> bool {
-    match request {
-        Request::Commit(_, _) | Request::DetachRevoked(_, _) => true,
-        Request::Observed { request, .. } => frees_memory(request),
-        _ => false,
-    }
+    request
 }
 
 /// Whether `outcome` answers a `Hello` with the daemon ControlReady.

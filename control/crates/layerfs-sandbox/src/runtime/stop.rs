@@ -120,6 +120,10 @@ pub fn release(stop: &Stop) {
     }
 }
 
+/// What [`end_all`] answers when all that is left of the commands was sent
+/// `SIGKILL`, again at each look, and nothing else went wrong.
+pub(crate) const STUCK: &str = "Workspace commands still running after SIGKILL";
+
 /// Signal all of a retiring Workspace's groups before waiting. Reserve
 /// the latter half of a short budget for observing the kill. A failure
 /// on one handle never prevents another group receiving its signals.
@@ -166,7 +170,13 @@ fn end_groups(mut groups: Vec<&dyn Stoppable>, deadline: Instant) -> io::Result<
                     group.release();
                     false
                 }
-                Ok(true) => true,
+                Ok(true) => {
+                    // macOS can miss a process that is just being forked.
+                    if let Some(Err(cause)) = kill.then(|| group.kill()) {
+                        error.get_or_insert(cause);
+                    }
+                    true
+                }
                 Err(cause) => {
                     error.get_or_insert(cause);
                     true
@@ -182,7 +192,7 @@ fn end_groups(mut groups: Vec<&dyn Stoppable>, deadline: Instant) -> io::Result<
             std::thread::sleep(PAUSE.min(remaining));
         }
     }
-    Err(error.unwrap_or_else(|| io::Error::other("Workspace commands still running after SIGKILL")))
+    Err(error.unwrap_or_else(|| io::Error::other(STUCK)))
 }
 
 /// Ends one command, allowing its individual grace period.
@@ -320,6 +330,26 @@ mod tests {
         }
     }
 
+    /// Its first kill misses one process.
+    struct Forking(Cell<usize>);
+
+    impl Stoppable for Forking {
+        fn running(&self) -> io::Result<bool> {
+            Ok(self.0.get() < 2)
+        }
+
+        fn signal(&self, _: Signal) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn kill(&self) -> io::Result<()> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+
+        fn release(&self) {}
+    }
+
     #[test]
     fn one_grace_for_all_resistant_commands_even_when_the_deadline_has_elapsed() {
         let terms = Cell::new(0);
@@ -343,5 +373,13 @@ mod tests {
             .collect();
         end_groups(targets, Instant::now()).unwrap();
         assert_eq!(terms.get(), 32);
+        // Without time left one is not looked at again after its second kill.
+        let forking = Forking(Cell::new(0));
+        end_groups(vec![&forking], Instant::now()).unwrap_err();
+        assert_eq!(
+            forking.0.get(),
+            2,
+            "what the first kill missed is killed too"
+        );
     }
 }

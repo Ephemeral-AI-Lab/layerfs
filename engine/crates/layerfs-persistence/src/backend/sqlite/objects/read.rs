@@ -46,20 +46,50 @@ pub(crate) fn read(
     {
         return Err(BackendError::Capacity.into());
     }
-    for info in descriptors {
-        if tx.layout().uses_units() {
+    if tx.layout().uses_units() {
+        for info in descriptors {
             out.push(super::units::whole(tx, info)?);
-            continue;
         }
-        let mut rows = tx.query(
-            "SELECT CASE WHEN (CASE WHEN typeof(body)='blob' THEN length(CAST(body AS BLOB)) ELSE NULL END)=?2 THEN body END FROM pack WHERE pack_id=?1",
-            vec![Param::I64(info.pack_id), Param::I64(info.length as i64)],
+        return Ok(());
+    }
+    for page in descriptors.chunks(tx.input_limit(1, 200, 2)?) {
+        let sql = format!(
+            "SELECT pack_id,CASE WHEN (CASE WHEN typeof(body)='blob' THEN length(CAST(body AS BLOB)) ELSE NULL END)=length THEN body END FROM pack WHERE pack_id IN({}) ORDER BY pack_id",
+            std::iter::repeat_n("?", page.len())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let params: Vec<&dyn rusqlite::ToSql> = page
+            .iter()
+            .map(|descriptor| &descriptor.pack_id as &dyn rusqlite::ToSql)
+            .collect();
+        let mut statement = tx.prepare(&sql)?;
+        let mut expected = page.iter();
+        let fetched = statement.mapped_result::<(), PersistenceError>(
+            &params,
+            page.len() as u64 * 8,
+            0,
+            |row| {
+                let pack_id: i64 = row.get(0).map_err(rows::error)?;
+                let info = expected.next().ok_or(PersistenceError::Malformed)?;
+                if pack_id > info.pack_id {
+                    return Err(PersistenceError::Missing);
+                }
+                if pack_id < info.pack_id {
+                    return Err(PersistenceError::Malformed);
+                }
+                let body: Option<Vec<u8>> = row.get(1).map_err(rows::error)?;
+                let body = body.ok_or(PersistenceError::Malformed)?;
+                if body.len() != info.length {
+                    return Err(PersistenceError::Malformed);
+                }
+                out.push(PersistedPack::authenticate(*info, body)?);
+                Ok(())
+            },
         )?;
-        let body: Vec<u8> = rows
-            .first_mut()
-            .ok_or(PersistenceError::Missing)?
-            .take_bytes(0)?;
-        out.push(PersistedPack::authenticate(info, body)?);
+        if fetched.len() != page.len() {
+            return Err(PersistenceError::Missing);
+        }
     }
     Ok(())
 }
@@ -130,22 +160,32 @@ fn head(
     limit: usize,
 ) -> Result<Vec<u8>, PersistenceError> {
     let mut body = vec![0; blob.len().min(limit)];
+    read_at(tx, blob, 0, &mut body)?;
+    Ok(body)
+}
+
+pub(super) fn read_at(
+    tx: &Transaction<'_>,
+    blob: &rusqlite::blob::Blob<'_>,
+    offset: usize,
+    body: &mut [u8],
+) -> Result<(), PersistenceError> {
     {
         let mut work = tx.work.borrow_mut();
         work.blob_read_calls += 1;
         work.blob_requested_bytes += body.len() as u64;
     }
     let start = Instant::now();
-    let read = blob.read_at_exact(&mut body, 0).map_err(rows::error);
+    let read = blob.read_at_exact(body, offset).map_err(rows::error);
     let mut work = tx.work.borrow_mut();
     work.blob_read_ns += start.elapsed().as_nanos() as u64;
     read?;
     work.blob_read_bytes += body.len() as u64;
-    Ok(body)
+    Ok(())
 }
 
 /// Closes `blob` and keeps an unproven outcome ahead of any other failure.
-fn closed<T>(
+pub(super) fn closed<T>(
     tx: &Transaction<'_>,
     blob: rusqlite::blob::Blob<'_>,
     read: Result<T, PersistenceError>,
@@ -248,20 +288,7 @@ pub(crate) fn ranges(
                     .ok_or(PersistenceError::Malformed)?;
                 end = stop;
                 let mut body = vec![0; range.length];
-                {
-                    let mut work = tx.work.borrow_mut();
-                    work.blob_read_calls += 1;
-                    work.blob_requested_bytes += body.len() as u64;
-                }
-                let start = Instant::now();
-                let read = blob
-                    .read_at_exact(&mut body, range.offset)
-                    .map_err(rows::error);
-                let mut work = tx.work.borrow_mut();
-                work.blob_read_ns += start.elapsed().as_nanos() as u64;
-                read?;
-                work.blob_read_bytes += body.len() as u64;
-                drop(work);
+                read_at(tx, &blob, range.offset, &mut body)?;
                 bodies.push(body);
             }
             out.push(bodies);

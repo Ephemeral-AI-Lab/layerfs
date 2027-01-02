@@ -198,7 +198,7 @@ struct GatedCatalog<H: RealHistory + Send + Sync + 'static> {
     armed: Arc<std::sync::atomic::AtomicBool>,
     lost_ack: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The label a Commit through this handle reads ([`HistoryCatalog::held`]).
-    holder: Option<[u8; 16]>,
+    holder: Option<layerfs_history::WriterLabel>,
 }
 macro_rules! forward_real {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
@@ -230,10 +230,9 @@ impl<H: RealHistory + Send + Sync + 'static> HistoryCatalog for GatedCatalog<H> 
         pass_publication_lane() -> HistoryResult<()>;
         branch_snapshot_with_stack_name(id: BranchId) -> HistoryResult<Option<(BranchSnapshot, HistoryName)>>;
         gc_register(intent: &GcIntent) -> HistoryResult<()>;
-        gc_register_mount(intent: &GcIntent, stack: LayerStackId, node: NodeId) -> HistoryResult<MountMarkers>;
+        gc_register_writer(intent: GcIntent, markers: Option<(LayerStackId, NodeId)>) -> HistoryResult<(layerfs_history::WriterLabel, MountMarkers)>;
         gc_release(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_release_lost(op_id: &[u8; 16]) -> HistoryResult<()>;
-        gc_mark_uncertain(op_id: &[u8; 16]) -> HistoryResult<bool>;
         gc_liveness(intents: &[GcIntent]) -> HistoryResult<Vec<Liveness>>;
         gc_remove_branch(branch: BranchId, removed_ms: i64, intent: &GcIntent) -> HistoryResult<()>;
         gc_delete_stack(stack: LayerStackId, deleted_ms: i64, intent: &GcIntent) -> HistoryResult<GcDeletion>;
@@ -249,7 +248,7 @@ impl<H: RealHistory + Send + Sync + 'static> HistoryCatalog for GatedCatalog<H> 
         node_history_serial(node: NodeId) -> HistoryResult<Option<u64>>;
         path_removals(stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>>;
     }
-    fn held(&self, holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+    fn held(&self, holder: layerfs_history::WriterLabel) -> HistoryResult<Box<dyn HistoryCatalog>> {
         Ok(Box::new(Self {
             inner: self.inner.clone(),
             gate: self.gate.clone(),

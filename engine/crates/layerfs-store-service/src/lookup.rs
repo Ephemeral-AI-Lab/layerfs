@@ -347,11 +347,7 @@ pub fn failed(error: impl std::fmt::Display) -> SdkRefusal {
     refuse("Failed", error.to_string(), SdkValue::Null)
 }
 
-/// A merge's record failure (`Store::merge_records`) as a refusal. A spill
-/// refusal has its class as the code (`Capacity`, `Unavailable`,
-/// `Unsupported` or `Failed`, the status's prefix in `merge_records.rs` and
-/// `merge_rows.rs`) and the rest, which names the folder, as the message;
-/// any other is `Failed` with the error's text.
+/// Map a private record refusal, including its capacity limit, to the SDK.
 pub fn merge_failure(error: PersistenceError) -> SdkRefusal {
     match spill_words(&error) {
         Some((code, words)) => refuse(code, words, SdkValue::Null),
@@ -360,7 +356,7 @@ pub fn merge_failure(error: PersistenceError) -> SdkRefusal {
 }
 
 /// A Commit's storage failure as [`merge_failure`]'s refusal, when it is a
-/// merge spill refusal.
+/// construction record or pack cache refusal.
 pub fn spill_refusal(error: &layerfs_storage::StorageError) -> Option<SdkRefusal> {
     let layerfs_storage::StorageError::Io(io) = error else {
         return None;
@@ -369,8 +365,7 @@ pub fn spill_refusal(error: &layerfs_storage::StorageError) -> Option<SdkRefusal
     Some(refuse(code, words, SdkValue::Null))
 }
 
-/// A merge spill refusal's class and the words after it, which name the
-/// folder; `None` for any other failure.
+/// Recover the original refusal class and message for private records or packs.
 fn spill_words(error: &PersistenceError) -> Option<(&'static str, &str)> {
     let PersistenceError::Refused { status } = error else {
         return None;

@@ -26,6 +26,19 @@ const CHANGE_FIELDS: [&str; 13] = [
     "recursive",
 ];
 
+/// Each op a change of `file.apply` may name, with the fields it takes
+/// besides `op`; an op not here is the Store's to name as unknown.
+const OPS: [(&str, &[&str]); 8] = [
+    ("write", &["path", "content", "mode"]),
+    ("edit", &["path", "old_string", "new_string", "replace_all"]),
+    ("patch", &["path", "action", "patch", "mode"]),
+    ("mkdir", &["path", "mode"]),
+    ("chmod", &["path", "mode"]),
+    ("rm", &["path", "recursive"]),
+    ("cp", &["path", "to", "from", "overwrite"]),
+    ("mv", &["from", "to"]),
+];
+
 /// A `mode` that is not text, named by what it was given as, never as
 /// Rust `Debug` text.
 fn not_text_mode(value: &SdkValue) -> SdkRefusal {
@@ -42,9 +55,42 @@ fn not_text_mode(value: &SdkValue) -> SdkRefusal {
     ))
 }
 
-/// One change of `file.apply` as the Store takes it: its fields under the
-/// Store's names, its mode a number, and a removal that is not recursive
-/// unless it says so.
+/// Check names before dropping nulls. Rust callers can supply duplicates,
+/// including a null `op` followed by a second, different value.
+fn validate(fields: &[(String, SdkValue)]) -> Result<(), SdkRefusal> {
+    let mut operation = None;
+    for (index, (name, value)) in fields.iter().enumerate() {
+        if !CHANGE_FIELDS.contains(&name.as_str()) {
+            return Err(invalid_input(format!(
+                "`{name}` is not a change field; a change uses {}",
+                CHANGE_FIELDS.join(", ")
+            )));
+        }
+        if fields[..index].iter().any(|(held, _)| held == name) {
+            return Err(invalid_input(format!(
+                "`{name}` is given twice in one change"
+            )));
+        }
+        if let ("op", SdkValue::Text(op)) = (name.as_str(), value) {
+            operation = OPS.iter().find(|(known, _)| op == *known);
+        }
+    }
+    if let Some((op, allowed)) = operation {
+        for (name, value) in fields {
+            if name != "op" && !matches!(value, SdkValue::Null) && !allowed.contains(&name.as_str())
+            {
+                return Err(invalid_input(format!(
+                    "`{name}` is not a field of op `{op}`, which takes {}",
+                    allowed.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One change under the Store's names, with a numeric mode and
+/// non-recursive removal unless the caller explicitly requests recursion.
 pub(crate) fn change(change: &Change) -> Result<SdkValue, SdkRefusal> {
     owned_change(change.fields.clone())
 }
@@ -52,15 +98,11 @@ pub(crate) fn change(change: &Change) -> Result<SdkValue, SdkRefusal> {
 /// [`change`] of fields the caller gives up: each value is moved, never
 /// copied (a streamed `file apply` holds one change at a time).
 pub(crate) fn owned_change(mut fields: Vec<(String, SdkValue)>) -> Result<SdkValue, SdkRefusal> {
+    validate(&fields)?;
+    fields.retain(|(_, value)| !matches!(value, SdkValue::Null));
     let mut copy = false;
     let mut removal = false;
     for (name, value) in &mut fields {
-        if !CHANGE_FIELDS.contains(&name.as_str()) {
-            return Err(invalid_input(format!(
-                "`{name}` is not a change field; a change uses {}",
-                CHANGE_FIELDS.join(", ")
-            )));
-        }
         match (name.as_str(), &*value) {
             ("content", SdkValue::Bytes(_)) => "bytes".clone_into(name),
             ("old_string", _) => "oldText".clone_into(name),
@@ -69,7 +111,6 @@ pub(crate) fn owned_change(mut fields: Vec<(String, SdkValue)>) -> Result<SdkVal
             ("mode", SdkValue::Text(text)) => {
                 *value = mode(Some(text))?.map_or(SdkValue::Null, SdkValue::Int);
             }
-            ("mode", SdkValue::Null) => {}
             ("mode", other) => return Err(not_text_mode(other)),
             ("op", SdkValue::Text(op)) => {
                 copy |= op == "cp";

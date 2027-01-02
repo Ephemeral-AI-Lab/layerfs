@@ -1,7 +1,9 @@
 import os
 import subprocess
+import sys
 import tomllib
 import unittest
+import unittest.mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -763,7 +765,7 @@ class ProductBoundaryTests(unittest.TestCase):
                 findings = dependency_violations(source)
                 self.assertEqual(len(findings), 1)
                 self.assertIn("engine dependency in domain layerfs-project -> rusqlite", findings[0][1])
-                self.assertIn("SQLite-backed Project acquisition is allowed", findings[0][1])
+                self.assertIn("expose an owning backend-neutral port", findings[0][1])
                 self.assertIn("layerfs-persistence", findings[0][1])
 
     def test_domain_source_component_names(self):
@@ -1044,6 +1046,11 @@ class BareThreadStart(unittest.TestCase):
                 [2],
             ),
             ("use std::thread;\nfn f() { self::thread::scope(|s| s.spawn(|| {})); }", [2]),
+            # Regression guard: passes on main too; ensures "async" in BEFORE_CLOSURE ignores raw r#async.
+            (
+                "use std::thread::spawn;\nfn f(r#async: S) {\n    let _ = r#async | spawn |\n        spawn(|| {});\n}",
+                [3, 4],
+            ),
         ):
             with self.subTest(source=source):
                 self.refuses(source, lines)
@@ -1067,6 +1074,8 @@ class BareThreadStart(unittest.TestCase):
             "mod app {\n    mod thread { pub fn spawn() {} }\n    fn f() { thread::spawn(); }\n}",
             "use std::thread;\nmod app {\n    mod thread { pub fn spawn() {} }\n    fn f() { self::thread::spawn(); }\n}",
             "struct thread;\nimpl thread { fn spawn() {} }\nfn f() { thread::spawn(); }",
+            "use std::thread::spawn;\nfn f() { let spawn: fn() = || {}; spawn(); }",
+            "use std::thread::spawn;\nfn f() { let _ = async |spawn: fn()| { spawn(); }; }",
         ):
             with self.subTest(source=source):
                 self.refuses(source, [])
@@ -1287,7 +1296,7 @@ class PanicBoundaryTests(unittest.TestCase):
         "}\n"
     )
 
-    def findings(self, sources, include_sdk=True):
+    def findings(self, sources, include_sdk=True, *, only_overridden=False):
         sources = dict(sources)
         control = sources.get(self.NODE_CONTROL)
         if control is not None and "fn run_one" not in control:
@@ -1295,13 +1304,16 @@ class PanicBoundaryTests(unittest.TestCase):
         nfs = sources.get(self.NFS)
         if nfs is not None and "fn settle" not in nfs:
             sources[self.NFS] = nfs + self.SETTLE
+        entries = tuple(row for row in PANIC_BOUNDARIES if row[0] in sources) if only_overridden else PANIC_BOUNDARIES
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            for relative, *_ in PANIC_BOUNDARIES:
+            for relative, *_ in entries:
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(sources.get(relative, (self.REPOSITORY / relative).read_text()))
-            return panic_boundary_violations(root, include_sdk=include_sdk)
+            cpb = sys.modules["check_product_boundary"]
+            with unittest.mock.patch.object(cpb, "PANIC_BOUNDARIES", entries):
+                return cpb.panic_boundary_violations(root, include_sdk=include_sdk)
 
     @staticmethod
     def outside(path, line, call, function):
@@ -1321,10 +1333,10 @@ class PanicBoundaryTests(unittest.TestCase):
                 fn_at = text.index(f"fn {function}")
                 cu_at = text.index("catch_unwind(", fn_at)
                 hollowed = text[:cu_at] + "unwound(" + text[cu_at + len("catch_unwind(") :]
-                found = self.findings({relative: hollowed}, include_sdk=True)
+                found = self.findings({relative: hollowed}, include_sdk=True, only_overridden=True)
                 self.assertTrue(any(p == relative and function in r for p, _, r in found), found)
                 if node_only:
-                    self.assertEqual(self.findings({relative: hollowed}, include_sdk=False), [])
+                    self.assertEqual(self.findings({relative: hollowed}, include_sdk=False, only_overridden=True), [])
 
     def test_a_missing_file_or_function_fails_closed(self):
         with TemporaryDirectory() as directory:
@@ -1371,6 +1383,497 @@ class PanicBoundaryTests(unittest.TestCase):
         for expression in ("{ dispatch(); || () }", "AssertUnwindSafe({ dispatch(); || () })"):
             source = "fn answer() { catch_unwind(" + expression + "); }"
             self.assertEqual(self.findings({self.NFS: source}), [self.outside(self.NFS, 1, "dispatch(", "answer")])
+
+    def test_fake_catch_unwind_qualifiers_and_shadows_are_rejected(self):
+        for label, source in (
+            ("method", "fn answer() { self.catch_unwind(|| dispatch()); }"),
+            ("dot_field", "fn answer() { guard.catch_unwind(|| dispatch()); }"),
+            ("alien_mod", "fn answer() { fake::catch_unwind(|| dispatch()); }"),
+            (
+                "local_fn",
+                "fn catch_unwind<F: FnOnce()>(f: F) { f() }\nfn answer() { catch_unwind(|| dispatch()); }",
+            ),
+            ("alien_use", "use fake::catch_unwind;\nfn answer() { catch_unwind(|| dispatch()); }"),
+            ("alien_panic", "use fake::panic;\nfn answer() { panic::catch_unwind(|| dispatch()); }"),
+            ("grouped_self_panic", "use fake::panic::{self};\nfn answer() { panic::catch_unwind(|| dispatch()); }"),
+            ("grouped_self_cu", "use fake::catch_unwind::{self};\nfn answer() { catch_unwind(|| dispatch()); }"),
+            ("nested_std", "fn answer() { fake::std::panic::catch_unwind(|| dispatch()); }"),
+            ("fake_std", "use fake as std;\nfn answer() { std::panic::catch_unwind(|| dispatch()); }"),
+            ("fake_submod", "use std::panic::fake::catch_unwind;\nfn answer() { catch_unwind(|| dispatch()); }"),
+            ("alien_glob", "use fake::*;\nfn answer() { catch_unwind(|| dispatch()); }"),
+            ("let_shadow", "fn answer() { let catch_unwind = |f: fn()| f(); catch_unwind(|| dispatch()); }"),
+            ("param_shadow", "fn answer(catch_unwind: fn(fn())) { catch_unwind(|| dispatch()); }"),
+            (
+                "aus_shadow",
+                "use fake::AssertUnwindSafe;\nfn answer() { std::panic::catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            # Regression guards: these two already failed closed on main and must keep failing closed.
+            (
+                "panic_aus_shadow",
+                "use fake::panic;\nfn answer() { std::panic::catch_unwind(panic::AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "unwind_safe_private",
+                "fn answer() { std::panic::catch_unwind(std::panic::unwind_safe::AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "nested_fn_in_impl",
+                "impl Guard { fn answer(&self) { fn catch_unwind<F: FnOnce()>(f: F) { f(); } catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "static_mut_shadow",
+                "static mut catch_unwind: fn(fn()) = noop;\nfn answer() { catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "let_tuple_shadow",
+                "fn answer() { let (catch_unwind,) = (noop,); catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "if_let_shadow",
+                "fn answer(x: Option<fn(fn())>) { if let Some(catch_unwind) = x { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "match_arm_shadow",
+                "fn answer(x: Option<fn(fn())>) { match x { Some(catch_unwind) => catch_unwind(|| dispatch()), None => {} } }",
+            ),
+            (
+                "closure_param_shadow",
+                "fn answer() { let _ = |catch_unwind: fn(fn())| { catch_unwind(|| dispatch()); }; }",
+            ),
+            (
+                "param_with_tuple_ret",
+                "fn answer(catch_unwind: fn(fn())) -> (u8, u8) { catch_unwind(|| dispatch()); (0, 0) }",
+            ),
+            (
+                "param_with_where",
+                "fn answer<F: FnOnce(fn())>(catch_unwind: F) where F: FnOnce(fn()) { catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "alias_shadowed",
+                "use std::panic as p;\nfn answer() { use fake::p; p::catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "alias_glob_shadowed",
+                "use std::panic as p;\nfn answer() { use fake::*; p::catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "self_cu_mod_boundary",
+                "use std::panic::catch_unwind;\nmod child { fn catch_unwind<F: FnOnce()>(f: F) { f(); } fn answer() { self::catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "extern_crate_self_as_std",
+                "extern crate self as std;\nfn answer() { ::std::panic::catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "std_glob_in_fn",
+                "fn answer() { use fake::*; std::panic::catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "panic_aus_use_shadowed",
+                "use fake::panic;\nuse panic::AssertUnwindSafe;\nfn answer() { std::panic::catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "same_scope_glob_then_fake_std",
+                "use std::panic::*;\nuse fake::std;\nfn answer() { catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "same_scope_fake_std_then_glob",
+                "use fake::std;\nuse std::panic::*;\nfn answer() { catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "same_scope_use_cu_then_fake_std",
+                "use std::panic::catch_unwind;\nuse fake::std;\nfn answer() { catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "same_scope_panic_aus_then_fake_panic",
+                "use std::panic;\nfn answer() { use panic::AssertUnwindSafe; use fake::panic; std::panic::catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "if_let_block_scrutinee",
+                "fn answer(x: Option<fn(fn())>) { if let Some(catch_unwind) = { x } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "while_let_match_scrutinee",
+                "fn answer(x: Option<fn(fn())>) { while let Some(catch_unwind) = match x { v => v } { catch_unwind(|| dispatch()); break; } }",
+            ),
+            (
+                "for_loop_block_iter",
+                "fn answer(xs: [fn(fn()); 1]) { for catch_unwind in { xs } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "match_arm_guard_shadow",
+                "fn answer(x: Option<fn(fn())>) { match x { Some(catch_unwind) if { catch_unwind(|| dispatch()); true } => {}, _ => {} } }",
+            ),
+            (
+                "self_fake_std_with_glob",
+                "use std::panic::*;\nuse self::fake::std;\nfn answer() { let _: u32 = catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "self_fake_std_with_cu",
+                "use std::panic::catch_unwind;\nuse self::fake::std;\nfn answer() { let _: u32 = catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "super_fake_std_in_mod",
+                "mod child { use std::panic::catch_unwind; use super::fake::std; fn answer() { let _: u32 = catch_unwind(|| crate::dispatch()); } }",
+            ),
+            (
+                "self_fake_panic_with_panic_aus",
+                "use std::panic;\nfn answer() { use panic::AssertUnwindSafe; use self::fake::panic; let _ = std::panic::catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "self_fake_core_with_core_aus",
+                "use core::panic::AssertUnwindSafe;\nuse self::fake::core;\nfn answer() { let _ = ::std::panic::catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "aus_aliased_as_cu",
+                "use std::panic::catch_unwind;\nfn answer() { use std::panic::AssertUnwindSafe as catch_unwind; let _ = catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "cu_aliased_as_aus",
+                "use std::panic::AssertUnwindSafe;\nfn answer() { use std::panic::catch_unwind as AssertUnwindSafe; let _ = std::panic::catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "if_let_if_else_scrutinee",
+                "fn answer(x: Option<fn(fn())>) { if let Some(catch_unwind) = if true { x } else { None } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "for_if_else_iter",
+                "fn answer(xs: [fn(fn()); 1]) { for catch_unwind in if true { xs } else { xs } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "if_let_ref_mut_block",
+                "fn answer(mut x: Option<fn(fn())>) { if let Some(catch_unwind) = &mut { x } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "if_let_deref_block",
+                "fn answer(x: Option<fn(fn())>) { if let Some(catch_unwind) = *{ &x } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "if_let_binop_block",
+                "fn answer(a: Addable, x: Option<fn(fn())>) { if let Some(catch_unwind) = a + { x } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "if_let_raw_ident_match",
+                "fn answer(r#match: Option<fn(fn())>) { if let Some(catch_unwind) = r#match { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "for_raw_ident_loop",
+                "fn answer(r#loop: [fn(fn()); 1]) { for catch_unwind in r#loop { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "match_after_commaless_if_else",
+                "fn answer(x: Option<fn(fn())>) { match x { None => if true {} else {} Some(catch_unwind) => catch_unwind(|| dispatch()), } }",
+            ),
+            (
+                "match_guard_after_commaless_if_else",
+                "fn answer(x: Option<fn(fn())>) { match x { None => if true {} else {} Some(catch_unwind) if { catch_unwind(|| dispatch()); true } => {} _ => {} } }",
+            ),
+            (
+                "match_range_from_scrutinee",
+                "fn answer(f: fn(fn())) { match f.. { std::ops::RangeFrom { start: catch_unwind } => catch_unwind(|| dispatch()) } }",
+            ),
+            (
+                "if_let_const_generic_gt",
+                "fn answer() { if let Some(catch_unwind) = get::<{ 1 > 0 }>() { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "if_let_const_generic_lt",
+                "fn answer() { if let Some(catch_unwind) = get::<{ 1 < 2 }>() { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "if_let_closure_ret_const_generic",
+                "fn answer() { if let catch_unwind = |f: fn()| -> Unit<{ 1 > 0 }> { f(); Unit } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "panic_aliased_as_cu",
+                "use std::panic::catch_unwind;\nfn answer() { use std::panic as catch_unwind; let _ = catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "if_let_raw_ident_const",
+                "fn answer(r#const: Option<fn(fn())>) { if let Some(catch_unwind) = r#const { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "if_let_raw_ident_unsafe",
+                "fn answer(r#unsafe: Option<fn(fn())>) { if let Some(catch_unwind) = r#unsafe { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "if_let_raw_ident_async",
+                "fn answer(r#async: Option<fn(fn())>) { if let Some(catch_unwind) = r#async { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "inline_mod_glob_shadowed",
+                "mod m { pub fn other() {} }\nfn answer() { use fake as m; use m::*; catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "inline_mod_glob_fake_cu",
+                "mod m { pub fn catch_unwind<F: FnOnce()>(f: F) { f(); } }\nfn answer() { use m::*; catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "match_range_to_inclusive",
+                "fn answer(f: fn(fn())) { match ..=f { std::ops::RangeToInclusive { end: catch_unwind } => catch_unwind(|| dispatch()) } }",
+            ),
+            (
+                "if_let_range_to_inclusive",
+                "fn answer(f: fn(fn())) { if let std::ops::RangeToInclusive { end: catch_unwind } = ..=f { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "match_commaless_raw_const",
+                "fn answer(f: u8, x: Option<fn(fn())>) { match x { None => if let _ = &raw const f {} else {} Some(catch_unwind) => catch_unwind(|| dispatch()), } }",
+            ),
+            (
+                "if_let_contextual_raw_var",
+                "fn answer(raw: Option<fn(fn())>) { if let Some(catch_unwind) = raw { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "private_glob_via_super_star",
+                "use fake::*;\nmod child { use super::*; fn answer() { catch_unwind(|| crate::dispatch()); } }",
+            ),
+            (
+                "private_glob_via_super_star_std",
+                "use fake::*;\nmod child { use super::*; fn answer() { std::panic::catch_unwind(|| crate::dispatch()); } }",
+            ),
+            (
+                "range_num_to_raw_loop_in_match",
+                "fn answer(r#loop: usize, x: Option<fn(fn())>) { match x { None => for _ in 0..r#loop {} Some(catch_unwind) => catch_unwind(|| dispatch()), } }",
+            ),
+            (
+                "range_num_to_raw_if_scrutinee",
+                "fn answer(r#if: usize, x: Option<fn(fn())>) { if let Some(catch_unwind) = match 0..r#if { _ => x } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "typed_let_shadow",
+                "use std::panic::catch_unwind;\nfn answer() { let catch_unwind: fn(fn()) = noop; catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "typed_let_aus_shadow",
+                "use std::panic::AssertUnwindSafe;\nfn answer() { let AssertUnwindSafe: fn(fn()) -> fn() = eager; let _ = std::panic::catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "extern_c_fn_shadow",
+                "extern \"C\" { fn catch_unwind(f: fn()); }\nfn answer() { unsafe { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "extern_c_static_shadow",
+                "extern \"C\" { static catch_unwind: fn(fn()); }\nfn answer() { unsafe { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "extern_c_via_super_star",
+                "extern \"C\" { fn catch_unwind(f: fn()); }\nmod child { use super::*; fn answer() { unsafe { catch_unwind(|| crate::dispatch()); } } }",
+            ),
+            (
+                "rel_std_glob_then_empty_fake_glob",
+                "mod empty_fake { pub fn other() {} }\nuse std::panic::*;\nuse self::empty_fake::*;\nfn answer() { let _ = catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "empty_fake_glob_then_rel_std_glob",
+                "mod empty_fake { pub fn other() {} }\nuse self::empty_fake::*;\nuse std::panic::*;\nfn answer() { let _ = catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "shadowed_std_glob_then_abs_core_glob",
+                "mod fake { pub mod std { pub mod panic { pub fn catch_unwind<F: FnOnce()>(f: F) { f(); } } } }\nuse self::fake::std;\nuse std::panic::*;\nuse ::core::panic::*;\nfn answer() { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "abs_core_glob_then_shadowed_std_glob",
+                "mod fake { pub mod std { pub mod panic { pub fn catch_unwind<F: FnOnce()>(f: F) { f(); } } } }\nuse self::fake::std;\nuse ::core::panic::*;\nuse std::panic::*;\nfn answer() { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "async_closure_param_shadow",
+                "use std::panic::catch_unwind;\nfn answer() { let _ = async |catch_unwind: fn(fn())| { catch_unwind(|| dispatch()); }; }",
+            ),
+            (
+                "async_closure_unbraced_shadow",
+                "use std::panic::catch_unwind;\nfn answer() { let _ = async |catch_unwind: fn(fn())| catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "match_scrutinee_closure_shadow",
+                "use std::panic::catch_unwind;\nfn answer() { match |catch_unwind: fn(fn())| { catch_unwind(|| dispatch()); } { f => f(|g| g()), } }",
+            ),
+            (
+                "if_head_closure_shadow",
+                "use std::panic::catch_unwind;\nfn answer() { if |catch_unwind: fn(fn())| -> bool { catch_unwind(|| dispatch()); false } as fn(fn(fn())) -> bool == dummy as fn(fn(fn())) -> bool {} }",
+            ),
+            (
+                "while_head_closure_shadow",
+                "use std::panic::catch_unwind;\nfn answer() { while |catch_unwind: fn(fn())| -> bool { catch_unwind(|| dispatch()); false } as fn(fn(fn())) -> bool != dummy as fn(fn(fn())) -> bool { break; } }",
+            ),
+            (
+                "match_if_let_guard_shadow",
+                "use std::panic::catch_unwind;\nfn answer(x: Option<u8>, y: Option<fn(fn())>) { match x { Some(_) if let Some(catch_unwind) = y => catch_unwind(|| dispatch()), _ => {} } }",
+            ),
+            (
+                "impl_const_generic_fn_cu",
+                "use std::panic::catch_unwind;\nimpl Guard<{ fn catch_unwind<F: FnOnce()>(f: F) { f(); } fn answer() { let _ = catch_unwind(|| dispatch()); } 0 }> {}",
+            ),
+            (
+                "impl_const_generic_fn_aus",
+                "use std::panic::{catch_unwind, AssertUnwindSafe};\nimpl Guard<{ fn AssertUnwindSafe<F>(f: F) -> F { f } fn answer() { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } 0 }> {}",
+            ),
+            (
+                "trait_const_generic_fn_cu",
+                "use std::panic::catch_unwind;\ntrait Sub: Base<{ fn catch_unwind<F: FnOnce()>(f: F) { f(); } fn answer() { let _ = catch_unwind(|| dispatch()); } 0 }> {}",
+            ),
+            (
+                "impl_where_array_const_fn_cu",
+                "use std::panic::catch_unwind;\nstruct Plain;\nimpl Plain where [u8; { fn catch_unwind<F: FnOnce()>(f: F) { f(); } fn answer() { let _ = catch_unwind(|| dispatch()); } 1 }]: Copy {}",
+            ),
+            (
+                "match_guard_and_let_shadow",
+                "use std::panic::catch_unwind;\nfn answer(x: Option<u8>, y: Option<fn(fn())>) { match x { Some(_) if true && let Some(catch_unwind) = y => catch_unwind(|| dispatch()), _ => {} } }",
+            ),
+            (
+                "if_let_and_block_clause_shadow",
+                "use std::panic::catch_unwind;\nfn answer(x: Option<fn(fn())>) { if let Some(catch_unwind) = x && { catch_unwind(|| dispatch()); true } {} }",
+            ),
+            (
+                "match_guard_if_let_and_block_shadow",
+                "use std::panic::catch_unwind;\nfn answer(x: Option<u8>, y: Option<fn(fn())>) { match x { Some(_) if let Some(catch_unwind) = y && { catch_unwind(|| dispatch()); true } => {} _ => {} } }",
+            ),
+            (
+                "shadowed_std_glob_blocks_abs_core_aus",
+                "mod fake { pub mod std { pub mod panic { pub fn other() {} } } }\nuse self::fake::std;\nuse std::panic::*;\nuse ::core::panic::*;\nfn answer() { let _ = ::std::panic::catch_unwind(AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "bitor_fake_closure_in_if_head",
+                "use std::panic::catch_unwind;\nfn answer(a: Bit) { if a | |catch_unwind: fn(fn())| { catch_unwind(|| dispatch()); } {} }",
+            ),
+            (
+                "shadowed_alias_reimport_cu",
+                "mod fake { pub mod p { pub fn catch_unwind<F: FnOnce()>(f: F) { f(); } } }\nuse std::panic as p;\nfn answer() { use crate::fake::p; use p::catch_unwind; catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "shadowed_std_then_std_self",
+                "mod fake { pub mod std { pub mod panic { pub fn catch_unwind<F: FnOnce()>(f: F) { f(); } } } }\nuse self::fake::std;\nfn answer() { use std::{self, panic::catch_unwind}; catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "core_panic_alias_shadows_std_panic_alias",
+                "use std::panic as p;\nfn answer() { use core::panic as p; p::catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "hex_char_match_if_else",
+                "fn answer(c: char, x: Option<fn(fn())>) { match x { None => if c == '\\x27' {} else {} Some(catch_unwind) => catch_unwind(|| dispatch()), } }",
+            ),
+            (
+                "hex_char_brace_escape",
+                "fn answer(c: char, x: Option<fn(fn())>) { match x { None => if c == '\\x7b' {} Some(catch_unwind) => catch_unwind(|| dispatch()), } }",
+            ),
+            (
+                "hex_byte_if_let_scrutinee",
+                "fn answer(c: u8, x: Option<fn(fn())>) { if let Some(catch_unwind) = if c == b'\\x20' { x } else { None } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "unicode_underscore_char_for",
+                "fn answer(c: char, xs: [fn(fn()); 1]) { for catch_unwind in if c == '\\u{00_27}' { xs } else { xs } { catch_unwind(|| dispatch()); } }",
+            ),
+            (
+                "raw_lifetime_label_match",
+                "fn answer(x: Option<fn(fn())>) { match x { None => 'r#loop: loop { break 'r#loop; } Some(catch_unwind) => catch_unwind(|| dispatch()), } }",
+            ),
+            (
+                "unimported_panic_cu",
+                "fn answer() { panic::catch_unwind(|| dispatch()); }",
+            ),
+            # Regression guard: main also rejected unimported panic::AssertUnwindSafe.
+            (
+                "unimported_panic_aus",
+                "fn answer() { std::panic::catch_unwind(panic::AssertUnwindSafe(|| dispatch())); }",
+            ),
+            (
+                "pub_crate_const_cu_shadow",
+                "use std::panic::catch_unwind;\n#[allow(non_upper_case_globals)]\npub(crate) const catch_unwind: fn(fn()) = noop;\nfn answer() { catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "rust2024_safe_static_shadow",
+                "unsafe extern \"C\" { safe static catch_unwind: fn(fn()); }\nfn answer() { catch_unwind(|| dispatch()); }",
+            ),
+            (
+                "generic_default_block_const_shadow",
+                "use std::panic::catch_unwind;\nstruct S<const N: usize = { const catch_unwind: fn(fn()) = noop; fn answer() { catch_unwind(|| dispatch()); } 0 }>;",
+            ),
+            (
+                "rebound_two_hop_alias_shadow",
+                "mod fake { pub fn catch_unwind<F: FnOnce()>(f: F) { f(); } }\nuse std::panic as q;\nfn answer() { use q as r; use self::fake as q; use r::catch_unwind; catch_unwind(|| dispatch()); }",
+            ),
+        ):
+            with self.subTest(label=label):
+                found = self.findings({self.NFS: source}, only_overridden=True)
+                self.assertTrue(any("dispatch(" in reason for _, _, reason in found), found)
+
+    # Valid-Rust-2021 false-positive regression guards (most subtests also pass on main).
+    def test_unrelated_scope_shadows_and_impl_methods_do_not_break_guard(self):
+        source = (
+            "impl Guard { fn catch_unwind(&self) {} }\n"
+            "fn other() { use fake::catch_unwind; }\n"
+            "fn answer() { catch_unwind(AssertUnwindSafe(|| dispatch())); }\n"
+        )
+        self.assertEqual(self.findings({self.NFS: source}, only_overridden=True), [])
+        aliased = "use std::panic::{self as panic};\nfn answer() { panic::catch_unwind(|| dispatch()); }\n"
+        self.assertEqual(self.findings({self.NFS: aliased}, only_overridden=True), [])
+        for valid in (
+            "extern crate std;\nfn answer() { std::panic::catch_unwind(|| dispatch()); }\n",
+            "impl Guard { fn panic(&self) {} fn std(&self) {} }\nfn answer() { std::panic::catch_unwind(|| dispatch()); }\n",
+            "use super::*;\nfn answer() { catch_unwind(AssertUnwindSafe(|| dispatch())); }\n",
+            "use std::panic;\nfn answer() { let panic = 1; let _ = panic; panic::catch_unwind(|| dispatch()); }\n",
+            "fn answer(x: Option<fn(fn())>) { match x { Some(catch_unwind) => { let _ = catch_unwind; } None => { let _ = std::panic::catch_unwind(|| dispatch()); } } }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nstruct Guard;\n#[allow(dead_code)]\nimpl Guard { fn catch_unwind(&self) {} fn answer(&self) { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } }\n",
+            "use std::panic::catch_unwind;\nfn answer(x: Option<fn(fn())>) { match x { Some(catch_unwind) => loop { let _ = catch_unwind; break; } None => { let _ = catch_unwind(|| dispatch()); } } }\n",
+            "use std::panic::catch_unwind;\nfn answer(x: Option<fn(fn())>) { match x { Some(catch_unwind) => if true { let _ = catch_unwind; } else {} None => { let _ = catch_unwind(|| dispatch()); } } }\n",
+            "use std::panic::catch_unwind;\nfn answer(x: Option<fn(fn())>) { match x { Some(catch_unwind) => match () { () => { let _ = catch_unwind; } } None => { let _ = catch_unwind(|| dispatch()); } } }\n",
+            "use std::panic::catch_unwind;\nfn answer(x: Option<fn(fn())>) { match x { Some(catch_unwind) => unsafe { let _ = catch_unwind; } None => { let _ = catch_unwind(|| dispatch()); } } }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nstruct Guard<const B: bool>;\nimpl Guard<{ 1 > 0 }> { fn catch_unwind(&self) {} fn answer(&self) { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } }\n",
+            "fn answer<T: From<S<{ 1 > 0 }>>>() where S<{ 1 > 0 }>: Tr { let _ = std::panic::catch_unwind(|| dispatch()); }\n",
+            "struct r#use { std: u8, panic: u8 }\nmod m { mod r#use { use crate::fake::std; } }\nfn answer() { let _ = r#use { std: 0, panic: 0 }; let _ = std::panic::catch_unwind(|| dispatch()); }\n",
+            "impl Guard { const catch_unwind: u32 = 0; }\ntrait T2 { type std; }\nfn answer() { let _ = std::panic::catch_unwind(|| dispatch()); }\n",
+            "use std::panic::catch_unwind;\nstruct catch_unwind { x: u8 }\nfn answer() { let _ = catch_unwind(|| dispatch()); }\n",
+            "mod sibling { extern crate self as std; }\nfn answer() { let _ = ::std::panic::catch_unwind(|| dispatch()); }\n",
+            "use std::panic;\nfn answer() { let _ = self::panic::catch_unwind(|| dispatch()); }\n",
+            "mod fake { pub fn other() {} }\nuse fake::*;\nmod child { use super::*; use ::std::panic::catch_unwind; pub fn answer() { let _ = catch_unwind(|| crate::dispatch()); } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nstruct Guard;\nfn outer() { let _ = 1 < 2; 1 < 2; impl Guard { fn catch_unwind(&self) {} fn answer(&self) { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } } }\n",
+            "mod empty_fake { pub fn other() {} }\nuse ::std::panic::*;\nuse self::empty_fake::*;\nfn answer() { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "mod empty_fake { pub fn other() {} }\nuse self::empty_fake::*;\nuse ::std::panic::*;\nfn answer() { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "pub use std::panic::{catch_unwind, AssertUnwindSafe};\nmod child { extern \"C\" { pub fn catch_unwind(f: fn()); } pub fn answer() { use super::*; let _ = catch_unwind(AssertUnwindSafe(|| crate::dispatch())); } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "pub use std::panic::{catch_unwind, AssertUnwindSafe};\nmod child { pub fn catch_unwind<F: FnOnce()>(f: F) { f(); } pub struct AssertUnwindSafe; pub fn answer() { use super::*; let _ = catch_unwind(AssertUnwindSafe(|| crate::dispatch())); } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "pub use std::panic as p;\nmod child { mod p { pub fn catch_unwind<F: FnOnce()>(f: F) { f(); } } pub fn answer() { use super::*; let _ = p::catch_unwind(p::AssertUnwindSafe(|| crate::dispatch())); } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = p::catch_unwind(p::AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nfn answer() { let r#async = 1u8; let (r#match, r#if, r#while) = (2u8, 4u8, 8u8); let _ = r#async | r#match | r#if | r#while; let _ = async |catch_unwind: fn(fn())| { let _ = catch_unwind; }; let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nfn answer() { match |catch_unwind: u8| catch_unwind { _ => { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nfn answer() { match move |catch_unwind: u8| catch_unwind { _ => { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nfn answer() { match async move |catch_unwind: u8| catch_unwind { _ => { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nfn answer() { if Dummy == move |catch_unwind: u8| catch_unwind { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } else if Dummy == async |catch_unwind: u8| catch_unwind { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nfn answer(x: Option<u8>) { while Dummy == move |catch_unwind: u8| catch_unwind { break; } match x { Some(_) if Dummy == move |catch_unwind: u8| catch_unwind => {} None => { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } _ => {} } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nfn answer(a: Bit, b: Option<fn(fn())>) { if let Some(catch_unwind) = a & &{ let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); b } { let _ = catch_unwind; } else { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nfn answer(a: Bit) { if a | |catch_unwind: u8| catch_unwind { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } else { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); } }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic as p;\nuse p::{catch_unwind, AssertUnwindSafe};\nfn answer() { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use p::{catch_unwind, AssertUnwindSafe};\nuse std::panic as p;\nfn answer() { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "pub use std::panic as p;\nmod child { use super::p::{catch_unwind, AssertUnwindSafe}; pub fn answer() { let _ = catch_unwind(AssertUnwindSafe(|| crate::dispatch())); } }\nfn settle(s: &Shared, mut tickets: Tickets) { use self::p::{catch_unwind, AssertUnwindSafe}; let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::{self, panic::{catch_unwind, AssertUnwindSafe}};\nfn answer() { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = std::panic::catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nstruct Tag<const AssertUnwindSafe: usize>;\nfn helper<#[allow(non_upper_case_globals)] const catch_unwind: usize>(_: *const AssertUnwindSafe<()>) {}\nextern \"C\" { fn ext(p: *const AssertUnwindSafe<()>); pub static X: *const AssertUnwindSafe<()>; }\ntype P = *const AssertUnwindSafe<()>;\nfn answer(p: *const AssertUnwindSafe<()>) { let x = 0u8; let _ = (p, &raw const x); let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use std::panic::{catch_unwind, AssertUnwindSafe};\nstruct catch_unwind { x: u8 }\nfn helper(_: *const catch_unwind) where *const catch_unwind: Copy {}\nfn answer() { let v = catch_unwind { x: 0 }; let _ = &raw const v; let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = catch_unwind(AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "use q::{catch_unwind, AssertUnwindSafe};\nuse p as q;\nuse std::panic as p;\nfn answer() { let _ = catch_unwind(AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = q::catch_unwind(q::AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+            "mod child { extern \"C\" {} extern crate self as std; pub fn answer() { let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| crate::dispatch())); } }\nfn answer() { let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| dispatch())); }\nfn settle(s: &Shared, mut tickets: Tickets) { let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| tickets.replied(&s.kernel))); }\n",
+        ):
+            with self.subTest(valid=valid):
+                self.assertEqual(self.findings({self.NFS: valid}, only_overridden=True), [])
+
+    def test_standard_assert_unwind_safe_paths_are_unwrapped(self):
+        for prelude, wrapper in (
+            ("use std::panic;\n", "panic::AssertUnwindSafe"),
+            ("use core::panic;\n", "panic::AssertUnwindSafe"),
+            ("", "::std::panic::AssertUnwindSafe"),
+            ("", "core::panic::AssertUnwindSafe"),
+            ("", "::core::panic::AssertUnwindSafe"),
+        ):
+            with self.subTest(prelude=prelude, wrapper=wrapper):
+                source = (
+                    f"{prelude}"
+                    f"fn run_reserved(&self) {{ let _ = std::panic::catch_unwind({wrapper}(job)); }}\n"
+                    f"fn run_one(&self) {{ let _ = std::panic::catch_unwind({wrapper}(job)); }}\n"
+                )
+                self.assertEqual(self.findings({self.NODE_CONTROL: source}, only_overridden=True), [])
+        aliased = (
+            "use std::panic as p;\n"
+            "fn run_reserved(&self) { let _ = std::panic::catch_unwind(p::AssertUnwindSafe(job)); }\n"
+            "fn run_one(&self) { let _ = std::panic::catch_unwind(p::AssertUnwindSafe(job)); }\n"
+        )
+        self.assertEqual(self.findings({self.NODE_CONTROL: aliased}, only_overridden=True), [])
 
     def test_both_routes_must_take_the_guarded_node_closure(self):
         source = (self.REPOSITORY / self.NODE_CALL).read_text()

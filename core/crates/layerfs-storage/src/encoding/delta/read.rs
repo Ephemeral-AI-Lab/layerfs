@@ -392,13 +392,13 @@ impl<'a> Resolver<'a> {
         // The body is charged here, where it is fetched, and not inferred later
         // from the cache: the walk now reads it, so a decode that follows is a
         // cache hit and would otherwise report a read that never happened.
-        let (_, fetched) = group_of(self.caches.packs, self.connection, location)?;
+        let (selected, fetched) = group_of(self.caches.packs, self.connection, location)?;
         if fetched {
             self.packs_read = self.packs_read.saturating_add(1);
         }
-        stored_base(
+        selected_base(
             self.connection,
-            self.caches.packs,
+            selected,
             self.groups,
             self.workspace,
             &mut self.counters.group_decodes,
@@ -673,15 +673,15 @@ pub fn stored_edge(
     group_decodes: &mut u64,
     location: &ObjectLocation,
 ) -> StorageResult<ChainEdge> {
-    let base = stored_base(
+    let (selected, _) = group_of(packs, connection, location)?;
+    let base = selected_base(
         connection,
-        packs,
+        selected,
         groups,
         workspace,
         group_decodes,
         location,
     )?;
-    let (selected, _) = group_of(packs, connection, location)?;
     Ok(ChainEdge {
         base,
         width: selected_record_width(selected, location)?,
@@ -712,6 +712,24 @@ pub fn stored_base(
     location: &ObjectLocation,
 ) -> StorageResult<Option<ObjectId>> {
     let (selected, _) = group_of(packs, connection, location)?;
+    selected_base(
+        connection,
+        selected,
+        groups,
+        workspace,
+        group_decodes,
+        location,
+    )
+}
+
+fn selected_base(
+    connection: &dyn Source,
+    selected: crate::encoding::GroupSlice<'_>,
+    groups: &mut GroupCache,
+    workspace: &mut DecompressionWorkspace,
+    group_decodes: &mut u64,
+    location: &ObjectLocation,
+) -> StorageResult<Option<ObjectId>> {
     let crate::encoding::GroupSlice {
         header,
         view,
@@ -843,11 +861,8 @@ fn group_of<'b>(
     location: &ObjectLocation,
 ) -> StorageResult<(crate::encoding::GroupSlice<'b>, bool)> {
     connection.prefetch_chain(location, packs)?;
-    let (fetched, _) =
-        packs.acquire_groups(connection, location.pack_id, &[location.group_number])?;
-    let selected = packs
-        .group(connection, location.pack_id, location.group_number)?
-        .ok_or(StorageError::Integrity("encoded group cache"))?;
+    let (selected, fetched, _) =
+        packs.select_group(connection, location.pack_id, location.group_number)?;
     Ok((selected, fetched))
 }
 

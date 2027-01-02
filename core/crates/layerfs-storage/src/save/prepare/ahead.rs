@@ -1,4 +1,4 @@
-//! FULL records of one membership slice's new objects, encoded on worker
+//! FULL records of one membership slice's new payloads, encoded on worker
 //! threads while the Save thread admits the slice (#342).
 //!
 //! Selection prepares the FULL record of every object it admits, so encoding
@@ -75,14 +75,16 @@ fn workers() -> usize {
         .clamp(1, 8)
 }
 
-/// The fewest canonical bytes of new objects for which a slice is offered to
+/// The fewest canonical bytes of new payloads for which a slice is offered to
 /// the workers. Each worker readies an encode region before it claims an
 /// object, about 25 ms of CPU over eight workers for a small file write.
 /// Measured with and without the workers (#1440), below this they save no time
 /// for one file, and about 5 ms for a Commit of 100 small files; from 1 MiB of
 /// text they save more, growing with the size. The bound is per slice: a slice
-/// of a wave's 512 objects, each under 1 KiB, stays under it however large the
-/// Commit, and a Commit of 10,000 such files took as long either way.
+/// of a Commit's wave, 512 objects, each under 1 KiB, stays under it however
+/// large the Commit, and a Commit of 10,000 such files took as long either way.
+/// An import's wave may have 3,500 objects (`IMPORT_BATCH_OBJECTS`), so its
+/// slices of small files pass the bound and go to the workers.
 const MIN_BYTES: usize = 512 * 1024;
 
 /// The process's encode workers, started at the first slice offered to them.
@@ -586,14 +588,18 @@ fn with_workers<R>(
 }
 
 impl State<'_> {
-    /// The objects of `objects[slice]` that admission may select FULL: new
-    /// to the Store and to this Save, first in the slice, and not a pooled
-    /// leaf. Indexes into `objects`.
+    /// New payloads in slice order. Ordinary records only copy bytes,
+    /// but chunk trials also need the slots of new file boundaries.
     fn ahead_todo(&self, objects: &[FinalizedObject], slice: Range<usize>) -> Vec<usize> {
         let fetch = &self.storage.source;
         let mut seen = BTreeSet::new();
         slice
-            .filter(|&at| objects[at].role() != ObjectRole::InodeLeaf)
+            .filter(|&at| {
+                matches!(
+                    objects[at].role(),
+                    ObjectRole::WholeFile | ObjectRole::Chunk | ObjectRole::FileState
+                )
+            })
             .filter(|&at| seen.insert(objects[at].id()))
             .filter(|&at| !self.packer.holds(objects[at].id()))
             .filter(|&at| self.deferred.canonical(objects[at].id()).is_none())
@@ -602,7 +608,7 @@ impl State<'_> {
     }
 
     /// Runs `admit` over the slice `objects[slice]` while workers encode its
-    /// FULL records ahead (`take_ahead`), when it has at least two of them
+    /// payloads ahead (`take_ahead`), when it has at least two of them
     /// and [`MIN_BYTES`].
     pub(crate) fn with_encode_ahead(
         &mut self,
@@ -611,8 +617,12 @@ impl State<'_> {
         admit: impl FnOnce(&mut Self) -> StorageResult<()>,
     ) -> StorageResult<()> {
         let todo = self.ahead_todo(objects, slice);
-        let bytes: usize = todo.iter().map(|&at| objects[at].canonical().len()).sum();
-        let pool = (todo.len() >= 2 && bytes >= MIN_BYTES).then(Pool::process);
+        let (count, bytes) = todo
+            .iter()
+            .map(|&at| &objects[at])
+            .filter(|o| o.role() != ObjectRole::FileState)
+            .fold((0, 0), |(n, bytes), o| (n + 1, bytes + o.canonical().len()));
+        let pool = (count >= 2 && bytes >= MIN_BYTES).then(Pool::process);
         let capacities = self.storage.capacities();
         let result = with_workers(pool, objects, todo, capacities, |shared| {
             self.ahead = shared.cloned();

@@ -3,7 +3,6 @@ use super::connection::SqlWork;
 use super::rows;
 use super::statement_work;
 use crate::backend::error::{BackendError, OutcomeError};
-use crate::backend::seam::Record;
 use rusqlite::{CachedStatement, Connection, StatementStatus};
 use std::{
     cell::{Cell, RefCell},
@@ -53,15 +52,6 @@ impl<'a> Prepared<'a> {
             work.commit_ns += elapsed;
         }
     }
-    pub(crate) fn borrowed(
-        &mut self,
-        values: &[&dyn rusqlite::ToSql],
-        bytes: u64,
-    ) -> Result<Vec<Record>, BackendError> {
-        self.mapped(values, bytes, 0, |row| {
-            rows::record(row, row.as_ref().column_count())
-        })
-    }
     pub(crate) fn mapped<T>(
         &mut self,
         values: &[&dyn rusqlite::ToSql],
@@ -70,15 +60,6 @@ impl<'a> Prepared<'a> {
         decode: impl FnMut(&rusqlite::Row<'_>) -> Result<T, BackendError>,
     ) -> Result<Vec<T>, BackendError> {
         self.mapped_result(values, bytes, capacity, decode)
-    }
-
-    /// SQLite classifies the statement as read-only. The owning read helper
-    /// separately requires autocommit before and after the closed SELECT.
-    pub(crate) fn readonly(&self) -> bool {
-        self.statement
-            .as_ref()
-            .expect("live statement lease")
-            .readonly()
     }
 
     /// Typed decoding may report the caller's definite refusal without losing

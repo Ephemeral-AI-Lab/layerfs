@@ -59,7 +59,7 @@ pub const CLOCK: Stamp = (i64::MAX, 0);
 pub const HISTORY: u16 = 32;
 
 /// The Store of `fixture` as the product opens it.
-fn opened(fixture: &installed::Fixture) -> Arc<Store> {
+pub(crate) fn opened(fixture: &installed::Fixture) -> Arc<Store> {
     open_store(
         fixture.config.clone(),
         installed::BINDING,

@@ -14,7 +14,7 @@
   and T-G60 extended them to mark, copy, verify and rename, so
   `sqlite_compact_crash` now has 23 crash tests (9 real-process SIGKILL arms and the
   child placeholder), not the 13-test T12.3c snapshot; the binary also runs one
-  lifecycle guard (`unfinished_init_or_merge_rows_refuse_compaction`), which
+  lifecycle guard (`unfinished_merge_rows_refuse_compaction_and_import_rows_do_not`), which
   is not a crash arm. Those arms still kill a
   re-executed test child, so T-G65 added
   `api/crates/layerfs-cli/tests/store_process/compact_kill.rs`: 8 SIGKILL
@@ -264,11 +264,11 @@ render; the runner asserts the raw `phase=compact` line and its coarse
   (WAL/OFF), `CARGO_TARGET_DIR=/tmp/target-t123c`.
 - Verified here: `sqlite_compact` `matrix` (1 test); the persistence suites
   `sqlite_compact` (47), `sqlite_compact_crash` (24),
-  `sqlite_compact_fixtures` (1), `admission` (32), `path_removal` (4),
+  `sqlite_compact_fixtures` (1), `admission` (33), `path_removal` (4),
   `branch_removal` (7), `project_delete` (4), `epoch_fence` (7),
   `gc_backfill` (5), `kept_objects` (11); the Store-service path suites
   `sdk_path_merge_removal` (7), `sdk_mount_bind_failure` (1),
-  `sdk_path_whiteouts` (10), `sdk_path_hidden_semantics` (4),
+  `sdk_path_whiteouts` (10), `sdk_path_hidden_semantics` (5),
   `sdk_path_removal` (5); and the `layerfs-control
   project_delete_worker` (19), the `layerfs-store
   project_delete` (38), `compact_report_status` (10) and the

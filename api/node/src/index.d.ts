@@ -871,7 +871,7 @@ export interface StoreFamily {
   compact(store: string, options?: StoreCompactOptions): Promise<Result>;
   /** bring an older Store to the latest format, in place */
   upgrade(store: string, options?: StoreUpgradeOptions): Promise<Result>;
-  /** list, preview, settle, release, settle_legacy or audit a Branch's holders (operator) */
+  /** list, preview, drop or audit a Branch's holders (operator) */
   repair_mount_holders(project: string, branch: string, action: string, options?: StoreRepairMountHoldersOptions): Promise<Result>;
   /** a Store and its projects, from the records */
   tree(store: string, options?: StoreTreeOptions): Promise<Result>;

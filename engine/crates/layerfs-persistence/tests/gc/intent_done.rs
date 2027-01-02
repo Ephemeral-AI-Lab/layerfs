@@ -101,73 +101,62 @@ fn the_done_audit_reads_oldest_first_in_bounded_pages() {
     assert_eq!(clamped.limit, layerfs_history::MAXIMUM_AUDIT_PAGE);
 }
 
-/// The operator release is the writer of the retained row: the owning mount
-/// keeps its op, its place and its phase, loses its owner columns, and gains
-/// the action/operator/op evidence. A second release finds no live row and
-/// invents no second audit row.
 #[test]
-fn release_retains_the_operator_audit_row_and_clears_the_owner() {
-    let temp = Temp::new("gc-done-audit-release");
+fn drop_rechecks_the_current_holder_and_creates_no_audit() {
+    let temp = Temp::new("gc-drop-holder");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
-    let mounted = GcIntent::shared(
-        op(20),
-        GcIntentKind::Mount,
-        GcScopeKind::Branch,
-        branch.as_slice(),
-    )
-    .in_project(stack(1).as_slice())
-    .named(Some("proj"), Some("work"))
-    .placed(Some([20; 32]), Some("box"), Some("box"))
-    .owned(Some("pid:1@0"), Some("boot:1"))
-    .with_phase(Some("bind"))
-    .authorized(PlaceAuthority {
-        machine_incarnation: Some("worker:1".to_owned()),
-        sandbox_generation: Some("generation:1".to_owned()),
-    });
-    history.gc_register(&mounted).unwrap();
-    history.gc_mark_uncertain(&op(20)).unwrap();
-
-    let evidence = "action=release;operator=alice;op=14141414141414141414141414141414";
-    assert!(history.gc_release_done(&op(20), evidence).unwrap());
-    // The row is gone from the live read and from a second release.
-    assert!(history
-        .gc_intents(GcScopeKind::Branch, branch.as_slice())
-        .unwrap()
-        .is_empty());
-    assert!(!history
-        .gc_release_done(&op(20), evidence)
-        .expect("an absent row is not an error"));
-
-    let page = history.gc_done_intents(0, 10).unwrap();
-    assert_eq!(page.items.len(), 1, "{page:?}");
-    let row = &page.items[0];
-    assert_eq!(row.op_id, op(20));
-    assert_eq!(row.kind, GcIntentKind::Mount);
-    assert_eq!(row.scope_kind, GcScopeKind::Branch);
-    assert_eq!(row.scope_id.as_slice(), branch.as_slice());
-    assert_eq!(row.project.as_deref(), Some("proj"));
-    assert_eq!(row.branch.as_deref(), Some("work"));
-    assert_eq!(row.machine.as_deref(), Some("box"));
-    assert_eq!(row.sandbox.as_deref(), Some("box"));
-    assert_eq!(row.phase.as_deref(), Some("bind"));
-    assert_eq!(row.evidence.as_deref(), Some(evidence));
-    assert!(row.updated_ms > 0);
-
-    // The cleared owner key no longer blocks the same owner and scope.
-    let remounted = GcIntent::shared(
-        op(21),
-        GcIntentKind::Mount,
-        GcScopeKind::Branch,
-        branch.as_slice(),
-    )
-    .in_project(stack(1).as_slice())
-    .named(Some("proj"), Some("work"))
-    .placed(Some([21; 32]), Some("box"), Some("box"))
-    .owned(Some("pid:1@0"), Some("boot:1"));
+    let label = holder(branch, 20);
+    let listed = || {
+        history
+            .gc_intents(GcScopeKind::Branch, branch.as_slice())
+            .unwrap()
+    };
+    assert!(matches!(
+        history.gc_register(&label.clone().uncertain()),
+        Err(layerfs_history::HistoryError::Conflict(_))
+    ));
+    assert!(listed().is_empty());
+    let mut unplaced = label.clone();
+    unplaced.machine = None;
+    unplaced.sandbox = None;
+    unplaced.owner_boot = Some(format!("boot:22:ws:{}", "14".repeat(32)));
+    history.gc_register(&unplaced).unwrap();
+    let old = listed().remove(0);
+    assert!(matches!(
+        history.gc_drop_holder(&old, true),
+        Err(layerfs_history::HistoryError::Busy)
+    ));
+    history.gc_release(&old.op_id).unwrap();
+    history.gc_register(&label).unwrap();
+    let first = listed().remove(0);
+    assert!(matches!(
+        history.gc_drop_holder(&first, false),
+        Err(layerfs_history::HistoryError::Conflict(_))
+    ));
     history
-        .gc_register(&remounted)
-        .expect("the retained row's cleared owner key does not hold");
+        .gc_register(&label.owned(Some("pid:2@0"), Some("boot:22")))
+        .unwrap();
+    assert!(matches!(
+        history.gc_drop_holder(&first, true),
+        Err(layerfs_history::HistoryError::Conflict(_))
+    ));
+    let current = listed().remove(0);
+    let db = rusqlite::Connection::open(temp.join("store.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER keep_label BEFORE DELETE ON gc_intent BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        history.gc_drop_holder(&current, true),
+        Err(layerfs_history::HistoryError::Conflict(_))
+    ));
+    assert_eq!(listed(), [current.clone()]);
+    db.execute_batch("DROP TRIGGER keep_label").unwrap();
+    assert!(history.gc_drop_holder(&current, true).unwrap());
+    assert!(!history.gc_drop_holder(&current, true).unwrap());
+    assert!(listed().is_empty());
+    assert!(audit_page(&history, None, 10).items.is_empty());
 }
 
 #[test]
@@ -330,16 +319,13 @@ fn place_tokens_round_trip_through_evidence_and_live_statements_keep_a_done_row(
 
     // The operator retains the row as `done`; its evidence is the audit text.
     let audit = "action=release;operator=alice;op=28282828282828282828282828282828";
-    assert!(history.gc_release_done(&op(40), audit).unwrap());
+    crate::legacy(&path, &op(40), "done", audit);
     let done = ("done".to_owned(), Some(audit.to_owned()));
     assert_eq!(stored(&path, 40), done);
 
-    // The owner's own release, a late uncertain mark and a retried
-    // registration under the same op id all leave the done row as it was.
+    // Owner release and registration cannot revive a retained row.
     history.gc_release(&op(40)).unwrap();
     assert_eq!(stored(&path, 40), done, "release keeps the done row");
-    history.gc_mark_uncertain(&op(40)).unwrap();
-    assert_eq!(stored(&path, 40), done, "uncertain keeps the done row");
     assert!(matches!(
         history.gc_register(&mounted),
         Err(layerfs_history::HistoryError::Conflict(_))
@@ -364,76 +350,6 @@ fn place_tokens_round_trip_through_evidence_and_live_statements_keep_a_done_row(
     assert_eq!(tokens(&history), (None, None));
 }
 
-/// #783 gap 3: one Branch's retained `done` audit is bounded with no schema
-/// change. A release that retains a row deletes that Branch's oldest done
-/// rows beyond the newest 100 (`DONE_RETAINED`); another Branch's rows and
-/// the Branch's own live and uncertain intents are untouched.
-#[test]
-fn a_release_keeps_at_most_the_newest_done_rows_of_its_branch() {
-    const RETAINED: usize = 100;
-    let temp = Temp::new("gc-done-audit-cap");
-    let history = catalog(&temp);
-    let (_, branch) = project(&history);
-    let path = temp.join("store.sqlite");
-    for body in 1..=RETAINED as u8 {
-        done_row(&path, branch, body, "release", i64::from(body));
-    }
-    // another Branch's done row is not this Branch's to bound
-    let other = branch_id(2);
-    history
-        .fork(&layerfs_history::records::ForkRequest {
-            stack: stack(1),
-            branch: other,
-            name: name("other"),
-            source: layerfs_history::records::ForkSource::Layer(
-                history.layer_stack(stack(1)).unwrap().unwrap().head_layer,
-            ),
-        })
-        .unwrap();
-    done_row(&path, other, 250, "release other", 0);
-    let mounted = GcIntent::shared(
-        op(200),
-        GcIntentKind::Mount,
-        GcScopeKind::Branch,
-        branch.as_slice(),
-    )
-    .in_project(stack(1).as_slice())
-    .named(Some("proj"), Some("work"))
-    .placed(Some([200; 32]), Some("box"), Some("box"))
-    .owned(Some("pid:1@0"), Some("boot:1"));
-    history.gc_register(&mounted).unwrap();
-    assert!(history.gc_mark_uncertain(&op(200)).unwrap());
-    // a live and an uncertain holder of the same Branch, which the cap's
-    // `state = 'done'` never matches
-    history.gc_register(&holder(branch, 201)).unwrap();
-    history.gc_register(&holder(branch, 202)).unwrap();
-    assert!(history.gc_mark_uncertain(&op(202)).unwrap());
-    assert!(history.gc_release_done(&op(200), "release").unwrap());
-
-    // the test rows all record the names proj/work: count by Branch scope
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    let kept = |scope: BranchId| -> Vec<Vec<u8>> {
-        let mut statement = connection
-            .prepare("SELECT op_id FROM gc_intent WHERE state = 'done' AND scope_id = ?1")
-            .unwrap();
-        let rows = statement
-            .query_map([scope.as_slice()], |row| row.get(0))
-            .unwrap();
-        rows.map(Result::unwrap).collect()
-    };
-    let work = kept(branch);
-    assert_eq!(work.len(), RETAINED, "the Branch keeps its newest rows");
-    assert!(!work.contains(&op(1).to_vec()), "the oldest went");
-    assert!(work.contains(&op(2).to_vec()) && work.contains(&op(200).to_vec()));
-    assert_eq!(kept(other).len(), 1, "another Branch's row stays");
-    assert_eq!(stored(&path, 201).0, "live", "the live holder stays");
-    assert_eq!(stored(&path, 202).0, "uncertain", "the uncertain one too");
-    let live = history
-        .gc_intents(GcScopeKind::Branch, branch.as_slice())
-        .unwrap();
-    assert_eq!(live.len(), 2, "{live:?}");
-}
-
 /// A live mount of `proj/work` with its own owner boot, so several can be
 /// held at one Branch at once.
 fn holder(branch: BranchId, body: u8) -> GcIntent {
@@ -447,13 +363,6 @@ fn holder(branch: BranchId, body: u8) -> GcIntent {
     .named(Some("proj"), Some("work"))
     .placed(Some([body; 32]), Some("box"), Some("box"))
     .owned(Some("pid:1@0"), Some(&format!("boot:{body}")))
-}
-
-/// Registers, settles and releases one holder, retaining its `done` row.
-fn release_one(history: &HistoryProvider, branch: BranchId, body: u8) {
-    history.gc_register(&holder(branch, body)).unwrap();
-    assert!(history.gc_mark_uncertain(&op(body)).unwrap());
-    assert!(history.gc_release_done(&op(body), "release").unwrap());
 }
 
 /// Every audit page of `proj/work` of `limit` rows, read from `after`.
@@ -490,10 +399,15 @@ fn a_release_between_audit_pages_neither_skips_nor_repeats_a_row() {
         assert_eq!(page.limit, 10);
         seen.extend(page.items.iter().map(|row| row.op_id));
         pages += 1;
-        // the first two reads are each followed by a release: the cap
-        // deletes the oldest row (already read) and the new row comes last
+        // Simulate historical rows arriving from an older client.
         if pages <= 2 {
-            release_one(&history, branch, 200 + pages);
+            done_row(
+                &path,
+                branch,
+                200 + pages,
+                "release",
+                i64::from(200 + pages),
+            );
         }
         match page.next {
             Some(next) => {
@@ -511,38 +425,6 @@ fn a_release_between_audit_pages_neither_skips_nor_repeats_a_row() {
     let clamped = audit_page(&history, None, u32::MAX);
     assert_eq!(clamped.limit, layerfs_history::MAXIMUM_AUDIT_PAGE);
     assert!(clamped.next.is_none());
-}
-
-/// #784 review: the cap orders by the releasing host's clock only through
-/// the stamp. A release on a host whose clock is behind the Branch's newest
-/// done row (here a full audit stamped an hour ahead) is stamped after that
-/// row: the cap in the same transaction keeps it, and the audit returns it
-/// last.
-#[test]
-fn a_release_stamped_behind_the_newest_row_is_kept_and_listed_last() {
-    let temp = Temp::new("gc-done-audit-clock");
-    let history = catalog(&temp);
-    let (_, branch) = project(&history);
-    let path = temp.join("store.sqlite");
-    let ahead = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-        + 3_600_000;
-    for body in 1..=100u8 {
-        done_row(&path, branch, body, "release", ahead + i64::from(body));
-    }
-    release_one(&history, branch, 200);
-
-    let page = audit_page(&history, None, 1000);
-    assert_eq!(page.items.len(), 100, "the cap keeps the newest 100");
-    let last = page.items.last().unwrap();
-    assert_eq!(last.op_id, op(200), "the new release is retained and last");
-    assert_eq!(last.updated_ms, ahead + 101, "stamped after the newest row");
-    assert!(
-        page.items.iter().all(|row| row.op_id != op(1)),
-        "the oldest row went instead"
-    );
 }
 
 /// #787 review: the audit reads by the recorded project and Branch names,
@@ -578,7 +460,7 @@ fn a_recreated_branch_is_paged_by_its_own_stamps() {
         op_id: last.op_id,
     };
 
-    release_one(&history, branch, 200);
+    done_row(&path, branch, 200, "release", ahead - 1);
     let all = audit_page(&history, None, 10);
     let order: Vec<[u8; 16]> = all.items.iter().map(|row| row.op_id).collect();
     assert_eq!(order, vec![op(200), op(1), op(2), op(3)], "stamp order");

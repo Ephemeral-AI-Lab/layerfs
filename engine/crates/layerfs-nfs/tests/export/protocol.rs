@@ -342,6 +342,75 @@ fn a_fragment_chain_beyond_the_record_bound_is_refused() {
 }
 
 #[test]
+fn an_empty_non_final_fragment_is_refused_while_an_empty_final_one_ends_the_record() {
+    // Empty final fragments remain valid: a zero-byte single-fragment record
+    // and a chain closed by a zero-byte final fragment already passed before
+    // #1841 and stay guarded here.
+    let empty_final = (1u32 << 31).to_be_bytes();
+    assert_eq!(
+        Records::new().read(&mut &empty_final[..]).unwrap(),
+        Some(Vec::new()),
+        "a standalone empty final fragment"
+    );
+    let mut closed_by_empty = 3u32.to_be_bytes().to_vec();
+    closed_by_empty.extend_from_slice(b"abc");
+    closed_by_empty.extend_from_slice(&empty_final);
+    write_record(&mut closed_by_empty, b"next").unwrap();
+    let mut stream = &closed_by_empty[..];
+    let mut records = Records::new();
+    assert_eq!(
+        records.read(&mut stream).unwrap(),
+        Some(b"abc".to_vec()),
+        "a non-empty chain closed by an empty final fragment"
+    );
+    assert_eq!(records.read(&mut stream).unwrap(), Some(b"next".to_vec()));
+
+    // A zero-length non-final fragment (`0x00000000`) makes no progress toward
+    // RECORD_LIMIT and is refused whether it opens the chain, follows a
+    // non-empty fragment, or repeats forever.
+    let mut leading_zero = 0u32.to_be_bytes().to_vec();
+    leading_zero.extend_from_slice(&(2u32 | (1 << 31)).to_be_bytes());
+    leading_zero.extend_from_slice(b"ok");
+    for step in [1, 3, 4, leading_zero.len()] {
+        let mut stream = Pieces {
+            bytes: &leading_zero,
+            step,
+        };
+        let error = Records::new().read(&mut stream).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "leading step={step}"
+        );
+    }
+
+    let mut middle_zero = 3u32.to_be_bytes().to_vec();
+    middle_zero.extend_from_slice(b"abc");
+    middle_zero.extend_from_slice(&0u32.to_be_bytes());
+    middle_zero.extend_from_slice(&(2u32 | (1 << 31)).to_be_bytes());
+    middle_zero.extend_from_slice(b"de");
+    for step in [1, 3, 4, middle_zero.len()] {
+        let mut stream = Pieces {
+            bytes: &middle_zero,
+            step,
+        };
+        let error = Records::new().read(&mut stream).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "middle step={step}"
+        );
+    }
+
+    let error = Records::new().read(&mut io::repeat(0)).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::InvalidData,
+        "endless zero fragments"
+    );
+}
+
+#[test]
 fn an_incomplete_record_is_an_error_not_an_end() {
     // A header cut short: three of its four bytes, then the stream ends.
     let error = Records::new().read(&mut &[0, 0, 0][..]).unwrap_err();

@@ -136,6 +136,22 @@ pub fn decode_hint_block(
     crate::storage::blocks::hints::decode(group, body)
 }
 
+/// Whether a connection to the Store at `url` sends keepalives, after how
+/// long without traffic, and how far apart.
+pub fn postgresql_keepalives(
+    url: &str,
+) -> (bool, std::time::Duration, Option<std::time::Duration>) {
+    use crate::backend::postgresql::session::connection::Connector;
+    let selection = crate::PostgresSelection::new(url, "public");
+    let config = Connector::new(&selection, true).unwrap().config;
+    let idle = config.get_keepalives_idle();
+    (
+        config.get_keepalives(),
+        idle,
+        config.get_keepalives_interval(),
+    )
+}
+
 /// The two-key advisory lock `(class, key)` of the lane barrier of the Store
 /// in `schema` (`session::profile::barrier_key`), so a test can tell its own
 /// Store's barrier from other Stores' in a shared database.

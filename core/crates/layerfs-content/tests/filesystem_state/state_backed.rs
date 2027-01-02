@@ -32,6 +32,7 @@ const CERTIFIED: u32 = CONTEXT + 0x32;
 #[derive(Default)]
 struct Records {
     values: BTreeMap<EditRecordKey, Vec<u8>>,
+    retire: bool,
     calls: usize,
     after_failure: usize,
     terminal: bool,
@@ -72,6 +73,14 @@ impl Records {
     }
 }
 impl IndexedEditBacking for Records {
+    fn release_kinds(&mut self, first: u32, last: u32) -> ContentResult<()> {
+        if self.retire {
+            self.enter()?;
+            self.values
+                .retain(|key, _| !(first..=last).contains(&key.kind));
+        }
+        Ok(())
+    }
     fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.enter()?;
         if self.fail_get == Some(key.kind) {
@@ -788,7 +797,10 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
         new_inodes: &[],
     };
     let rows = Rows::of(&input);
-    let mut records = Records::default();
+    let mut records = Records {
+        retire: true,
+        ..Default::default()
+    };
     let mut emitted = TreeStore::new();
     let actual = update_filesystem_streamed_backed(
         &mut FilesystemObjects::new(&session.store, &mut emitted),
@@ -819,6 +831,7 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
         read.resolve_inode(file).unwrap().value.namespace_ref_count,
         2
     );
+    assert!(records.values.keys().all(|key| key.kind == CONTEXT));
     let marker = records
         .values
         .iter()
@@ -1276,8 +1289,8 @@ fn certified_bindings_match_canonical_order_inside_a_large_directory() {
     .unwrap();
     assert_eq!(certified, canonical);
     assert_eq!(certified[4095].0, certified[4096].0);
-    assert_eq!(records.binding_writes, [22, 22]);
-    assert_eq!(records.binding_pages, [2, 2]);
+    assert_eq!(records.binding_writes, [22, 0]);
+    assert_eq!(records.binding_pages, [4, 0]);
 }
 
 #[test]
@@ -1350,4 +1363,100 @@ fn supplied_directory_root_without_a_merge_uses_authoritative_bindings() {
     )
     .unwrap();
     assert_eq!(canonical, [(1, name_of("renamed"), child)]);
+}
+
+#[test]
+fn repeated_new_roots_share_one_length_demand_including_aliases() {
+    let count = LENGTH_WINDOW + 1;
+    let mut store = TreeStore::new();
+    let base = build(
+        &file_fixture(0, false),
+        FilesystemResources::default(),
+        &mut Records::default(),
+        &mut store,
+    )
+    .unwrap()
+    .root;
+    let fixture = file_fixture(count, true);
+    let input = FilesystemInput {
+        base: Some(base),
+        inodes: &fixture.inodes[1..],
+        new_inodes: &fixture.new[1..],
+        ..fixture.input(FilesystemResources::default())
+    };
+    let mut records = Records::default();
+    let (_, changes) = update_filesystem_streamed_backed_counted(
+        &mut FilesystemObjects::new(&store, &mut TreeStore::new()),
+        &prepared(&Rows::of(&input)),
+        &mut records,
+    )
+    .unwrap();
+    assert!(!records.values.keys().any(|key| key.kind == LENGTHS));
+    let mut demands = 0;
+    let (size, _) = changes
+        .count(&mut records, 0, &mut |ids| {
+            demands += ids.len();
+            Ok(vec![7; ids.len()])
+        })
+        .unwrap();
+    assert_eq!(demands, 1);
+    assert_eq!(size, (count as u64 + 1) * 7);
+}
+
+#[test]
+fn distinct_new_roots_keep_one_digest_each_and_check_the_window_tag() {
+    let mut store = TreeStore::new();
+    let base = build(
+        &file_fixture(0, false),
+        FilesystemResources::default(),
+        &mut Records::default(),
+        &mut store,
+    )
+    .unwrap()
+    .root;
+    let mut fixture = file_fixture(LENGTH_WINDOW, false);
+    for inode in &mut fixture.inodes[1..] {
+        inode.value.content_root = synthetic(&format!("file-{}", inode.serial));
+    }
+    let input = FilesystemInput {
+        base: Some(base),
+        inodes: &fixture.inodes[1..],
+        new_inodes: &fixture.new[1..],
+        ..fixture.input(FilesystemResources::default())
+    };
+    for damaged in [false, true] {
+        let mut records = Records::default();
+        let (_, changes) = update_filesystem_streamed_backed_counted(
+            &mut FilesystemObjects::new(&store, &mut TreeStore::new()),
+            &prepared(&Rows::of(&input)),
+            &mut records,
+        )
+        .unwrap();
+        let (_, bytes) = records
+            .values
+            .iter_mut()
+            .find(|(k, _)| k.kind == LENGTHS)
+            .unwrap();
+        assert_eq!((bytes[0], bytes.len()), (1, 1 + LENGTH_WINDOW * 32));
+        if damaged {
+            bytes[0] = 0;
+            assert_eq!(
+                changes.count(&mut records, 0, &mut |_| panic!(
+                    "invalid window reached reader"
+                )),
+                Err(ContentError::InvalidRecord("logical length window size"))
+            );
+        } else {
+            let (total, _) = changes
+                .count(&mut records, 0, &mut |roots| {
+                    assert!(roots
+                        .iter()
+                        .copied()
+                        .eq(input.inodes.iter().map(|i| i.value.content_root)));
+                    Ok(vec![7; roots.len()])
+                })
+                .unwrap();
+            assert_eq!(total, 7 * LENGTH_WINDOW as u64);
+        }
+    }
 }

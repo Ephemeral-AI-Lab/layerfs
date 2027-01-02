@@ -174,7 +174,7 @@ pub fn worker_log(root: &Path) -> PathBuf {
 }
 
 /// `tmp/` (0700): the private folders of this home's Store calls (their
-/// overlay templates and merge spill files) when the system's temporary
+/// overlay templates and private Save packs) when the system's temporary
 /// directory is not on a local disk, such as a `/tmp` on tmpfs. Each
 /// process removes its own folder when it closes the Store and holds an
 /// `flock` on it until then; a folder whose process ended without closing

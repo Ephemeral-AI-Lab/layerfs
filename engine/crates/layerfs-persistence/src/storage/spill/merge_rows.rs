@@ -1,39 +1,7 @@
-//! A merge's records past the resident bound: one private SQLite file of
-//! this one merge, in the spill directory of the process doing the work (the
-//! folder of its overlay template), never in the Store.
-//!
-//! The file is created under a fresh name (`create_new`, mode 0600), opened,
-//! configured, then unlinked at once: it lives by its one connection, which
-//! the merge owns, and goes with it however the merge or the process ends
-//! (a refusal, a panic, a kill). A process killed between the create and the
-//! unlink leaves the name. Only a daemon's `overlay/` outlives its process,
-//! so only the daemon sweeps ([`sweep`], through `MergeScratch::sweep`), once
-//! as it assembles, before any merge of it: every such name goes, as the
-//! GC's sort files are swept (`storage/spill/sort.rs`, whose names have another
-//! prefix). A host worker's or SDK's folder is new at every Store open and
-//! goes whole with the service, or, after a kill, with the home's `tmp/`
-//! sweep (`layerfs-store`'s `private_in`). Linux and macOS.
-//!
-//! Settings, each read back once: `locking_mode=EXCLUSIVE` (the lock is
-//! taken once, not per statement), `journal_mode=MEMORY` (a failed flush
-//! rolls back, there is no journal file, and an unlinked file is never
-//! refused as moved), `synchronous=OFF` (nothing outlives the merge),
-//! `temp_store=MEMORY` (no temporary file in `TMPDIR`; no statement needs
-//! one, the plans are tested), 4 KiB pages (the default, set so a pack
-//! spill's budget can count them), a 2 MiB page cache and no memory map. The
-//! table is `record(kind, key, value)` with a rowid and the unique index
-//! `record_key` on `(kind, key)`; every statement is a point read, a range of
-//! that index or a point write. A table keyed by `(kind, key)` without a rowid
-//! keeps less than about 1,000 bytes of a row on its 4 KiB page and puts the
-//! rest on a page of its own, so the names of a directory of some dozens of
-//! files (one to three KiB) took three to four and a half times their bytes;
-//! with a rowid a row up to 4 KiB stays on its page (about 1.0 to 1.7 times
-//! the bytes of the records, measured with values of 100 bytes to 60 KiB).
-use crate::storage::spill::merge_records::WINDOW;
-use layerfs_content::EditRecordKey;
+//! Unlinked SQLite container for a PostgreSQL Save's evicted packs only.
+//! The historic file prefix is kept so startup removes abandoned files.
 use layerfs_storage::port::PersistenceError;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -47,31 +15,13 @@ const PAGE_BYTES: i64 = 4096;
 pub(crate) const TABLE: &str = "CREATE TABLE record(kind INTEGER NOT NULL, key BLOB NOT NULL,
     value BLOB NOT NULL); CREATE UNIQUE INDEX record_key ON record(kind, key)";
 const GET: &str = "SELECT value FROM record WHERE kind=?1 AND key=?2";
-const KEYS_AFTER: &str = "SELECT key FROM record WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3";
 const PUT: &str = "INSERT INTO record(kind, key, value) VALUES(?1, ?2, ?3)
     ON CONFLICT(kind, key) DO UPDATE SET value=excluded.value";
-const DELETE: &str = "DELETE FROM record WHERE kind=?1 AND key=?2";
-
-/// One merge's spill file: its only connection.
+/// The one connection owns the anonymous pack file.
 pub(crate) struct Spill {
     connection: Connection,
     directory: Arc<Path>,
-    /// What its refusals name: `merge spill`, or `pack spill` for a Save's
-    /// spilled packs (`packs.rs`).
     what: &'static str,
-    /// Full-scan steps, sorts and automatic indexes of its statements since
-    /// the last [`Spill::take_plan`]: each stays 0 while every statement
-    /// reads the `(kind, key)` index.
-    plan: [u64; 3],
-}
-
-/// Adds what `statement` did since its last note to `plan`.
-fn noted(plan: &mut [u64; 3], statement: &rusqlite::Statement<'_>) {
-    use rusqlite::StatementStatus as Status;
-    let statuses = [Status::FullscanStep, Status::Sort, Status::AutoIndex];
-    for (slot, status) in plan.iter_mut().zip(statuses) {
-        *slot += statement.reset_status(status).max(0) as u64;
-    }
 }
 
 /// Removes the names of spill files a killed process left in `directory`.
@@ -80,12 +30,6 @@ pub(crate) fn sweep(directory: &Path) {
 }
 
 impl Spill {
-    /// A new, empty, nameless spill file in `directory`.
-    pub(crate) fn open(directory: &Arc<Path>) -> Result<Self, PersistenceError> {
-        Self::open_as(directory, "merge spill")
-    }
-
-    /// [`Self::open`], for a file whose refusals name `what`.
     pub(crate) fn open_as(
         directory: &Arc<Path>,
         what: &'static str,
@@ -101,7 +45,6 @@ impl Spill {
             connection,
             directory: directory.clone(),
             what,
-            plan: [0; 3],
         })
         .and_then(|spill| spill.configure().map(|()| spill));
         // The name goes whatever the open answered: the file lives by its
@@ -172,30 +115,19 @@ impl Spill {
         Ok(())
     }
 
-    /// The stored value of `key`, by the `(kind, key)` index.
-    pub(crate) fn get(&mut self, key: &EditRecordKey) -> Result<Option<Vec<u8>>, PersistenceError> {
-        self.get_raw(key.kind, &key.key)
-    }
-
-    /// The stored value of `(kind, key)` for key bytes of any length, by
-    /// the same index and statement: records that are not a merge's (a
-    /// Save's spilled packs, `packs.rs`).
     pub(crate) fn get_raw(
         &mut self,
         kind: u32,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, PersistenceError> {
-        let plan = &mut self.plan;
         self.connection
             .prepare_cached(GET)
             .and_then(|mut statement| {
-                let value = statement
+                statement
                     .query_row(params![i64::from(kind), key], |row| {
                         row.get::<_, Vec<u8>>(0)
                     })
-                    .optional();
-                noted(plan, &statement);
-                value
+                    .optional()
             })
             .map_err(|error| sql(self.what, &self.directory, error))
     }
@@ -209,86 +141,11 @@ impl Spill {
         key: &[u8],
         value: &[u8],
     ) -> Result<(), PersistenceError> {
-        let plan = &mut self.plan;
         self.connection
             .prepare_cached(PUT)
-            .and_then(|mut statement| {
-                let written = statement.execute(params![i64::from(kind), key, value]);
-                noted(plan, &statement);
-                written
-            })
+            .and_then(|mut statement| statement.execute(params![i64::from(kind), key, value]))
             .map(drop)
             .map_err(|error| sql(self.what, &self.directory, error))
-    }
-
-    /// At most [`WINDOW`] keys of `kind` after `bound`,
-    /// in key order: one range of the `(kind, key)` index.
-    pub(crate) fn keys(
-        &mut self,
-        kind: u32,
-        bound: &[u8],
-    ) -> Result<Vec<[u8; 32]>, PersistenceError> {
-        let plan = &mut self.plan;
-        let keys = self
-            .connection
-            .prepare_cached(KEYS_AFTER)
-            .and_then(|mut statement| {
-                let keys = statement
-                    .query_map(params![i64::from(kind), bound, WINDOW as i64], |row| {
-                        row.get::<_, Vec<u8>>(0)
-                    })?
-                    .collect::<Result<Vec<_>, _>>();
-                noted(plan, &statement);
-                keys
-            })
-            .map_err(|error| sql(self.what, &self.directory, error))?;
-        keys.into_iter()
-            .map(|key| <[u8; 32]>::try_from(key).map_err(|_| PersistenceError::Malformed))
-            .collect()
-    }
-
-    /// Writes buffered changes in one local transaction; a failure rolls
-    /// it back and the merge ends (its first-failure latch).
-    pub(crate) fn flush(
-        &mut self,
-        pending: &BTreeMap<EditRecordKey, Option<Vec<u8>>>,
-    ) -> Result<(), PersistenceError> {
-        let written = (|| {
-            let tx = self.connection.transaction()?;
-            {
-                let mut put = tx.prepare_cached(PUT)?;
-                let mut delete = tx.prepare_cached(DELETE)?;
-                for (key, value) in pending {
-                    let kind = i64::from(key.kind);
-                    match value {
-                        Some(value) => put.execute(params![kind, &key.key[..], value]),
-                        None => delete.execute(params![kind, &key.key[..]]),
-                    }?;
-                }
-                noted(&mut self.plan, &put);
-                noted(&mut self.plan, &delete);
-            }
-            tx.commit()
-        })();
-        written.map_err(|error| self.sql(error))
-    }
-
-    /// The full-scan steps, sorts and automatic indexes noted since the last
-    /// call.
-    pub(crate) fn take_plan(&mut self) -> [u64; 3] {
-        std::mem::take(&mut self.plan)
-    }
-
-    /// The file's size: it never shrinks while open, so this is its peak.
-    pub(crate) fn bytes(&self) -> Result<u64, PersistenceError> {
-        self.connection
-            .query_row(
-                "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|bytes| bytes.max(0) as u64)
-            .map_err(|error| self.sql(error))
     }
 
     fn sql(&self, error: rusqlite::Error) -> PersistenceError {
@@ -307,7 +164,7 @@ fn create(path: &Path) -> std::io::Result<()> {
 }
 
 /// A refusal naming the spill and its directory: `class: the <what> in
-/// <dir>: <cause>` (`merge spill` or `pack spill`), where class is `Capacity` for a full disk (and for a file
+/// <dir>: <cause>` (`pack spill`), where class is `Capacity` for a full disk (and for a file
 /// create refused by a quota or size limit), and `Unsupported`,
 /// `Unavailable` or `Failed` otherwise. A write past a quota or a file size
 /// limit reaches SQLite as an I/O error (`EDQUOT`, `EFBIG`), so it is

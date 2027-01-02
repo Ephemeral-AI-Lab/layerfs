@@ -40,7 +40,9 @@ pub use construction::{
 pub use construction::{
     CapturedNamespace, CapturedNamespaceAttempt, CapturedNamespaceCustody, CapturedNamespaceWork,
 };
-pub use construction::{EditBackingCustody, EditBackingWork, EditInputRefusal, IndexedEditRecords};
+pub use construction::{
+    CommitNotes, EditBackingCustody, EditBackingWork, EditInputRefusal, IndexedEditRecords,
+};
 pub use construction::{
     EditBackingCustody as ConstructionBackingCustody, EditBackingWork as ConstructionBackingWork,
     EditInputRefusal as ConstructionInputRefusal, IndexedEditRecords as IndexedConstructionRecords,

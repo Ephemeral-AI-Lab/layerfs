@@ -10,7 +10,7 @@
 //! Workspace is kept here with the original failure, unless the Commit is known
 //! to be published, or PostgreSQL lost its reply, the backend is proven gone and
 //! the mount intent was released: then it is closed.
-use crate::history::gc_admission::{release_or_give_up, release_or_mark, Release};
+use crate::history::gc_admission::{release_or_give_up, release_owner, Release};
 use crate::store::kernel_guard::{self, Unsupported};
 use crate::store::open::{open_sqlite_for_calls, open_store_observed, OpenedStore};
 use crate::store::{
@@ -141,9 +141,8 @@ impl StoreService {
     }
 
     /// Serves Store calls over `opened`; the overlay owner starts over
-    /// `template` when the first file-changing call needs it. Merges spill
-    /// past their resident bound to the template's folder, this process's
-    /// own (never the Store).
+    /// `template` when the first file-changing call needs it. PostgreSQL Saves
+    /// can cache private packs in the template's folder.
     fn later(opened: OpenedStore, template: &Path) -> Self {
         if let Some(folder) = template.parent() {
             opened
@@ -455,7 +454,7 @@ impl StoreService {
         if self.gave_up(&workspace) {
             // Nothing depends on the Workspace any more, and its intent has
             // had its one try.
-            let _ = self.release_with(&workspace, release_or_mark);
+            let _ = self.release_with(&workspace, release_owner);
             return refusal;
         }
         self.retained
@@ -472,7 +471,7 @@ impl StoreService {
     /// process has ended (Linux): the close's own release would mark it
     /// uncertain, which only an operator settles.
     fn gave_up(&self, workspace: &BoundWorkspace) -> bool {
-        (workspace.gc_op).is_some_and(|op| self.store.history().gc_release_lost(&op).is_ok())
+        (workspace.gc_op).is_some_and(|op| self.store.history().gc_release_lost(&op.op).is_ok())
     }
 
     /// How many private Workspaces were kept with an uncertain Commit.

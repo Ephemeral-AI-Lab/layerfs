@@ -859,13 +859,9 @@ fn a_bare_project_name_is_refused_by_every_project_call() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// `store.repair_mount_holders` is the explicit two-step operator repair:
-/// preview answers the typed holder view and writes nothing; release needs
-/// a preceding settle; `settle_legacy` marks only rows with no owner or place
-/// evidence; release retains the row as the durable done audit, and the audit
-/// action reads it back in bounded pages.
+/// Exact-ID repair refuses ambiguous requests and leaves the old audit readable.
 #[test]
-fn store_repair_mount_holders_is_an_explicit_two_step_operator_call() {
+fn store_repair_mount_holders_checks_a_single_drop() {
     let (home, folder) = project();
     let record = StoreRecord::read(&home, "shop").unwrap().unwrap();
     let open = OpenArgs::of_record(&home, "shop", &record).unwrap();
@@ -929,14 +925,11 @@ fn store_repair_mount_holders_is_an_explicit_two_step_operator_call() {
         if legacy {
             fields.push(("legacy", SdkValue::Bool(true)));
         }
-        fields.push(("operator", t("alice")));
         // the long form: every key, a null `next_cursor` included
         fields.push(("detail", SdkValue::Bool(true)));
         fields
     };
 
-    // Preview answers the typed view, settle is a separate step, and release
-    // needs the settled state.
     let preview = ok(
         &home,
         "store.repair_mount_holders",
@@ -991,105 +984,46 @@ fn store_repair_mount_holders_is_an_explicit_two_step_operator_call() {
         .expect("the legacy holder");
     assert_eq!(legacy_row.get("legacy"), Some(&SdkValue::Bool(true)));
 
-    let (code, message) = refused(
-        &home,
-        "store.repair_mount_holders",
-        &repair("release", Some(&live_op), false),
-    );
-    assert_eq!(code, "Conflict", "{message}");
-    // `legacy` may not touch a row with owner and place evidence.
-    let (code, message) = refused(
-        &home,
-        "store.repair_mount_holders",
-        &repair("settle", Some(&live_op), true),
-    );
-    assert_eq!(code, "InvalidInput", "{message}");
-
-    // a holder that still looks live is settled only when forced
-    let (code, message) = refused(
-        &home,
-        "store.repair_mount_holders",
-        &repair("settle", Some(&live_op), false),
-    );
-    assert_eq!(code, "InUse", "{message}");
-    let mut forced = repair("settle", Some(&live_op), false);
-    forced.push(("force", SdkValue::Bool(true)));
-    let settled = ok(&home, "store.repair_mount_holders", &forced);
-    assert_eq!(settled.get_text("status"), Some("uncertain"), "{settled:?}");
-    let preview = ok(
-        &home,
-        "store.repair_mount_holders",
-        &repair("preview", None, false),
-    );
-    let Some(SdkValue::List(holders)) = preview.get("items") else {
-        panic!("preview holders: {preview:?}");
+    let method = "store.repair_mount_holders";
+    for action in ["settle", "release", "settle_legacy", "drop"] {
+        assert_eq!(
+            refused(&home, method, &repair(action, Some(&live_op), false)).0,
+            "InvalidInput"
+        );
+    }
+    let drop_one = |op: &str, mode: &'static str| {
+        let mut args = repair("drop", Some(op), false);
+        args.push((mode, SdkValue::Bool(true)));
+        args
     };
-    let settled_row = holders
-        .iter()
-        .find(|row| row.get_text("operation") == Some(live_op.as_str()))
-        .expect("the settled holder");
-    assert_eq!(settled_row.get_text("status"), Some("uncertain"));
-    ok(
-        &home,
-        "store.repair_mount_holders",
-        &repair("release", Some(&live_op), false),
+    for obsolete in [
+        ("operator", t("alice")),
+        ("operator", t("")),
+        ("legacy", SdkValue::Bool(true)),
+        ("expect_dead", SdkValue::Bool(true)),
+    ] {
+        let mut args = drop_one(&live_op, "force");
+        args.push(obsolete);
+        assert_eq!(refused(&home, method, &args).0, "InvalidInput");
+    }
+    assert_eq!(
+        refused(&home, method, &drop_one(&live_op, "expect_dead")).0,
+        "Conflict"
     );
-
-    let settled = ok(
-        &home,
-        "store.repair_mount_holders",
-        &repair("settle_legacy", None, false),
+    assert_eq!(
+        refused(&home, method, &drop_one(&legacy_op, "force")).0,
+        "Busy"
     );
-    assert_eq!(settled.get_int("settled"), Some(1));
-    ok(
-        &home,
-        "store.repair_mount_holders",
-        &repair("release", Some(&legacy_op), false),
+    let dropped = ok(&home, method, &drop_one(&live_op, "force"));
+    assert_eq!(dropped.get_text("operation"), Some(live_op.as_str()));
+    assert_eq!(dropped.get_text("status"), Some("released"));
+    assert_eq!(
+        refused(&home, method, &drop_one(&live_op, "force")).0,
+        "NotFound"
     );
-    let preview = ok(
-        &home,
-        "store.repair_mount_holders",
-        &repair("preview", None, false),
-    );
-    assert!(
-        matches!(preview.get("items"), Some(SdkValue::List(rows)) if rows.is_empty()),
-        "{preview:?}"
-    );
-
-    // Both releases retained their row as the durable operator audit, and
-    // the three previews wrote none. Admission still filters every done row.
-    let audit = ok(
-        &home,
-        "store.repair_mount_holders",
-        &repair("audit", None, false),
-    );
-    let Some(SdkValue::List(rows)) = audit.get("items") else {
-        panic!("audit items: {audit:?}");
-    };
-    let released: Vec<_> = rows
-        .iter()
-        .filter(|row| {
-            row.get_text("evidence")
-                .is_some_and(|evidence| evidence.starts_with("action=release;"))
-        })
-        .collect();
-    assert_eq!(released.len(), 2, "{audit:?}");
-    assert_eq!(rows.len(), 2, "only the releases are retained: {audit:?}");
-    let released = released
-        .iter()
-        .find(|row| row.get_text("operation") == Some(live_op.as_str()))
-        .expect("the released live op");
-    assert_eq!(released.get_text("kind"), Some("mount"));
-    assert_eq!(released.get_text("project"), Some("api"));
-    assert_eq!(released.get_text("branch"), Some("main"));
-    assert_eq!(released.get_text("machine"), Some("box"));
-    assert_eq!(released.get_text("sandbox"), Some("box"));
-    let evidence = released.get_text("evidence").expect("evidence");
-    assert!(
-        evidence.contains(&format!("action=release;operator=alice;op={live_op}")),
-        "{evidence}"
-    );
-    assert_eq!(audit.get("next_cursor"), Some(&SdkValue::Null), "{audit:?}");
+    let audit = ok(&home, method, &repair("audit", None, false));
+    assert!(matches!(audit.get("items"),Some(SdkValue::List(rows)) if rows.is_empty()));
+    seed_audit(&open, "api", branch.as_slice());
 
     // Paging is by `limit` and `cursor`: one row a page, the cursor carries
     // the project, Branch and action, and another action's cursor is refused.
@@ -1141,10 +1075,19 @@ fn store_repair_mount_holders_is_an_explicit_two_step_operator_call() {
     let (code, message) = refused(
         &home,
         "store.repair_mount_holders",
-        &repair("release", Some(&unknown), false),
+        &drop_one(&unknown, "force"),
     );
     assert_eq!(code, "NotFound", "{message}");
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(folder);
+}
+
+fn seed_audit(open: &OpenArgs, project: &str, branch: &[u8]) {
+    let db = rusqlite::Connection::open(open.store_path().unwrap()).unwrap();
+    for n in [0x51u8, 0x52] {
+        db.execute("INSERT INTO gc_intent(op_id,kind,scope_kind,scope_id,project,branch,state,uncertain,evidence,updated_ms)
+          VALUES (?1,'mount','branch',?2,?3,'main','done',0,'action=release;operator=alice',?4)",
+          rusqlite::params![[n;16].as_slice(),branch,project,n]).unwrap();
+    }
 }

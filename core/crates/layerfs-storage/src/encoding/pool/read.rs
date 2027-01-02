@@ -550,13 +550,13 @@ impl PoolReader {
     /// other leaves stay prepared. A failure `ends_demand` names (session,
     /// transport) and a failed lookup call fail the call.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_leaves_each(
+    pub(crate) fn prepare_leaves_each<'a>(
         &mut self,
         source: &crate::read::Fetch,
         capacities: &StorageCapacities,
         ceiling: i64,
         workspace: &mut DecompressionWorkspace,
-        roots: &[ObjectLocation],
+        roots: impl IntoIterator<Item = &'a ObjectLocation>,
         mut caches: Option<PooledCaches<'_>>,
         ends_demand: fn(&StorageError) -> bool,
     ) -> StorageResult<Vec<(ObjectId, StorageError)>> {
@@ -794,15 +794,12 @@ impl PoolReader {
             {
                 connection.prefetch_chain(location, packs)?;
             }
-            let (fetched, bytes) =
-                packs.acquire_groups(connection, location.pack_id, &[location.group_number])?;
+            let (selected, fetched, bytes) =
+                packs.select_group(connection, location.pack_id, location.group_number)?;
             if fetched {
                 self.counters.pack_fetches = self.counters.pack_fetches.saturating_add(1);
                 self.counters.pack_bytes = self.counters.pack_bytes.saturating_add(bytes as u64);
             }
-            let selected = packs
-                .group(connection, location.pack_id, location.group_number)?
-                .ok_or(StorageError::Integrity("encoded pooled group cache"))?;
             let crate::encoding::GroupSlice {
                 header,
                 view,
@@ -812,7 +809,7 @@ impl PoolReader {
                 return Err(StorageError::Integrity("pooled leaf lane"));
             }
             let body: Cow<'_, [u8]> = match view.codec {
-                GroupCodec::Raw => Cow::Owned(selected.to_vec()),
+                GroupCodec::Raw => Cow::Borrowed(selected),
                 GroupCodec::Zstandard => match groups {
                     Some(groups) => {
                         if groups

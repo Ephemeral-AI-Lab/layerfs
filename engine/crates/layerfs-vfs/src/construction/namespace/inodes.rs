@@ -221,6 +221,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                 timing.child("file"),
             )
         } else {
+            let notes = self.shared.borrow().records.notes;
             let prepared = match CapturedFileEdits::prepare_in(
                 self.workspace,
                 self.provider,
@@ -232,11 +233,17 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                     window: Some(files),
                     whole_below: self.policy.small_file_threshold_bytes(),
                 },
+                notes,
             ) {
                 Ok(prepared) => prepared,
                 Err(custody) => return Err(self.shared.borrow_mut().file(custody)),
             };
-            prepared.construct(self.policy, self.capacities, consumer, timing.child("file"))
+            let attempt =
+                prepared.construct(self.policy, self.capacities, consumer, timing.child("file"));
+            if let (Ok(_), Some(notes)) = (&attempt.result, notes) {
+                notes.borrow_mut().finish_file();
+            }
+            attempt
         };
         {
             let mut owner = self.shared.borrow_mut();

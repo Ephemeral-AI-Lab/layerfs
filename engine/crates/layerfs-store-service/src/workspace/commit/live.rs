@@ -26,15 +26,21 @@
 //! references again first. A reference found there refuses the install
 //! `LiveConflict`: a definite refusal after publication preserves the local
 //! root and saves our candidate as the next merge base (see `settle.rs`).
-use crate::store::{BoundWorkspace, CommitError};
+//!
+//! Before any merged install the Commit also takes the files it removes out
+//! of the kernel's names ([`BoundWorkspace::announce_removed`]): a mount that
+//! is asked no OPEN refuses nothing when the kernel opens a file it still
+//! knows, so the kernel is made to look the path up instead.
+use crate::store::{BoundWorkspace, CommitError, KernelNotices};
 use crate::{MutationHold, OwnerError};
 use layerfs_content::{
-    compare::{inode_differences, DifferenceWork},
+    compare::{inode_differences, listing_changes, ChangedDirectory, DifferenceWork},
     filesystem::tree::entries::{locate, TreeTable},
     filesystem::FilesystemRootId,
-    object::inode_leaf::InodeKind,
-    AuthenticatedObjects, ObjectId,
+    object::inode_leaf::{InodeKind, InodeValue},
+    AuthenticatedObjects, ContentError, ObjectId,
 };
+use layerfs_history::{BranchSnapshot, PublishLane};
 use layerfs_vfs::WorkspaceError;
 use std::{
     collections::BTreeSet,
@@ -63,15 +69,40 @@ pub(super) type KernelRoots = Option<(ObjectId, FilesystemRootId, FilesystemRoot
 /// Workspace, the changed serials the kernel may keep referencing.
 pub(super) type HeldLive = (MutationHold, Vec<u64>, Option<Arc<[u64]>>);
 
-/// Serials whose stored inode value (content, metadata, link count, a
-/// directory's listing) differs between two roots, or that only one holds,
-/// in serial order. Work follows the difference, not the tree.
-pub(super) fn changed_serials(
+/// What a merged root changed against the one the Workspace constructed.
+#[derive(Default)]
+pub(super) struct MergedChanges {
+    /// Serials whose stored inode value (content, metadata, link count, a
+    /// directory's listing) differs between two roots, or that only one
+    /// holds, in serial order.
+    pub serials: Vec<u64>,
+    /// Those of them that the merged root no longer has.
+    pub removed: Vec<u64>,
+    /// The folders among the removed.
+    pub folders: Vec<u64>,
+    /// The folders that both have with another listing.
+    pub listings: Vec<ChangedDirectory>,
+}
+impl MergedChanges {
+    /// These and those of a later merge step. The listings of two steps do not
+    /// add up: [`merged_changes`] of the two ends gives them.
+    pub fn and(&self, later: &Self) -> Self {
+        Self {
+            serials: union(&self.serials, &later.serials),
+            removed: union(&self.removed, &later.removed),
+            folders: union(&self.folders, &later.folders),
+            listings: Vec::new(),
+        }
+    }
+}
+
+/// The changes between two roots. Work follows the difference, not the tree.
+pub(super) fn merged_changes(
     reader: &dyn AuthenticatedObjects,
     from: FilesystemRootId,
     to: FilesystemRootId,
-) -> Result<Vec<u64>, CommitError> {
-    let mut changed = Vec::new();
+) -> Result<MergedChanges, CommitError> {
+    let mut changed = MergedChanges::default();
     if from == to {
         return Ok(changed);
     }
@@ -84,8 +115,18 @@ pub(super) fn changed_serials(
         Some(&before),
         &after,
         &mut DifferenceWork::default(),
-        |serial, _, _| {
-            changed.push(serial);
+        |serial, was, now| {
+            let listing = |value: &InodeValue| {
+                (value.kind == InodeKind::Directory).then_some(value.content_root)
+            };
+            let (was, listed) = (was.and_then(listing), now.and_then(listing));
+            changed.serials.push(serial);
+            if now.is_none() {
+                changed.removed.push(serial);
+                changed.folders.extend(was.map(|_| serial));
+            } else if let (Some(was), Some(now)) = (was, listed.filter(|now| Some(*now) != was)) {
+                changed.listings.push((serial, Some(was), now));
+            }
             Ok(())
         },
     )
@@ -102,10 +143,9 @@ pub(super) fn union(first: &[u64], second: &[u64]) -> Vec<u64> {
 }
 
 impl BoundWorkspace {
-    /// Up to `LIVE_CONFLICT_PATHS` serials of `changed` that a row of the
-    /// active generation overlaps: an inode row of a changed serial, or a
-    /// name binding under a changed directory.
-    /// Each changed serial costs two index seeks, in owner jobs of
+    /// Up to LIVE_CONFLICT_PATHS changed serials that overlap an active
+    /// inode row, a name under a changed directory or a retained orphan.
+    /// Each serial costs at most two index seeks, in owner jobs of
     /// `OVERLAP_WINDOW` serials: the work follows what the merge changed,
     /// never the rows written since the capture (#776 R3). With `kernel`
     /// (a writeback Workspace) a changed regular file the kernel references
@@ -241,8 +281,7 @@ impl BoundWorkspace {
     /// Notifications are sent outside every owner job and lock. Returns
     /// whether none is referenced after.
     fn release_kernel(&self, serials: &[u64]) -> Result<bool, CommitError> {
-        let notifier = self.release.lock().ok().and_then(|slot| slot.clone());
-        let Some(notifier) = notifier else {
+        let Some(notices) = self.kernel_notices() else {
             return Ok(false);
         };
         let route = self.route();
@@ -258,7 +297,8 @@ impl BoundWorkspace {
             entries.extend(named);
         }
         for (parent, name) in &entries {
-            notifier(*parent, name);
+            // Not an answer: the references it may release are checked.
+            let _ = notices.entry(*parent, name);
         }
         let deadline = Instant::now() + RELEASE_WAIT;
         let mut waiting = serials;
@@ -283,6 +323,181 @@ impl BoundWorkspace {
             }
             std::thread::sleep(RELEASE_POLL);
         }
+    }
+
+    fn kernel_notices(&self) -> Option<Arc<dyn KernelNotices>> {
+        self.notices.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    /// Before a merged install: from here on no LOOKUP answer gives a name of
+    /// a file that `merged` removes any lifetime, and the kernel ends the
+    /// lifetime of the names it holds of them. A program that opens such a
+    /// path makes the kernel look it up, as it would ask with an OPEN, and
+    /// once the merge is installed it gets the file that is there now. The
+    /// file and its pages stay in the kernel until the notifications after the
+    /// install, so until then a program reads on without a request, and what
+    /// is open already is left alone.
+    ///
+    /// A folder that goes keeps its name until then: programs may be in it,
+    /// and this Commit may still fail. The kernel drops its attributes
+    /// instead and asks for them at every step into it, so nothing is opened
+    /// below it once it is gone.
+    ///
+    /// The kernel may still have to take in a LOOKUP answer from before this
+    /// call; each notification waits for those of its folder. A program can
+    /// keep such an answer waiting, so no caller holds the publication lane
+    /// or the Workspace's mutations.
+    pub(super) fn announce_removed(
+        &self,
+        scope: ObjectId,
+        merged: &MergedChanges,
+    ) -> Result<(), CommitError> {
+        if !merged.removed.is_empty() {
+            self.mark_removed(merged)?;
+        }
+        if merged.listings.is_empty() {
+            return Ok(());
+        }
+        self.notify_removed(scope, merged, &merged.listings)
+    }
+    fn mark_removed(&self, merged: &MergedChanges) -> Result<(), CommitError> {
+        self.owner
+            .set_outgoing(self.route(), merged.removed.as_slice().into())
+            .map_err(CommitError::Owner)
+    }
+    /// The notifications of [`Self::announce_removed`]. `listings` are the
+    /// folders with another listing in the merged root than in our own.
+    fn notify_removed(
+        &self,
+        scope: ObjectId,
+        gone: &MergedChanges,
+        listings: &[ChangedDirectory],
+    ) -> Result<(), CommitError> {
+        let Some(notices) = self.kernel_notices() else {
+            return Ok(());
+        };
+        let failed = |_| CommitError::Context("kernel notice before a merged install failed");
+        let mut answers = layerfs_overlay::KernelAnswers::default();
+        for window in gone.folders.chunks(OVERLAP_WINDOW) {
+            let known = self.kernel_lookups(
+                window.to_vec(),
+                &mut answers,
+                |folder| notices.answered(folder).map_err(failed),
+                CommitError::Owner,
+            )?;
+            for serial in known {
+                notices.attributes(serial).map_err(failed)?;
+            }
+        }
+        // Every name of a removed file is a changed one, but those in a folder
+        // that is removed with it. A name that only moved away from its file
+        // or folder is told as well: should the notification after the install
+        // fail, the kernel still asks before it uses the name.
+        let mut names: Vec<(u64, Box<str>, u64)> = Vec::new();
+        let send = |names: &mut Vec<(u64, Box<str>, u64)>| {
+            if names.is_empty() {
+                return Ok(());
+            }
+            let mut serials: Vec<u64> = names.iter().map(|(_, _, serial)| *serial).collect();
+            serials.sort_unstable();
+            serials.dedup();
+            let known = self
+                .kernel_lookup_serials(serials)
+                .map_err(CommitError::Owner)?;
+            for (parent, name, serial) in names.drain(..) {
+                if known.binary_search(&serial).is_ok() {
+                    let name = name.as_bytes();
+                    notices.expire(parent, name).map_err(failed)?;
+                }
+            }
+            Ok::<_, CommitError>(())
+        };
+        let mut sent = Ok(());
+        let ports = self.store.ports(scope);
+        listing_changes(&*ports, listings, |parent, name, was, _| {
+            let Some(serial) = was else {
+                return Ok(());
+            };
+            names.push((parent, name.as_str().into(), serial));
+            if names.len() == OVERLAP_WINDOW {
+                sent = send(&mut names);
+            }
+            match &sent {
+                Ok(()) => Ok(()),
+                Err(_) => Err(ContentError::OutputRejected),
+            }
+        })
+        .or_else(|error| match &sent {
+            Ok(()) => Err(CommitError::from(error)),
+            Err(_) => Ok(()),
+        })?;
+        sent?;
+        send(&mut names)
+    }
+
+    /// [`Self::announce_removed`] for the files and folders that the in-lane
+    /// step removed (`step`) beyond the merge before it; `changed` are both.
+    /// When the kernel references one of them the lane is released while it is
+    /// told and taken again at the same head; a head that moved once more
+    /// refuses the Commit, naming them.
+    pub(super) fn announce_removed_in_lane(
+        &self,
+        lane: Option<PublishLane>,
+        head: &BranchSnapshot,
+        (changed, step): (&MergedChanges, &MergedChanges),
+        (ours, merged): (FilesystemRootId, FilesystemRootId),
+    ) -> Result<Option<PublishLane>, CommitError> {
+        if step.removed.is_empty() {
+            return Ok(lane);
+        }
+        // The mark first: a LOOKUP from here on lets the kernel keep nothing.
+        self.mark_removed(changed)?;
+        let mut known = false;
+        if self.kernel_notices().is_some() {
+            for window in step.removed.chunks(OVERLAP_WINDOW) {
+                // The lane needs only membership. Resolving a multi-parent
+                // inode here would involve unrelated cached directories.
+                let found = self
+                    .kernel_lookup_serials(window.to_vec())
+                    .map_err(CommitError::Owner)?;
+                if !found.is_empty() {
+                    known = true;
+                    break;
+                }
+            }
+        }
+        if !known {
+            return Ok(lane);
+        }
+        let held = lane.is_some();
+        drop(lane);
+        let ports = self.store.ports(head.scope);
+        let names = merged_changes(&*ports, ours, merged)?.listings;
+        self.notify_removed(head.scope, step, &names)?;
+        if !held {
+            return Ok(None);
+        }
+        let history = &self.store.history;
+        let (branch, commit, base) = (
+            head.branch.id,
+            head.branch.head_commit,
+            head.branch.base_layer,
+        );
+        let (lane, unmoved) = history
+            .publish_lane_unmoved(branch, commit, base)
+            .map_err(CommitError::History)?;
+        // A backend that did not compare leaves it to a read under the lane.
+        let held = unmoved
+            || history
+                .branch_snapshot(branch)
+                .map_err(CommitError::History)?
+                .is_some_and(|now| super::run::same_head(&now, head));
+        if held {
+            return Ok(Some(lane));
+        }
+        drop(lane);
+        let named = &step.removed[..step.removed.len().min(LIVE_CONFLICT_PATHS)];
+        Err(self.live_conflict(head.scope, ours, merged, named))
     }
 
     /// Holds this Workspace's mutations, then checks the active rows against

@@ -1,6 +1,4 @@
 //! A source inode's carrier assignments, private to one merge attempt.
-use std::borrow::Cow;
-
 use super::spill::{keyed, single, Spill, ASSIGNED};
 use crate::compare::tree::same_value;
 use crate::error::{ContentError, ContentResult};
@@ -59,49 +57,49 @@ pub(super) enum Query<'a> {
 /// Check every entry of a packed point, even after a match. A promoted
 /// point needs only its header and, for a value query, one exact lookup.
 pub(super) fn find(spill: &Spill<'_>, source: u64, query: Query<'_>) -> ContentResult<Option<u64>> {
-    let found = spill.read(ASSIGNED, single(source), |bytes| {
-        let backed = matches!(bytes, Cow::Owned(_));
-        if backed && (bytes.as_ref() == INDEX || bytes.as_ref() == GIVEN) {
-            let given = bytes.as_ref() == GIVEN;
-            let Query::Value(want, slot) = query else {
-                return Ok(given.then_some(source));
-            };
-            let key = key(source, *want);
-            *slot = Slot::Indexed { key, given };
-            return spill.read(ASSIGNED, key, |row| {
-                let (serial, value) = entry(&row)?;
-                if !same_value(&value, want) {
-                    return Err(malformed());
-                }
-                Ok(serial)
-            });
-        }
-        if backed && bytes.len() > FULL {
+    let Some(bytes) = spill.get(ASSIGNED, single(source))? else {
+        return Ok(None);
+    };
+    if bytes == INDEX || bytes == GIVEN {
+        let given = bytes == GIVEN;
+        let Query::Value(want, slot) = query else {
+            return Ok(given.then_some(source));
+        };
+        let key = key(source, *want);
+        *slot = Slot::Indexed { key, given };
+        let Some(row) = spill.get(ASSIGNED, key)? else {
+            return Ok(None);
+        };
+        let (serial, value) = entry(&row)?;
+        if !same_value(&value, want) {
             return Err(malformed());
         }
-        let mut found = None;
-        for row in bytes.chunks(WIDTH) {
-            let (serial, value) = entry(row)?;
-            if found.is_none() {
-                let matches = match &query {
-                    Query::Source => serial == source,
-                    Query::Value(want, _) => same_value(&value, want),
-                };
-                if matches {
-                    found = Some(serial);
-                }
+        return Ok(Some(serial));
+    }
+    if bytes.len() > FULL {
+        return Err(malformed());
+    }
+    let mut found = None;
+    for row in bytes.chunks(WIDTH) {
+        let (serial, value) = entry(row)?;
+        if found.is_none() {
+            let matches = match &query {
+                Query::Source => serial == source,
+                Query::Value(want, _) => same_value(&value, want),
+            };
+            if matches {
+                found = Some(serial);
             }
         }
-        if let (None, Query::Value(_, slot)) = (found, query) {
-            *slot = if backed && bytes.len() == FULL {
-                Slot::Promote(bytes.into_owned())
-            } else {
-                Slot::Append(bytes.into_owned())
-            };
-        }
-        Ok(found)
-    })?;
-    Ok(found.flatten())
+    }
+    if let (None, Query::Value(_, slot)) = (found, query) {
+        *slot = if bytes.len() == FULL {
+            Slot::Promote(bytes)
+        } else {
+            Slot::Append(bytes)
+        };
+    }
+    Ok(found)
 }
 
 impl Slot {

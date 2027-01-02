@@ -46,7 +46,7 @@ test("client.home is the home family; the client's home is the one in its root",
     // `detail` is the long form: every key, null when it has no value
     const long = await lfs.home.get({ detail: true });
     assert.deepEqual(Object.keys(long), ["home", "state", "version", "generation", "reason", "fix", "message", "layout", "mode", "bundle", "daemon", "cache"]);
-    assert.deepEqual([long.reason, long.fix, long.layout, long.mode], [null, null, 4n, "0700"].map((v) => (typeof v === "bigint" ? Number(v) : v)));
+    assert.deepEqual([long.reason, long.fix, long.layout, long.mode], [null, null, 5n, "0700"].map((v) => (typeof v === "bigint" ? Number(v) : v)));
     // `with` adds the sections asked for, in either form
     const tree = await lfs.home.get({ with: ["tree"] });
     assert.deepEqual(Object.keys(tree.tree), ["machines", "stores", "buckets"]);

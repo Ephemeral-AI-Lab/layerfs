@@ -471,9 +471,9 @@ fn direct_paths_over_4096_bytes_name_the_length() {
     fixture.cleanup();
 }
 
-/// Moving or copying a folder that would push a file, empty directory or
-/// symlink over 4,096 bytes is refused `InvalidInput` naming the length without
-/// mutating the Branch; exact 4,096-byte descendants and shorter moves succeed.
+/// Moving or copying a folder that would push a file, hard-linked file, empty
+/// directory or symlink over 4,096 bytes is refused `InvalidInput` naming the
+/// length without mutating the Branch; exact 4,096-byte descendants and shorter moves succeed.
 #[test]
 fn folder_move_and_copy_refuse_paths_over_4096_bytes() {
     let fixture = Fixture::new("folder-path-length-limit", |source| {
@@ -482,7 +482,10 @@ fn folder_move_and_copy_refuse_paths_over_4096_bytes() {
         fs::create_dir_all(source.join("onlydir/empty_sub")).unwrap();
         fs::create_dir_all(source.join("linkdir")).unwrap();
         std::os::unix::fs::symlink("target", source.join("linkdir/sym_name")).unwrap();
-        7
+        fs::create_dir_all(source.join("hldir")).unwrap();
+        fs::write(source.join("hldir/a"), b"shared\n").unwrap();
+        fs::hard_link(source.join("hldir/a"), source.join("hldir/z_over_10")).unwrap();
+        10
     });
     fixture.fork("feat");
     let t = SdkValue::text;
@@ -554,24 +557,28 @@ fn folder_move_and_copy_refuse_paths_over_4096_bytes() {
         ("InvalidInput", expected_sym.as_str())
     );
 
-    // `file.cp` (live Branch and `--at main`) shares the same bound.
-    for at in [None, Some("main")] {
-        let mut fields = vec![
-            ("branch", t("feat")),
-            ("from", t("/src")),
-            ("to", t(&to_over)),
-        ];
-        if let Some(source) = at {
-            fields.push(("at", t(source)));
+    // `file.cp` (live Branch and `--at main`) shares the same bound, including
+    // a hard-linked regular file whose first link fits (`4089` B) and enters
+    // the per-call hardlink map while its second link overflows (`4097` B).
+    for from in ["/src", "/hldir"] {
+        for at in [None, Some("main")] {
+            let mut fields = vec![
+                ("branch", t("feat")),
+                ("from", t(from)),
+                ("to", t(&to_over)),
+            ];
+            if let Some(source) = at {
+                fields.push(("at", t(source)));
+            }
+            let r = fixture
+                .try_call("file.cp", fields)
+                .expect_err("cp over 4096 bytes is refused");
+            assert_eq!(
+                (r.code.as_str(), r.message.as_str()),
+                ("InvalidInput", expected_over.as_str()),
+                "cp from={from} at={at:?}"
+            );
         }
-        let r = fixture
-            .try_call("file.cp", fields)
-            .expect_err("cp over 4096 bytes is refused");
-        assert_eq!(
-            (r.code.as_str(), r.message.as_str()),
-            ("InvalidInput", expected_over.as_str()),
-            "cp at={at:?}"
-        );
     }
 
     // `file.cp --at main` from `/` (`prefix == 0`): longest entry under `/` is

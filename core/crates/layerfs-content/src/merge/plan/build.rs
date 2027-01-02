@@ -13,8 +13,8 @@
 use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::assignment::{self, Query, Slot};
-use super::rows::{PlanCounts, PlanRows};
-use super::spill::{single, Spill, FRESH, VALUE};
+use super::rows::{point, PlanCounts, PlanRows};
+use super::spill::{Spill, FRESH, VALUE};
 use crate::compare::tree::same_value;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::construction::operation::update_filesystem_streamed_backed;
@@ -92,13 +92,13 @@ pub(crate) fn finish(
     objects: &mut FilesystemObjects<'_>,
     base: FilesystemRootId,
     tree: crate::filesystem::tree::entries::TreeTable,
-    mut plan: Plan<'_, '_>,
+    plan: Plan<'_, '_>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<FilesystemRootId> {
+    plan.spill.release_decisions(false)?;
     if plan.counts.headers == 0 && plan.counts.values == 0 {
         return Ok(base);
     }
-    plan.rank()?;
     let input = PlanRows::new(
         plan.spill,
         base,
@@ -116,7 +116,7 @@ pub(crate) fn finish(
 impl Plan<'_, '_> {
     /// Final value of a serial.
     pub(crate) fn value(&mut self, serial: u64, value: InodeValue) -> ContentResult<()> {
-        let key = single(serial);
+        let key = point(serial);
         let bytes = encode_inode_value(value).to_vec();
         match self.spill.get(VALUE, key)? {
             None => {
@@ -127,30 +127,13 @@ impl Plan<'_, '_> {
         }
     }
 
-    /// A serial new to the `into` side; its rank is written by [`Self::rank`].
+    /// Record membership once for a serial new to the `into` side.
     pub(crate) fn fresh(&mut self, serial: u64) -> ContentResult<()> {
-        if self.spill.get(FRESH, single(serial))?.is_none() {
+        if self.spill.get(FRESH, point(serial))?.is_none() {
             self.counts.fresh += 1;
-            self.spill.insert(FRESH, single(serial), Vec::new())?;
+            self.spill.insert(FRESH, point(serial), Vec::new())?;
         }
         Ok(())
-    }
-
-    /// Writes each fresh serial's rank in serial order.
-    fn rank(&mut self) -> ContentResult<()> {
-        let mut rank = 0u64;
-        let mut after = None;
-        loop {
-            let keys = self.spill.keys_after(FRESH, after)?;
-            let Some(last) = keys.last() else {
-                return Ok(());
-            };
-            after = Some(*last);
-            for key in keys {
-                self.spill.set_rank(key, rank)?;
-                rank += 1;
-            }
-        }
     }
 
     /// The serial that carries `value` for the entry `like`.
@@ -198,7 +181,7 @@ impl Plan<'_, '_> {
             None => {
                 let fresh = (writer.fresh)()?;
                 if resolver.value(into, fresh)?.is_some()
-                    || self.spill.get(VALUE, single(fresh))?.is_some()
+                    || self.spill.get(VALUE, point(fresh))?.is_some()
                 {
                     return Err(ContentError::InvalidRecord("merge fresh serial"));
                 }
@@ -221,13 +204,16 @@ impl Plan<'_, '_> {
 
     /// True when the plan holds a final value for `serial`.
     pub(crate) fn valued(&self, serial: u64) -> ContentResult<bool> {
-        Ok(self.spill.get(VALUE, single(serial))?.is_some())
+        Ok(self.spill.get(VALUE, point(serial))?.is_some())
     }
 
     /// The final value the plan holds for `serial`.
     pub(crate) fn planned(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
         self.spill
-            .read(VALUE, single(serial), |bytes| decode_inode_value(&bytes))
+            .get(VALUE, point(serial))?
+            .as_deref()
+            .map(decode_inode_value)
+            .transpose()
     }
 
     /// Adds one assignment to a source serial's record.

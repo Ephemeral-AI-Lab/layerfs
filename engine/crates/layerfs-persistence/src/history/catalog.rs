@@ -484,7 +484,7 @@ impl HistoryCatalog for HistoryProvider {
         }
     }
 
-    fn held(&self, holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+    fn held(&self, holder: WriterLabel) -> HistoryResult<Box<dyn HistoryCatalog>> {
         Ok(Box::new(self.held_by(Some(holder))))
     }
 
@@ -583,28 +583,47 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn gc_register(&self, intent: &GcIntent) -> HistoryResult<()> {
+        if intent.generation != 0 {
+            return Err(HistoryError::Conflict("cannot replay a writer label"));
+        }
         super::super::gc::admission::intents::register(self, intent)
     }
 
-    fn gc_register_mount(
+    fn gc_register_writer(
         &self,
-        intent: &GcIntent,
-        stack: LayerStackId,
-        node: NodeId,
-    ) -> HistoryResult<layerfs_history::MountMarkers> {
-        super::super::gc::admission::intents::register_mount(self, intent, Some((stack, node)))
+        mut intent: GcIntent,
+        markers: Option<(LayerStackId, NodeId)>,
+    ) -> HistoryResult<(WriterLabel, MountMarkers)> {
+        intent.generation = crate::backend::postgresql::session::attempt::generation();
+        let label = WriterLabel {
+            op: intent.op_id,
+            generation: intent.generation,
+        };
+        let read = crate::gc::admission::intents::register_mount(self, &intent, markers)?;
+        Ok((label, read))
     }
 
     fn gc_release(&self, op_id: &[u8; 16]) -> HistoryResult<()> {
         super::super::gc::admission::intents::release(self, op_id)
     }
 
-    fn gc_release_done(&self, op_id: &[u8; 16], evidence: &str) -> HistoryResult<bool> {
-        super::super::gc::admission::intents::release_done(self, op_id, evidence)
+    fn gc_release_project(&self, label: WriterLabel) -> HistoryResult<()> {
+        match &self.engine {
+            crate::backend::Engine::Sqlite(_) => self.write_repair(|tx| {
+                tx.execute(
+                    "gc_intent_release_project",
+                    crate::history::params![label.op.to_vec(), label.generation],
+                )?;
+                Ok(())
+            }),
+            crate::backend::Engine::Postgres(session) => {
+                crate::backend::postgresql::history::release::release_project(session, label)
+            }
+        }
     }
 
-    fn gc_mark_uncertain(&self, op_id: &[u8; 16]) -> HistoryResult<bool> {
-        super::super::gc::admission::intents::mark_uncertain(self, op_id)
+    fn gc_drop_holder(&self, expected: &GcIntent, force: bool) -> HistoryResult<bool> {
+        crate::gc::admission::intents::drop_holder(self, expected, force)
     }
 
     fn gc_liveness(&self, intents: &[GcIntent]) -> HistoryResult<Vec<layerfs_history::Liveness>> {

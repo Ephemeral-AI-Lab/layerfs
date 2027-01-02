@@ -6,7 +6,6 @@ use layerfs_storage::{
     location::PackInfo,
     port::{AcquiredPackRead, PackReadPlan, PersistedPackRead, PersistenceError},
 };
-use std::time::Instant;
 
 pub(crate) fn read(
     tx: &Transaction<'_>,
@@ -36,53 +35,34 @@ type OffsetRead<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), PersistenceError
 fn read_with<T>(
     tx: &Transaction<'_>,
     id: i64,
-    acquire: impl FnOnce(PackInfo, &mut OffsetRead<'_>) -> Result<T, PersistenceError>,
+    mut acquire: impl FnMut(PackInfo, &mut OffsetRead<'_>) -> Result<T, PersistenceError>,
 ) -> Result<T, PersistenceError> {
     if id <= 0 {
         return Err(PersistenceError::Malformed);
     }
-    let descriptors = tx.mapped(
-        "SELECT pack_id,domain,digest,length FROM pack WHERE pack_id=?1",
-        &[&id],
-        8,
-        1,
-        |row| typed_info(row, 0),
-    )?;
-    let descriptor = *descriptors.first().ok_or(PersistenceError::Missing)?;
-    if descriptors.len() != 1 || descriptor.pack_id != id {
-        return Err(PersistenceError::Malformed);
-    }
-    tx.work.borrow_mut().blob_open_calls += 1;
-    let blob = tx
-        .connection
-        .blob_open("main", "pack", "body", id, true)
-        .map_err(rows::error)?;
-    let result = if blob.len() != descriptor.length {
-        Err(PersistenceError::Malformed)
-    } else {
-        acquire(descriptor, &mut |offset, bytes| {
-            {
-                let mut work = tx.work.borrow_mut();
-                work.blob_read_calls += 1;
-                work.blob_requested_bytes += bytes.len() as u64;
-            }
-            let start = Instant::now();
-            let result = blob.read_at_exact(bytes, offset).map_err(rows::error);
-            let mut work = tx.work.borrow_mut();
-            work.blob_read_ns += start.elapsed().as_nanos() as u64;
-            if result.is_ok() {
-                work.blob_read_bytes += bytes.len() as u64;
-            }
-            result.map_err(Into::into)
-        })
-    };
-    tx.work.borrow_mut().blob_close_calls += 1;
-    let close: Result<(), PersistenceError> = blob.close().map_err(rows::error).map_err(Into::into);
-    match (result, close) {
-        (Err(PersistenceError::Uncertain), _) | (_, Err(PersistenceError::Uncertain)) => {
-            Err(PersistenceError::Uncertain)
+    // Keep the descriptor cursor live through BLOB close so both use one snapshot.
+    let mut result = None;
+    let mut statement =
+        tx.prepare("SELECT pack_id,domain,digest,length FROM pack WHERE pack_id=?1")?;
+    statement.mapped_result::<(), PersistenceError>(&[&id], 8, 0, |row| {
+        let descriptor = typed_info(row, 0)?;
+        if result.is_some() || descriptor.pack_id != id {
+            return Err(PersistenceError::Malformed);
         }
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(value), Ok(())) => Ok(value),
-    }
+        tx.work.borrow_mut().blob_open_calls += 1;
+        let blob = tx
+            .connection
+            .blob_open("main", "pack", "body", id, true)
+            .map_err(rows::error)?;
+        let read = if blob.len() != descriptor.length {
+            Err(PersistenceError::Malformed)
+        } else {
+            acquire(descriptor, &mut |offset, bytes| {
+                super::read::read_at(tx, &blob, offset, bytes)
+            })
+        };
+        result = Some(super::read::closed(tx, blob, read)?);
+        Ok(())
+    })?;
+    result.ok_or(PersistenceError::Missing)
 }

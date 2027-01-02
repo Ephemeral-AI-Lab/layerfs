@@ -395,3 +395,87 @@ fn project_export_stopped_after_finalize_keeps_the_export() {
     assert_next_export_cleans(&home, &scratch, &big);
     cleanup(home, scratch);
 }
+
+/// A refused export of 100 folders in each other, in a process that may
+/// open 64 files: its clean-up needs no open file for each folder.
+#[test]
+fn a_refused_export_of_deep_folders_leaves_nothing() {
+    let home = tempdir("exp-deep-home");
+    let scratch = tempdir("exp-deep-scratch");
+    let (src, deep) = (scratch.join("src"), vec!["d"; 100].join("/"));
+    let name = "f".repeat(200);
+    std::fs::create_dir_all(src.join(&deep)).unwrap();
+    std::fs::write(src.join(&deep).join(&name), b"deep\n").unwrap();
+    call(&home, &["home", "init"]);
+    call(&home, &["store", "create", "s"]);
+    call(&home, &["project", "init", "s/p", src.to_str().unwrap()]);
+    // so far down that only the file's path is too long
+    let mut far = scratch.join("far");
+    while far.join(&deep).join(&name).as_os_str().len() + 33 < 4096 {
+        far.push("p".repeat(100));
+    }
+    std::fs::create_dir_all(&far).unwrap();
+    let out = run(Command::new("sh")
+        .args(["-c", "ulimit -n 64; exec \"$0\" project export s/p \"$1\""])
+        .args([Path::new(LAYERFS), &far.join("out")])
+        .env("LAYERFS_ROOT", crate::root::root_of(&home)));
+    let told = text(&out.stderr);
+    assert!(told.contains("File name too long"), "{told}");
+    assert!(staging_left(&far).is_empty(), "{:?}", staging_left(&far));
+    // one folder up the file's path fits, but not below a name of 200 bytes
+    let near = far.parent().unwrap();
+    let long = near.join("n".repeat(200));
+    let words =
+        |dest: &Path| ["project", "export", "s/p", dest.to_str().unwrap()].map(String::from);
+    let out = run(&mut layerfs(
+        &home,
+        &words(&long).each_ref().map(String::as_str),
+    ));
+    let told = text(&out.stderr);
+    assert!(told.contains("File name too long"), "{told}");
+    assert!(!long.exists() && staging_left(near).is_empty());
+    call(
+        &home,
+        &words(&near.join("out")).each_ref().map(String::as_str),
+    );
+    let file = near.join("out").join(&deep).join(&name);
+    assert_eq!(std::fs::read(file).unwrap(), b"deep\n");
+
+    // The staging folder itself just fits. Even a trailing slash would
+    // make its path too long to list during cleanup (#2031).
+    let limit = 4095 - "/.layerfs-export-0000000000000000".len();
+    let mut edge = far.clone();
+    while edge.as_os_str().len() + 200 < limit {
+        edge.push("p".repeat(100));
+    }
+    edge.push("q".repeat(limit - edge.as_os_str().len() - 1));
+    std::fs::create_dir_all(&edge).unwrap();
+    let keep = edge.join("keep");
+    std::fs::write(&keep, b"untouched").unwrap();
+    let dest = edge.join("out");
+    let out = run(&mut layerfs(
+        &home,
+        &words(&dest).each_ref().map(String::as_str),
+    ));
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("File name too long"));
+    assert!(!dest.exists());
+    assert!(staging_left(&edge).is_empty(), "{:?}", staging_left(&edge));
+    assert_eq!(std::fs::read(keep).unwrap(), b"untouched");
+    assert!(tracking_left(&home).is_empty());
+
+    // one file is not below the destination: only its own path counts
+    let one = far.join("q".repeat(80));
+    std::fs::create_dir(&one).unwrap();
+    let (one, path) = (one.join("n".repeat(200)), format!("/{deep}/{name}"));
+    let mut words = words(&one).to_vec();
+    words.extend(["--path".into(), path]);
+    call(&home, &words.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(std::fs::read(one).unwrap(), b"deep\n");
+    assert!(
+        tracking_left(&home).is_empty(),
+        "{:?}",
+        tracking_left(&home)
+    );
+    cleanup(home, scratch);
+}

@@ -9,7 +9,7 @@
 //! caller has the stack id, and a hidden project has no name to resolve.
 use crate::lookup;
 use crate::store::Store;
-use layerfs_history::records::{GcDeletion, GcIntent};
+use layerfs_history::records::GcDeletion;
 use layerfs_history::LayerStackId;
 use layerfs_protocol::sdk::SdkRefusal;
 use std::sync::Arc;
@@ -51,36 +51,30 @@ pub fn delete_stack(
     stack: LayerStackId,
     deleted_ms: i64,
 ) -> Result<Deletion, SdkRefusal> {
-    let intent = crate::history::gc_admission::project_removal_from_id(stack);
-    mark(store, stack, deleted_ms, &intent, false)
+    delete_stack_with(store, stack, deleted_ms, None, None)
 }
 
-/// [`delete_stack`] under an admission intent the caller already registered.
-/// The marker's own admission scan excludes this operation identity, so the
-/// caller's row is reused and released once instead of being seen as another
-/// removal. A provider without admission writes the marker as before.
+/// A marker under a prior registration checks it before writing. A direct
+/// call admits in the marker transaction and names no durable operation.
 pub fn delete_stack_with(
     store: &Arc<Store>,
     stack: LayerStackId,
     deleted_ms: i64,
-    intent: &GcIntent,
+    project: Option<&str>,
+    label: Option<layerfs_history::WriterLabel>,
 ) -> Result<Deletion, SdkRefusal> {
-    // `delete_stack_with` runs under the caller's already-registered row; the
-    // plain `delete_stack` helper registers none, so its outcome names no
-    // durable operation.
-    mark(store, stack, deleted_ms, intent, true)
-}
-
-fn mark(
-    store: &Arc<Store>,
-    stack: LayerStackId,
-    deleted_ms: i64,
-    intent: &GcIntent,
-    durable: bool,
-) -> Result<Deletion, SdkRefusal> {
+    use crate::history::gc_admission::{op_id, project_removal_at};
+    let op = label.map(|l| l.op);
+    let intent = project_removal_at(stack, op.unwrap_or_else(op_id), project);
     let history = store.history();
-    match history
-        .gc_delete_stack(stack, deleted_ms, intent)
+    let held = label
+        .map(|l| history.held(l))
+        .transpose()
+        .map_err(lookup::history)?;
+    match held
+        .as_deref()
+        .unwrap_or(history)
+        .gc_delete_stack(stack, deleted_ms, &intent)
         .map_err(|error| {
             let entity = intent
                 .project
@@ -91,7 +85,7 @@ fn mark(
                 intent.scope_kind,
                 &entity,
                 intent.phase.as_deref(),
-                durable.then_some(&intent.op_id),
+                op.as_ref(),
             )
         })? {
         GcDeletion::Retired { deleted_ms } => Ok(Deletion::Retired { deleted_ms }),

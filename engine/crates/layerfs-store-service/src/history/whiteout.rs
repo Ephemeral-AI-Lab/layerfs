@@ -557,7 +557,7 @@ impl BoundWorkspace {
     }
     /// [`Self::materialize_removals`] with the bound node's removals when
     /// the mount's registration read them after the intent committed
-    /// (`HistoryCatalog::gc_register_mount`, #768 step B); `None` reads them
+    /// (`HistoryCatalog::gc_register_writer`, #768 step B); `None` reads them
     /// here on a pooled reader borrowed for the lookup.
     pub(crate) fn materialize_removals_with(
         &self,

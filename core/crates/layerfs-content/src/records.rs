@@ -52,6 +52,25 @@ pub type IndexedRecordPage = (Vec<([u8; 32], Vec<u8>)>, bool);
 pub trait IndexedEditBacking {
     /// One bounded original raw value.
     fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>>;
+    /// Last read of a sealed record. Leave an absent key absent and never
+    /// replay a refused deletion. An exclusive in-memory owner can consume
+    /// the slot directly without copying the value for a separate guard.
+    fn take(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
+        let Some(value) = self.get(key)? else {
+            return Ok(None);
+        };
+        let deletion = EditRecordChange {
+            key,
+            expected: EditRecordExpected::ExactBytes(value.clone()),
+            value: None,
+        };
+        match self.apply(vec![deletion])? {
+            EditRecordApply::Applied => Ok(Some(value)),
+            EditRecordApply::NotApplied { .. } => {
+                Err(crate::ContentError::InvalidRecord("sealed record changed"))
+            }
+        }
+    }
     /// Original raw values of several keys, in the order asked, as one job
     /// where the provider can serve them together: at most 64 keys whose values
     /// fit one 64KiB envelope. The default asks for each key in turn, so its
@@ -69,7 +88,18 @@ pub trait IndexedEditBacking {
     ) -> ContentResult<Option<IndexedRecordPage>> {
         Ok(None)
     }
-    /// One sorted unique guarded batch within a64KiB retained-capacity envelope.
+    /// No further reads of this kind through the inclusive key. A provider
+    /// may reclaim complete pages, leaving the boundary page until later.
+    fn release_prefix(&mut self, _through: EditRecordKey) -> ContentResult<()> {
+        Ok(())
+    }
+    /// The caller is done with every record kind in this inclusive range.
+    /// No cursor or future lookup may refer to them. Providers can reclaim
+    /// that memory immediately or retain it until the operation ends.
+    fn release_kinds(&mut self, _first: u32, _last: u32) -> ContentResult<()> {
+        Ok(())
+    }
+    /// One sorted unique guarded batch within a 64 KiB retained-capacity envelope.
     fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply>;
     /// Non-destructive sorted window of at most 64 complete keys strictly after
     /// `after`. None starts before every identity, including all-zero bytes.

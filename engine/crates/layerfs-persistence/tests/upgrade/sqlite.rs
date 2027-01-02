@@ -713,7 +713,15 @@ fn a_live_owner_intent_still_refuses_and_nothing_is_settled() {
         "{text}"
     );
     assert!(text.contains("the build that wrote it"), "{text}");
-    assert!(text.contains("then `release`"), "{text}");
+    assert!(
+        text.contains("use that build's store repair-mount-holders"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Store-scope row requires its owner's recovery path"),
+        "{text}"
+    );
+    assert!(!text.contains("then `release`"), "{text}");
     assert_eq!(store_state(&path), state);
     assert_eq!(live_intents(&path).len(), 2, "the refusal settled nothing");
 }

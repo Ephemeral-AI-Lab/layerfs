@@ -267,11 +267,10 @@ pub(crate) struct IntentRow {
     pub(crate) branch: Option<String>,
     pub(crate) owner_runtime: Option<String>,
     pub(crate) owner_boot: Option<String>,
-    pub(crate) state: &'static str,
-    pub(crate) uncertain: i64,
     pub(crate) phase: Option<String>,
     pub(crate) evidence: Option<String>,
     pub(crate) updated_ms: i64,
+    pub(crate) generation: i64,
 }
 
 /// How one admission message ended.
@@ -355,8 +354,8 @@ pub(crate) fn admit(
             &row.branch,
             &row.owner_runtime,
             &row.owner_boot,
-            &row.state,
-            &row.uncertain,
+            &"live",
+            &row.generation,
             &row.phase,
             &row.evidence,
             &row.updated_ms,

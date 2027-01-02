@@ -422,8 +422,7 @@ pub(crate) fn open_postgres_read_only(
 /// opens at most one idle reader after readiness, and idle pool readers are
 /// trimmed to `POOL_MIN` at last unmount, so PostgreSQL connections stay
 /// independent of mounted Workspace count.
-/// A merge's records never reach the server: they spill to the folder
-/// application assembly sets ([`Store::set_merge_scratch`]).
+/// Merge records stay in the calling process's paged index that grows on demand.
 fn open_postgres(
     selection: &layerfs_persistence::PostgresSelection,
     binding: &[u8],

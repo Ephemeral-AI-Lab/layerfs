@@ -424,7 +424,7 @@ fn postgresql_reopens_after_idle_connections_end() {
             &handles.history,
             layerfs_project::InitRequest {
                 source: &source,
-                acquisition: &handles.acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([23; 16]),
                 name: HistoryName::new("project").unwrap(),
                 scope_seed: [31; 32],

@@ -35,7 +35,7 @@ There is no `postgresql` cargo feature: every build serves both Store kinds.
 | Pack bodies | one `bytea` per pack, `STORAGE EXTERNAL` (uncompressed, out of line) for ranged `substring` reads; no `pack_unit` table; beside it `directory`, the pack's header and group directory (`body[0..body_offset)`, `STORAGE PLAIN`), which a CHECK holds to the body's prefix (see [delta chains](#delta-chains)) | same |
 | Object locations | narrow rows; a unique key `object_location_object_id` on the id (schema 7, #389), the one index every id lookup and the mark's walk use (schema 8 dropped the 8-byte-prefix index `object_location_prefix`, #1417); a location is inserted with `ON CONFLICT (object_id) DO NOTHING`, so the first writer of an id keeps it and a later one is answered lost; each row also carries `ancestors`, its record's delta chain as a physical list (see [delta chains](#delta-chains)) | [`objects/publish.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/objects/publish.rs), [`metadata/locations.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/metadata/locations.rs) |
 | Short values | bounded `bytea`/`text` columns and both block bodies are `STORAGE PLAIN` (column storage in `CREATE TABLE`, PostgreSQL 16 or newer), so those tables have no TOAST relation | [`store.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/schema/store.sql) |
-| Merge records | none on the server: a merge's records stay in the merging process and spill to a private local file ([Store: merge records](README.md#merge-records)); a merge sends no record statement | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs) |
+| Merge records | none on the server: a merge's records stay in the merging process in a private index that grows on demand ([Store: merge records](README.md#merge-records)); a merge sends no record statement | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs) |
 | Schema version | `SCHEMA_VERSION = 8` (version 8, #1417: no `object_location_prefix` index; version 7, #389: the unique `object_location_object_id` key, the `history_serial_seq` and `binding_hint_seq` sequences and 64 `store_totals` shards; version 3's ancestor lists and pack directories, #758, plus each Commit's attempt, `commit.attempt` with the partial unique index `commit_attempt`, #776 R1, plus each Commit's author of #1104 renamed its caller, `commit.caller`, null or 1 to 255 bytes); 27 tables, or 30 with acquisition; version 1 is refused (`Integrity`); versions 2 to 7 are refused as `Refused`, each by its own name ("PostgreSQL Store schema version 2 …: not supported by this release and not migrated; create a new Store", "… 3 …" to "… 5 …: written before LayerFS 2.0.0 and not opened by this release; keep it, unmount its Workspaces and run `layerfs store upgrade <store>` on it once with …", and "… 6 …" and "… 7 …: not opened by this release; upgrade it in place with `layerfs store upgrade <store>`") by the Full, Light and diagnostic checks before any source comparison; an open converts nothing (only `store upgrade` converts versions 6 and 7, see [Format upgrade](#format-upgrade)), and runs no in-place migration first, so a version 2 Store that predates the GC, `kept_node` or position additions gets the same named refusal (#776); the checks read `store_policy.trace_salt` through the row's JSON form, so a Store without that column still reaches the version check | [`schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs) |
 | File operations | none: no seal, snapshot, heads digest, checkpoint or reclamation (`Handles::file` is `None`) | [`selection.rs`](../../../../engine/crates/layerfs-persistence/src/config/selection.rs) |
 
@@ -184,7 +184,8 @@ compaction holds one already and never retains the URL.
 | `COMMIT` refused (deferred constraint) | the error; counted as a rollback | same |
 | A body that ignored a statement's refusal and returned success (#768) | The transaction ends with `SELECT 1; COMMIT`: in an aborted transaction the `SELECT` answers `25P02` and the `COMMIT` never runs, so the session sends `ROLLBACK` and answers the first refusal it saw in that transaction (else `Integrity`), definite and counted as a rollback. That holds when the body sent nothing after the refused statement: a statement it sends after it answers `25P02`, which has no definite rule, so the transaction is `Unknown` and the session quarantined. A bare `COMMIT` there would be answered with the tag `ROLLBACK` and no error, which reads as success. A failed `ROLLBACK` quarantines: `Unknown` | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
 | The guard `SELECT` itself refused with another definite error (a `statement_timeout`, a cancel) | The server skipped the `COMMIT` and left the transaction aborted: the session sends `ROLLBACK` and answers that error, definite. After a refused `COMMIT` (a deferred constraint) the same `ROLLBACK` finds no transaction and only warns. A failed `ROLLBACK` quarantines. Not covered by a test: neither error can be made to hit the instant `SELECT 1` deterministically | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
-| `round_trips` | each exchange that waits for the server; the handshake is not one | same |
+| A connection with no traffic for a minute | TCP keepalives, 10 s apart, so a network that forgets quiet connections keeps it (a project import sends nothing while it reads the folder); `keepalives`, `keepalives_idle` and `keepalives_interval` in the URL win. They do not help against a server or pooler that ends idle sessions. A quiet connection whose server stops answering ends after two to three minutes, not after two hours | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs) |
+| `round_trips` | each exchange that waits for the server; the handshake is not one | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
 | `prepares`, `connects` | statement-cache misses and COPY statements; new connections (session and lane, a reopen included) | same |
 | `connect_ns`, `probe_connects`, `returned_bytes` | connection handshake wall time, `Connector::ask` connections (the pooler probe, and those that end a lost reply's backend; separate from `connects`), and wire column payload bytes returned (layerfs-project#290 R0) | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs), [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
 | `reopens`, `last_reopen_ms` | writer reopens that settled and served (a failed attempt is not counted), and the wall-clock time of the last one in ms since the Unix epoch ([Writer reopen](#writer-reopen)) | [`reopen.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs) |
@@ -244,8 +245,9 @@ second `prepare_unit` and a call inside the thread's held lane are refused
 as `Integrity`. `postgresql_session_unit.rs` covers a committed unit, a
 refused unit, the guards (including a flight after a rollback and a first
 flight that sent nothing), and drop and kill sweeps at every step of a
-two-flight unit's replies: the rows are either the committed result or untouched. No
-product path opens a unit yet.
+two-flight unit's replies: the rows are either the committed result or untouched.
+A Save's publication opens one
+([`publish_flight.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/objects/publish_flight.rs)).
 
 `sslmode` is used exactly as given: the driver's default `prefer`
 costs one extra round trip per connection on a server without TLS, so a
@@ -455,9 +457,8 @@ of its intent loses the reply; its own answer stands.
 **A server that cannot be reached at that moment, falls silent, or refuses or
 loses the one release, leaves the hold.** Nothing is tried again, and the Branch
 counts as mounted (`MountsActive`). A merge or publish row keeps refusing
-what it refused (`Busy`). Where another connection of the call
-still answers, a lost release marks the row uncertain instead (`Unresolved`),
-and only an operator ends that hold, as below. What ends any other hold
+what it refused (`Busy`). A failed release leaves any surviving label live.
+Older uncertain rows continue to block admission (`Unresolved`). What ends a live hold
 depends on where the owning process ran (for the CLI the host worker, which
 ends 60 s after its last call; an SDK program itself); a lost bind's hold goes
 earlier, at the same session's next file write or mount:
@@ -469,8 +470,9 @@ earlier, at the same session's next file write or mount:
   recorded there and nothing proves the owner gone.
 
 Where it stays, an operator who knows that the process has ended runs `store
-repair-mount-holders`: `preview`, `settle --op OP --force` (the holder still
-looks `live`), then `release --op OP`. The cleanup above does not cover an
+repair-mount-holders` with `preview`, then `drop --op OP --expect-dead` if
+death is proven. After independently confirming abandonment and draining
+older writers, `drop --op OP --force` still respects scope keys. Cleanup excludes
 unmount's release, that of a file call whose bind was refused after it
 registered, or a lost reply in `project.init` or `project.delete`.
 
@@ -495,12 +497,12 @@ role that can read its own backends' starts (the default) never meets it.
 | `Mode` | `BEGIN` | Lane row | Used by |
 | --- | --- | --- | --- |
 | `Read` | `REPEATABLE READ READ ONLY` | no | history reads, policy |
-| `Write` | `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | Store advisory key (shared for per-Branch writes, exclusive for Store-wide mutations); nested in a held per-Branch lane: no `store_lane FOR UPDATE` (#389) | history writes, allocation, acquisition writes |
+| `Write` | `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | Store advisory key (shared for per-Branch writes, exclusive for Store-wide mutations); nested in a held per-Branch lane: no `store_lane FOR UPDATE` (#389) | history writes, allocation |
 | `Stage` | `READ COMMITTED` + `synchronous_commit` | no | schema create |
 | `Publish` | as `Write` + `jit` and `enable_seqscan` off + `plan_cache_mode` = `force_generic_plan` (one plan per statement, below) | lock-free (`UNIQUE (object_id)` + `ON CONFLICT DO NOTHING`, sharded `store_totals`; compaction is excluded by the Store GC key, #389) | one Save publication, up to 16 MiB − 1 |
 | `Snapshot` | `REPEATABLE READ` + `synchronous_commit` + `jit` off | no | the garbage-collection mark: reads history, locators and packs from one snapshot and writes only `kept_node` |
 | `Immutable` | none; autocommit statements (and `typed_flight` read-only flights) | no | locates, pack reads, inode values, combined `node_roots` |
-| `Statement` | none; exactly one autocommit statement (`typed_flight` refused) | no | Init's acquisition reads (owner joined), the signature ring, `branch_snapshot`, a Branch by id or name, a Branch page (`branches_from`), a Commit or Layer by id, a LayerStack by id or name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
+| `Statement` | none; exactly one autocommit statement (`typed_flight` refused) | no | the signature ring, `branch_snapshot`, a Branch by id or name, a Branch page (`branches_from`), a Commit or Layer by id, a LayerStack by id or name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
 | `Admit` | as `Publish`: `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | never | a mount's GC registration ([GC admission](#gc-admission)), binding hints and file digests ([Commit round trips](#commit-round-trips)) |
 | `Bare` | none; exactly one autocommit statement that may write, sent as written | no | the GC session keys and the owner's release; each carries its own generation check ([GC admission](#gc-admission)) |
 | Alone | as `Publish`, or as `Write` with the lane row for the inode reservation; one statement, sent in one pipelined message with the generation fence, a per-attempt token and the `COMMIT` | as its `BEGIN` | a Save's block allocation, the return of ordinals it did not use when it publishes nothing else, an overflow binding batch, the inode reservation ([below](#a-transaction-of-one-statement)) |
@@ -1007,7 +1009,10 @@ A killed import leaves its `gc_intent` label, and may leave rows in the three
 has claimed the Store key and read the generation
 ([`compact/run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/compact/run.rs)
 `discard_dead_work`). It asks no boot id and no process id, so an import
-killed on another host or in a container blocks nothing:
+killed on another host or in a container blocks nothing once the server has
+ended its connection. That is at once when the process ends; when its whole
+host or network vanishes, the server first has to notice, by its own
+`tcp_keepalives_*` settings (two hours by the usual system default):
 
 - An import takes the Store key shared before it writes its label and holds it
   on its one connection until it ends. That connection never reopens. A
@@ -1121,8 +1126,8 @@ left `held_ops` before the flight, so it is recorded as an orphan directly
 (`writer_reopen_release.rs`). A release whose delete was sent and whose
 outcome is unknown is not an orphan: no reopen deletes it a second time (the
 documented limit below). The row of a merge or a publish is given
-up once ([Writer reopen](#writer-reopen)); any other row stays, marked
-uncertain by `release_or_mark`.
+up once ([Writer reopen](#writer-reopen)). Other surviving labels keep
+their original state and block conflicting operations until safely cleared.
 
 `postgresql_gc_sessions` pins the counts of one warm mount register and
 release: register 1 round trip since step B (the one message; 6 before it,
@@ -1268,7 +1273,7 @@ writer, and none on a reader; it never opens or uses the control reader
  writer  branch_snapshot or branch_snapshot_named            1 RT  one fenced autocommit
          (a bind by Branch id takes the project name for            statement
          the intent from the same row)
- writer  gc_register_mount: BEGIN batch, the session keys,    1 RT  one pipelined message
+ writer  gc_register_writer: BEGIN batch, the session keys,    1 RT  one pipelined message
          the asserting insert, COMMIT, then paths_node_markers       (Mount admission in one
          (the bound node's serial and every path_removed             message)
          marker of its project)
@@ -1432,7 +1437,7 @@ Since #768 step B a PostgreSQL Branch mount's registration is one pipelined
 writer message, one round trip, after the snapshot read
 ([`history/mount.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/history/mount.rs),
 [`admission/mount.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/mount.rs),
-`HistoryCatalog::gc_register_mount`):
+`HistoryCatalog::gc_register_writer`):
 
 ```text
  1  BEGIN READ COMMITTED; SET LOCAL search_path, synchronous_commit,
@@ -1516,8 +1521,8 @@ that could release the row.
 **Known limit: an unmount's release whose reply is lost.** The release may
 have deleted the row or not; the reopen does not delete it a second time
 and takes none of its keys again (`mount_fault_*` "unknown, row kept").
-A row left there stays until the daemon exits and the owner is settled
-(`gc_mark_uncertain`, an owner reconcile, or an operator's release).
+A surviving label stays until owner release, proven-dead adoption or an
+explicit checked drop. A lost reply alone never proves the owner dead.
 
 ```text
                                   after step A    after step B
@@ -1910,15 +1915,16 @@ statement to `COMMIT`, never while it waits for the previous wave.
 [Publication peers](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/publication.rs)
 
 **Namespace Init's Saves (#818 I3c), a merge's and a publication's.** Init's
-three Saves (prerequisite, files, tree) and the one Save of a `branch.merge` or
-`branch.publish` are built with `Save::publishing_in_flights`, a flag of their
+two Saves (links and files; tree), built with `Save::for_import`, and the one
+Save of a `branch.merge` or `branch.publish`, built with
+`Save::publishing_in_flights`, have a flag of their
 own apart from captured output: every publication, finish included, goes
 through the same flight where eligible (`publish_captured_tail`: an
 untrusted completion is uncertain, the ordinary publication's custody) and
 through ordinary publication otherwise. No payload is kept, as for any
 non-captured Save. A publication then costs one round trip instead of
 `BEGIN`, the pack `COPY` (two), the lane and the rows and `COMMIT` (Init
-10k: 8 publications, 36 round trips fewer).
+10k at that time: 8 publications, 36 round trips fewer).
 
 After the tail acknowledges, each eligible overflow binding batch can send
 its existing sorted block append in one fenced write flight that takes no
@@ -2261,120 +2267,23 @@ authoritative row ([physical storage](../../core/physical-storage/README.md)).
 | [`history_scaling.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/history_scaling.rs) | same, `--test postgresql history_scaling` runs stage 1; stages 2–5 by name in the order the file states | The bench workload grown to 800 versions in five staged processes over a kept schema, probed at 50, 200 and 800: equal counted read, chain locate and fresh-session Save costs, bytes per read, catalog bytes per Commit and list bytes per delta row; no row updated; locate, chain and publish statements indexed with no `Seq Scan` |
 | [`compact_fixtures.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_gc/compact_fixtures.rs) | same, `--test postgresql_gc compact_fixtures` | A live chain keeps its lists across two compactions and reads strictly with no stale hint |
 
-## Acquisition
+## Import tables
 
-`PostgresAcquisition` implements SQLite's acquisition port with the same row
-encodings, charges, refusal order and failures. Each write unit is one
-lane-ordered transaction that matches the owner first. Each read unit is one
-fenced autocommit statement (`Statement` mode, #818 I3a): its index range
-scan is joined `LATERAL` to the owner's live row, so a released or foreign
-operation reads no row and is `Stale`, the owner columns every row carries decode as the owner select did (an unknown phase or a negative count is `Integrity`), and an empty window answers one row
-with a NULL marker; a path window (jobs, directories) sums its rows' sizes
-over the rows it read and keeps the leading rows that fit in the same
-statement, where a sizing read and a second read did before. One round trip
-per read instead of four or five. Each read's text (and the owner row's) is a `qualified` statement key naming the schema (`sql/postgresql/queries/history/acquisition_*.sql`), pinned by the one-statement schema guard (`postgresql_statement_schema`). A schema without the acquisition tables
-refuses every unit ([`acquisition/`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/acquisition)). The session's epoch is the
-same lock-free value as on SQLite ([Acquisition](sqlite.md#acquisition)): a
-`begin` waiting for the lane blocks no live owner's unit.
+`init_operation`, `init_entry` and `init_host_file` held the rows of an import
+until layerfs-project#544; [Project Init](../project-init/README.md) now keeps
+them in memory. Nothing reads or writes the tables, but they stay in the
+format: `create` still makes them, so an older version can import into the
+Store. The rows a killed import of such a version left hurt nothing. The
+next compaction [empties the tables](#dead-imports-and-compactions). Until then the engine's
+[audit](diagnostics.md#inventory-and-coverage) counts them; `store doctor` and
+`store verify` show no count.
 
-**Write units with no wait (#818 I3b, part C).** `complete_files`,
-`set_directory_roots`, `advance`, `discard` and `dispose` send their
-transaction as one pipelined flight: the `BEGIN` text (the lane row and
-barrier as before) with the generation fence and an attempt token, the owner
-check, the unit's statements, the token check and `COMMIT` as a request of
-its own. Every check the unit made between statements is a server assertion
-before `COMMIT`: a division by zero for `Stale` (a missing owner or charge
-row) and for a root window that missed an input position (the client reads
-`Changed`, the first input position missing from that window's returned
-positions); a `smallint` overflow where the unit read `Integrity` (an unknown
-phase, a negative count). A removal job is one statement (data-modifying
-CTEs: the entry key, the entry delete, the host-file key, the host-file
-delete and the credit); both keys are `MATERIALIZED`, so a job finds each
-once even on statistics that know only an earlier Init (one autovacuum
-analyzed on its way; the `TRUNCATE` below keeps them), where the planner
-expects no row of this one and would find the host-file key again for every
-host file left (layerfs-project#448); `dispose` adds the release, which deletes the record
-only at zero held rows and flags the last record, and the compaction below as
-a `DO` block that swallows its own refusal. The first refusal decides; a lost
-reply, or a committed reply that does not validate, is `Uncertain` and
-quarantines the session; nothing is resent. A session without a generation,
-a write nested in the held lane, or a position that does not convert to
-signed runs the ordinary transaction instead
-([`flights.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/acquisition/flights.rs)).
-A warm unit is one round trip instead of five to thirteen.
-
-**Write units that wait (#818 I3b, part A).** `put_entries` and
-`place_children` read a reply before they know what to send next: the D17
-dependency check of each window, and a dependent row's `BIND_HOST_FILE`
-(its canonical position is the entry's parameter). Each is one transaction
-over several flights of one writer turn (`DecidedTurn::prepare_unit`,
-`send_in_unit`): the unit's statements are prepared before `BEGIN` in one
-flight (the first unit prepares every acquisition write text, so later unit
-kinds find theirs cached); each wait ends a flight; every other statement is
-queued and sent, in order, at the head of the next flight. A queued
-placement (`PLACE_CHILDREN`, `PLACE_ENTRY`) is decoded when its flight
-returns, in request order before any later reply, so its `Changed` comes
-where the per-statement loop found it. The first flight opens as a flight
-above does (lane row, barrier, fence, attempt token, owner assertion); the
-last sends what is queued, `CHARGED`, the token check and `COMMIT`
-(`place_children` first reads its placements back, since its charge depends
-on them). A refusal from the client (`Bounds`, a malformed reply) first sends
-what is queued, so an earlier server refusal still wins; a refusal or lost
-reply in a flight rolls back (or quarantines) as the session's unit rules
-say, and a unit left open is rolled back by the turn's end. Same refusal
-order, rows and charges as the ordinary transaction, which still runs when
-the session is not eligible
-([`unit.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/acquisition/unit.rs)).
-An independent window is two round trips (dependency check; inserts, charge
-and `COMMIT`) instead of six; a placement unit of one set window is three.
-
-**Wide-directory placement (#818 I2a).** A `place_children` unit (one write
-window: at most 4,096 children or 1 MiB) binds and places its children in
-set windows instead of two statements per child. The window rule is shared
-with SQLite (`sqlite/acquisition/placement.rs`, I2b) and mirrors `put_entries`'
-`independent`: a window ends before a repeated name, position or
-(device, inode), and before a child a statement could refuse alone (a
-position that does not convert to signed, a host path out of bounds, a bound
-child at position 0). A one-child window runs the per-row `BIND_HOST_FILE`
-and `PLACE_ENTRY`. A longer window first runs one indexed check for its first
-child a stored row could refuse (a stored identity at its canonical position,
-a stored directory at its position; D17), which then runs per row after the
-children before it; the rest go in one statement (`PLACE_CHILDREN`: the
-upsert and the update as data-modifying CTEs over `unnest` arrays, answering
-each slot's binding and kind). The update looks each child up alone, by its
-whole key, so a window costs its own children and not its directory's, with
-no, old or fresh statistics. The first slot with no binding, no placed row or a
-kind that disagrees is the loop's `Changed`, and the unit rolls back as
-before. A flat directory of 10,000 files places in 3 units of 3 round trips
-(part A) instead of 20,000 ([`placement.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/acquisition/placement.rs)).
-
-```text
- release of the last operation                    one Write transaction
-                                                  (a flight: `dispose`)
-   SELECT pg_advisory_xact_lock(store_key)       (Store-wide lane for compaction/swap)
-   DELETE the record; no other record left?
-     SAVEPOINT; SET LOCAL lock_timeout 2 s
-     LOCK init_operation, init_entry, init_host_file
-     TRUNCATE ... CONTINUE IDENTITY; RELEASE SAVEPOINT
-     a definite refusal -> ROLLBACK TO SAVEPOINT; dead rows stay
-   COMMIT
-```
-
-Emptying the tables leaves no dead tuples or emptied B-tree pages after an
-Init. A live operation's record is committed before its first row and is
-read under the lane row, so compaction never touches it; a refusal keeps the
-release's outcome unchanged and is not retried; `CONTINUE IDENTITY` never
-reuses an operation id
-([`cleanup.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/acquisition/cleanup.rs)).
+### Tests
 
 | Test | Command | Shows |
 | --- | --- | --- |
 | [`open_check.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_session/open_check.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_session open_check` | `Full` and `Light` refusals |
-| [`acquisition_compaction.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_gc/acquisition_compaction.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_gc acquisition_compaction` | Compaction after the last release, never touching a live operation |
 | [`dead_imports.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_gc/dead_imports.rs) | same, `--test postgresql_gc dead_imports` | [Dead imports and compactions](#dead-imports-and-compactions): a label and rows of a killed import on another host go, and the label of a compaction killed in its mark; a live import (also one marked uncertain, or registered by the same session meanwhile), a mount, a merge and a slow reader refuse |
-| [`placement.rs`](../../../../engine/crates/layerfs-persistence/tests/acquisition/placement.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test acquisition placement` | Set-window placement gives the per-row loop's first refusal, rows and charges (repeated names and positions, unsigned positions, stored-row dependencies, all-hardlink and large mixed directories), both backends |
-| [`placement_fault.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/placement_fault.rs) | same, `--test postgresql_acquisition placement_fault` | Drop and kill at every step of a placement unit's replies (`fault_proxy::steps`): the unit is atomic, never replayed |
-| [`placement_reads.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/placement_reads.rs) | same, `--test postgresql_acquisition placement_reads` | One directory placed in many small windows reads each child a few times, with no statistics and with those of an earlier operation (counted, not timed) |
 | [`save_flight_fault.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/save_flight_fault.rs) | same, `--test postgresql save_flight_fault` | A Save publishing in flights stores the ordinary Save's rows in fewer round trips; drop and kill at every step of the replies during its finish: atomic, a dropped reply never a success, never replayed |
 | [`unsettled_bases.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/unsettled_bases.rs) | same, `--test postgresql unsettled_bases` | Another session stores a delta base, or the object a base's chain passes through, while the wave of a captured Save that carries it is in flight, at the depth cap: every object of the Save reads back (#1439). Below the cap is the control. The same with selection's checks off: an object on a base in flight is stored whole where a reader would refuse it; one whose base's chain passes through an object in flight refuses the Save, what is stored reads back, and the Save made again succeeds, also with no ancestor list recorded. A Save told a higher cap than the Store's: the publication statement refuses by the depth the Save counted, whatever the base's list is, also below a base that lost, and takes a record within the cap on a base with no list |
 | [`own_reads.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/own_reads.rs) | same, `--test postgresql own_reads` | A captured Save reads an object it made and has not sent, whose base it sent and lost to another session's chain at the cap or just below it (layerfs-project#432) |
@@ -2385,10 +2294,6 @@ reuses an operation id
 | [`vanished_bases.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/vanished_bases.rs) | same, `--test postgresql vanished_bases` | A delta base whose location row was removed while the handle remembers it, on SQLite and PostgreSQL, for files, chunks, pages and inode leaves, through plain and captured Saves: the Save is refused, nothing is stored, and the Save made again stores the object whole |
 | [`vanished_base.rs`](../../../../engine/crates/layerfs-store-service/tests/commit/vanished_base.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-store-service --test commit vanished_base` | The same for a Workspace Commit on both backends: a file renamed away and written again, a small file replaced, a large file replaced, and nine bytes written into a large file |
 | [`base_race.rs`](../../../../engine/crates/layerfs-store-service/tests/postgresql/base_race.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-store-service --test postgresql base_race` | A large Commit and one-file Commits that store the same new files at once, through one service and through two: files are lost to the other Commit each time, and every file of both reads back (#1439). The first two tests are smoke tests: that a file was lost does not show that a delta was chosen on it in flight. With selection's checks off, a file a reader would refuse is stored whole and the Commit succeeds. A Commit the statement refuses keeps the Workspace's changes and succeeds when made again |
-| [`flights.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/flights.rs) | same, `--test postgresql_acquisition flights` | The no-wait write units give SQLite's answers and charges (recorded, repeated, missing, filled and unconvertible root positions, every phase, removal budgets, disposal with another operation live and of the last one, stale owners); a warm unit is one round trip and one transaction; drop and kill at the steps of each unit kind's replies, every one with `--all-steps`: atomic, a dropped reply never a success, never replayed |
-| [`removal.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/removal.rs) | same, `--test postgresql_acquisition removal` | On statistics that know only an earlier operation, an operation and its removal read at most fifty index entries for each working row (counted by the server, no time measured); a window takes entries first, then the host files that fit: entries that fill it exactly, both kinds, host files only, with and without those statistics, equal to SQLite |
-| [`units.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/units.rs) | same, `--test postgresql_acquisition units` | `put_entries` over flights gives SQLite's answers, charges and rows (independent windows, aliases in and across units, the first refusal of every tail order: `Changed`, `Bounds`, a stored key, a repeated position; stale owners); a warm independent window is two round trips and one transaction; drop and kill at every step of three unit kinds' replies: atomic, never replayed |
-| [`reads.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/reads.rs) | same, `--test postgresql_acquisition reads` | Every read window, paged under row and byte limits, equals SQLite's; empty, released, missing and foreign owners stay distinct; drop and kill at the steps of each read kind's replies, every one with `--all-steps`: never a wrong answer, no row changed, never replayed |
 
 Without `LAYERFS_TEST_POSTGRES_URL` these tests print `NOT_RUN` and check
 nothing.
@@ -2441,7 +2346,7 @@ write transaction when upgraded; 1, 1, 0 when current.
 
 ## Mount admission peer and bounded release (#862)
 
-- **Dedicated lazy admission connection (Option C).** A writable `Session` opens a dedicated `admission_peer` connection lazily on `prepare_mount_writes` (daemon open) or first mount admission (`Session::mount_session`). Workspace mount snapshots (`branch_snapshot_with_stack_name`, `branch_snapshot_named`), mount registration (`gc_register_mount`, `gc_register(Mount)`), and mount owner release (`gc_release`) run on that peer, so mounting or unmounting a Workspace never queues behind an unrelated publication write in the main writer's in-process `Admission` FIFO. Short-lived CLI/SDK opens that never mount open zero extra connections (`store.open` stays `[1, 1, 1, 1]`). Non-mount intents (`init`, `merge`, `removal`, `compaction`) stay on the main publication writer.
+- **Dedicated lazy admission connection (Option C).** A writable `Session` opens a dedicated `admission_peer` connection lazily on `prepare_mount_writes` (daemon open) or first mount admission (`Session::mount_session`). Workspace mount snapshots (`branch_snapshot_with_stack_name`, `branch_snapshot_named`), mount registration (`gc_register_writer`, `gc_register(Mount)`), and mount owner release (`gc_release`) run on that peer, so mounting or unmounting a Workspace never queues behind an unrelated publication write in the main writer's in-process `Admission` FIFO. Short-lived CLI/SDK opens that never mount open zero extra connections (`store.open` stays `[1, 1, 1, 1]`). Non-mount intents (`init`, `merge`, `removal`, `compaction`) stay on the main publication writer.
 - **What stays on the writer.** A Commit's head read (`branch_snapshot`) runs on the writer, never the peer: it does not queue behind a mount, and a quarantined writer reopens (ending its lost backends) before it reads. `prepare_mount_writes` prepares it on the writer first, so a daemon's `store.prepare` is `[1, 2, 1, 2]` (the writer's prepare flight, then the peer's connect and its backend read with the mount prepares) and every Commit pin is unchanged.
 - **The peer is a session of its own.** The writer's reopen reopens only the writer. A quarantined peer reopens in its own next turn (a mount, an unmount or a mount snapshot), within its own one-call budget: that is when its mount keys are taken again and its orphans deleted. Until then the mount rows keep refusing removals and compaction. A peer that cannot reopen (a key it cannot take again, a refused connection) fails only mount calls; the writer's Commits go on. The peer's connection is opened with no lock held, so a slow connect never stalls the writer's calls that look for the peer.
 - **Bounded `lock_timeout` on owner release.** `history/release.rs` wraps `gc_intent_release_owner` in a single-flight pipelined `READ COMMITTED` transaction with `SET LOCAL synchronous_commit`, `SET LOCAL lock_timeout`, and `layerfs.attempt`, followed by `COMMIT` and `mount/unlock.sql` (still 1 round trip). An operator lock on `gc_intent` or `history_meta` returns `HistoryError::Busy` (`55P03`) within `lock_timeout_ms` without quarantining the session; `set_config('layerfs.released', ..., false)` rolls back on abort so session advisory keys remain held. Reopen orphan cleanup (`session/reopen.rs::release_orphans`) uses the same bounded transaction. On a new connection the delete is first prepared under `lock_timeout` too, since parsing it locks `gc_intent`. A `Busy` keeps that orphan and the ones after it for a later reopen, and the reopen goes on rather than failing, so an operator lock never holds the session quarantined. The reopen's re-prepare (`prepare_again`) is bounded the same way; a statement it could not prepare is prepared at its first use.
@@ -2450,15 +2355,22 @@ write transaction when upgraded; 1, 1, 0 when current.
 ## One label check (layerfs-project#471)
 
 A call that registers a `gc_intent` row (its label) and then publishes does so
-through a held catalog, `HistoryCatalog::held(op_id)`: a Workspace Commit, the
-file calls, a merge, a publication, an Init and an import. Before it writes
+through a held catalog, `HistoryCatalog::held(WriterLabel)`: a Workspace Commit, the
+file calls, a merge, a publication, an Init, an import and an admitted project deletion. Each
+registration gets a new nonzero nonce in the existing nullable
+`gc_intent.generation` column. A saved operation ID identifies a retry,
+but the old writer cannot publish against the retry's registration.
+A project deletion also conditions release and the session unlock token
+on that registration. A lost response leaves the receipt responsible for
+recovery, so no ID-only release is queued for a replacement holder.
+The nonce is independent of the Store incarnation. Before it writes
 anything to the history, each publishing write of that catalog asks
 `gc/intent/live.sql`, on both engines. No row (the label is released, uncertain or `done`) refuses
 `Conflict("holder label is gone")`, and the transaction leaves nothing.
 
 - **No round trip.** The question goes in one message with the statements the
   write asks first (`Transaction::ahead`). A fused Commit asks it inside
-  `fused/head.sql`, whose parameter `$7` is the label, `NULL` for none.
+  `fused/head.sql`, whose parameters `$7` and `$8` carry the ID and nonce, both `NULL` for none.
 - **No lock.** It is a plain read. A label that ends between this read and
   `COMMIT` does not refuse the write. A removal or a compaction cannot use that
   gap: each registers under the lane's exclusive key, which waits for the

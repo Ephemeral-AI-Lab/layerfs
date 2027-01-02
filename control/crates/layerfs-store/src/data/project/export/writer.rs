@@ -1,8 +1,8 @@
 //! The one local writer: applies streamed records strictly into staging,
 //! counts them and emits `prepare`, `export` and `finalize` progress, each
 //! `{ phase, done, total }`: `done` the bytes written so far, `total` the
-//! pinned node's recorded logical bytes, raised to `done` when the export
-//! writes more (a hard link's bytes once per path), and the bytes written at
+//! pinned node's recorded logical bytes (once per path for hard links),
+//! raised to `done` when the export writes more, and the bytes written at
 //! `finalize` (below the estimate when hidden paths were skipped).
 use crate::data::project::init::staged;
 use crate::data::project::init::tree::{Reader, Record};
@@ -25,6 +25,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 /// `finalize`.
 pub(super) struct LocalWriter {
     guard: StagingGuard,
+    staged: staged::Writer,
     files: u64,
     directories: u64,
     symlinks: u64,
@@ -48,11 +49,23 @@ impl LocalWriter {
         total: Option<u64>,
         entry: Option<Vec<u8>>,
     ) -> Result<Self> {
-        if entry.is_some() {
+        if let Some(name) = &entry {
+            // it may come from another machine, and is joined to the staging
+            // folder's path
+            if !staged::plain(name) {
+                let name = String::from_utf8_lossy(name);
+                return Err(failed(format_args!("an entry name {name:?} is not plain")));
+            }
             check_entry_destination(dest)?;
         }
         let guard = StagingGuard::create(owner, dest)?;
+        let staged = staged::Writer::open(guard.path(), true)?;
         let mut writer = Self {
+            // one file or symlink leaves the staging folder on its own
+            staged: match entry {
+                Some(_) => staged,
+                None => staged.renamed_to(dest),
+            },
             guard,
             files: 0,
             directories: 0,
@@ -102,7 +115,7 @@ impl LocalWriter {
     pub(super) fn write_part(&mut self, context: &mut Events<'_>, part: &[u8]) -> Result<()> {
         let mut reader = Reader::new(part);
         while let Some(record) = reader.next_record()? {
-            staged::write_exported(self.guard.path(), record)?;
+            self.staged.write(record)?;
             match record {
                 Record::Directory { .. } => {
                     self.directories += 1;

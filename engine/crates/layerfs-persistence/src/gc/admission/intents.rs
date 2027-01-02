@@ -59,8 +59,8 @@ pub(super) use layerfs_history::records::{
 };
 pub(super) use layerfs_history::{Liveness, MAXIMUM_AUDIT_PAGE};
 
-pub(super) use super::advisory::{session_lock, session_unlock, session_unlock_op};
-pub(crate) use super::authority::{liveness, reconcile_machine, release, release_done};
+pub(super) use super::advisory::{session_lock, session_unlock};
+pub(crate) use super::authority::{drop_holder, liveness, reconcile_machine, release};
 pub(crate) use super::mount::{
     one_message, register, register_mount, register_separately, separately_refuses,
 };
@@ -70,22 +70,23 @@ pub(crate) use super::removal::{delete_stack, intents, remove_branch, remove_pat
 pub(super) use crate::backend::postgresql::session::transaction::Mode;
 
 const INSERT: &str = "gc_intent_insert";
-const RELEASE: &str = "gc_intent_release";
-pub(super) const RELEASE_DONE: &str = "gc_intent_release_done";
-const UNCERTAIN: &str = "gc_intent_uncertain";
+/// [`INSERT`], which also lifts the server's `idle_session_timeout` from the
+/// session. An import sends nothing while it reads its source, however long
+/// that takes, and a server that ended the session meanwhile would end the
+/// import with it. Its connection serves nothing else and closes with it.
+const INSERT_IMPORT: &str = "gc_intent_insert_import";
+pub(super) const RELEASE: &str = "gc_intent_release";
 pub(super) const LIST: &str = "gc_intent_list";
 const OPS_BRANCH: &str = "gc_intent_ops_branch";
 const OPS_PROJECT: &str = "gc_intent_ops_project";
 const OPS_STORE: &str = "gc_intent_ops_store";
 pub(super) const ALL_BRANCH: &str = "gc_intent_all_branch";
 pub(super) const ALL_PROJECT: &str = "gc_intent_all_project";
-const ALL_STORE: &str = "gc_intent_all_store";
+pub(super) const ALL_STORE: &str = "gc_intent_all_store";
 pub(super) const MACHINE_INTENTS: &str = "gc_intent_list_machine";
 
 const DONE: &str = "gc_intent_done";
 const DONE_BRANCH: &str = "gc_intent_done_branch";
-pub(super) const DONE_CAP: &str = "gc_intent_done_cap";
-pub(super) const DONE_NEWEST: &str = "gc_intent_done_newest";
 
 const EPOCH_LOCK: &str = "gc_epoch_lock";
 
@@ -157,6 +158,7 @@ pub(crate) fn intent_row(row: &crate::backend::seam::Record) -> HistoryResult<Gc
     let (machine_incarnation, sandbox_generation) = place_tokens(cell(row, 14)?);
     Ok(GcIntent {
         op_id,
+        generation: 0,
         kind: kind_of(&cell::<String>(row, 1)?)?,
         scope_kind: scope_of(&cell::<String>(row, 2)?)?,
         scope_id: cell(row, 3)?,
@@ -265,7 +267,7 @@ fn another_boot(recorded: u128, here: u128) -> bool {
 /// user's process, `hidepid`) or a failed one proves nothing. A start of 0 is
 /// one the writer could not read: a running process under the pid is then no
 /// proof either way (#776 G2), while an absent or ended pid still is.
-fn process_gone(pid: u32, start: u64) -> bool {
+pub(super) fn process_gone(pid: u32, start: u64) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         layerfs_os::process::LocalProcess {
@@ -283,7 +285,7 @@ fn process_gone(pid: u32, start: u64) -> bool {
 }
 
 /// The pid, start time and PID namespace an `owner_runtime` token names.
-fn parse_runtime(text: &str) -> Option<(u32, u64, Option<u64>)> {
+pub(super) fn parse_runtime(text: &str) -> Option<(u32, u64, Option<u64>)> {
     let body = text.strip_prefix("pid:")?;
     let (facts, namespace) = match body.split_once("@ns:") {
         Some((facts, namespace)) => (facts, Some(namespace.parse().ok()?)),
@@ -304,7 +306,7 @@ fn parse_boot(text: &str) -> Option<u128> {
 /// same-namespace owner) and never scans the process table.
 pub(crate) struct OwnerView {
     boot: Option<u128>,
-    namespace: Option<u64>,
+    pub(super) namespace: Option<u64>,
 }
 
 impl OwnerView {
@@ -330,8 +332,7 @@ impl OwnerView {
     ///   (`/proc` may be a namespace view, and another user's processes may be
     ///   unreadable). Both stay conservatively live: never adopted, still
     ///   reported as a holder with its `sandbox`, `machine` and `op`, until
-    ///   its owner releases it or an operator settles it with
-    ///   `gc_mark_uncertain` and `gc_release`.
+    ///   its owner releases it or an operator drops its exact label.
     pub(crate) fn dead(&self, intent: &GcIntent, shared_store: bool) -> bool {
         self.owner_dead(
             intent.owner_runtime.as_deref(),
@@ -446,7 +447,16 @@ pub(super) fn query(
     key: &str,
     params: Vec<crate::backend::seam::Param>,
 ) -> HistoryResult<Vec<GcIntent>> {
-    tx.query(key, params)?.iter().map(intent_row).collect()
+    tx.query(key, params)?
+        .iter()
+        .map(|row| {
+            let mut intent = intent_row(row)?;
+            if matches!(key, LIST | "gc_intent_adopt_locked") {
+                intent.generation = cell::<Option<i64>>(row, 16)?.unwrap_or_default();
+            }
+            Ok(intent)
+        })
+        .collect()
 }
 
 /// The live intents `intent` conflicts with. A merge registers at project
@@ -558,6 +568,15 @@ pub(super) fn live_branch(
     Ok(record)
 }
 
+pub(super) fn require_live(intent: &GcIntent) -> HistoryResult<()> {
+    if intent.uncertain {
+        return Err(HistoryError::Conflict(
+            "cannot register an uncertain intent",
+        ));
+    }
+    Ok(())
+}
+
 /// One registration inside the caller's write transaction.
 ///
 /// `admit_ran` is the failure-path sweep's gate (#814 I5): it stays false
@@ -570,6 +589,7 @@ pub(crate) fn register_in(
     postgres: bool,
     admit_ran: &mut bool,
 ) -> HistoryResult<()> {
+    require_live(intent)?;
     if !postgres && super::mount::try_sqlite_mount_insert(tx, intent)? {
         return Ok(());
     }
@@ -589,14 +609,12 @@ pub(crate) fn register_in(
     if !found.is_empty() {
         return Err(classify(&found));
     }
-    let state = if intent.uncertain {
-        "uncertain"
-    } else {
-        "live"
+    let insert = match postgres && intent.kind == GcIntentKind::Init {
+        true => INSERT_IMPORT,
+        false => INSERT,
     };
-    let uncertain = i64::from(intent.uncertain);
     let written = tx.execute(
-        INSERT,
+        insert,
         params![
             intent.op_id.to_vec(),
             intent.kind.as_str(),
@@ -609,8 +627,8 @@ pub(crate) fn register_in(
             intent.branch.clone(),
             intent.owner_runtime.clone(),
             intent.owner_boot.clone(),
-            state,
-            uncertain,
+            "live",
+            intent.generation,
             intent.phase.clone(),
             place_evidence(intent),
             now_ms(),
@@ -618,7 +636,7 @@ pub(crate) fn register_in(
     )?;
     (written > 0)
         .then_some(())
-        .ok_or(HistoryError::Conflict("gc intent op released as done"))
+        .ok_or(HistoryError::Conflict("gc intent op is no longer live"))
 }
 
 /// The advisory keys a PostgreSQL intent names, Store key first, each with the
@@ -666,8 +684,8 @@ pub(crate) fn advisory_key(catalog: CatalogId, kind: u8, id: &[u8]) -> i64 {
     head.copy_from_slice(&digest.as_bytes()[..8]);
     i64::from_be_bytes(head)
 }
-const EMPTY_OP: [u8; 16] = [0u8; 16];
-fn xact_lock(tx: &Transaction<'_>, key: i64, shared: bool) -> HistoryResult<()> {
+pub(super) const EMPTY_OP: [u8; 16] = [0u8; 16];
+pub(super) fn xact_lock(tx: &Transaction<'_>, key: i64, shared: bool) -> HistoryResult<()> {
     let found = tx.query(
         if shared {
             LOCK_XACT_SHARED
@@ -829,17 +847,6 @@ pub(crate) fn release_in(tx: &Transaction<'_>, op_id: &[u8; 16]) -> HistoryResul
     Ok(())
 }
 
-/// Marks one live intent uncertain; `false` when no live or uncertain row
-/// has the op (none, or one already retained `done`, which stays as it is).
-fn uncertain_in(tx: &Transaction<'_>, op_id: &[u8; 16]) -> HistoryResult<bool> {
-    Ok(tx.execute(UNCERTAIN, params![now_ms(), op_id.as_slice()])? > 0)
-}
-
-/// Marks one intent uncertain; its owner should settle it later. `false`
-/// when the op has no live or uncertain row.
-pub(crate) fn mark_uncertain(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryResult<bool> {
-    provider.write(|tx| uncertain_in(tx, op_id))
-}
 /// The exclusive Store key a compaction takes before it settles a leftover
 /// op, so two compactions can never settle the same `gc_op` at once. The
 /// registration that follows takes its own key level; dropping the claim

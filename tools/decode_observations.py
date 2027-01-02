@@ -537,6 +537,37 @@ SECTIONS = {
 }
 
 
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_words(value):
+    return isinstance(value, list) and len(value) == 4 and all(_is_int(w) and 0 <= w < 2**64 for w in value)
+
+
+def _is_u64(value):
+    return _is_int(value) and 0 <= value < 2**64
+
+
+def _valid_row(row):
+    if not isinstance(row, dict) or not _is_int(row.get("layerfs_observation")) or row["layerfs_observation"] != 1:
+        return False
+    if not (_is_words(row.get("daemon")) and _is_words(row.get("scope"))):
+        return False
+    if not (_is_u64(row.get("call")) and _is_u64(row.get("slot"))):
+        return False
+    section, index = row.get("section"), row.get("index")
+    if not (_is_int(section) and 0 <= section < 2**16):
+        return False
+    if not (_is_int(index) and -(2**63) <= index < 2**63):
+        return False
+    available = row.get("available")
+    values = row.get("values")
+    if not isinstance(available, bool) or not isinstance(values, list) or not all(_is_u64(v) for v in values):
+        return False
+    return available or values == []
+
+
 def words_hex(words):
     return "".join(f"{word:016x}" for word in words)
 
@@ -549,6 +580,8 @@ def named(section, index, available, values):
         name = f"{name}.{'closed_sum' if index == -2 else index}"
     if not available:
         return name, None
+    if section == 0 and not values:
+        return name, {"unsupported_width": 0, "values": values}
     if section in WIDTH_LAYOUTS:
         fields = WIDTH_LAYOUTS[section].get(len(values))
         if fields is None:
@@ -574,6 +607,8 @@ def decode(lines, traces):
             row = json.loads(line[start:])
         except json.JSONDecodeError:
             continue
+        if not _valid_row(row):
+            continue
         key = (words_hex(row["daemon"]), words_hex(row["scope"]), row["call"])
         if key not in groups:
             group = {
@@ -591,8 +626,10 @@ def decode(lines, traces):
         # before writing section 99. Count before collapsing section names.
         if "footer" in group["sections"]:
             group["complete"] = False
+            if row["section"] == 99:
+                continue
         elif row["section"] == 99:
-            group["complete"] = row["available"] and row["values"] == totals
+            group["complete"] = row["available"] and row["index"] == 0 and row["values"] == totals
         else:
             totals[0] += 1
             totals[1] += len(row["values"])
@@ -600,7 +637,7 @@ def decode(lines, traces):
         group["sections"][name] = value
         if value and "unsupported_width" in value:
             group["unsupported"] = True
-        if row["section"] == 0 and value:
+        if row["section"] == 0 and value and "operation" in value:
             group["operation"] = value["operation"]
     for group, _ in groups.values():
         if group.pop("unsupported", False):
@@ -618,7 +655,13 @@ def trace_scopes(path):
                 entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if entry.get("scope"):
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("scope"), str)
+                and entry["scope"]
+                and isinstance(entry.get("id"), str)
+                and entry["id"]
+            ):
                 scopes[entry["scope"]] = entry["id"]
     return scopes
 

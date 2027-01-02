@@ -111,10 +111,8 @@ pub(crate) fn settle_dead_intents(connection: &Connection) -> Result<usize, Upgr
          proves dead{unread}. This build does not open the Store before its \
          upgrade: release them with the build that wrote it, then upgrade again. An \
          owner that still runs releases its own row when it ends; for a Branch's or \
-         project's row whose owner is gone, `store repair-mount-holders` `settle` and \
-         then `release` it (settle alone only marks it uncertain, which still holds \
-         the Store); a Store-scope row is cleared at the engine with \
-         `gc_mark_uncertain`, then `gc_release`",
+         project's row whose owner is gone, use that build's store repair-mount-holders. \
+         A Store-scope row requires its owner's recovery path",
         intent_rows(remaining)
     )))
 }

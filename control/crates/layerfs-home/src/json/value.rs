@@ -217,13 +217,16 @@ fn push_base64(out: &mut String, bytes: &[u8]) {
 }
 
 /// Bytes from standard base64; `None` when the text is not base64.
-/// Trailing `=` are ignored, as are the bits left over after the last
-/// whole byte.
+/// Trailing `=` and unused bits in the last byte's encoding are ignored.
+/// A final group of just one character cannot encode a byte.
 pub fn unbase64(text: &str) -> Option<Vec<u8>> {
     let text = text.trim_end_matches('=').as_bytes();
     let (quads, rest) = text.split_at(text.len() / 4 * 4);
-    // a last 2 or 3 characters hold 1 or 2 bytes; a lone one holds none
-    let tail = rest.len().saturating_sub(1);
+    let tail = match rest.len() {
+        0 => 0,
+        1 => return None,
+        n => n - 1,
+    };
     let mut out = vec![0u8; quads.len() / 4 * 3 + tail];
     let mut bad = 0u8;
     for (four, three) in quads.chunks_exact(4).zip(out.chunks_exact_mut(3)) {

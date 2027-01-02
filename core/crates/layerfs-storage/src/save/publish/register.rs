@@ -3,6 +3,7 @@ use super::super::state::State;
 use crate::{
     error::{StorageError, StorageResult},
     location::{ObjectLocation, Source},
+    policy::{BATCH_OBJECT_LIMIT, READ_OBJECT_LIMIT},
     port::{BasePlace, PackPersistence, PersistenceError, Publication, Published, PublishedPack},
     save::select::counters::LocateSite,
 };
@@ -71,55 +72,52 @@ impl State<'_> {
             }
         }
         self.read_back()?;
-        let members: Members = self
-            .packer
-            .ready()
-            .iter()
-            .flat_map(|p| &p.members)
-            .map(|(l, m)| (l.object_id, (*l, m.references.clone(), m.measured, m.depth)))
+        // Sealed packs own the reference lists until registration. Only
+        // the location, base and depth need to travel with a publication.
+        let wave = || self.packer.ready().iter().flat_map(|p| &p.members);
+        let members: Members = wave()
+            .map(|(l, m)| (l.object_id, (*l, m.measured, m.depth)))
             .collect();
-        let external: Vec<_> = members
-            .values()
-            .flat_map(|(_, refs, ..)| refs.iter().copied())
+        let mut external: Vec<_> = wave()
+            .flat_map(|(_, m)| m.references.iter().copied())
             .filter(|id| !members.contains_key(id))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
             .collect();
+        external.sort_unstable();
+        external.dedup();
         // Located and checked a cache's worth at a time, so each check finds
         // its id still located rather than locating it alone again.
-        let mut available = BTreeSet::new();
-        for slice in external.chunks(crate::policy::READ_OBJECT_LIMIT) {
+        for slice in external.chunks(READ_OBJECT_LIMIT) {
             self.storage.source.locate(slice)?;
             for id in slice.iter().copied() {
                 if self.storage.source.location(id, i64::MAX)?.is_none() {
-                    let parent = members
-                        .iter()
-                        .find(|(_, (_, refs, ..))| refs.contains(&id))
-                        .map(|(id, _)| *id)
+                    let parent = wave()
+                        .filter(|(_, m)| m.references.contains(&id))
+                        .map(|(l, _)| l.object_id)
+                        .min()
                         .ok_or(StorageError::Integrity("closure parent"))?;
                     return Err(StorageError::MissingDependency {
                         object: parent,
                         reference: id,
                     });
                 }
-                available.insert(id);
             }
         }
         let mut counts = BTreeMap::new();
         let mut dependents = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
         let mut frontier = BTreeSet::new();
-        for (id, (_, refs, ..)) in &members {
-            let unresolved: Vec<_> = refs
-                .iter()
-                .filter(|id| !available.contains(id))
-                .copied()
-                .collect();
-            counts.insert(*id, unresolved.len());
-            if unresolved.is_empty() {
-                frontier.insert(*id);
+        for (location, member) in wave() {
+            let id = location.object_id;
+            let mut count = 0usize;
+            for reference in &member.references {
+                if members.contains_key(reference) {
+                    dependents.entry(*reference).or_default().push(id);
+                    count += 1;
+                }
             }
-            for reference in unresolved {
-                dependents.entry(reference).or_default().push(*id);
+            if count == 0 {
+                frontier.insert(id);
+            } else {
+                counts.insert(id, count);
             }
         }
         let mut order = Vec::with_capacity(members.len());
@@ -161,7 +159,7 @@ impl State<'_> {
                 .push(crate::location::InodeValueRow { ordinal, value });
         }
         for id in order {
-            let (location, _, measured, depth) = &members[&id];
+            let (location, measured, depth) = &members[&id];
             let sealed = self
                 .packer
                 .sealed(location.pack_id)
@@ -484,9 +482,10 @@ impl State<'_> {
                 .sum::<u64>();
             c.pooled_groups += batch.inode_values.len() as u64;
         });
+        let carried: BTreeSet<ObjectId> = batch.objects.iter().map(|row| row.object_id).collect();
         let mut lost = BTreeSet::new();
         for id in lost_ids {
-            if !batch.objects.iter().any(|row| row.object_id == *id) || !lost.insert(*id) {
+            if !carried.contains(id) || !lost.insert(*id) {
                 if let Some(key) = held {
                     self.storage.source.release_held_one(key);
                 }
@@ -500,11 +499,23 @@ impl State<'_> {
             // What was prepared ahead may have been judged through a copy that
             // just lost: nothing of it outlives this.
             self.profile.index.trials_unused += self.trials.forget(self.ahead.as_deref());
-            let ids: Vec<_> = lost.iter().copied().collect();
+            // In the order this Save stored them: its own copies are read one by
+            // one, each pack once.
+            let mut ids: Vec<_> = lost.iter().copied().collect();
+            ids.sort_unstable_by_key(|id| {
+                let at = &members[id].0;
+                (at.pack_id, at.group_number, at.record_number)
+            });
             // This Save's own copies, while the wave that carried them is held,
             // read from their own records and not from the chain memo.
             let memo = self.pool.take_memo();
-            let expected: StorageResult<Vec<_>> = ids.iter().map(|id| self.resolve(*id)).collect();
+            // The values of many leaves are looked up together.
+            let expected: StorageResult<Vec<_>> = (0..ids.len())
+                .map(|at| {
+                    let end = ids.len().min(at + BATCH_OBJECT_LIMIT);
+                    self.resolve_demand(ids[at], &ids[at..end])
+                })
+                .collect();
             self.pool.restore_memo(memo);
             self.resolved.trim(self.pool.memo_bytes());
             // A leaf prepared ahead may stand on one of them.
@@ -516,18 +527,27 @@ impl State<'_> {
             let expected = expected?;
             // The winners are read as this Save reads (#758): no chain member
             // is bound, so the Save's later walks see authoritative locators.
-            let actual = {
-                let _save = self.storage.source.save_reads();
-                self.storage.reader()?.read_objects(&ids)?
-            };
-            for ((id, expected), actual) in ids.iter().zip(expected).zip(actual) {
-                let winner = self
-                    .storage
-                    .source
-                    .location(*id, i64::MAX)?
-                    .ok_or(StorageError::ObjectMissing(*id))?;
-                if actual != expected || winner.role != members[id].0.role {
-                    return Err(StorageError::Collision(*id));
+            // One read answers so many ids, and a publication may lose more
+            // (#544). Each part is checked before the next is read, and is so
+            // small that its chains, at the default depth limit of 16, about
+            // fill the locator cache: past it each base is located alone.
+            const PART: usize = BATCH_OBJECT_LIMIT / 2;
+            for (ids, expected) in ids.chunks(PART).zip(expected.chunks(PART)) {
+                let actual = {
+                    let _save = self.storage.source.save_reads();
+                    self.storage.reader()?.read_objects(ids)?
+                };
+                // Long chains may have pushed them out of the cache.
+                self.storage.source.locate(ids)?;
+                for ((id, expected), actual) in ids.iter().zip(expected).zip(&actual) {
+                    let winner = self
+                        .storage
+                        .source
+                        .location(*id, i64::MAX)?
+                        .ok_or(StorageError::ObjectMissing(*id))?;
+                    if actual != expected || winner.role != members[id].0.role {
+                        return Err(StorageError::Collision(*id));
+                    }
                 }
             }
         }
@@ -545,8 +565,6 @@ impl State<'_> {
         let mut ringed = BTreeSet::new();
         let mut ring_packs = BTreeSet::new();
         {
-            let carried: BTreeSet<ObjectId> =
-                batch.objects.iter().map(|row| row.object_id).collect();
             let pending = self.signatures.borrow();
             for row in batch.signatures.iter().chain(pending.values()) {
                 let id = row.object_id;
@@ -580,10 +598,8 @@ impl State<'_> {
     }
 }
 
-/// Each registered member's location, references, the place of its base and
-/// its depth, 0 for a FULL record.
-pub(super) type Members =
-    BTreeMap<ObjectId, (ObjectLocation, Vec<ObjectId>, Option<BasePlace>, u8)>;
+/// Location, base place and depth (zero for a FULL record).
+pub(super) type Members = BTreeMap<ObjectId, (ObjectLocation, Option<BasePlace>, u8)>;
 
 /// A captured wave sent on the publication peer, not yet acknowledged.
 pub(crate) struct InFlight {
@@ -632,7 +648,7 @@ pub(crate) fn counted(
             outcome.canonical_bytes += row.canonical_length as u64;
             if members
                 .get(&row.object_id)
-                .is_some_and(|member| member.3 > 0)
+                .is_some_and(|member| member.2 > 0)
             {
                 outcome.prefix_records += 1;
             } else {

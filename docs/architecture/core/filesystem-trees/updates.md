@@ -50,7 +50,7 @@ when timing is on; disabled timing runs the same code.
 | Workspace Commit construction | `update_filesystem_streamed_backed` | [`construction/driver.rs`](../../../../engine/crates/layerfs-vfs/src/construction/driver.rs) |
 | Hidden paths taken out of a tree (`derive_root`, `materialize_commit`) | `update_filesystem_backed` | [`whiteout.rs`](../../../../engine/crates/layerfs-store-service/src/history/whiteout.rs) |
 | Branch merge | `update_filesystem_streamed_backed` | [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
-| Project Init | the primitives `build_directory`, `build_table`, `FilesystemRoot::new` | [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
+| Project Init | the primitives `build_directory`, `build_table`, `FilesystemRoot::new` | [`import/tree.rs`](../../../../engine/crates/layerfs-project/src/import/tree.rs) |
 
 A directory with no changes keeps its stored root. A content-only file change
 touches only the inode table. Restating a binding keeps the root ID. A
@@ -91,6 +91,27 @@ Each spool cursor tracks its own slot index. One binary search returns both the
 slot and its position in the run, including the rank of a fresh serial.
 On the resident route more than `ordering_bytes / 16` rows is
 `ObjectLimitExceeded`.
+
+## Record lifetime
+
+For a one-shot record, `take` reads and removes a sealed value. The
+default uses a guarded deletion. An exclusive owner can consume the slot
+in place. An absent value stays absent and a failed guard is terminal.
+
+The caller can retire an inclusive range of its private record kinds with
+[`release_kinds`](../../../../core/crates/layerfs-content/src/records.rs)
+after all cursors and point reads over those kinds have finished. Providers
+can reclaim those records at once. Correctness never depends on immediate
+reclamation. No subsequent pass may read or reuse those kinds in that scope.
+
+Construction retires topology evidence once validation succeeds. After the final
+inode reader closes, cleanup retires dropped parents, rebuilt roots, counts and
+reference rows. A single gain or loss fits in one byte (tags 2 and 3).
+Other tallies keep both full counters under tag 1. Full length windows with
+unit positive weights hold just the ordered digests. Other windows retain
+the signed weights. A tag and exact byte length distinguish the two shapes.
+The scope guard stays live, as do logical lengths and binding
+rows needed by the caller after construction.
 
 ## state/
 

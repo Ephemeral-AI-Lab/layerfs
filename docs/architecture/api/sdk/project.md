@@ -123,10 +123,10 @@ or removes it against Store truth (without changing any behavior on reads)
 | `InvalidInput` | a relative `folder`, a `timeout` that is not positive, a source entry Init refuses, named by its path (device, FIFO, socket, a name over 255 bytes in UTF-8, with a backslash or not UTF-8, set-user-ID or sticky bits), a missing folder | [`init/worker.rs`](../../../../control/crates/layerfs-store/src/data/project/init/worker.rs), [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
 | `NotFound` | no Store of that name, or no Store file at its path | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
 | `Exists` | the project's entry or its name in the Store exists (raised `NameTaken`) | same |
-| `Busy` | another project is being added to the same Store | same |
+| `Busy` | an operation on the whole Store, such as a compaction, is running | same |
 | `Capacity` | worker route: the machine's free disk is below the copy plus headroom | [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
 | `Unsupported` | the kernel guard refuses the Store's directory | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
-| `Failed` | a file or folder of the source could not be read: the message is its path and the reason, and no project is left; or the deadline passed, or another engine failure | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
+| `Failed` | a file or folder of the source could not be read: the message is its path and the reason, and no project is left; the folder has too many files (about nine million) for the memory an import may take; or the deadline passed, or another engine failure | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
 | `Stopped` | stopped by the caller before `install` commits (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite, `null` for PostgreSQL) | |
 | `Unknown` | worker route with a lost reply during `send` or `install`. A lost `send` leaves a staged copy for cleanup. A lost `install` leaves the Init `broken` `unresolved` until a write or maintenance call settles it against the Store | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 
@@ -238,10 +238,11 @@ Branch's head (`main` by default) or, with `--at`, at one Commit of its
 history. A Commit pin on a named Branch must be on the current head's
 first-parent chain, and a Commit outside that chain returns `NotFound`.
 The counts describe the saved tree and exclude uncommitted Workspace changes.
-The root folder is excluded, hard links count per path and
-symlinks are not followed. `size` is the length the counted node records,
-less the files `project hide-path` hides that the walk reached (all of
-them when the count is complete). The walk is breadth first and
+The root folder is excluded and symlinks are not followed. Each hard
+link counts separately in both `file_count` and `size`. For the whole
+tree, `size` starts at the recorded total and subtracts the length of
+each file path hidden by `project hide-path` that the walk reaches.
+The walk is breadth first and
 takes the folders of its frontier up to 256 at a time, so a level of N
 folders takes N / 256 such chunks, rounded up. A chunk reads its
 folders' root pages in one Store read, lists up to 256 names (or 8 KiB
@@ -335,21 +336,24 @@ folder beside it, tracked under `store/<store>/export-staging/<id>.json` with
 an exclusive `flock`, owner identity and `(dev, ino)` (created and locked under
 the `export-staging` folder's own lock, which a sweep takes first; that folder
 is never removed, so concurrent exports never lose it), then renamed onto it once
-complete; any cooperative failure removes this call's staging folder, and a
-killed export's verified staging folder is swept on the next `project.export`
-or Store maintenance call without touching concurrent or unrelated folders
+complete; any cooperative failure removes this call's staging folder, and the
+verified staging folder of a killed export, or of one that could not remove
+it, is swept on the next `project.export` or Store maintenance call without
+touching concurrent or unrelated folders
 ([`project/export/`](../../../../control/crates/layerfs-store/src/data/project/export/mod.rs)).
+A project with a path that is too long for the system below the destination
+is refused `Failed`, naming that path, and nothing is put in place.
 Progress events are `{phase, done, total}`: `prepare`, `export` and
 `finalize`, `done` the bytes written so far and `total` the pinned node's
 recorded logical bytes (one record read, no prescan; a worker sends it in
 its `prepare` event, and from a worker that sends none, an older build,
 `total` is null until `finalize`). With `path`, `total` is the file's
 length for a file, 0 for a symlink, and null until `finalize` for a folder
-(no record counts a folder; `project.stats` counts it). `total` is an estimate until `finalize`: a hard
-link's bytes are written once per path, so the export can exceed it and
-`total` follows `done` up (never below it); hidden paths are skipped, so
-the export can end below it; `finalize` sends `done == total`, the bytes
-written. `finalize`
+(no record counts a folder; `project.stats` counts it). The recorded
+total and the export both count a hard link's bytes once per path.
+Hidden paths are skipped, so the export can end below the estimate.
+When known, `total` stays at least as large as `done`. At `finalize`
+both equal the bytes written. `finalize`
 comes only once the folder is in place, and `export` events come at most
 every 200 ms ([`export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs)).
 

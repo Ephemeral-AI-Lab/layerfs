@@ -3,9 +3,68 @@
 //! 3 when a second signal ends the process before the answer is written in full).
 use crate::run::{REFUSED, STOPPED};
 use layerfs_api::{json, Form, NodeKind, Part, Status};
+use layerfs_home::log::tail::escaped;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{self, Write};
 use std::process::ExitCode;
+
+/// `value` as its readable form may print it: every control character of a
+/// text or a key but those of `kept` is written as its escape (`\u{1b}`).
+/// Answers hold text of other machines and names of files, and none of it
+/// may steer the terminal.
+pub fn printable(value: SdkValue, kept: &[char]) -> SdkValue {
+    match value {
+        SdkValue::Text(text) => SdkValue::Text(shown(text, kept)),
+        SdkValue::List(items) => {
+            SdkValue::List(items.into_iter().map(|i| printable(i, kept)).collect())
+        }
+        SdkValue::Map(fields) => {
+            let fields = fields.into_iter();
+            SdkValue::Map(
+                fields
+                    .map(|(key, value)| (shown(key, &[]), printable(value, kept)))
+                    .collect(),
+            )
+        }
+        other => other,
+    }
+}
+
+fn shown(text: String, kept: &[char]) -> String {
+    match text.contains(char::is_control) {
+        true => escaped(text.as_bytes(), kept),
+        false => text,
+    }
+}
+
+/// `line`, a command to run, or why it is not shown: with a control
+/// character written as its escape it would be another command.
+pub fn command(line: &str) -> &str {
+    match line.contains(|c: char| c.is_control() && !LINES.contains(&c)) {
+        true => "(not shown: it holds a control character; `--json` has what it is made of)",
+        false => line,
+    }
+}
+
+/// What the readable form keeps of a text with several lines.
+pub const LINES: &[char] = &['\n', '\t'];
+
+/// `value` as one line of JSON that a terminal shows as it is: JSON itself
+/// lets DEL and the control characters above it through.
+pub fn json_line(value: &SdkValue) -> String {
+    let printed = json::print(value);
+    if !printed.contains(char::is_control) {
+        return printed;
+    }
+    let mut line = String::with_capacity(printed.len() + 8);
+    for c in printed.chars() {
+        match c.is_control() {
+            true => line.push_str(&format!("\\u{:04x}", u32::from(c))),
+            false => line.push(c),
+        }
+    }
+    line
+}
 
 /// Prints `refusal` on stderr: one line of JSON, `{"error","message"}`,
 /// `fix` when there is one and the fields the next call needs; with
@@ -26,17 +85,21 @@ pub fn refusal_line(refusal: &SdkRefusal, detail: bool, text: bool) -> String {
     let value = layerfs_api::refusal::value(refusal, detail);
     match text {
         true => refusal_text(&value).trim_end().to_owned(),
-        false => json::print(&value),
+        false => json_line(&value),
     }
 }
 
 /// A refusal's readable form: its message and code, then `fix:` and each
-/// other field it carries, indented.
+/// other field it carries, indented; a message's next lines are indented
+/// further, so that none reads as one of these.
 pub fn refusal_text(value: &SdkValue) -> String {
+    let fix = value.get_text("fix").map(command);
+    let value = &printable(value.clone(), LINES);
     let code = value.get_text("error").unwrap_or("Refused");
     let message = value.get_text("message").unwrap_or("");
+    let message = message.replace('\n', "\n      ");
     let mut text = format!("error: {message}  ({code})\n");
-    if let Some(fix) = value.get_text("fix") {
+    if let Some(fix) = fix {
         text.push_str(&format!("  fix: {fix}\n"));
     }
     if let SdkValue::Map(fields) = value {
@@ -44,7 +107,8 @@ pub fn refusal_text(value: &SdkValue) -> String {
         for (key, field) in fields.iter().filter(|(k, _)| !shown.contains(&k.as_str())) {
             let news = !matches!(field, SdkValue::Null | SdkValue::Bool(false));
             if news {
-                text.push_str(&format!("  {}: {}\n", label(key), inline(key, field)));
+                let said = one_line(&inline(key, field));
+                text.push_str(&format!("  {}: {said}\n", label(key)));
             }
         }
     }
@@ -61,7 +125,7 @@ pub(crate) fn write_result(value: &SdkValue, text: bool, form: Option<&Form>) ->
     let printed = if text {
         readable(value, form)
     } else {
-        format!("{}\n", json::print(value))
+        format!("{}\n", json_line(value))
     };
     write_stdout(&printed)
 }
@@ -321,9 +385,11 @@ fn name_of(value: &SdkValue) -> String {
     }
 }
 
-/// Writes one line to stderr. A stderr that is gone loses it and the exit
+/// Writes one line to stderr, its control characters as [`printable`]
+/// writes them. A stderr that is gone loses it and the exit
 /// code stays the outcome's own (`eprintln!` would panic).
 pub fn diagnostic(line: &str) {
+    let line = escaped(line.as_bytes(), LINES);
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
@@ -364,7 +430,7 @@ pub(crate) fn completed(
                 ("outcome", SdkValue::text("ok")),
                 ("exit_code", command.map_or(SdkValue::Null, SdkValue::Int)),
             ]);
-            diagnostic(&json::print(&value));
+            diagnostic(&json_line(&value));
         }
     }
     // The workspace command's status remains authoritative in every form.
@@ -409,7 +475,7 @@ pub fn progress_line(phase: &str, done: Option<i64>, total: Option<i64>, elapsed
         true => format_size(n),
         false => n.to_string(),
     };
-    let mut status = format!("phase: {phase}");
+    let mut status = format!("phase: {}", escaped(phase.as_bytes(), &[]));
     if let Some(done) = done {
         status.push_str(&format!("  {}", shown(done)));
         if let Some(total) = total {
@@ -523,6 +589,11 @@ fn cell(value: &SdkValue) -> String {
     }
 }
 
+/// `text` on one line, a line break as its escape.
+pub fn one_line(text: &str) -> String {
+    text.replace('\n', "\\n")
+}
+
 /// A value on one line: a scalar as [`format_field`], a list joined by
 /// commas (a record by its first value: a change by its path), anything
 /// else as JSON.
@@ -548,7 +619,8 @@ fn scalar(value: &SdkValue) -> bool {
 /// shows as a size), `file_count` reads `file count`.
 fn label(key: &str) -> String {
     let key = match key.strip_suffix("_bytes") {
-        Some(base) if !base.is_empty() => base,
+        // `fix` is LayerFS's own line
+        Some(base) if !base.is_empty() && base != "fix" => base,
         _ => key,
     };
     key.replace('_', " ")
@@ -603,7 +675,7 @@ fn block(fields: &[(String, SdkValue)], form: Option<&Form>, indent: usize, out:
                 true => out.push_str("(none)\n"),
                 false => {
                     for item in items {
-                        out.push_str(&format!("{}\n", format_field(name, item)));
+                        out.push_str(&format!("{}\n", one_line(&format_field(name, item))));
                     }
                 }
             },
@@ -620,6 +692,8 @@ fn block(fields: &[(String, SdkValue)], form: Option<&Form>, indent: usize, out:
                     SdkValue::List(items) if items.is_empty() => "(none)".to_owned(),
                     other => inline(name, other),
                 };
+                // a text's next lines stay in the values' column
+                let shown = shown.replace('\n', &format!("\n{pad}{:<width$}  ", ""));
                 out.push_str(&format!("{pad}{:<width$}  {shown}\n", label(name)));
             }
         }
@@ -728,6 +802,7 @@ fn table(rows: &[SdkValue], declared: Option<&Form>, pad: &str) -> String {
                         .map(|v| format_field(c, v))
                         .unwrap_or_else(|| absent(c).to_owned()),
                 })
+                .map(|cell| one_line(&cell))
                 .collect()
         })
         .collect();
@@ -754,7 +829,10 @@ fn table(rows: &[SdkValue], declared: Option<&Form>, pad: &str) -> String {
     let beside: Vec<(String, String)> = (rows.iter().zip(&cells))
         .flat_map(|(row, cells)| {
             BESIDE.iter().filter_map(move |key| {
-                let mut said = row.get_text(key)?.to_owned();
+                let mut said = match *key {
+                    "message" => one_line(row.get_text(key)?),
+                    _ => row.get_text(key)?.to_owned(),
+                };
                 if *key == "message" && row.get("message_truncated") == Some(&SdkValue::Bool(true))
                 {
                     said.push_str(" …");

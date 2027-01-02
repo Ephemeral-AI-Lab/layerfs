@@ -2,7 +2,6 @@
 //! disabled by the owner) or PostgreSQL (#506).
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
-pub(crate) mod acquisition;
 mod backend;
 pub(crate) mod config;
 pub mod diagnostic;
@@ -30,22 +29,18 @@ pub use backend::postgresql::session::connection::{
 };
 pub use backend::postgresql::session::first::FirstRead;
 pub use backend::postgresql::session::reopen::one_call;
-pub use backend::sqlite::acquisition::AcquisitionProvider;
 pub use backend::sqlite::compact::{checked_compact_op_status, compact_op_status, CompactOpStatus};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use backend::sqlite::lifecycle::headroom::STORE_HEADROOM_BYTES;
 pub use backend::sqlite::lifecycle::heads::{heads_digest, read_heads};
 pub use backend::sqlite::lifecycle::lost::{lost, Losses, Lost};
-pub use backend::sqlite::lifecycle::reclamation::{SpaceReclamation, RECLAMATION_PAGE_LIMIT};
 pub(crate) use backend::sqlite::objects::provider as storage_provider;
 pub use backend::sqlite::session::connection::{ConnectionProfile, SqlWork};
 pub use backend::sqlite::session::statement_work::StatementPhaseWork;
 pub use backend::sqlite::session::thread_work::{
     profile_statements, take_statement_profile, thread_work, StatementCost,
 };
-pub use config::postgresql::{
-    PostgresAcquisition, PostgresHandles, PostgresLaneHold, PostgresStorage,
-};
+pub use config::postgresql::{PostgresHandles, PostgresLaneHold, PostgresStorage};
 pub use config::postgresql_options::{
     PersistenceConfig, PostgresCheck, PostgresSelection, SqliteAcquisitionSchema, SqlitePackLayout,
     SqlitePersistenceProfile, SynchronousCommit, READER_CHECK_TIMEOUT, READER_IDLE_CHECK_MS,
@@ -73,7 +68,7 @@ pub use postgres::config::{
 pub use storage::local_disk::{local_filesystem, one_kernel, NotLocal, LOCAL_NAMES};
 pub(crate) use storage::publication;
 pub use storage::spill::merge_records::{
-    MergeRecords, MergeRecordsWork, MergeScratch, BUFFER_BYTES, MERGE_LEASE, RESIDENT_BYTES,
+    MergeRecords, MergeRecordsWork, MergeScratch, MERGE_LEASE, RESIDENT_BYTES,
 };
 pub use storage::spill::sort::unnamed_file;
 pub use storage_provider::StorageProvider;

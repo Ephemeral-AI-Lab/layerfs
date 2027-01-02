@@ -181,9 +181,17 @@ fn a_held_write_is_busy_names_the_holder_and_lands_after() {
         );
     }
 
-    history
-        .gc_mark_uncertain(&op)
-        .expect("mark the Init uncertain");
+    // A row left by a previous build must still block publication and GC.
+    assert_eq!(
+        rusqlite::Connection::open(&fixture.host.config.path)
+            .unwrap()
+            .execute(
+                "UPDATE gc_intent SET state='uncertain', uncertain=TRUE WHERE op_id=?1",
+                [op.as_slice()]
+            )
+            .unwrap(),
+        1
+    );
     let refused = edit(&fixture, 1, None).expect_err("the uncertain Init still holds");
     assert_eq!(refused.code, "Unresolved", "{refused:?}");
     assert!(

@@ -142,6 +142,13 @@ pub enum Operation {
         offset: u64,
         data: WriteData,
     },
+    /// The same store into a file the kernel references without a descriptor
+    /// of this engine.
+    Store {
+        serial: u64,
+        offset: u64,
+        data: WriteData,
+    },
     Write {
         serial: u64,
         position: Position,

@@ -1,16 +1,14 @@
-//! Recursive mutations use bounded directory pages and SQLite-backed hardlink maps.
-use super::mutation::{failure, read_failure, Mutation, Result};
+//! Recursive mutations use bounded directory pages and a private hardlink map.
+use super::mutation::{read_failure, Mutation, Result};
 use crate::filesystem::path;
 use crate::lookup as args;
 use layerfs_content::{
     filesystem::{limits::MAXIMUM_PATH_BYTES, PathName, SymlinkTarget},
     object::inode_leaf::InodeKind,
 };
-use layerfs_overlay::{
-    IndexedOperationRecordChange, IndexedOperationRecordKey, IndexedOperationRecordScope,
-    OperationRecordExpectedValue,
-};
-use layerfs_vfs::{Operation, OperationRecordApply, OverlayOperationRecords, ViewStat};
+use layerfs_vfs::{Operation, ViewStat};
+use std::collections::{hash_map::Entry, HashMap};
+
 /// One listed entry: its name, serial and kind.
 type Row = (Vec<u8>, u64, InodeKind);
 struct Frame {
@@ -192,60 +190,76 @@ impl Mutation<'_> {
     /// An existing `to` is refused `Exists` unless `overwrite`: a file
     /// copied onto a file is refilled in place, anything else is removed
     /// first.
-    pub fn copy(&mut self, from: &str, to: &str, index: u64, overwrite: bool) -> Result<()> {
+    pub fn copy(&mut self, from: &str, to: &str, overwrite: bool) -> Result<()> {
         overlap(from, to, overwrite)?;
         let existing = self.optional(to)?;
         if existing.is_some() && !overwrite {
             return Err(exists(to));
         }
         let top = self.resolve(from)?;
+        let win = layerfs_overlay::READ_WINDOW as u32;
         if let Some(target) = self.displace(to, existing, top.kind)? {
             let (serial, mode) = (top.serial, top.metadata.mode);
-            let read = |mutation: &Self, offset| {
-                mutation.read(serial, offset, layerfs_overlay::READ_WINDOW as u32)
-            };
+            let read = |m: &Self, o| m.read(serial, o, win);
             return self.refill(&target, mode, top.logical_len, read);
         }
         if self.create_parents {
             self.write_parent(to)?;
         }
-        self.linking(index, |mutation, scope| {
-            mutation.copy_one(top.serial, to, scope)?;
-            if top.kind != InodeKind::Directory {
-                return Ok(());
-            }
-            let mut stack = vec![Frame::new(from.to_owned(), top.serial)];
-            while let Some(frame) = stack.last_mut() {
-                let next = match frame.rows.next() {
-                    Some(row) => Some(row),
-                    None if frame.done => {
-                        stack.pop();
-                        continue;
-                    }
-                    None => {
-                        mutation.next_page(frame)?;
-                        continue;
-                    }
-                };
-                let Some((name, serial, kind)) = next else {
+        let mut links = HashMap::new();
+        let mut one = |me: &mut Self, serial: u64, to: &str, track: bool| -> Result<()> {
+            let s = me
+                .view
+                .stat(me.op.overlay(), serial)
+                .map_err(read_failure)?;
+            let link = (track && s.kind == InodeKind::RegularFile && s.namespace_refs > 1)
+                .then_some((&mut links, serial));
+            me.copy_entry(
+                s.kind,
+                to,
+                link,
+                || Ok(s.metadata.mode),
+                |me| {
+                    let ov = me.op.overlay();
+                    let b = me.view.readlink(ov, serial).map_err(read_failure)?;
+                    SymlinkTarget::new(b.as_bytes().to_vec()).map_err(args::content)
+                },
+                |me, copied| me.copy_stream(copied, s.logical_len, |m, o| m.read(serial, o, win)),
+            )
+        };
+        one(self, top.serial, to, false)?;
+        if top.kind != InodeKind::Directory {
+            return Ok(());
+        }
+        let mut stack = vec![Frame::new(from.to_owned(), top.serial)];
+        while let Some(frame) = stack.last_mut() {
+            let (name, serial, kind) = match frame.rows.next() {
+                Some(row) => row,
+                None if frame.done => {
+                    stack.pop();
                     continue;
-                };
-                let source = join(&frame.path, &name)?;
-                let target = format!("{to}{}", &source[from.len()..]);
-                if target.len() > MAXIMUM_PATH_BYTES {
-                    return Err(path::too_long_below(to, target.len()));
                 }
-                if kind == InodeKind::RegularFile {
-                    mutation.provide(serial, frame.rows.as_slice())?;
+                None => {
+                    self.next_page(frame)?;
+                    continue;
                 }
-                mutation.copy_one(serial, &target, scope)?;
-                if kind == InodeKind::Directory {
-                    stack.push(Frame::new(source, serial));
-                }
+            };
+            let source = join(&frame.path, &name)?;
+            let target = format!("{to}{}", &source[from.len()..]);
+            if target.len() > MAXIMUM_PATH_BYTES {
+                return Err(path::too_long_below(to, target.len()));
             }
-            Ok(())
-        })
+            if kind == InodeKind::RegularFile {
+                self.provide(serial, frame.rows.as_slice())?;
+            }
+            one(self, serial, &target, true)?;
+            if kind == InodeKind::Directory {
+                stack.push(Frame::new(source, serial));
+            }
+        }
+        Ok(())
     }
+
     /// Brings what the copy of the file `serial` reads, together with that
     /// of the files after it in its page, `rows`, where each demand costs a
     /// round trip (PostgreSQL).
@@ -267,134 +281,51 @@ impl Mutation<'_> {
             .provide_next(files, whole)
             .map_err(read_failure)
     }
-    /// Runs `copy` change `index` with its hardlink map: the operation
-    /// records under `scope` that map each source file's serial to its
-    /// copy's, so a second name of one file links to the same copy.
-    pub(super) fn linking(
+
+    /// Creates the destination entry or links it to its first copy in `links`.
+    pub(super) fn copy_entry(
         &mut self,
-        index: u64,
-        copy: impl FnOnce(&mut Self, IndexedOperationRecordScope) -> Result<()>,
-    ) -> Result<()> {
-        let owner = self
-            .op
-            .overlay()
-            .acquire_operation(self.workspace.route(), index + 1)
-            .map_err(args::failed)?;
-        let scope = IndexedOperationRecordScope {
-            owner,
-            file_scope: index,
-        };
-        let result = copy(self, scope);
-        // Unknown operation custody is kept rather than released or replayed.
-        if result
-            .as_ref()
-            .is_err_and(|e: &layerfs_protocol::sdk::SdkRefusal| e.code == "Unknown")
-        {
-            return result;
-        }
-        self.op
-            .overlay()
-            .release_operation(self.workspace.route(), owner)
-            .map_err(args::failed)?;
-        result
-    }
-    /// The copy of the source file `serial` the map holds, if any.
-    pub(super) fn copied(
-        &self,
-        scope: IndexedOperationRecordScope,
-        serial: u64,
-    ) -> Result<Option<u64>> {
-        let held = (self.op.overlay())
-            .operation_record_get(scope, link_key(serial))
-            .map_err(failure)?
-            .value;
-        match held {
-            Some(bytes) => Ok(Some(u64::from_be_bytes(
-                bytes.as_slice().try_into().map_err(args::failed)?,
-            ))),
-            None => Ok(None),
-        }
-    }
-    /// Records `copy` as the copy of the source file `serial`.
-    pub(super) fn remember(
-        &self,
-        scope: IndexedOperationRecordScope,
-        serial: u64,
-        copy: u64,
-    ) -> Result<()> {
-        let change = IndexedOperationRecordChange {
-            key: link_key(serial),
-            expected: OperationRecordExpectedValue::Missing,
-            value: Some(copy.to_be_bytes().to_vec()),
-        };
-        let applied = (self.op.overlay())
-            .operation_record_apply(scope, vec![change])
-            .map_err(failure)?
-            .value;
-        match applied {
-            OperationRecordApply::Applied => Ok(()),
-            _ => Err(args::failed("copy hardlink index collision")),
-        }
-    }
-    fn copy_one(
-        &mut self,
-        serial: u64,
+        kind: InodeKind,
         to: &str,
-        scope: IndexedOperationRecordScope,
+        link: Option<(&mut HashMap<u64, u64>, u64)>,
+        mode: impl FnOnce() -> Result<u32>,
+        target: impl FnOnce(&Self) -> Result<SymlinkTarget>,
+        stream: impl FnOnce(&mut Self, u64) -> Result<()>,
     ) -> Result<()> {
-        let source = self
-            .view
-            .stat(self.op.overlay(), serial)
-            .map_err(read_failure)?;
         let (parent, name) = self.parent(to)?;
-        if source.kind == InodeKind::RegularFile {
-            if let Some(serial) = self.copied(scope, serial)? {
+        let vacant = match link.map(|(links, key)| links.entry(key)) {
+            Some(Entry::Occupied(hit)) => {
                 self.apply(Operation::Link {
-                    serial,
+                    serial: *hit.get(),
                     parent,
                     name,
                 })?;
                 return Ok(());
             }
-        }
-        let operation = match source.kind {
-            InodeKind::Directory => Operation::Mkdir {
-                parent,
-                name,
-                mode: source.metadata.mode,
-            },
-            InodeKind::RegularFile => Operation::Create {
-                parent,
-                name,
-                mode: source.metadata.mode,
-            },
+            Some(Entry::Vacant(slot)) => Some(slot),
+            None => None,
+        };
+        let op = match kind {
+            InodeKind::Directory | InodeKind::RegularFile => {
+                let mode = mode()?;
+                if kind == InodeKind::Directory {
+                    Operation::Mkdir { parent, name, mode }
+                } else {
+                    Operation::Create { parent, name, mode }
+                }
+            }
             InodeKind::Symlink => Operation::Symlink {
                 parent,
                 name,
-                target: SymlinkTarget::new(
-                    self.view
-                        .readlink(self.op.overlay(), serial)
-                        .map_err(read_failure)?
-                        .as_bytes()
-                        .to_vec(),
-                )
-                .map_err(args::content)?,
+                target: target(self)?,
             },
         };
-        let copied = self
-            .apply(operation)?
-            .ok_or_else(|| args::failed("copy inode"))?;
-        if source.kind == InodeKind::RegularFile {
-            let mut offset = 0;
-            while offset < source.logical_len {
-                let bytes = self.read(serial, offset, layerfs_overlay::READ_WINDOW as u32)?;
-                if bytes.is_empty() {
-                    return Err(args::failed("copy shortened"));
-                }
-                self.write_at(copied.serial, offset, &bytes)?;
-                offset += bytes.len() as u64;
-            }
-            self.remember(scope, serial, copied.serial)?;
+        let copied = self.apply(op)?.ok_or_else(|| args::failed("copy inode"))?;
+        if kind == InodeKind::RegularFile {
+            stream(self, copied.serial)?;
+        }
+        if let Some(slot) = vacant {
+            slot.insert(copied.serial);
         }
         Ok(())
     }
@@ -418,15 +349,7 @@ impl Mutation<'_> {
         }
     }
 }
-/// The hardlink map's key of the source file `serial`.
-fn link_key(serial: u64) -> IndexedOperationRecordKey {
-    let mut raw = [0; 32];
-    raw[..8].copy_from_slice(&serial.to_be_bytes());
-    IndexedOperationRecordKey {
-        kind: 0x53444b43,
-        key: raw,
-    }
-}
+
 pub(super) fn exists(to: &str) -> layerfs_protocol::sdk::SdkRefusal {
     let message = format!("{to} already exists");
     args::refuse("Exists", message, layerfs_protocol::sdk::SdkValue::Null)

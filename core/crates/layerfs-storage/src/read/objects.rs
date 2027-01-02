@@ -16,7 +16,7 @@ use crate::{
 };
 use layerfs_content::{ObjectId, VerifiedObject};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ops::{Deref, DerefMut},
 };
 
@@ -54,6 +54,69 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         let workspace = self.0.take();
         IDLE_DECODE.give_back(workspace.filter(|workspace| workspace.workspace_bytes() > 0));
+    }
+}
+
+/// Check the entire demand before acquiring packs. Sort indices and apply
+/// their permutation in place so there is only one array of full locations.
+fn schedule(
+    slots: &mut Vec<usize>,
+    roots: &mut Vec<ObjectLocation>,
+    copies: &mut Vec<(usize, usize)>,
+    rebuilt: usize,
+    limit: usize,
+) -> StorageResult<()> {
+    let bytes = roots.iter().try_fold(rebuilt, |total, row| {
+        total
+            .checked_add(row.canonical_length)
+            .ok_or(StorageError::Integrity("read byte accounting"))
+    })?;
+    if bytes > limit {
+        return Err(StorageError::CapacityExceeded {
+            what: "storage.read_canonical_bytes",
+            limit: limit as u64,
+            actual: bytes as u64,
+        });
+    }
+    sort_roots(slots, roots);
+    // Charge all slots above. Share work only for identical rows, even when
+    // two different identities have been given the same physical position.
+    let mut unique = 0;
+    for i in 0..roots.len() {
+        if unique > 0 && roots[i] == roots[unique - 1] {
+            copies.push((slots[unique - 1], slots[i]));
+        } else {
+            if i != unique {
+                roots[unique] = roots[i];
+                slots[unique] = slots[i];
+            }
+            unique += 1;
+        }
+    }
+    slots.truncate(unique);
+    roots.truncate(unique);
+    Ok(())
+}
+
+fn sort_roots(slots: &mut [usize], roots: &mut [ObjectLocation]) {
+    let key = crate::encoding::delta::read::locator_key;
+    if roots.is_sorted_by_key(key) {
+        return;
+    }
+    let mut order: Vec<_> = (0..roots.len()).collect();
+    order.sort_unstable_by_key(|&i| (key(&roots[i]), i));
+    // Each cycle puts the old row order[at] into at, fixing its slot with it.
+    for start in 0..order.len() {
+        let mut at = start;
+        loop {
+            let next = std::mem::replace(&mut order[at], at);
+            if next == start {
+                break;
+            }
+            roots.swap(at, next);
+            slots.swap(at, next);
+            at = next;
+        }
     }
 }
 
@@ -141,63 +204,53 @@ impl ReadState {
         source.locate_with_packs(ids, &mut self.packs, carry)?;
         source.drop_carried(carried.keys(), &self.packs);
         let mut out: Vec<Option<VerifiedObject>> = Vec::with_capacity(ids.len());
+        let mut copies = Vec::new();
+        let mut order = Vec::with_capacity(ids.len().saturating_sub(carried.len()));
+        let mut rebuilt = 0usize;
         for (slot, id) in ids.iter().enumerate() {
-            // A repeated identity copies what its first slot took.
-            out.push(match carried.get_mut(id) {
-                Some(Err(first)) => out[*first].clone(),
-                Some(held) => std::mem::replace(held, Err(slot)).ok(),
-                None => None,
-            });
+            // Delay even carried copies until the whole demand fits.
+            let Some(held) = carried.get_mut(id) else {
+                order.push(slot);
+                out.push(None);
+                continue;
+            };
+            let (first, value) = match held {
+                Err(first) => {
+                    copies.push((*first, slot));
+                    (*first, None)
+                }
+                Ok(_) => (slot, std::mem::replace(held, Err(slot)).ok()),
+            };
+            out.push(value);
+            let bytes = out[first]
+                .as_ref()
+                .ok_or(StorageError::Integrity("carried object"))?
+                .len();
+            rebuilt = rebuilt
+                .checked_add(bytes)
+                .ok_or(StorageError::Integrity("read byte accounting"))?;
         }
-        let slots: Vec<_> = (0..ids.len()).filter(|slot| out[*slot].is_none()).collect();
-        let roots = slots
-            .iter()
-            .map(|slot| {
+        drop(carried);
+        let mut sorted = Vec::with_capacity(order.len());
+        for &slot in &order {
+            sorted.push(
                 source
-                    .location(ids[*slot], i64::MAX)?
-                    .ok_or(StorageError::ObjectMissing(ids[*slot]))
-            })
-            .collect::<StorageResult<Vec<_>>>()?;
-        let rebuilt = out.iter().flatten().map(VerifiedObject::len).sum();
-        let bytes = roots.iter().try_fold(rebuilt, |total: usize, row| {
-            total
-                .checked_add(row.canonical_length)
-                .ok_or(StorageError::Integrity("read byte accounting"))
-        })?;
-        if bytes > limit {
-            return Err(StorageError::CapacityExceeded {
-                what: "storage.read_canonical_bytes",
-                limit: limit as u64,
-                actual: bytes as u64,
-            });
+                    .location(ids[slot], i64::MAX)?
+                    .ok_or(StorageError::ObjectMissing(ids[slot]))?,
+            );
         }
+        schedule(&mut order, &mut sorted, &mut copies, rebuilt, limit)?;
         let mut counters = ChainCounters::default();
-        // Output slots preserve demand order, including repeated identities.
-        // Only the bounded root worklist is scheduled by physical location.
-        let mut order: Vec<_> = (0..roots.len()).collect();
-        order.sort_unstable_by_key(|position| {
-            let row = roots[*position];
-            (row.pack_id, row.group_number, row.record_number)
-        });
-        let sorted: Vec<_> = order.iter().map(|p| roots[*p]).collect();
         // A demand whose packs pass the pack cache's bound is served one
         // cohort of packs at a time, each within the bound, so a pack it
         // acquires stays cached until its objects are resolved (#97). When
         // the locate returned chains (#758), a cohort is the roots one page
         // of groups covers, their chains' included, in one call.
+        let mut needed = Vec::new();
         let mut start = 0;
         while start < order.len() {
-            let paged = source.page(sorted[start..].chunks(1), &mut self.packs, carries)?;
-            let end = start
-                + match paged {
-                    0 => source.cohort(sorted[start..].iter().map(|row| row.pack_id)),
-                    covered => covered,
-                };
+            let end = start + source.cohort(&sorted[start..], &mut self.packs, carries)?;
             let cohort = &sorted[start..end];
-            if paged == 0 {
-                let located: Vec<i64> = cohort.iter().map(|row| row.pack_id).collect();
-                source.whole_packs(&located, &mut self.packs)?;
-            }
             let mut walk =
                 || prefetch::chains(source, cohort, &mut self.packs, workspace, &mut self.groups);
             // A walk a stale hint broke runs once more without hints.
@@ -208,35 +261,33 @@ impl ReadState {
             self.prefetch_pool.accumulate(prefetch);
             let mut from = start;
             while from < end {
-                let id = roots[order[from]].pack_id;
+                let id = sorted[from].pack_id;
                 let next = from
-                    + order[from..end]
+                    + sorted[from..end]
                         .iter()
-                        .take_while(|position| roots[**position].pack_id == id)
+                        .take_while(|row| row.pack_id == id)
                         .count();
-                let needed: Vec<_> = order[from..next]
-                    .iter()
-                    .map(|position| roots[*position].group_number)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
+                needed.clear();
+                needed.extend(
+                    sorted[from..next]
+                        .chunk_by(|a, b| a.group_number == b.group_number)
+                        .map(|run| run[0].group_number),
+                );
                 self.packs.acquire_groups(source, id, &needed)?;
                 for (at, &position) in order[from..next].iter().enumerate() {
-                    let root = roots[position];
+                    let root = sorted[from + at];
                     // The pooled leaves from here on are rebuilt ahead and their
                     // stored values looked up together, a bounded window at a
                     // time (#95); their packs are this cohort's, kept cached.
                     if root.role == layerfs_content::ObjectRole::InodeLeaf
                         && !self.pool.is_prepared(&root.object_id)
                     {
-                        let ahead: Vec<_> =
-                            order[from + at..end].iter().map(|p| roots[*p]).collect();
                         self.pool.prepare_leaves(
                             source,
                             capacities,
                             i64::MAX,
                             workspace,
-                            &ahead,
+                            &sorted[from + at..end],
                             false,
                             Some(PooledCaches {
                                 encoded: &mut self.packs,
@@ -257,11 +308,15 @@ impl ReadState {
                         &mut counters,
                     )
                     .resolve_at(root)?;
-                    out[slots[position]] = Some(verified);
+                    out[position] = Some(verified);
                 }
                 from = next;
             }
             start = end;
+        }
+        drop((sorted, order, needed));
+        for (first, slot) in copies {
+            out[slot] = out[first].clone();
         }
         out.into_iter()
             .map(|slot| slot.ok_or(StorageError::Integrity("read outcome")))
@@ -301,48 +356,38 @@ impl ReadState {
         let mut out: Vec<Option<StorageResult<VerifiedObject>>> =
             ids.iter().map(|_| None).collect();
         // Located roots with their output slots; an absent one is its own result.
-        let mut roots = Vec::with_capacity(ids.len());
+        let mut slots = Vec::with_capacity(ids.len());
+        let mut sorted = Vec::with_capacity(ids.len());
         for (position, id) in ids.iter().enumerate() {
             if let Some(error) = source.unpacked(*id) {
                 out[position] = Some(Err(error));
                 continue;
             }
             match source.location(*id, i64::MAX)? {
-                Some(row) => roots.push((position, row)),
+                Some(row) => {
+                    slots.push(position);
+                    sorted.push(row);
+                }
                 None => out[position] = Some(Err(StorageError::ObjectMissing(*id))),
             }
         }
-        let bytes = roots.iter().try_fold(0usize, |total, (_, row)| {
-            total
-                .checked_add(row.canonical_length)
-                .ok_or(StorageError::Integrity("read byte accounting"))
-        })?;
-        if bytes > READ_CANONICAL_BYTES_LIMIT {
-            return Err(StorageError::CapacityExceeded {
-                what: "storage.read_canonical_bytes",
-                limit: READ_CANONICAL_BYTES_LIMIT as u64,
-                actual: bytes as u64,
-            });
-        }
+        let mut copies = Vec::new();
+        schedule(
+            &mut slots,
+            &mut sorted,
+            &mut copies,
+            0,
+            READ_CANONICAL_BYTES_LIMIT,
+        )?;
         let mut counters = ChainCounters::default();
-        roots.sort_by_key(|(_, row)| (row.pack_id, row.group_number, row.record_number));
-        let sorted: Vec<_> = roots.iter().map(|(_, row)| *row).collect();
-        let live = |out: &[Option<_>], at: usize| out[roots[at].0].is_none();
+        let live = |out: &[Option<_>], at: usize| out[slots[at]].is_none();
+        let mut needed = Vec::new();
         let mut start = 0;
         while start < sorted.len() {
-            let paged = source.page(sorted[start..].chunks(1), &mut self.packs, true)?;
-            let end = start
-                + match paged {
-                    0 => source.cohort(sorted[start..].iter().map(|row| row.pack_id)),
-                    covered => covered,
-                };
+            let end = start + source.cohort(&sorted[start..], &mut self.packs, true)?;
             let cohort = &sorted[start..end];
-            if paged == 0 {
-                let located: Vec<i64> = cohort.iter().map(|row| row.pack_id).collect();
-                source.whole_packs_each(&located, &mut self.packs)?;
-            }
             let mut walk = || {
-                prefetch::chains_each(source, cohort, &mut self.packs, workspace, &mut self.groups)
+                prefetch::walk::<true>(source, cohort, &mut self.packs, workspace, &mut self.groups)
             };
             // A walk a stale hint broke runs once more without hints, as in `read`.
             let (prefetch, failed) = match walk()? {
@@ -356,7 +401,7 @@ impl ReadState {
             };
             self.prefetch_pool.accumulate(prefetch);
             for (at, error) in failed {
-                out[roots[start + at].0] = Some(Err(error));
+                out[slots[start + at]] = Some(Err(error));
             }
             let mut from = start;
             while from < end {
@@ -366,12 +411,13 @@ impl ReadState {
                         .iter()
                         .take_while(|row| row.pack_id == id)
                         .count();
-                let needed: Vec<_> = (from..next)
-                    .filter(|at| live(&out, *at))
-                    .map(|at| sorted[at].group_number)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
+                needed.clear();
+                for (at, row) in (from..next).zip(&sorted[from..next]) {
+                    let group = row.group_number;
+                    if live(&out, at) && needed.last() != Some(&group) {
+                        needed.push(group);
+                    }
+                }
                 if !needed.is_empty() {
                     let acquired = match source.refused_pack(id) {
                         Some(error) => Err(error),
@@ -383,30 +429,27 @@ impl ReadState {
                         }
                         for at in from..next {
                             if live(&out, at) {
-                                out[roots[at].0] = Some(Err(duplicate(&error)));
+                                out[slots[at]] = Some(Err(duplicate(&error)));
                             }
                         }
                         source.refuse(id, error);
                     }
                 }
                 for at in from..next {
-                    let (position, root) = roots[at];
+                    let (position, root) = (slots[at], sorted[at]);
                     if !live(&out, at) {
                         continue;
                     }
                     if root.role == layerfs_content::ObjectRole::InodeLeaf
                         && !self.pool.is_prepared(&root.object_id)
                     {
-                        let ahead: Vec<_> = (at..end)
-                            .filter(|k| live(&out, *k))
-                            .map(|k| sorted[k])
-                            .collect();
+                        let ahead = (at..end).filter(|k| live(&out, *k)).map(|k| &sorted[k]);
                         let failed = self.pool.prepare_leaves_each(
                             source,
                             capacities,
                             i64::MAX,
                             workspace,
-                            &ahead,
+                            ahead,
                             Some(PooledCaches {
                                 encoded: &mut self.packs,
                                 decoded: &mut self.groups,
@@ -416,7 +459,7 @@ impl ReadState {
                         for (object, error) in failed {
                             for k in at..end {
                                 if sorted[k].object_id == object && live(&out, k) {
-                                    out[roots[k].0] = Some(Err(duplicate(&error)));
+                                    out[slots[k]] = Some(Err(duplicate(&error)));
                                 }
                             }
                         }
@@ -446,6 +489,12 @@ impl ReadState {
                 from = next;
             }
             start = end;
+        }
+        drop((sorted, slots, needed));
+        for (first, slot) in copies {
+            out[slot] = out[first]
+                .as_ref()
+                .map(|result| result.as_ref().cloned().map_err(duplicate));
         }
         out.into_iter()
             .map(|slot| slot.ok_or(StorageError::Integrity("per-object read outcome")))

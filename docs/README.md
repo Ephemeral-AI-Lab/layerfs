@@ -12,6 +12,7 @@
   1.1.0, compatibility, checks and what is still open; the
   [GitHub release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0)
 - [Install](install/README.md): install and check LayerFS on macOS, Linux and Windows (WSL2)
+- [LayerFS vs Cloudflare Computer](cloudflare-computer.md) compares 20 workloads, including concurrent edits, branch storage and recovery.
 - [Prior art](prior-art.md): what LayerFS shares with overlayfs, Btrfs, Git worktrees and others, and where it differs
 - [2.0.0 manual](versioned/2.0.0/README.md): one home, machines and Stores, one call table
 - [The API packages](../api/README.md): the `layerfs` command, `@layerfs/node` and the MCP server

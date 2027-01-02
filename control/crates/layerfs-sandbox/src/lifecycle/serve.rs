@@ -294,7 +294,10 @@ pub fn create_held(
         Err(refusal) => {
             // a worker's folder held only this call's records; on `native` the
             // folder keeps the caller's record, which the caller removes
-            if refusal.code == "Failed" || refusal.code == "InvalidInput" {
+            if matches!(
+                refusal.code.as_str(),
+                "Failed" | "InvalidInput" | "Unsupported"
+            ) {
                 let _ = std::fs::remove_dir(directory);
             }
             return Err(refusal);

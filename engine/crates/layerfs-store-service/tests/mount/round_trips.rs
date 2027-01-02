@@ -571,7 +571,7 @@ fn on_sqlite(label: &str, run: Scenarios) -> Vec<Measured> {
     let handles =
         SqliteHandles::create(config.clone(), StoragePolicy::frozen_default(), &catalog()).unwrap();
     let storage = Storage::new(handles.storage.clone()).unwrap();
-    let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+    let branch = initialize(&dir, &storage, &handles.history);
     drop(storage);
     let sealed = handles.seal().unwrap();
     let config = PersistenceConfig::sqlite(&sealed.path)
@@ -596,7 +596,7 @@ fn on_postgresql(label: &str, tag: &str, run: Scenarios) -> Option<Vec<Measured>
             PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &catalog())
                 .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+        let branch = initialize(&dir, &storage, &handles.history);
         drop(storage);
         drop(handles);
         run(
@@ -631,12 +631,7 @@ fn catalog() -> HistoryCatalogConfig {
 }
 
 /// Inits a one-file project and forks Branch `work` from its Layer.
-fn initialize(
-    dir: &Path,
-    storage: &Storage,
-    history: &dyn HistoryCatalog,
-    acquisition: &dyn layerfs_storage::port::acquisition::Acquisition,
-) -> BranchId {
+fn initialize(dir: &Path, storage: &Storage, history: &dyn HistoryCatalog) -> BranchId {
     let source = dir.join("source");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("seed"), b"seed\n").unwrap();
@@ -646,7 +641,7 @@ fn initialize(
             history,
             InitRequest {
                 source: &source,
-                acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([76; 16]),
                 name: HistoryName::new(PROJECT).unwrap(),
                 scope_seed: [76; 32],
@@ -1048,7 +1043,7 @@ fn check(backend: &str, measured: &[Measured], pins: &[Pin]) {
 /// #862 item 1 (StoreService end-to-end): while another process holds the
 /// PostgreSQL `store_lane` row AND a Commit on this daemon's `Store` is
 /// blocked waiting for that lane inside the writer FIFO, a full `Store::bind`
-/// (snapshot + `gc_register_mount` + root + whiteout) and unmount on the SAME
+/// (snapshot + `gc_register_writer` + root + whiteout) and unmount on the SAME
 /// `Store` must complete promptly via the dedicated admission peer.
 #[test]
 fn postgresql_bind_and_unmount_do_not_wait_for_same_store_blocked_commit() {
@@ -1066,7 +1061,7 @@ fn postgresql_bind_and_unmount_do_not_wait_for_same_store_blocked_commit() {
             PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &catalog())
                 .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let branch_a = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+        let branch_a = initialize(&dir, &storage, &handles.history);
         drop(storage);
         let snap_a = handles.history.branch_snapshot(branch_a).unwrap().unwrap();
         let branch_b = BranchId::from_authority([78; 16]);

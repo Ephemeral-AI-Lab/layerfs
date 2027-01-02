@@ -256,10 +256,9 @@ impl HistoryCatalog for Counted {
         merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
         merge_into_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
         gc_register(intent: &GcIntent) -> HistoryResult<()>;
-        held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
+        held(holder: layerfs_history::WriterLabel) -> HistoryResult<Box<dyn HistoryCatalog>>;
         gc_release(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_release_lost(op_id: &[u8; 16]) -> HistoryResult<()>;
-        gc_mark_uncertain(op_id: &[u8; 16]) -> HistoryResult<bool>;
         gc_intents(kind: GcScopeKind, id: &[u8]) -> HistoryResult<Vec<GcIntent>>;
     }
     counted! {
@@ -1174,41 +1173,6 @@ fn broken_overlay_child() {
     println!("CHILD DONE");
 }
 
-/// A child of [`a_broken_overlay_ends_with_its_own_write`]. Of many small
-/// files the last changes fit, and the overlay breaks when the Commit writes
-/// its own records there. Nothing was published yet.
-#[test]
-fn broken_in_commit_child() {
-    if std::env::var_os(LIMITED).is_none() {
-        return;
-    }
-    let fixture = two_branches("refused-in-commit");
-    let mut in_commit = false;
-    for count in (1_800..3_000).step_by(200) {
-        let changes = (0..count)
-            .map(|n| write(&format!("/f{n}"), format!("{count}")))
-            .collect();
-        let fields = vec![
-            ("branch", SdkValue::text("left")),
-            ("changes", SdkValue::List(changes)),
-        ];
-        if let Err(refusal) = fixture.try_call("file.apply", fields) {
-            assert_eq!(refusal.code, "Failed", "{count}: {refusal:?}");
-            let of_commit = "the call failed in its Commit. Nothing was committed";
-            in_commit = refusal.message.starts_with(of_commit);
-        }
-        if in_commit {
-            break;
-        }
-    }
-    assert!(in_commit, "no overlay broke in a Commit");
-    let next = fixture.call("file.write", put("left", "/last", b"new"));
-    assert_eq!(next.get_text("kind"), Some("Committed"));
-    nothing_left(&fixture);
-    fixture.cleanup();
-    println!("CHILD DONE");
-}
-
 /// A child of [`a_broken_overlay_ends_with_its_own_write`]. The overlay breaks
 /// when the published Commit is installed there. The outcome is known, so the
 /// Workspace is not kept, and while the call still holds its broken overlay a
@@ -1264,7 +1228,6 @@ fn broken_in_install_child() {
 #[test]
 fn a_broken_overlay_ends_with_its_own_write() {
     under_file_limit("broken_overlay_child", "1".as_ref(), 4096);
-    under_file_limit("broken_in_commit_child", "1".as_ref(), 2048);
     under_file_limit("broken_in_install_child", "1".as_ref(), 1 << 20);
 }
 

@@ -12,7 +12,7 @@ use layerfs_home::disk::paths;
 use layerfs_home::names::StoreName;
 use layerfs_home::record::token::random;
 use layerfs_home::reply::outcome::{
-    busy, failed, invalid_input, refused, shell_word, unsupported, with_fix, Outcome,
+    failed, invalid_input, refused, shell_word, unsupported, with_fix, Outcome,
 };
 use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
 use layerfs_project::store::{AddRequest, AddedProject, InitError, ProjectApi};
@@ -262,9 +262,7 @@ pub(super) fn install(
         Ok(added) => added,
         Err(error) => {
             // Claimed entries are retired only by the matching Init under the home lock.
-            if let (Some(claim), InitError::Project(ProjectError::Unreadable { .. })) =
-                (claim, &error)
-            {
+            if let (Some(claim), true) = (claim, refused_source(&error)) {
                 let ended =
                     crate::data::project::record::intent::abandon(&home, store, name, claim);
                 let error = add_failure(error, None, name, store);
@@ -319,10 +317,22 @@ pub(super) fn install(
     ]))
 }
 
+/// The source was refused as it was read, so nothing of the project is in the
+/// Store and no entry is kept for it.
+fn refused_source(error: &InitError) -> bool {
+    matches!(
+        error,
+        InitError::Project(
+            ProjectError::Unreadable { .. }
+                | ProjectError::TooManyEntries { .. }
+                | ProjectError::StoreInsideSource
+        )
+    )
+}
+
 /// An add's refusal. One that published nothing in the Store (the name taken,
-/// no acquisition tables, another add working, or a source entry refused or
-/// not readable) removes the entry this call made, if any; any other keeps it for
-/// diagnosis.
+/// the source or an entry of it refused or not readable) removes the
+/// entry this call made, if any; any other keeps it for diagnosis.
 pub fn add_failure(error: InitError, entry: Option<&Path>, name: &str, store: &str) -> SdkRefusal {
     let history = |error| lookup::history_in(error, GcScopeKind::Project, name, Some("init"), None);
     let refusal = match &error {
@@ -331,20 +341,13 @@ pub fn add_failure(error: InitError, entry: Option<&Path>, name: &str, store: &s
             format!("Store {store} already has a project named {name}"),
             lookup::name_taken_detail(state),
         ),
-        InitError::NoAcquisition => unsupported(format!(
-            "Store {store} was made without the acquisition tables a project is added \
-                 through; LayerFS adds no tables to an existing Store"
-        )),
-        InitError::Busy => busy(format!(
-            "another project is being added to Store {store}; add {name} after it ends"
-        )),
         InitError::Project(ProjectError::InvalidInput { reason, path }) => invalid_input(format!(
             "adding {name} refused {}: {reason}",
             path.display()
         )),
         // the words of the copy to another machine (`send.rs` `io`)
-        InitError::Project(error @ ProjectError::Unreadable { .. }) => {
-            refused("Failed", crate::words::project_error(error))
+        InitError::Project(cause) if refused_source(&error) => {
+            refused("Failed", crate::words::project_error(cause))
         }
         // A history refusal from Init is the call's own: `Busy`/
         // `MountsActive`/`Unresolved` keeps its code and detail, and an
@@ -358,15 +361,6 @@ pub fn add_failure(error: InitError, entry: Option<&Path>, name: &str, store: &s
             // phase, with no durable operation (F43R5-1).
             return history(error.clone());
         }
-        // The acquisition retains an unknown outcome as
-        // `ProjectError::Uncertain { cause, .. }` (`backing.settle`). A
-        // history cause is still the call's own: `lookup::history_in` keeps
-        // spec §10 A6's entity, phase and operation (F43R6-1), while a
-        // definite history cause keeps its code.
-        InitError::Project(ProjectError::Uncertain { cause, .. }) => match cause.as_ref() {
-            ProjectError::History(error) => return history(error.clone()),
-            _ => return failed(added(name, store, &error)),
-        },
         _ => return failed(added(name, store, &error)),
     };
     if let Some(entry) = entry {

@@ -4,7 +4,6 @@ use layerfs_content::{
     EditRecordExpected as Expected, EditRecordKey as Key, IndexedEditBacking,
 };
 use rusqlite::{Connection, OptionalExtension};
-
 pub(crate) struct Scratch(pub Connection);
 fn error(_: rusqlite::Error) -> ContentError {
     ContentError::ProviderFailure {
@@ -37,50 +36,78 @@ impl Scratch {
         options.check()?;
         result
     }
+    pub fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
+        self.0.get_interrupt_handle()
+    }
     pub fn clear(&mut self) -> ContentResult<()> {
-        self.0.execute("DELETE FROM records", []).map_err(error)?;
+        self.0
+            .prepare_cached("DELETE FROM records")
+            .map_err(error)?
+            .execute([])
+            .map_err(error)?;
         Ok(())
     }
 }
 impl IndexedEditBacking for Scratch {
     fn get(&mut self, key: Key) -> ContentResult<Option<Vec<u8>>> {
-        self.0
-            .query_row(
-                "SELECT v FROM records WHERE kind=?1 AND k=?2",
-                rusqlite::params![key.kind, key.key.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(error)
+        let mut stmt = self
+            .0
+            .prepare_cached("SELECT v FROM records WHERE kind=?1 AND k=?2")
+            .map_err(error)?;
+        stmt.query_row(rusqlite::params![key.kind, key.key.as_slice()], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(error)
     }
     fn apply(&mut self, changes: Vec<Change>) -> ContentResult<Apply> {
         let tx = self.0.transaction().map_err(error)?;
-        for (index, change) in changes.iter().enumerate() {
-            let actual: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT v FROM records WHERE kind=?1 AND k=?2",
-                    rusqlite::params![change.key.kind, change.key.key.as_slice()],
-                    |r| r.get(0),
-                )
-                .optional()
+        {
+            let mut select = tx
+                .prepare_cached("SELECT v FROM records WHERE kind=?1 AND k=?2")
                 .map_err(error)?;
-            let matches = match &change.expected {
-                Expected::Missing => actual.is_none(),
-                Expected::ExactBytes(bytes) => actual.as_ref() == Some(bytes),
-            };
-            if !matches {
-                return Ok(Apply::NotApplied {
-                    index,
-                    key: change.key,
-                    actual,
-                });
+            for (index, change) in changes.iter().enumerate() {
+                let actual: Option<Vec<u8>> = select
+                    .query_row(
+                        rusqlite::params![change.key.kind, change.key.key.as_slice()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(error)?;
+                let matches = match &change.expected {
+                    Expected::Missing => actual.is_none(),
+                    Expected::ExactBytes(bytes) => actual.as_ref() == Some(bytes),
+                };
+                if !matches {
+                    return Ok(Apply::NotApplied {
+                        index,
+                        key: change.key,
+                        actual,
+                    });
+                }
             }
         }
-        for change in changes {
-            match change.value {
-                Some(value) => tx.execute("INSERT INTO records(kind,k,v) VALUES(?1,?2,?3) ON CONFLICT(kind,k) DO UPDATE SET v=excluded.v", rusqlite::params![change.key.kind, change.key.key.as_slice(), value]),
-                None => tx.execute("DELETE FROM records WHERE kind=?1 AND k=?2", rusqlite::params![change.key.kind, change.key.key.as_slice()]),
-            }.map_err(error)?;
+        {
+            let mut upsert = tx
+                .prepare_cached("INSERT INTO records(kind,k,v) VALUES(?1,?2,?3) ON CONFLICT(kind,k) DO UPDATE SET v=excluded.v")
+                .map_err(error)?;
+            let mut delete = tx
+                .prepare_cached("DELETE FROM records WHERE kind=?1 AND k=?2")
+                .map_err(error)?;
+            for change in changes {
+                match change.value {
+                    Some(value) => upsert.execute(rusqlite::params![
+                        change.key.kind,
+                        change.key.key.as_slice(),
+                        value
+                    ]),
+                    None => delete.execute(rusqlite::params![
+                        change.key.kind,
+                        change.key.key.as_slice()
+                    ]),
+                }
+                .map_err(error)?;
+            }
         }
         tx.commit().map_err(error)?;
         Ok(Apply::Applied)
@@ -88,13 +115,11 @@ impl IndexedEditBacking for Scratch {
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         let mut stmt = self
             .0
-            .prepare(
-                "SELECT k FROM records WHERE kind=?1 AND (?2 IS NULL OR k>?2) ORDER BY k LIMIT 64",
-            )
+            .prepare_cached("SELECT k FROM records WHERE kind=?1 AND k>?2 ORDER BY k LIMIT 64")
             .map_err(error)?;
         let rows = stmt
             .query_map(
-                rusqlite::params![kind, after.as_ref().map(|v| v.as_slice())],
+                rusqlite::params![kind, after.as_ref().map_or(&[][..], |v| v.as_slice())],
                 |r| r.get::<_, Vec<u8>>(0),
             )
             .map_err(error)?;

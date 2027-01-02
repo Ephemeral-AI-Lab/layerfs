@@ -153,9 +153,10 @@ fn postgresql_a_file_call_that_loses_its_last_connection_does_not_hold_its_branc
     for (name, path, answer, times, removed) in [
         ("landed", "/dir/new", "Ok", 1, "Ok"),
         ("refused", "/dir/inner/new", "NotDirectory", 1, "Ok"),
-        ("twice", "/dir/new", "Ok", 2, "Unresolved"),
+        // Neither delete landed. The surviving live label still blocks removal.
+        ("twice", "/dir/new", "Ok", 2, "MountsActive"),
     ] {
-        store.fork(name);
+        let branch = store.fork(name);
         lose_deletes(&store, "mount", times);
         let service = store.open();
         let fields = vec![
@@ -167,6 +168,18 @@ fn postgresql_a_file_call_that_loses_its_last_connection_does_not_hold_its_branc
         service.abandon();
         let ended = (deletes(&store), code(remove(&direct, name)));
         assert_eq!(ended, (2, removed.to_owned()), "{name}");
+        if times == 2 {
+            // A private file call has no Sandbox. With keys gone and
+            // abandonment confirmed, the operator can release that one ID.
+            let history = direct.service.store.history();
+            let rows = history
+                .gc_intents(layerfs_history::GcScopeKind::Branch, branch.as_slice())
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(!layerfs_history::MountHolderView::of(&rows[0]).legacy());
+            assert!(history.gc_drop_holder(&rows[0], true).unwrap());
+            remove(&direct, name).unwrap();
+        }
     }
     direct.stop();
 }

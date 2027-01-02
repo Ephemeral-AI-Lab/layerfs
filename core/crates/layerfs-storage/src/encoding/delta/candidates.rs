@@ -431,32 +431,23 @@ impl Candidates {
     /// Save still holds, so admitting what was stored against it can never make
     /// a later selection of this Save propose an unpublished object (#88).
     pub fn admitted_before_save(&self, id: ObjectId) -> bool {
-        let Some(floor) = self.save_floor else {
-            return false;
-        };
-        if self.stamp == 0 {
-            return false;
-        }
-        let last = slot_of(self.stamp);
-        self.slots.iter().enumerate().any(|(slot, entry)| {
-            let back = ((last + SLOTS - slot) % SLOTS) as u64;
-            entry.is_some_and(|entry| entry.id == id)
-                && back < self.stamp
-                && self.stamp - back <= floor
-        })
+        self.before_save().any(|entry| entry == id)
     }
 
     /// The entries the ring still holds that were admitted before the
     /// current Save began, oldest first: objects earlier Saves published
     /// (#414), none once the ring was invalidated.
     pub fn earlier_entries(&self) -> Vec<ObjectId> {
-        let Some(floor) = self.save_floor else {
-            return Vec::new();
-        };
+        self.before_save().collect()
+    }
+
+    /// The entries still held whose insertion number is at most the current
+    /// Save's floor, oldest first. Their slots alone are looked at: none in
+    /// an import into an empty Store, fewer the more this Save inserts (#544).
+    fn before_save(&self) -> impl Iterator<Item = ObjectId> + '_ {
         let first = self.stamp.saturating_sub(SLOTS as u64 - 1).max(1);
-        (first..=floor)
-            .filter_map(|stamp| self.slots[slot_of(stamp)].map(|entry| entry.id))
-            .collect()
+        let last = self.save_floor.unwrap_or(0).min(self.stamp);
+        (first..=last).filter_map(move |stamp| self.slots[slot_of(stamp)].map(|entry| entry.id))
     }
 
     /// Records one admitted object.

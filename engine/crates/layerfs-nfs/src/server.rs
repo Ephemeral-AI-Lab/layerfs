@@ -545,11 +545,11 @@ fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
     while let Ok(Some(record)) = records.read(&mut stream) {
         // Records that came before the stream was shut down can still be read.
         if shared.stopping.load(Ordering::Acquire) || standing.ended() {
-            return;
+            break;
         }
         if !named && names_export(shared, &record) {
             if !standing.leave_new(Standing::NAMED) {
-                return;
+                break;
             }
             named = true;
         }
@@ -563,8 +563,13 @@ fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
         let sent = rpc::write_record(&mut stream, &reply);
         settle(shared, tickets);
         if sent.is_err() {
-            return;
+            break;
         }
+    }
+    // `accept_loop` keeps a cloned `control` descriptor until its next accept,
+    // so dropping `stream` alone would leave the socket open to the peer.
+    if stream.shutdown(Shutdown::Both).is_err() {
+        drop(stream.shutdown(Shutdown::Write));
     }
 }
 /// The release of one call's tickets; a release that panics fences the

@@ -50,6 +50,7 @@ impl Remote {
 impl Effects for Remote {
     fn admit(&mut self, stack: LayerStackId, op: [u8; 16], project: &str) -> Result<Admission> {
         let frame = DeleteAdmitFrame {
+            fenced: true,
             store: StoreName::parse(&self.store)?,
             stack,
             op,
@@ -58,8 +59,8 @@ impl Effects for Remote {
             project: Some(project.to_owned()),
             store_record: Some(self.store_record.to_record().clone()),
         };
-        // delete_pinned owns the release even for a lost or malformed
-        // admission reply. Sending it here too would repeat that request.
+        // delete_pinned decides whether this attempt owns the release.
+        // A refused retry may still name a protected predecessor.
         let answer = self
             .worker
             .call(
@@ -86,11 +87,16 @@ impl Effects for Remote {
         if !matches {
             return Err(refused("Unresolved", "project name and Stack disagree"));
         }
-        Ok(Admission::new(stack, op))
+        Ok(Admission {
+            stack,
+            op,
+            generation: answer.get_int("generation"),
+        })
     }
 
     fn release(&mut self, admission: Admission) -> Result<()> {
         let frame = DeleteReleaseFrame {
+            generation: admission.generation,
             store: StoreName::parse(&self.store)?,
             op: admission.op,
             store_record: Some(self.store_record.to_record().clone()),
@@ -123,6 +129,7 @@ impl Effects for Remote {
             stack: admission.stack,
             deleted_ms: Some(deleted_ms),
             op_id: Some(admission.op),
+            generation: admission.generation,
             pending_retry: Some(pending_retry),
             store_record: Some(self.store_record.to_record().clone()),
         };

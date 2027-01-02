@@ -1,5 +1,4 @@
 //! Bounded physical persistence contract.
-pub mod acquisition;
 pub(crate) mod object_key;
 pub(crate) mod pack_read;
 mod persistence;

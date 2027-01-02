@@ -3,8 +3,7 @@
 //! new Store, on SQLite exactly as the #818 probe's `init.nested_10k` and
 //! `init.flat_10k` cases, and on PostgreSQL. Two sizes above every
 //! threshold: 10k files is past the shared locator cache
-//! (`READ_OBJECT_LIMIT` = 4,096), the 512-entry wide-directory placement
-//! and the 4,096-row write windows.
+//! (`READ_OBJECT_LIMIT` = 4,096) and one batch of name hints (4,096).
 //!
 //! - `nested_10k`: 100 directories of 100 files;
 //! - `flat_10k`: one directory of 10,000 files.
@@ -33,56 +32,37 @@
 //! #818 I1 removed that walk (Init sums its logical bytes from the scan),
 //! and with it the per-file locates: the pins are now exact (`SLACK` = 0).
 //!
-//! **Source path.** Every case Inits from a folder whose absolute path is
-//! [`SOURCE_BYTES`] long, wherever the test runs (#1384). Init's write
-//! windows are bounded in bytes (`WRITE_WINDOW_BYTES`, 1 MiB) and each
-//! working row holds the file's absolute host path, so where 10,000 rows
-//! split into windows moves with the path's length. On SQLite each window
-//! goes out in fixed 32-row statements, so a window whose row count is not a
-//! multiple of 32 adds one partial statement to each of the three window
-//! statements (`put/entries.sql`, `put/host_file.sql`,
-//! `write/entry_dependencies.sql`). From the bare temporary
-//! folder, the same build measured 1,834, 1,837 or 1,840 statements for
-//! `nested_10k` and 2,497, 2,502 or 2,507 for `flat_10k`, with the length of
-//! `TMPDIR` and of the process id. That was the macOS/Linux difference the
-//! pins kept until #1384 (macOS's temporary folder is longer: a Linux
-//! `TMPDIR` as long as macOS's measured the macOS pins, 1,837 and 2,502).
+//! layerfs-project#544 took Init's working rows out of the Store. The rows
+//! held each file's absolute path, so the counts moved with the length of the
+//! temporary folder until #1384 fixed that length; now no path is sent.
 //!
 //! The two PostgreSQL cases run one after the other under the binary's
 //! PostgreSQL turn.
 use crate::rt;
 
-use rt::{Backend, InitMeasured, InitPin, Store};
-use std::path::Path;
+use rt::{Backend, InitPin, Store};
 
 /// Allowed difference on round trips and statements (see the module doc).
 const SLACK: u64 = 0;
-/// Bytes of the absolute path of the folder every case Inits from (see the
-/// module doc): room for a temporary folder of up to about 80 bytes.
-const SOURCE_BYTES: usize = 128;
 
 // The baseline rows in the comments are the 056e920166 probe rows
-// (`receipts/056e920166/*.log`); the pins are after #818 I1.
+// (`receipts/056e920166/*.log`); the pins are after layerfs-project#544.
 
 // SQLite: session `[0, 0, statements, transactions]`.
 // probe init.nested_10k at 056e920166: 12,164 statements, 57 transactions;
-// from the bare temporary folder 1,837 (macOS) / 1,834 (Linux) until #1384;
-// from the 128-byte source path 1,837 on Linux at every `TMPDIR` length
+// 1,838 before layerfs-project#544
 const SQLITE_NESTED: InitPin = pin(
     "nested_10k",
-    [0, 0, 1838, 57],
+    [0, 0, 288, 17],
     108000,
     1379418,
     "a68d83d36cfcc6aa",
 );
 // probe init.flat_10k at 056e920166: 31,881 statements, 60 transactions;
-// after I1 21,560; after I2b (314 placement windows of up to 32 children,
-// three statements each) 2,502 (macOS) / 2,497 (Linux) from the bare
-// temporary folder until #1384; from the 128-byte source path 2,502 on Linux
-// at every `TMPDIR` length
+// after I1 21,560; after I2b 2,503; layerfs-project#544 brought it here
 const SQLITE_FLAT: InitPin = pin(
     "flat_10k",
-    [0, 0, 2503, 60],
+    [0, 0, 301, 17],
     118890,
     1380691,
     "a0b8d9600c933c0a",
@@ -94,17 +74,18 @@ const SQLITE_FLAT: InitPin = pin(
 // (probe at 056e920166) to [0, 209, 281, 34] and [0, 241, 321, 37], which are
 // [0, 140, 175, 25] and [0, 158, 202, 28] at 4,200. After #412 (a Save's small
 // transactions take one message each) 6 trips and 1 transaction fewer and 6
-// statements more, at both sizes.
+// statements more, at both sizes. layerfs-project#544 brought them here from
+// [0, 134, 182, 24] and [0, 152, 209, 27].
 const POSTGRESQL_NESTED: InitPin = pin(
     "nested_4k",
-    [0, 134, 182, 24],
+    [0, 45, 55, 12],
     44780,
     578772,
     "0e41f6239def1a7d",
 );
 const POSTGRESQL_FLAT: InitPin = pin(
     "flat_4k",
-    [0, 152, 209, 27],
+    [0, 45, 55, 12],
     49290,
     579343,
     "dec78abd12d1bb72",
@@ -135,28 +116,9 @@ fn one(backend: Backend, pin: InitPin, dirs: usize, per: usize) {
             None => return,
         },
     };
-    let measured = init_fixed(&mut store, pin.case, &|source| rt::files(source, dirs, per));
+    let measured = rt::init_shape(&mut store, pin.case, &|source| rt::files(source, dirs, per));
     templates(&measured);
     rt::check_init("init_round_trips_10k", backend, &[measured], &[pin]);
-}
-
-/// As `rt::init_shape`, from a source folder whose absolute path is
-/// [`SOURCE_BYTES`] long: its name is padded with `_` to what the temporary
-/// folder and the process id leave.
-fn init_fixed(store: &mut Store, case: &'static str, build: &dyn Fn(&Path)) -> InitMeasured {
-    let name = format!("source-{case}");
-    let short = store.dir.join(&name).as_os_str().len();
-    assert!(
-        short <= SOURCE_BYTES,
-        "the source folder {:?} is longer than {SOURCE_BYTES} bytes: use a shorter TMPDIR",
-        store.dir.join(&name)
-    );
-    let source = store
-        .dir
-        .join(format!("{name}{}", "_".repeat(SOURCE_BYTES - short)));
-    build(&source);
-    let outcome = store.init(&source, &mut |_, _| {});
-    InitMeasured { case, outcome }
 }
 
 /// Prints every server statement template of a PostgreSQL Init with its

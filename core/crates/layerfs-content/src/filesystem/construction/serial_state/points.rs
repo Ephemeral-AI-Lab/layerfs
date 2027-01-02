@@ -42,6 +42,19 @@ impl<'a> SerialState<'a> {
     pub fn backed(&self) -> bool {
         self.backing.is_some()
     }
+    fn retire(&self, first: u32, last: u32) -> ContentResult<()> {
+        if let Some(backing) = &self.backing {
+            backing.borrow_mut().release_kinds(first, last)?;
+        }
+        Ok(())
+    }
+    pub fn retire_topology(&self) -> ContentResult<()> {
+        self.retire(codec::TOPOLOGY_PLACED, codec::TOPOLOGY_SCANNED)
+    }
+    pub fn retire_construction(&self) -> ContentResult<()> {
+        // Keep the scope guard, logical lengths and binding evidence for the caller.
+        self.retire(codec::PARENT, codec::CONTEXT + 9)
+    }
     pub fn begin(&self, input: &OperationInput<'_>) -> ContentResult<()> {
         if self.backed() {
             self.apply(vec![codec::change(

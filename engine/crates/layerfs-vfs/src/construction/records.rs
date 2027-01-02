@@ -11,7 +11,7 @@ use layerfs_overlay::{
     IndexedOperationRecordChange, IndexedOperationRecordKey, IndexedOperationRecordScope,
     OperationRecordExpectedValue, OPERATION_RECORD_BYTES, RECORD_ROWS,
 };
-use std::fmt;
+use std::{cell::RefCell, fmt};
 
 /// Source-scoped conversion/service-copy observations, not whole-operation
 /// copies, SQL bytes, phase residency or eligible debt. Saturation is explicit.
@@ -62,10 +62,21 @@ pub struct EditBackingCustody {
     pub failure: Option<WorkspaceError>,
     pub work: EditBackingWork,
 }
+/// The Commit producer owns these notes. The namespace (scope zero) and
+/// the one file under construction have independent keys and share a budget.
+/// The caller keeps the original backing failure until the attempt returns.
+pub trait CommitNotes {
+    /// The caller never overlaps files or returns to a released file.
+    fn records(&mut self, file_scope: u64) -> &mut dyn IndexedEditBacking;
+    /// Release an edited file before constructing another one.
+    fn finish_file(&mut self);
+}
+
 /// One explicit operation/file adapter. It acquires no owner or database and
 /// never releases either on Drop. A first refusal permanently ends its requests.
 pub struct IndexedEditRecords<'a, P: OverlayOperationRecords + ?Sized> {
     provider: &'a P,
+    pub(super) notes: Option<&'a RefCell<dyn CommitNotes + 'a>>,
     scope: IndexedOperationRecordScope,
     failure: Option<WorkspaceError>,
     work: EditBackingWork,
@@ -74,6 +85,7 @@ impl<'a, P: OverlayOperationRecords + ?Sized> IndexedEditRecords<'a, P> {
     pub fn new(provider: &'a P, scope: IndexedOperationRecordScope) -> Self {
         Self {
             provider,
+            notes: None,
             scope,
             failure: None,
             work: EditBackingWork::default(),
@@ -163,6 +175,12 @@ fn retained(changes: &Vec<EditRecordChange>) -> Option<usize> {
 impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for IndexedEditRecords<'_, P> {
     fn get(&mut self, record: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.ready()?;
+        if let Some(notes) = self.notes {
+            return notes
+                .borrow_mut()
+                .records(self.scope.file_scope)
+                .get(record);
+        }
         self.observe(self.provider.operation_record_get(self.scope, key(record)))
     }
     fn get_many(&mut self, records: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
@@ -173,6 +191,12 @@ impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for IndexedEditReco
                 limit: RECORD_ROWS as u64,
                 actual: records.len() as u64,
             });
+        }
+        if let Some(notes) = self.notes {
+            return notes
+                .borrow_mut()
+                .records(self.scope.file_scope)
+                .get_many(records);
         }
         let keys: Vec<_> = records.iter().map(|record| key(*record)).collect();
         self.observe(self.provider.operation_record_get_many(self.scope, &keys))
@@ -199,6 +223,12 @@ impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for IndexedEditReco
                 });
             }
         };
+        if let Some(notes) = self.notes {
+            return notes
+                .borrow_mut()
+                .records(self.scope.file_scope)
+                .apply(changes);
+        }
         // The raw byte buffers move. The conversion temporarily retains both
         // bounded descriptor allocations; charge that overlap explicitly.
         let mut converted = Vec::with_capacity(changes.len());
@@ -252,6 +282,12 @@ impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for IndexedEditReco
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.ready()?;
+        if let Some(notes) = self.notes {
+            return notes
+                .borrow_mut()
+                .records(self.scope.file_scope)
+                .keys_after(kind, after);
+        }
         self.observe(
             self.provider
                 .operation_record_keys_after(self.scope, kind, after),
@@ -267,6 +303,13 @@ impl<P: OverlayOperationRecords + ?Sized> IndexedEditRecords<'_, P> {
         after: Option<[u8; 32]>,
     ) -> ContentResult<OperationRecordWindow> {
         self.ready()?;
+        if let Some(notes) = self.notes {
+            return notes
+                .borrow_mut()
+                .records(self.scope.file_scope)
+                .entries_after(kind, after)?
+                .ok_or(ContentError::InvalidRecord("missing private note page"));
+        }
         self.observe(
             self.provider
                 .operation_record_entries_after(self.scope, kind, after),

@@ -68,7 +68,7 @@ Shared rules:
 | Path guards | `--unchanged-since C` (`write`, `edit`, `rm`, `mv`, `cp`, `apply`): every path the call changes must be at the head as it was at `C`, else `Conflict`; Commits that changed other paths do not refuse it. `C` is an id or a prefix of 8 or more characters and must be in the Branch's history, else `NotFound` (raised `NotInHistory`). A path absent at both is unchanged; a folder `rm` removes, `mv` moves away or `cp` copies onto counts with everything under it; a folder `chmod` or `mkdir` changes counts alone; `cp`'s source is read, not changed. `--create` (`write`): the path must not exist at the head, else `Conflict`. Both are checked against the head the private Workspace bound to, where `--expected` is, and may be given with it. A Commit that lands after that bind merges with the call's change as every write does: a text file both changed merges line by line, so only a change to the same lines (or a binary, oversized or type change) is the merge's `Conflict`, and nothing is lost either way (a path a `.lww` rule takes is overwritten, as always, and named in `overwritten`). The refusal names the paths in its message and as `conflicts` (the first 20, then `conflicts_count`), the head as `commit`; its detail adds `reason` (`exists` or `changed`), `branch`, `head`, `since` and the whole `conflicts` list | [`change/guard.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/guard.rs) |
 | Message | `-m` in the shell; without one the Commit message is `Apply filesystem changes` | same |
 | Mode | octal text, four digits `0000` to `7777` (`"0644"`), as `stat` answers it. A new file is `0644` and an existing one keeps its mode; a folder `mkdir` makes gets `--mode`, missing parents `0755` | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
-| Scope | every path must be the scope's folder or under it; Branch names are composed into the scope's namespace; `file.history` is refused (`out of scope: history`) | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
+| Scope | every path must be the scope's folder or under it; Branch names, `file.cp`'s `from` and a `cp` change's `from` included, are composed into the scope's namespace; `file.history` is refused (`out of scope: history`) | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
 
 ### file.read
 
@@ -642,7 +642,7 @@ Node    await layerfs.file.cp(project, branch, path, to, { from, overwrite, expe
 | `branch` | name | a Branch name, the one written |
 | `path` | text | the absolute path copied |
 | `to` | text | the absolute path of the copy |
-| `from` option | name | copy `path` as this Branch, `main` or Commit (an id or a prefix of 8 or more characters) holds it; the Branch's own head when left out |
+| `from` option | name | copy `path` as this Branch, `main` or Commit (an id or a prefix of 8 or more characters; under a folder scope a full id only, any other value is a Branch of its namespace) holds it; the Branch's own head when left out |
 | `overwrite` option | bool | replace what `to` holds instead of refusing `Exists` |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
 | `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
@@ -657,15 +657,25 @@ Node    await layerfs.file.cp(project, branch, path, to, { from, overwrite, expe
 Copies a path, a folder with everything in it, with `mv`'s path rules:
 copying a folder (from the live Branch or `--from`) must not push any path
 below `to` over 4096 bytes (`InvalidInput`). New
-entries get new inode serials and keep their modes; a file seen twice (a
-hard link) becomes a link to its first copy, tracked in the private
-overlay's indexed records, not in memory; bytes are copied in 128 KiB
-windows, binary or text alike, inside the Store: none pass through the
-caller.
+entries get new inode serials and keep their modes; a multiply linked
+regular file (`namespace_refs` > 1 in the Workspace, `namespace_ref_count`
+> 1 in the `from` tree) seen twice in one copy becomes a link to its first
+copy, tracked in one private in-memory map held only for that copy (a
+single-file root, directories, symlinks and single-name files are not
+entered). Memory scales with the distinct multiply linked source inodes
+encountered; because another name of one inode can lie outside the copied
+subtree, the map can grow to one entry per copied file. The map is dropped
+as soon as the copy succeeds or fails, releasing its ownership immediately
+(process RSS can stay elevated while the allocator retains freed pages);
+it touches no overlay operation record and queues no record reclaim.
+Bytes are copied in 128 KiB windows, binary or text alike, inside the
+Store: none pass through the caller.
 
-With `--from R` the path is read from another tree: `R` is `main`, a Branch
-name, else a Commit id or a prefix of 8 or more characters, as `commit
-diff` reads its references. It is resolved once, when the call starts, to
+With `--from R` the path is read from another tree. Under a folder scope,
+a full 66-character Commit id stays unchanged. Every other value, including
+`main` and short prefixes, names a Branch in the scope's namespace. Without
+a scope, `R` is `main`, a Branch name, or a Commit id or prefix of 8 or more
+characters, as for `commit diff`. The call resolves `R` once at the start to
 the one Commit it stands at, and every byte is read from that Commit's
 immutable tree, so a Branch that moves meanwhile cannot tear the copy. `to`
 may then equal `path` (`take main's version`), and nothing under `path` in
@@ -745,12 +755,19 @@ same bounded numbered preview as `file.edit` for text edits and patches.
 | `edit` | `path`, `old_string`, `new_string`, `replace_all` | replace a text |
 | `mkdir` | `path`, `mode` | make it and missing parents |
 | `chmod` | `path`, `mode` | set permission bits |
-| `rm` | `path`, `recursive` | remove a path |
+| `rm` | `path`, `recursive` | remove a path; a folder that is not empty only with `recursive: true` |
 | `cp` | `path`, `to`, `from`, `overwrite` | copy, keeping hard links: `file.cp`'s fields, `from` the Branch or Commit copied from; one without `path` is refused `InvalidInput` |
 | `mv` | `from`, `to` | move |
+| `patch` | `path`, `action` (`modify`, `add` or `delete`), `patch` (its hunks), `mode` (permission bits: an `add` or a `modify` sets them, a `delete` ignores them; the diff form gives them only for an added file) | one file of a unified diff, as the diff form gives it |
 
-Any other field is refused `InvalidInput`, so a folder scope sees every path
-([`file/apply.rs`](../../../../api/crates/layerfs-api/src/families/file/apply.rs)).
+A change takes `op` and its own row's fields only, each once. A non-null
+field from another row (such as `overwrite` on a `write`) gives `InvalidInput`
+naming the field and listing the allowed fields. A repeated field in a Rust
+change gives `InvalidInput` naming the duplicate. The CLI rejects repeated
+JSON keys while reading the input. A known field given as `null` counts as
+omitted. In particular, `"recursive": null` leaves `rm` non-recursive.
+A field the table does not name is refused whatever its value
+([`data/file/apply.rs`](../../../../control/crates/layerfs-store/src/data/file/apply.rs)).
 
 For a [large replacement](#fileedit), keep one `op: "edit"` entry with the
 full `new_string`. Since v2.0.2, all its pieces and the other changes in the

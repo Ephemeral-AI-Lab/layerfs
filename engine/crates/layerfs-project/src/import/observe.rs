@@ -3,8 +3,18 @@
 //! Init updates them as it goes; they are observations for display, not
 //! results. Totals are the caller's to know: the counts say how far Init has
 //! come, not how far it has to go. [`NamespaceWork`] holds Init's final
-//! count-driven acquisition diagnostics; it excludes opaque allocator/OS state.
+//! counts; it excludes opaque allocator/OS state.
+#[cfg(unix)]
+use crate::ProjectError as Failure;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+#[cfg(unix)]
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 /// The part of Init that is running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,48 +91,63 @@ impl InitCounters {
     }
 }
 
-/// Backed row counts, port unit counts and resident window high-water marks.
-///
-/// Counts grow with the acquired root because they describe rows held by the
-/// acquisition backing. Window fields describe the single resident read and
-/// write windows. They exclude the owned names and paths of rows being
-/// processed and do not establish a total importer memory bound. Backing
-/// charges are the provider's exact logical row and payload-byte charges; they
-/// are not pages, file growth or resident memory.
+/// What one Init found in its source and kept of it in memory.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NamespaceWork {
     /// Distinct host regular-file identities constructed once.
     pub unique_files: usize,
     /// Additional host paths sharing those regular-file identities.
     pub regular_aliases: usize,
-    /// Namespace entries placed in backing, including the root directory.
+    /// Entries, including the root directory.
     pub entries: usize,
-    /// Host regular-file paths bound to an identity in backing.
-    pub jobs: usize,
-    /// Most directories that were positioned in backing but not yet read.
-    pub frontier: usize,
     /// Largest directory's child count.
     pub directory_children: usize,
-    /// Directories wider than the resident child window, ordered in backing.
-    pub wide_directories: usize,
-    /// Most children resident at once while one directory was read.
-    pub child_window_rows: usize,
-    /// Directory binding rows streamed into the sorted constructors.
+    /// Directory bindings streamed into the sorted constructors.
     pub directory_bindings: usize,
-    /// Read units made on the backing, each one bounded window.
-    pub read_units: u64,
-    /// Write units made on the backing before cleanup, each one bounded window.
-    pub write_units: u64,
-    /// Most rows any one read window returned.
-    pub read_window_rows: usize,
-    /// Most rows any one write window carried.
-    pub write_window_rows: usize,
-    /// Most charged payload bytes any one write window carried.
-    pub write_window_bytes: usize,
-    /// Budgeted removal units cleanup made.
-    pub discard_units: u64,
-    /// Working rows cleanup removed: every row the operation held.
-    pub backing_rows: u64,
-    /// Payload bytes of those rows, as the backing charged them.
-    pub backing_bytes: u64,
+    /// Most bytes the rows of the entries and their sorts held at once.
+    pub rows_bytes: usize,
+}
+
+/// The deadline, stop flag and counts of one running import.
+#[cfg(unix)]
+pub(crate) struct ImportProgress {
+    deadline: Instant,
+    stop: Option<Arc<AtomicBool>>,
+    pub(crate) work: crate::NamespaceWork,
+    /// Live counts a caller may read while Init runs.
+    pub(crate) counters: Arc<InitCounters>,
+}
+#[cfg(unix)]
+impl ImportProgress {
+    pub fn observed_with_stop(
+        deadline: Instant,
+        stop: Option<Arc<AtomicBool>>,
+        counters: Arc<InitCounters>,
+    ) -> Self {
+        Self {
+            deadline,
+            stop,
+            work: crate::NamespaceWork::default(),
+            counters,
+        }
+    }
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    pub fn stop(&self) -> Option<&Arc<AtomicBool>> {
+        self.stop.as_ref()
+    }
+    pub fn tick(&mut self) -> Result<(), Failure> {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(Failure::History(layerfs_history::HistoryError::Stopped));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(Failure::Deadline);
+        }
+        Ok(())
+    }
 }

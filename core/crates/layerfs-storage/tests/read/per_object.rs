@@ -31,6 +31,7 @@ struct Faulty {
     inner: Arc<dyn PackPersistence>,
     missing: Option<i64>,
     fail_at: Option<usize>,
+    uncertain_after_rejection: bool,
     /// Takes packs up to 256 KiB whole, as PostgreSQL.
     whole: bool,
     /// This pack's row is gone: a locate naming it refuses the call.
@@ -43,6 +44,7 @@ impl Faulty {
             inner,
             missing: None,
             fail_at: None,
+            uncertain_after_rejection: false,
             whole: false,
             deleted: None,
             log: Mutex::new(Vec::new()),
@@ -170,6 +172,15 @@ impl PackPersistence for Faulty {
         plan: &mut dyn PackReadPlan,
     ) -> Result<AcquiredPackRead, PersistenceError> {
         self.call("read_scoped_pack", &[id])?;
+        if self.uncertain_after_rejection {
+            let mut packs = Vec::new();
+            self.inner.read_packs(&[id], &mut packs)?;
+            assert!(matches!(
+                plan.select(packs[0].info(), &[]),
+                Err(PersistenceError::Malformed)
+            ));
+            return Err(PersistenceError::Uncertain);
+        }
         self.inner.read_scoped_pack(id, plan)
     }
     fn inode_values(
@@ -459,7 +470,7 @@ fn a_missing_object_is_its_own_result() {
 #[test]
 fn a_mismatched_object_is_its_own_result() {
     let memory = ordinary_history();
-    let ids = stored(&memory);
+    let ids = stored(&memory).repeat(2);
     {
         // One object's row names another object's record: its bytes do not
         // have its identity.
@@ -509,7 +520,7 @@ fn a_broken_chain_fails_only_its_dependents() {
 #[test]
 fn a_missing_pack_fails_only_its_objects_and_is_requested_once() {
     let memory = ordinary_history();
-    let ids = stored(&memory);
+    let ids = stored(&memory).repeat(2);
     // A pack holding a chain's base, whose dependents live in other packs.
     let edges = based(&memory);
     let pack = {
@@ -568,6 +579,16 @@ fn a_deleted_pack_row_fails_only_the_objects_located_in_it_and_their_dependents(
         drop(state);
         assert_eq!(port.requests_of(pack), 0, "{route:?}: never read");
     }
+}
+
+#[test]
+fn uncertain_close_after_plan_rejection_fails_the_demand() {
+    let memory = ordinary_history();
+    let ids = stored(&memory);
+    let mut port = faulty(&memory, Route::Plain);
+    port.uncertain_after_rejection = true;
+    let storage = Storage::new(Arc::new(port)).unwrap();
+    assert!(storage.reader().unwrap().read_objects_each(&ids).is_err());
 }
 
 #[test]
@@ -650,7 +671,7 @@ fn pooled_history() -> Arc<MemoryMetadata> {
 #[test]
 fn pooled_leaves_healthy_cost_and_bad_leaves() {
     let memory = pooled_history();
-    let ids = stored(&memory);
+    let ids = stored(&memory).repeat(2);
     assert!(based(&memory).len() >= 2, "a pooled delta chain is stored");
     for route in ROUTES {
         let batch_port = port(&memory, route, None);

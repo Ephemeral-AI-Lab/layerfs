@@ -84,7 +84,10 @@ impl OperationInput<'_> {
         }
     }
     pub fn is_new(&self, serial: u64) -> ContentResult<bool> {
-        Ok(self.new_position(serial)?.is_some())
+        match self {
+            Self::Resident(rows) => rows.is_new(serial),
+            Self::Streamed(rows) => rows.is_new(serial),
+        }
     }
     pub fn values_for(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
         match self {

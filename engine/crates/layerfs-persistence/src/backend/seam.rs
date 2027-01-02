@@ -296,14 +296,14 @@ pub(crate) enum Param {
     OptionalBytes(Option<Vec<u8>>),
     OptionalText(Option<String>),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Value {
     Null,
     Integer(i64),
     Text(String),
     Bytes(Vec<u8>),
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Record {
     pub(crate) cells: Vec<Value>,
 }

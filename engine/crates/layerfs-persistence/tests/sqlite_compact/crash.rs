@@ -1068,12 +1068,11 @@ fn real_process_sigkill_skipped_outside_linux() {
     );
 }
 
-/// §5: dead-owner init working rows are cleaned on compaction, while live
-/// acquisition/merge working rows refuse compaction with an explicit message.
+/// §5: rows an older import left do not refuse a compaction. Merge rows, which
+/// only a live older merge leaves behind a writable open, refuse it.
 #[test]
-fn unfinished_init_or_merge_rows_refuse_compaction() {
+fn unfinished_merge_rows_refuse_compaction_and_import_rows_do_not() {
     use layerfs_persistence::SqliteAcquisitionSchema;
-    use layerfs_storage::port::acquisition::{Acquisition as _, Begin};
     let temp = Temp::new("sqlite-compact-working-rows");
     let path = temp.join("store.sqlite");
     let config = PersistenceConfig::sqlite(path.clone())
@@ -1091,37 +1090,40 @@ fn unfinished_init_or_merge_rows_refuse_compaction() {
     .unwrap();
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
-        .execute(
-            "INSERT INTO init_operation(owner_epoch,phase,source_device,source_inode,stack_id,scope) \
-             VALUES(999,1,zeroblob(8),zeroblob(8),zeroblob(16),zeroblob(32))",
-            [],
-        )
+        .execute_batch(&crate::old_import::rows(false, [3; 16], 4))
         .unwrap();
+    let raw = |sql: &str| connection.execute_batch(sql).unwrap();
+    for (row, table) in [
+        (
+            "INSERT INTO merge_operation(operation,token,touched) VALUES(1,zeroblob(16),0)",
+            "merge_operation",
+        ),
+        (
+            "INSERT INTO merge_record(operation,kind,key,value) VALUES(1,999,zeroblob(32),X'01')",
+            "merge_record",
+        ),
+    ] {
+        let handles = SqliteHandles::open_writable(config.clone(), BINDING, [71; 32]).unwrap();
+        raw(row);
+        let error = handles.compact(&request(99)).unwrap_err();
+        assert!(
+            matches!(error, layerfs_history::HistoryError::BusyWorkingRows(_)),
+            "{table}: {error:?}"
+        );
+        assert!(error.to_string().contains("working rows"), "{error}");
+        raw(&format!("DELETE FROM {table}"));
+    }
     drop(connection);
 
-    // Live acquisition on `handles` refuses with a working-rows message;
-    // abandoned dead row `999` is cleaned by `reopen` once the live one clears.
-    handles
-        .acquisition
-        .begin(&Begin {
-            source_device: 1,
-            source_inode: 2,
-            stack: [0x11; 16],
-            scope: ObjectId::from_bytes(&[0x22; 32]).unwrap(),
-        })
-        .unwrap();
-    let error = handles.compact(&request(99)).unwrap_err();
-    assert!(
-        matches!(error, layerfs_history::HistoryError::BusyWorkingRows(_)),
-        "a live unfinished Init must refuse the compaction: {error:?}"
-    );
-    assert!(
-        error.to_string().contains("working rows"),
-        "refusal should name working rows: {error}"
-    );
-
-    // Compact again from a fresh open: abandoned init_operation rows clear cleanly.
+    drop(handles);
     let reopened = SqliteHandles::open_writable(config, BINDING, [71; 32]).unwrap();
+    // The rows of the older import refuse nothing and are cleared.
     let receipt = reopened.compact(&request(99)).unwrap();
     assert_eq!(receipt.path, CompactPath::None);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    for table in crate::old_import::TABLES {
+        let count = format!("SELECT count(*) FROM {table}");
+        let rows: i64 = connection.query_row(&count, [], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
 }

@@ -220,3 +220,41 @@ fn c08_same_canonical_root_under_wrong_scope_and_profile_is_not_deduplicated() {
             .any(|o| o.id == "store.namespace.summary" && o.message.starts_with("2 historical")));
     }
 }
+
+#[test]
+fn project_data_counts_a_dangling_file_locator() {
+    use layerfs_persistence::diagnostic::Options;
+    let f = Fixture::new();
+    let root = tree(&f, &[(1, DIR, 0, &[("file", 2)]), (2, FILE, 1, &[])]);
+    let stack = initialize(&f, root, 1);
+    clean(&f.audit(false));
+    let raw = f.raw();
+    let triggers = raw
+        .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='pack'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    raw.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for (name, _) in &triggers {
+        raw.execute_batch(&format!("DROP TRIGGER \"{name}\""))
+            .unwrap();
+    }
+    assert_eq!(raw.execute("DELETE FROM pack WHERE pack_id=(SELECT pack_id FROM object_location WHERE role=1) AND pack_id < (SELECT max(pack_id) FROM pack)", []).unwrap(), 1);
+    for (_, sql) in triggers {
+        raw.execute_batch(&sql).unwrap();
+    }
+    let mut out = Vec::new();
+    let coverage = f
+        .handles
+        .diagnose_project(
+            stack.id,
+            Options::default(),
+            &mut |o| out.push(o),
+            &mut |_, _| {},
+        )
+        .unwrap();
+    assert_eq!(coverage.failed, 1);
+    failure(&out, "project.data");
+}

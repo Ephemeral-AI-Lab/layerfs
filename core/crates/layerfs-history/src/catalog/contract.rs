@@ -190,7 +190,7 @@ pub struct ChainRow {
 }
 
 /// What a mount's registration read beside its intent
-/// ([`HistoryCatalog::gc_register_mount`]).
+/// ([`HistoryCatalog::gc_register_writer`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MountMarkers {
     /// Nothing: the caller reads the bound node's removals itself, after the
@@ -568,7 +568,7 @@ pub trait HistoryCatalog: Send + Sync {
     /// write transaction, and one no longer live (released, uncertain or `done`)
     /// refuses `Conflict` before anything is written. The default refuses: a
     /// catalog that registers labels has to read them too.
-    fn held(&self, _holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+    fn held(&self, _holder: crate::WriterLabel) -> HistoryResult<Box<dyn HistoryCatalog>> {
         Err(crate::HistoryError::Unsupported("held catalog"))
     }
 
@@ -693,19 +693,19 @@ pub trait HistoryCatalog: Send + Sync {
         ))
     }
 
-    /// Registers a Workspace mount's intent, as [`Self::gc_register`], and
-    /// may read the bound `node`'s removals in `stack` with it: a provider
-    /// that answers both in one message reads them after the intent
-    /// committed, which keeps the order a separate read after the
-    /// registration has (a removal that committed first is seen, one after
-    /// meets the intent). The default registers and reads nothing.
-    fn gc_register_mount(
+    /// Admit a publisher and return the identity it must present on every write.
+    /// A mount can request its markers in the registration round trip.
+    fn gc_register_writer(
         &self,
-        intent: &GcIntent,
-        _stack: LayerStackId,
-        _node: NodeId,
-    ) -> HistoryResult<MountMarkers> {
-        self.gc_register(intent).map(|()| MountMarkers::NotRead)
+        intent: GcIntent,
+        _markers: Option<(LayerStackId, NodeId)>,
+    ) -> HistoryResult<(crate::WriterLabel, crate::MountMarkers)> {
+        self.gc_register(&intent)?;
+        let label = crate::WriterLabel {
+            op: intent.op_id,
+            generation: 0,
+        };
+        Ok((label, crate::MountMarkers::NotRead))
     }
 
     /// Releases one admission intent, deleting its row.
@@ -717,29 +717,19 @@ pub trait HistoryCatalog: Send + Sync {
         ))
     }
 
-    /// Marks one admission intent uncertain, so a later call reports
-    /// `Unresolved` until its owner settles it. Returns `false` when no live
-    /// or uncertain row has the op (none, or one already retained `done`).
-    fn gc_mark_uncertain(&self, _op_id: &[u8; 16]) -> HistoryResult<bool> {
+    /// Release only this registration of a reusable project deletion receipt.
+    fn gc_release_project(&self, _label: crate::WriterLabel) -> HistoryResult<()> {
         Err(crate::error::HistoryError::Unsupported(
             crate::error::NO_ADMISSION,
         ))
     }
 
-    /// Retains one released admission intent as the durable `done` audit row:
-    /// its state becomes `done`, its owner columns are cleared so it cannot
-    /// block a later mount, and `evidence` names the operator action, the
-    /// operator and the operation. Returns `false` when no intent has
-    /// `op_id` (already released or adopted), so a concurrent repair does not
-    /// invent an audit row. The default refuses: a provider that keeps no
-    /// `done` rows cannot promise the operator audit.
-    ///
-    /// # Errors
-    ///
-    /// The default returns [`crate::error::HistoryError::Unsupported`]; an
-    /// implementation returns its own error when the row cannot be retained.
-    fn gc_release_done(&self, _op_id: &[u8; 16], _evidence: &str) -> HistoryResult<bool> {
-        Err(crate::error::HistoryError::Unsupported("GC done audit"))
+    /// Remove exactly the observed holder under the Store's write fence.
+    /// Without force, prove death again. Missing rows return false.
+    fn gc_drop_holder(&self, _expected: &GcIntent, _force: bool) -> HistoryResult<bool> {
+        Err(crate::error::HistoryError::Unsupported(
+            crate::error::NO_ADMISSION,
+        ))
     }
 
     /// Records `incarnation` as the current place of `machine` and settles

@@ -107,7 +107,7 @@ child keeps its ID
 Two forms of `metadata_root`: **inline** (kind bit `0x80`: mode and mtime
 inside the inode value, no tree) and **root** (an attribute-tree ID whose rows
 point at extent-only file values). Project Init writes inline
-([`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs));
+([`import/tree.rs`](../../../../engine/crates/layerfs-project/src/import/tree.rs));
 Commit writes inline unless the stored tree has keys beyond the portable two,
 then patches that tree with sorted `Set`/`Remove` requests
 ([`construction/namespace/inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs),

@@ -280,7 +280,7 @@ no change, and a divergent merge of it changes nothing in the destination.
 An advance that brings no file contents still fast-forwards to the incoming
 node, its times included ([`branch.merge`](../../api/sdk/branch.md#branchmerge)).
 The timestamp pass skips equal inode and directory pages,
-keeps its work in bounded merge records, and rewrites metadata with the
+keeps its work in paged merge records, and rewrites metadata with the
 existing inode formats. With `/.lww` rules, the restamp of files ours
 changed reads the base→ours, ours→result and base→theirs inode differences
 in one serial order and looks no serial up. [Timestamp construction](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)
@@ -481,10 +481,10 @@ consumer.
 
 | Part | Rule | Source |
 | --- | --- | --- |
-| Plan | Values, fresh serials and changed names as point records keyed by serial and name. Header, value and fresh serial passes use independent key windows. The writer takes each chunk’s first name from its encoded bytes when writing the index. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
+| Plan | Values, fresh serials and changed names as point records keyed by serial and name. Header, value and fresh serial passes use independent ordered key/value pages. A directory pass decodes a name at a time from its current chunk. Only point queries retain a decoded name index for one chunk. The writer takes each chunk’s first name from its encoded bytes when writing the index. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
 | Fresh serials | From the caller's `fresh` callback; a file value keeps its source serial only when that cannot give one serial two values. A mounted Workspace that installs the result may still have the old serial held by its kernel (a cwd, an open descriptor): each request that names it answers ESTALE and the mount keeps serving ([kernel routes](../../engine/kernel-routes/fuse.md#requests-and-replies-request-attributesrs)). | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
-| Assignment | A source serial starts with packed carrier and inode pairs. Held points can grow in place. On the first backed overflow (pair 810), the plan indexes each distinct value once and replaces the source point with a flag recording whether the source itself was used. Each later lookup reads the flag and at most one 81-byte pair. The key excludes the derived link count, and a hit must match the full logical value. A failed write abandons this attempt’s scratch. | [`assignment.rs`](../../../../core/crates/layerfs-content/src/merge/plan/assignment.rs) |
-| Spill | Runs use chunks of at most 60 KiB. Decoders borrow held bytes and inline ranks, and take ownership of backing reads. New records fit within an 8 MiB charge or go to the caller's `IndexedEditBacking` records. An existing held assignment can grow past the charge when a hard link receives another distinct value. Without records a `Resident` store is used. Fresh ranks fit inside the existing held entry, so ranking adds no held charge. Spilled ranks retain their eight-byte big-endian encoding. Both in-memory maps read the same ordered 64-key windows. Only a nonempty window from backing records needs combining with held keys. A second walk (a rerun) adds `1 << 8` to each kind. | [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Assignment | A source serial starts with packed carrier and inode pairs. On the first packed overflow (pair 810), the plan indexes each distinct value once and replaces the source point with a flag recording whether the source itself was used. Each later lookup reads the flag and at most one 81-byte pair. The key excludes the derived link count, and a hit must match the full logical value. A failed write abandons this attempt’s scratch. | [`assignment.rs`](../../../../core/crates/layerfs-content/src/merge/plan/assignment.rs) |
+| Working records | The caller's index is the only record owner. Each walk starts with three clear bits for absorbed directories, dropped serials and decided names. Only a successful insertion sets a bit. A clear bit skips the lookup and, for a name, the key hash. A set bit always requires the actual point read. A bounded in-lane call without a provider uses `Resident`. Placement reopens the same deferred run instead of rewriting it. The last pass consumes one chunk (at most 60 KiB) at a time, borrowing entry slices. Popping the stack releases a chunk before reusing its slot. Before construction the walk releases decisions but keeps headers, names, first-name keys, values and fresh markers. A stopped walk releases all its kinds and a second walk adds `1 << 8` to each kind. Fresh serial membership uses a 64-key window. An explicit position query counts preceding keys. | [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 | Result | One backed update of `into`, the same canonical producer and route as a Workspace Commit. No plan rows: `into`'s root unchanged. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
 | Outcome | Conflicts sorted by path, then kind (`mode`, then `attribute`, last), then hunks; `.lww` decisions by path, then rule. `clean()` is true when there are no conflicts. | [`roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs), [`outcome.rs`](../../../../core/crates/layerfs-content/src/merge/outcome.rs) |
 
@@ -499,10 +499,10 @@ Callers in the engine:
 Merge records are one operation's working state, kept by the process doing
 the work and never sent to the Store (`Store::merge_records`,
 [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs)):
-in memory up to `RESIDENT_BYTES` (8 MiB), then in a private, nameless SQLite
-file of that one operation in the folder of the process's overlay template,
-which goes with the operation; a merge costs the Store no transaction on
-either engine. The operations that use them:
+the index grows with live records. A failed allocation returns
+`Capacity` before publication. Construction reads at most 64 records
+and 64 KiB of values per page. Its record kinds remain separate from those of
+the planner. Neither engine needs a Store transaction for these records.
 
 | Call | Records for |
 | --- | --- |

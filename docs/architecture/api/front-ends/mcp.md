@@ -217,7 +217,7 @@ built addon).
 | `store.remove` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
 | `store.compact` | admin | admin | reclaim one Store's dead bytes; a folder scope refuses it; the `full` profile (administration) |
 | `store.upgrade` | admin | admin | bring an older-format Store to the latest format, in place; Ctrl-C cancels it before COMMIT; the `full` profile (administration) |
-| `store.repair_mount_holders` | admin | admin | the operator's explicit repair of the admissions that hold one Branch: list, preview, settle, release, settle_legacy or audit; the `full` profile (administration) |
+| `store.repair_mount_holders` | admin | admin | the operator's explicit repair of the admissions that hold one Branch: list, preview, drop or audit; the `full` profile (administration) |
 | `store.tree` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
 | `store.doctor` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
 | `store.verify` | admin | admin | create, connect, attach, move, compact, upgrade, check and remove Stores; the `full` profile (administration) |
@@ -249,8 +249,8 @@ and, when it lists sections, `with` (an array of their names).
 | `Size` | integer, or string | `512M`, `8G` |
 | `Bool` | boolean | |
 | `Image` | string | a sha256: image digest, a Docker image id, or a Docker reference such as `postgres:17-bookworm`; text consisting only of Unicode whitespace is refused using the [same rule as the Rust API](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
-| `Content` | string, or `{ "base64": "..." }` | bytes on the wire |
-| `Json` | any JSON value | nested `{ "base64": … }` content is read as bytes by the library |
+| `Content` | string, or `{ "base64": "..." }` | bytes on the wire. A short final group needs padding (`Zg==` or `Zm8=`). |
+| `Json` | any JSON value | the library reads nested `{ "base64": … }` content as bytes with or without padding. A lone final character leaves the map intact |
 
 Results are the answer as one JSON text block: `Buffer`s become
 `{ "base64": "..." }`, and a whole number outside ±(2^53−1) becomes

@@ -3,12 +3,13 @@ use super::super::{emit, reader::Reader, view::View, Observation, Options, Outco
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
 use layerfs_content::ObjectId;
-use layerfs_storage::StorageError;
+use layerfs_storage::{port::PersistenceError, StorageError};
 use layerfs_telemetry::timer::Timing;
 
 pub(super) fn run(
     view: &dyn View,
     reader: Option<&Reader<'_>>,
+    mut pipeline: Option<&mut super::super::pipeline::Pipeline<'_>>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
@@ -44,40 +45,111 @@ pub(super) fn run(
         if rows.is_empty() {
             break;
         }
+        let mut parsed = Vec::with_capacity(rows.len());
+        let mut root_ids = Vec::with_capacity(rows.len());
         for row in rows {
-            options.check()?;
             after = row.get(0)?;
             length = row.get(1)?;
-            digests += 1;
             let root = row.get::<Vec<u8>>(2)?;
-            let result = (|| -> Result<(), StorageError> {
-                if after.len() != 32 || length < 0 {
-                    return Err(StorageError::Integrity("digest/length fields malformed"));
-                }
-                let id = ObjectId::from_bytes(&root)?;
-                let mut locations = Vec::new();
-                view.locate(&[id], &mut locations)?;
-                // A digest written before an interrupted Commit can legally
-                // outlive a root that was never saved; ordinary lookup ignores it.
-                if locations.is_empty() {
-                    stale += 1;
-                    return Ok(());
-                }
-                if let Some(reader) = reader {
-                    let (actual, bytes) = Timing::disabled("diagnostic.digest", |timing| {
-                        layerfs_content::file::content_digest(reader, id, timing.child("read"))
-                    })
-                    .0?;
-                    if actual.as_slice() != after || bytes != length as u64 {
-                        return Err(StorageError::Integrity(
-                            "whole-content digest or logical length differs from referenced file",
-                        ));
+            let oid = ObjectId::from_bytes(&root).ok();
+            if let Some(id) = oid {
+                root_ids.push(id);
+            }
+            parsed.push((after.clone(), length, root, oid));
+        }
+        // Batch locate via per-row diagnostic lookup so one bad row does not abort the page.
+        let mut locations = super::super::reader::Locations::default();
+        if !root_ids.is_empty() {
+            let mut unique = root_ids.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            locations.fetch_shared(
+                view.content(),
+                &unique,
+                options,
+                reader.and_then(|r| r.shared_locations()).as_ref(),
+            );
+        }
+        let mut outcomes: Vec<Option<Result<(), StorageError>>> =
+            (0..parsed.len()).map(|_| None).collect();
+        let mut live = Vec::new();
+        for (idx, (digest, len, _, oid)) in parsed.iter().enumerate() {
+            options.check()?;
+            digests += 1;
+            if digest.len() != 32 || *len < 0 {
+                outcomes[idx] = Some(Err(StorageError::Integrity(
+                    "digest/length fields malformed",
+                )));
+                continue;
+            }
+            let Some(id) = *oid else {
+                outcomes[idx] = Some(Err(StorageError::Integrity("digest root malformed")));
+                continue;
+            };
+            match locations.get(&id) {
+                Some(Err(PersistenceError::Malformed)) => {
+                    options.check()?;
+                    // PG diagnostic_rows LEFT JOINs pack, so probe via ordinary
+                    // INNER JOIN locate only on Malformed to keep missing-pack rows stale.
+                    let mut probe = Vec::new();
+                    if let Err(err) = view.locate(&[id], &mut probe) {
+                        outcomes[idx] = Some(Err(StorageError::from(err)));
+                        continue;
+                    }
+                    if probe.is_empty() {
+                        stale += 1;
+                        outcomes[idx] = Some(Ok(()));
+                        continue;
                     }
                 }
+                Some(Err(err)) => {
+                    outcomes[idx] = Some(Err(StorageError::from(err.clone())));
+                    continue;
+                }
+                None | Some(Ok(super::super::reader::LocatorMatch { first: None, .. })) => {
+                    stale += 1;
+                    outcomes[idx] = Some(Ok(()));
+                    continue;
+                }
+                Some(Ok(_)) => {}
+            }
+            if reader.is_some() {
+                live.push((idx, digest.clone(), *len, id));
+            } else {
+                outcomes[idx] = Some(Ok(()));
+            }
+        }
+        let check_digest =
+            |r: &Reader<'_>, digest: &[u8], len: i64, id: ObjectId| -> Result<(), StorageError> {
+                let (actual, bytes) = Timing::disabled("diagnostic.digest", |timing| {
+                    layerfs_content::file::content_digest(r, id, timing.child("read"))
+                })
+                .0?;
+                if actual.as_slice() != digest || bytes != len as u64 {
+                    return Err(StorageError::Integrity(
+                        "whole-content digest or logical length differs from referenced file",
+                    ));
+                }
                 Ok(())
-            })();
+            };
+        if let Some(p) = pipeline.as_deref_mut().filter(|p| p.is_remote()) {
+            p.batches(
+                live.into_iter().map(Ok),
+                8,
+                move |state, (idx, digest, len, id)| {
+                    Ok((idx, check_digest(state.reader, &digest, len, id)))
+                },
+                |(idx, res)| outcomes[idx] = Some(res),
+            )?;
+        } else if let Some(reader) = reader {
+            for (idx, digest, len, id) in live {
+                options.check()?;
+                outcomes[idx] = Some(check_digest(reader, &digest, len, id));
+            }
+        }
+        for ((_, _, root, _), outcome) in parsed.iter().zip(outcomes) {
             options.check()?;
-            if let Err(error) = result {
+            if let Some(Err(error)) = outcome {
                 let outcome = super::super::observation::storage_outcome(&error);
                 if outcome == Outcome::Fail {
                     damaged += 1;
@@ -88,9 +160,9 @@ pub(super) fn run(
                     Observation::new(
                         "store.advisory.file_digests",
                         outcome,
-                        format!("file digest root {}: {error}", hex(&root)),
+                        format!("file digest root {}: {error}", hex(root)),
                     )
-                    .for_object(&root, None),
+                    .for_object(root, None),
                 );
             }
         }

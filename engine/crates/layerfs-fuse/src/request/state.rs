@@ -26,6 +26,9 @@ use std::{
 /// What the requests of one mount share. Each holds it by one count, from
 /// its receive worker to its completion or retention.
 pub(super) struct Shared {
+    /// The mount negotiates the kernel writeback cache: every WRITE is a
+    /// write-out of cached pages at the kernel's offset.
+    pub(super) writeback: bool,
     pub mount: KernelMount,
     pub identity: Identity,
     services: Arc<dyn MountServices>,
@@ -51,9 +54,6 @@ pub struct KernelFilesystem {
     pub(super) negotiation: Arc<OnceLock<Negotiation>>,
     /// Page invalidations a WRITE reply owes, sent after it.
     pub(super) deferred: Deferred,
-    /// The mount negotiates the kernel writeback cache: every WRITE is a
-    /// write-out of cached pages at the kernel's offset.
-    pub(super) writeback: bool,
     /// Write-out WRITEs this mount refused, by serial; writeback only.
     pub(super) writeouts: Writeouts,
 }
@@ -71,6 +71,7 @@ impl KernelFilesystem {
         Ok(Self {
             shared: Arc::new(Shared {
                 mount: queue.identity(),
+                writeback,
                 identity,
                 services,
                 fence: queue.fence(),
@@ -82,7 +83,6 @@ impl KernelFilesystem {
             logged: AtomicBool::new(false),
             negotiation: Arc::new(OnceLock::new()),
             deferred: Deferred::default(),
-            writeback,
             writeouts: Writeouts::default(),
         })
     }

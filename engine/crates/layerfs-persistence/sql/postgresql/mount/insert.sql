@@ -10,11 +10,11 @@
 -- 22012, so the transaction aborts and its COMMIT writes nothing.
 WITH ins AS (
     INSERT INTO gc_intent (op_id, kind, scope_kind, scope_id, workspace, sandbox, machine,
-                           project, branch, owner_runtime, owner_boot, state, uncertain, phase,
-                           generation, artifact, high_water, evidence, updated_ms)
+                           project, branch, owner_runtime, owner_boot, state, generation, uncertain, phase,
+                           artifact, high_water, evidence, updated_ms)
     SELECT $3::bytea, $4::text, $5::text, $2::bytea, $6::text, $7::text, $8::text,
-           $9::text, $10::text, $11::text, $12::text, $13::text, ($14::bigint <> 0), $15::text,
-           NULL, NULL, NULL, $16::text, $17::bigint
+           $9::text, $10::text, $11::text, $12::text, $13::text, $14::bigint, FALSE, $15::text,
+           NULL, NULL, $16::text, $17::bigint
      WHERE current_setting('layerfs.attempt', true) IS NOT DISTINCT FROM $18::text
        AND EXISTS (SELECT 1 FROM ({branch}
            ) b)

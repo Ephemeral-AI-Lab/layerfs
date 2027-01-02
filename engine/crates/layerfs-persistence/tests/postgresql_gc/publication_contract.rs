@@ -356,7 +356,13 @@ fn postgresql_publication_reads_no_label_but_its_own() {
         assert!(asked.elapsed().as_secs() < 15, "it waited for the lock");
         let (tail, candidate) = dummy_publication(alloc.first_pack_id + i64::from(tag) - 0x32, tag);
         let request = commit_request(&handles.history, branch, candidate);
-        for holder in [None, Some([0x47; 16])] {
+        for holder in [
+            None,
+            Some(layerfs_history::WriterLabel {
+                op: [0x47; 16],
+                generation: 1,
+            }),
+        ] {
             let committer = handles.history.held_by(holder).committer();
             let asked = std::time::Instant::now();
             let refused = committer.commit(Some(&tail), stack, &request, &[]);
@@ -378,7 +384,7 @@ fn postgresql_publication_reads_no_label_but_its_own() {
     let (op, scope) = ([0x47; 16], GcScopeKind::Branch);
     let label = GcIntent::shared(op, GcIntentKind::Mount, scope, branch.as_slice());
     let label = label.in_project(stack.as_slice());
-    handles.history.gc_register(&label).unwrap();
+    let (registered, _) = handles.history.gc_register_writer(label, None).unwrap();
     admin
         .batch_execute(
             "INSERT INTO gc_intent(op_id,kind,scope_kind,scope_id,owner_boot,state,uncertain,updated_ms) \
@@ -392,9 +398,9 @@ fn postgresql_publication_reads_no_label_but_its_own() {
              UPDATE gc_intent SET updated_ms = updated_ms + 1",
         )
         .unwrap();
-    let held = handles.history.held_by(Some(op));
+    let held = handles.history.held_by(Some(registered));
     let live = include_str!("../../sql/sqlite/gc/intent/live.sql");
-    let text = live.replace("$1", "'\\x47'::bytea");
+    let text = live.replace("$2", "1").replace("$1", "'\\x47'::bytea");
     let plan = admin.simple_query(&format!("EXPLAIN {}", text.split_once('\n').unwrap().1));
     let plan = format!("{:?}", plan.unwrap());
     assert!(

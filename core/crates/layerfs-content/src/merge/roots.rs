@@ -32,8 +32,8 @@ use crate::IndexedEditBacking;
 ///
 /// A merge walking theirs that meets a case only a walk of ours decides as
 /// today stops there and walks ours instead, before building anything, in
-/// records of its own kinds; the first walk's records stay in the caller's
-/// scope until its release, and its work counts in the outcome. Those cases:
+/// records of its own kinds. The first walk releases its decisions and
+/// its work counts in the outcome. Those cases:
 /// a serial one side deleted and the other changed or bound elsewhere, a
 /// folder theirs moved, and a folder or a written file at a name both sides
 /// rebound. The bounded lane never does: it walks theirs to the end.
@@ -246,6 +246,7 @@ impl Walk<'_, '_> {
             settling: settle::Settling::new(&spill),
         };
         if !ctx.run(timing)? {
+            spill.release_decisions(true)?;
             // The stopped walk's work is part of the merge's.
             outcome.decided += ctx.decided;
             outcome.work.add(std::mem::take(&mut ctx.work));

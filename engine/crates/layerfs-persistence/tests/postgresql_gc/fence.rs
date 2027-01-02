@@ -605,7 +605,7 @@ fn a_live_operation_is_busy_and_an_uncertain_owner_is_unresolved() {
         HistoryError::BusyOp(_)
     ));
 
-    handles.history.gc_mark_uncertain(&op(9)).unwrap();
+    crate::legacy(&mut schema.admin(), &op(9), "uncertain", "");
     let refusal = handles
         .history
         .gc_remove_branch(branch, 1_000, &removal(project_id, 10))
@@ -1213,12 +1213,59 @@ fn another_boot_stays_conservatively_live_on_a_shared_store() {
     assert_eq!(epoch(&mut schema.admin(), project_id), 1);
 }
 
-/// #784 review: on PostgreSQL an operator's settle and release run in the
-/// operator's own session, so they retain the row as `done` but cannot
-/// unlock the shared keys the owner's session took when it registered. The
-/// owner's own later release finds the row `done`, still unlocks its keys
-/// and leaves the row as it is: a Branch removal is admitted afterwards, and
-/// the audit still reads the retained row.
+/// This backend cannot use a different merge's reentrant key to
+/// remove an abandoned label on the same project.
+#[test]
+fn drop_refuses_a_scope_key_held_by_another_op_on_the_repair_session() {
+    let Some(url) = url() else { return };
+    let schema = Schema::new(url, "repair_reentrant");
+    let binding = binding("repair_reentrant");
+    let owner = schema.create(&binding, CURSOR);
+    let (stack, _, _) = project(&owner.history, 21);
+    let first = merge(stack, "a", 1);
+    owner.history.gc_register(&first).unwrap();
+    drop(owner);
+    let operator = schema.open(&binding, CURSOR).unwrap();
+    let history = &operator.history;
+    let list = || {
+        history
+            .gc_intents(GcScopeKind::Project, stack.as_slice())
+            .unwrap()
+    };
+    let stale = list().remove(0);
+    let second = merge(stack, "b", 2);
+    // Leave an extra grant on the backend, as between session_lock and
+    // hold_op. Releasing the tracked op must not hide this grant.
+    let key = advisory_key(&binding, 2, stack.as_slice());
+    let mut admin = schema.admin();
+    admin
+        .batch_execute(&format!(
+            "CREATE FUNCTION keep_key() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_advisory_lock_shared({key}::bigint); RETURN NEW; END $$; \
+             CREATE TRIGGER keep_key BEFORE INSERT ON gc_intent \
+             FOR EACH ROW EXECUTE FUNCTION keep_key()"
+        ))
+        .unwrap();
+    history.gc_register(&second).unwrap();
+    assert_eq!(
+        history.gc_drop_holder(&stale, true),
+        Err(HistoryError::Busy)
+    );
+    assert_eq!(list().len(), 2);
+    history.gc_release(&second.op_id).unwrap();
+    assert!(!key_free(&mut admin, key));
+    assert_eq!(
+        history.gc_drop_holder(&stale, true),
+        Err(HistoryError::Busy)
+    );
+    assert_eq!(list(), [stale.clone()]);
+    drop(operator);
+    let next = schema.open(&binding, CURSOR).unwrap();
+    assert!(next.history.gc_drop_holder(&stale, true).unwrap());
+}
+
+/// A guarded drop refuses a held key. A historical `done` row cannot
+/// unlock it either. Owner release frees the key and preserves the audit.
 #[test]
 fn an_owner_release_after_an_operator_release_unlocks_its_session_keys() {
     let Some(url) = url() else { return };
@@ -1232,9 +1279,18 @@ fn an_owner_release_after_an_operator_release_unlocks_its_session_keys() {
         .unwrap();
 
     let operator = schema.open(&binding, CURSOR).expect("an operator session");
-    assert!(operator.history.gc_mark_uncertain(&op(60)).unwrap());
+    let row = operator
+        .history
+        .gc_intents(GcScopeKind::Branch, branch.as_slice())
+        .unwrap()
+        .remove(0);
+    assert!(matches!(
+        operator.history.gc_drop_holder(&row, true),
+        Err(HistoryError::Busy)
+    ));
+    // A legacy release cannot free the original owner's key.
     let evidence = "action=release;operator=alice;op=3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c";
-    assert!(operator.history.gc_release_done(&op(60), evidence).unwrap());
+    crate::legacy(&mut schema.admin(), &op(60), "done", evidence);
     // the owner's session still holds its shared Branch key: refused
     let refusal = operator
         .history
@@ -1318,7 +1374,7 @@ fn a_repeated_release_unlocks_its_op_once() {
     assert!(!key_free(&mut admin, key));
 
     let evidence = "action=release;operator=alice;op=46464646464646464646464646464646";
-    assert!(owner.history.gc_release_done(&op(70), evidence).unwrap());
+    crate::legacy(&mut admin, &op(70), "done", evidence);
     owner.history.gc_release(&op(70)).unwrap();
     owner.history.gc_release(&op(70)).unwrap();
     assert!(
@@ -1328,79 +1384,6 @@ fn a_repeated_release_unlocks_its_op_once() {
 
     owner.history.gc_release(&op(71)).unwrap();
     assert!(key_free(&mut admin, key));
-}
-
-/// #787 review: two operator releases in one Branch never stamp out of
-/// commit order on PostgreSQL. Every write transaction locks the Store's
-/// lane row at its `BEGIN` (READ COMMITTED), so a release that meets a
-/// concurrent writer waits for its commit and only then reads the Branch's
-/// newest done time. Here the concurrent writer retains a row stamped an
-/// hour ahead (a host whose clock is ahead) and commits after the release
-/// started: the release is stamped after that row, so a reader whose cursor
-/// is already at that row still gets the release on its next page.
-#[test]
-fn a_release_behind_a_concurrent_writer_is_stamped_after_its_row() {
-    let Some(url) = url() else { return };
-    let schema = Schema::new(url, "done_order");
-    let binding = binding("done_order");
-    let handles = schema.create(&binding, CURSOR);
-    let (project_id, branch, _genesis) = project(&handles.history, 1);
-    for tag in [80, 81] {
-        handles
-            .history
-            .gc_register(&mount(project_id, branch, tag))
-            .unwrap();
-    }
-    let ahead = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-        + 3_600_000;
-    let mut admin = schema.admin();
-    let mut writer = admin.transaction().unwrap();
-    writer
-        .batch_execute("SELECT 1 FROM store_lane WHERE id = 1 FOR UPDATE")
-        .unwrap();
-    writer
-        .execute(
-            "UPDATE gc_intent SET state = 'done', uncertain = FALSE, owner_runtime = NULL, \
-             owner_boot = NULL, evidence = 'writer', updated_ms = $1 WHERE op_id = $2",
-            &[&ahead, &op(80).as_slice()],
-        )
-        .unwrap();
-
-    let (sent, finished) = std::sync::mpsc::channel();
-    let (waited, released) = std::thread::scope(|scope| {
-        let release = scope.spawn(|| {
-            let released = handles.history.gc_release_done(&op(81), "operator");
-            let _ = sent.send(());
-            released
-        });
-        let waited = finished
-            .recv_timeout(std::time::Duration::from_millis(500))
-            .is_err();
-        writer.commit().unwrap();
-        (waited, release.join().unwrap())
-    });
-    assert!(released.unwrap(), "the release retains its row");
-
-    let first = handles
-        .history
-        .gc_done_intents_branch("proj", "work", None, 1)
-        .unwrap();
-    assert_eq!(first.items.len(), 1);
-    assert_eq!(first.items[0].op_id, op(80), "the writer's row ranks first");
-    let next = first.next.expect("a page follows the writer's row");
-    assert_eq!(next.updated_ms, ahead);
-    let second = handles
-        .history
-        .gc_done_intents_branch("proj", "work", Some(next), 10)
-        .unwrap();
-    assert_eq!(second.items.len(), 1, "{second:?}");
-    assert_eq!(second.items[0].op_id, op(81), "the release follows it");
-    assert_eq!(second.items[0].updated_ms, ahead + 1);
-    assert!(second.next.is_none());
-    assert!(waited, "the release waited for the writer's lane row");
 }
 
 /// #776 P7: a write whose generation fence cannot be read (here the
