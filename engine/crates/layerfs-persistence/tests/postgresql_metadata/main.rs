@@ -8,6 +8,7 @@ mod chains;
 mod fault_proxy;
 mod group_directory;
 mod joined_metadata;
+mod locate_each;
 mod narrow_locations;
 mod overflow_bindings;
 mod paired_inode_values;

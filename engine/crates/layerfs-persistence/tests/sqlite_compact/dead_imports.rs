@@ -3,10 +3,10 @@
 //! every compaction, and a live one whose process is proven gone. All other
 //! labels keep their rules.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::compact::{create_store, reopen, request, whole_file};
+use crate::compact::{create_store, create_with, reopen, request, whole_file};
 use crate::support::stack;
 use layerfs_history::{GcIntent, GcIntentKind, GcScopeKind, HistoryCatalog, HistoryError};
-use layerfs_persistence::{CompactPath, SqliteHandles};
+use layerfs_persistence::{CompactPath, SqliteAcquisitionSchema, SqliteHandles, SqlitePackLayout};
 use std::path::Path;
 
 /// The PID namespace of this process, as an owner token ends with it: Linux
@@ -153,6 +153,50 @@ fn an_import_that_is_not_proven_dead_keeps_only_a_live_label() {
         let receipt = handles.compact(&request(10)).unwrap();
         assert_eq!(receipt.path, CompactPath::None, "{what}");
     }
+}
+
+/// The rows of an older import go with its label, also when that label stays
+/// for a rebuild because the machine has restarted since. They stay beside the
+/// label of an import that may live: they may be its own.
+#[test]
+fn an_older_imports_rows_stay_while_an_import_may_live() {
+    let (_temp, handles, path) =
+        create_with(SqlitePackLayout::GroupRows, SqliteAcquisitionSchema::Tables);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(&crate::old_import::rows(false, [3; 16], 4))
+        .unwrap();
+    let rows = || {
+        crate::old_import::TABLES.map(|table| {
+            let count = format!("SELECT count(*) FROM {table}");
+            raw.query_row(&count, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        })
+    };
+    let own = format!("pid:{}@0{}", std::process::id(), namespace());
+    register(&handles, &import(3, Some(&own), Some(&boot(here()))), false);
+    let refused = handles.compact(&request(9)).unwrap_err();
+    assert!(matches!(refused, HistoryError::BusyOp(_)), "{refused:?}");
+    assert_eq!(rows(), [1, 5, 4]);
+
+    let handles = reopen(&path);
+    assert!(handles.history.gc_mark_uncertain(&[3; 16]).unwrap());
+    let receipt = handles.compact(&request(10)).unwrap();
+    assert_eq!(receipt.path, CompactPath::None);
+    assert_eq!(rows(), [0; 3]);
+
+    raw.execute_batch(&crate::old_import::rows(false, [4; 16], 4))
+        .unwrap();
+    assert_eq!(rows(), [1, 5, 4]);
+    let handles = reopen(&path);
+    let elsewhere = match cfg!(target_os = "linux") {
+        true => "pid:1@1@ns:4000000000",
+        false => "pid:1@1",
+    };
+    let earlier = boot(here().wrapping_add(1));
+    register(&handles, &import(4, Some(elsewhere), Some(&earlier)), false);
+    let receipt = handles.compact(&request(11)).unwrap();
+    assert_eq!(receipt.path, CompactPath::None);
+    assert_eq!(rows(), [0; 3]);
 }
 
 /// An uncertain label of another kind stays, however dead its owner is, and

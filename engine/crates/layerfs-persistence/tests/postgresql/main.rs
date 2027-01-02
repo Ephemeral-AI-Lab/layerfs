@@ -1,5 +1,4 @@
 mod aborted_commit;
-mod acquisition;
 mod alone_message;
 mod captured_save_fault;
 #[path = "../../../../../core/crates/layerfs-storage/tests/support/chain_counts.rs"]
@@ -8,6 +7,7 @@ mod chain_counts;
 #[path = "../support/pg/chains.rs"]
 mod chains;
 mod commit_round_trips;
+mod create;
 mod history_scaling;
 mod identical_ids;
 mod import_rival;

@@ -8,6 +8,8 @@ mod dead_imports;
 mod done;
 mod fixtures;
 mod matrix;
+#[path = "../support/old_import.rs"]
+mod old_import;
 mod repack;
 #[path = "../support/mod.rs"]
 mod support;

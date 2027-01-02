@@ -763,7 +763,7 @@ class ProductBoundaryTests(unittest.TestCase):
                 findings = dependency_violations(source)
                 self.assertEqual(len(findings), 1)
                 self.assertIn("engine dependency in domain layerfs-project -> rusqlite", findings[0][1])
-                self.assertIn("SQLite-backed Project acquisition is allowed", findings[0][1])
+                self.assertIn("expose an owning backend-neutral port", findings[0][1])
                 self.assertIn("layerfs-persistence", findings[0][1])
 
     def test_domain_source_component_names(self):

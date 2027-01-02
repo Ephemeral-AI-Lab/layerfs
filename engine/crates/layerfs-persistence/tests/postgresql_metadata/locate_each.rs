@@ -2,10 +2,7 @@
 //! whose pack row is gone instead of refusing the call, and answers the
 //! other rows as `locate_chains` does; `locate_chains` still refuses the
 //! call. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
-#[path = "../support/pg/chains.rs"]
-mod chains;
-
-use chains::*;
+use crate::chains::*;
 use layerfs_storage::{location::LocatedChains, port::*};
 
 #[test]

@@ -1,6 +1,5 @@
 //! SQLite-only connection, transaction, query, schema and physical mechanics,
 //! grouped by role (#506 A1).
-pub(crate) mod acquisition;
 pub(crate) mod compact;
 pub(crate) mod diagnostic;
 pub(crate) mod history;

@@ -283,11 +283,6 @@ A reply that differs from the plan is `Integrity`; a missing selected read is
 | `Refused { status }` | definite refusal; `"Capacity"` is out of space | `Io`; `is_capacity_refusal()` |
 | `Uncertain` | outcome unknown | `UnknownOutcome`, never resent |
 
-`Acquisition` ([`port/acquisition/`](../../../../core/crates/layerfs-storage/src/port/acquisition))
-is Project Init's working-row port: owner `{ operation, epoch }` (stale is
-`Stale`), read windows of 512 rows / 256 KiB, write windows of 4,096 rows /
-1 MiB, breadth-first order with children by name bytes; nothing is retried.
-
 ### Reuse and read cost
 
 Three kinds of reuse can meet in one Save:

@@ -468,8 +468,7 @@ def dependency_violations(source):
                 if name == "layerfs-project" and dependency == "rusqlite":
                     guidance = (
                         "; keep concrete SQLite in layerfs-persistence and expose "
-                        "an owning backend-neutral port; SQLite-backed Project "
-                        "acquisition is allowed through that boundary"
+                        "an owning backend-neutral port"
                     )
                 found.append((1, f"engine dependency in domain {name} -> {dependency}{guidance}"))
             if dependency.startswith("layerfs-") and dependency not in ALLOWED_DEPENDENCIES[name]:

@@ -436,13 +436,9 @@ operation, not a substitute for either Save finish.
 
 Source: [Init API](../../engine/crates/layerfs-project/src/import/run.rs).
 
-Directory construction uses bounded `Acquisition::bindings` windows containing
-name, position and canonical identity; inode and alias validation retain full
-entries. SQLite decodes typed windows directly. Single-statement reads use one
-owner-gated implicit snapshot; two-pass path reads keep their explicit transaction.
-`dispose` can remove the empty operation record in its final bounded cleanup job.
-Existing adapters derive bindings from entries and report whether explicit release
-remains. The schema, Durable guarantees and cleanup-before-publication rule remain.
+Init keeps the rows of the scan in memory and sends the Store only finished
+objects, names and history (layerfs-project#544). Before, it kept them in the
+`init_*` tables, which stay in the format for older versions.
 The [work reduction selection](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/SPACE-AND-SCALING-PLAN-20261006.md#owner-selected-work-reduction-checkpoint)
 and [lifecycle review](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/A1-ACQUISITION-CONTRACT.md#owner-selected-work-reduction-and-lifecycle-review)
 distinguish implemented access changes from compact-schema/publication proposals.
@@ -724,11 +720,9 @@ retain the regression, storage delta and independent proof. No second timing
 run or claim about daemon Commit speed accompanies this choice. Overlapping
 producers own separate Storage/Save state over the same Store.
 
-Until layerfs-project#544 host Init alone used acquisition tables and bounded
-incremental reclamation; its rows are in memory now and those tables stay empty.
-New acquisition Stores select incremental auto-vacuum; existing mode0 Stores
-are never converted. Daemon Store ports expose neither acquisition nor explicit
-checkpoint/reclamation. Shared Stores must be in a named VM volume or on a local
+New Stores have the import tables of older versions and select incremental
+auto-vacuum; existing mode0 Stores are never converted. Daemon Store ports
+expose no explicit checkpoint or reclamation. Shared Stores must be in a named VM volume or on a local
 container filesystem, never a host-share bind mount. Each daemon's overlay is a
 separate MEMORY/OFF database and receives no global-Store profile change.
 

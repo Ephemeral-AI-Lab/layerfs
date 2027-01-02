@@ -56,7 +56,7 @@ UPDATE and DELETE on `pack` and `pack_unit`. Open checks `application_id`,
 | Guard | `busy_timeout=0`; `SQLITE_DBCONFIG_DEFENSIVE` on | same |
 | Settings | `profile::apply`, then read back into `ConnectionProfile`; a mismatch is `Integrity`; an existing Store not in `wal` mode is refused | [`profile.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/profile.rs) |
 | Checkpoint thread | writable Normal session only: a second connection on its own thread, opened with the session's `synchronous` value and `checkpoint_fullfsync=0`, both read back (the second as `ConnectionProfile::checkpoint_thread_checkpoint_fullfsync`); failure to start it refuses the open. It runs a routine PASSIVE pass when the NOOP frame counts a write read under its turn and lane (`checkpointer::probe`) pass the adaptive uncopied-byte threshold. After 250 ms without a committed write, and only when one try finds the writer lane free, it makes an idle PASSIVE attempt before one TRUNCATE under the writer lane, temporarily using `checkpoint_fullfsync=1` for both idle passes. The explicit idle TRUNCATE and last close run on the session's own connection, which has `checkpoint_fullfsync=1` (see [Checkpoints](#checkpoints)) | [`checkpointer.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/checkpointer.rs) |
-| Last close | A writable session's close waits for `Writer::acquire(path)` like any write (or reuses the lane an uncertain transaction already holds), so its close, which may be SQLite's last, checkpoints and removes `-wal`/`-shm` under the lane; a pull's verify close and a restore's in-use check rely on that. If the wait itself fails (interrupted, or the directory cannot be opened), the close sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` first, so SQLite takes no exclusive lock, runs no checkpoint and removes nothing; there is no second attempt. If even that setting fails, the connection is kept until process exit. A read-only session, or a diagnostic one that found `-shm` or `-wal` beside the Store, cannot checkpoint or remove those files, so its close takes no lane. A diagnostic open (a Session, or the structure probe's raw connection) that finds neither under the lane is SQLite's only connection: it opens `READ_WRITE` but `query_only` and closes like a writable session, under the lane (`close::close_under_lane`), so its close, SQLite's last, removes the sidecars its first read made and a doctor leaves a Store nobody holds as it found it (owner decision I1, 2026-12-07). A `-wal` without `-shm` may hold committed frames, which a doctor's close must not checkpoint into the file it examines, so that file is opened read-only and its new `-shm` stays; SQLite opens a write-protected file read-only whatever the flags say. Every new ordinary Session (including read-only) takes the directory lane through SQLite connection setup and the final file identity check. SQLite can publish `-shm` before recovery has initialized its index, and a writable last close can remove it. The one admission wait happens before SQLite attempts its first WAL access. Reads on an already-open Session never take the lane. Diagnostic and raw read-only opens take the lane only when `-shm` is absent (#776 C3, S6), so inspection of an open Store can proceed during a held writer lane. For a raw connection, `open_admitted_read_only` holds any lane it takes through the first read and checks the file identity after it: the doctor's structure probe (`diagnostic::sqlite_structure`), a compaction's leftover-work check (`prepare_working_rows`, which discards abandoned `init_*` rows and refuses live working rows with `BusyWorkingRows`) and a snapshot's source; the last two also refuse a quarantined session (`Unknown`) and a file other than the one the session opened (`StaleStore`). For those diagnostic and raw opens, the `-shm` check and the first read are separate steps. SQLite can refuse a racing connection during recovery, and a race with the last close can leave empty sidecars, which a compaction's re-check before its rename catches. Every open captures the file identity before and after opening and refuses `StaleStore` if they differ, so a session never fences on a file other than the one it opened. The checkpoint thread's routine PASSIVE pass never takes the lane, and its idle one only finds it free and gives it back before it copies; its automatic idle TRUNCATE takes it without waiting. The connection closes first; after a quarantine closed the session's connection (see [Quarantine](#quarantine)) it may be SQLite's last, so it then closes with `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` and leaves `-wal`/`-shm` in place (kept until process exit if that setting fails). A writable open keeps its own lane until its last step that can fail (the checkpoint thread's start and the file identity capture), so a failed open's connection also closes under it | [`close.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/close.rs) |
+| Last close | A writable session's close waits for `Writer::acquire(path)` like any write (or reuses the lane an uncertain transaction already holds), so its close, which may be SQLite's last, checkpoints and removes `-wal`/`-shm` under the lane; a pull's verify close and a restore's in-use check rely on that. If the wait itself fails (interrupted, or the directory cannot be opened), the close sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` first, so SQLite takes no exclusive lock, runs no checkpoint and removes nothing; there is no second attempt. If even that setting fails, the connection is kept until process exit. A read-only session, or a diagnostic one that found `-shm` or `-wal` beside the Store, cannot checkpoint or remove those files, so its close takes no lane. A diagnostic open (a Session, or the structure probe's raw connection) that finds neither under the lane is SQLite's only connection: it opens `READ_WRITE` but `query_only` and closes like a writable session, under the lane (`close::close_under_lane`), so its close, SQLite's last, removes the sidecars its first read made and a doctor leaves a Store nobody holds as it found it (owner decision I1, 2026-12-07). A `-wal` without `-shm` may hold committed frames, which a doctor's close must not checkpoint into the file it examines, so that file is opened read-only and its new `-shm` stays; SQLite opens a write-protected file read-only whatever the flags say. Every new ordinary Session (including read-only) takes the directory lane through SQLite connection setup and the final file identity check. SQLite can publish `-shm` before recovery has initialized its index, and a writable last close can remove it. The one admission wait happens before SQLite attempts its first WAL access. Reads on an already-open Session never take the lane. Diagnostic and raw read-only opens take the lane only when `-shm` is absent (#776 C3, S6), so inspection of an open Store can proceed during a held writer lane. For a raw connection, `open_admitted_read_only` holds any lane it takes through the first read and checks the file identity after it: the doctor's structure probe (`diagnostic::sqlite_structure`), a compaction's leftover-work check (`refuse_older_work`, which refuses an older version's compaction with `Busy` and its merge rows with `BusyWorkingRows`) and a snapshot's source; the last two also refuse a quarantined session (`Unknown`) and a file other than the one the session opened (`StaleStore`). For those diagnostic and raw opens, the `-shm` check and the first read are separate steps. SQLite can refuse a racing connection during recovery, and a race with the last close can leave empty sidecars, which a compaction's re-check before its rename catches. Every open captures the file identity before and after opening and refuses `StaleStore` if they differ, so a session never fences on a file other than the one it opened. The checkpoint thread's routine PASSIVE pass never takes the lane, and its idle one only finds it free and gives it back before it copies; its automatic idle TRUNCATE takes it without waiting. The connection closes first; after a quarantine closed the session's connection (see [Quarantine](#quarantine)) it may be SQLite's last, so it then closes with `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` and leaves `-wal`/`-shm` in place (kept until process exit if that setting fails). A writable open keeps its own lane until its last step that can fail (the checkpoint thread's start and the file identity capture), so a failed open's connection also closes under it | [`close.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/close.rs) |
 
 | Setting | Normal | Source |
 | --- | --- | --- |
@@ -262,7 +262,6 @@ wait for (#776 S4).
 | macOS extent release | Only in `seal`, never in a compaction. Unused extents past logical EOF move to a same-volume scratch (`F_TRANSFEREXTENTS`), which is removed; no logical byte is copied or truncated. APFS refuses the move with `ENOENT` for a file that was ever one side of a clone (`cp -c`, `clonefile`, `std::fs::copy`, a Finder duplicate; the origin as well as the copy, also after the other side is deleted or every byte is rewritten) and has blocks past its end. Measured on macOS 26.4.1 the refusal moves nothing, and the release checks that (same length and block count, empty scratch) before it removes the scratch and reports nothing released: the seal succeeds and the file keeps its allocation. Any other unknown result, or a refusal after which a block count changed, is `Uncertain` and keeps the scratch. The one module allowed `unsafe` | [`seal_allocation.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/seal_allocation.rs), [`file_control.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/file_control.rs) |
 | `snapshot` | One read transaction; the copy is written with the Store's own `synchronous` (NORMAL), never OFF; page size, `auto_vacuum`, `user_version` and `application_id` carry over; destination must not exist; a busy source is `Busy`, never retried; the copy's thread is admitted before the copy starts, so one the OS refuses is `Refused { status: "Capacity" }` with no file written, where a copy thread that panicked is `Uncertain`; a failed copy may leave a file for the caller to remove | [`snapshot.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/snapshot.rs) |
 | Free-space guard | A pack batch must leave 64 MiB after counting its bytes twice (WAL, then file); metadata-only batches are not guarded | [`headroom.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/headroom.rs) |
-| `reclaim_space(pages)` | `1..=RECLAMATION_PAGE_LIMIT` (512) pages by `incremental_vacuum`, stepped in one short write until the free list is empty or the page budget is spent (SQLite 3.40 removes one page per statement, not `N`); only Stores created with `auto_vacuum=2` | [`reclamation.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/reclamation.rs) |
 
 ## Compaction rebuild
 
@@ -304,7 +303,12 @@ alone is proof here, also when the label could not name its boot
 open. Another boot is no proof, as a container can have a boot id of its own:
 that label stays until a compaction rebuilds the Store, and refuses nothing. A
 `live` label whose owner lives or is not proven dead (another PID namespace, no
-evidence), and a label of any other kind, refuses as everywhere else.
+evidence), and a label of any other kind, refuses as everywhere else. Rows that an import before
+layerfs-project#544 left in the `init_*` tables refuse nothing and go in one
+transaction (`discard_older_rows`), unless the label of an import is left that
+the registration would not prove dead either: they may be that import's own. No
+rebuild is taken for them: their pages are free for reuse, and the file keeps
+its size until the next rebuild.
 
 | Step | Rule | Source |
 | --- | --- | --- |
@@ -666,42 +670,16 @@ C4 6,138 -> 1,725 statements, C4s4 31,822 -> 9,585, C1 652 -> 253 (shape
 kit, 2026-11-26), every root and Save outcome identical. The same bounded changed-directory
 retention and streamed traversal apply on SQLite.
 
-## Acquisition
+## Import tables
 
-`AcquisitionProvider` gives Project Init indexed working tables in the same
-file, so a native directory is imported in bounded windows. Each unit is one
-transaction or one read snapshot on the shared session; a released or foreign
-operation is refused first. A Store created without the tables refuses every
-unit ([`acquisition/`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/acquisition)).
-The import algorithm is in [Project Init](../project-init/README.md).
-
-A wide directory's `place_children` unit runs the same set-window placement
-as PostgreSQL ([Acquisition](postgresql.md#acquisition), #818 I2b; the window
-rule and decoding are shared in
-[`placement.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/acquisition/placement.rs)),
-over fixed 32-row inputs as entry and root windows use: per window one
-dependency check (`placement_dependencies.sql`), one multi-row upsert of the
-bound children (`bind_host_files.sql`) and one multi-row update
-(`place_children.sql`) that finds its rows by `name IN (input)`, one
-primary-key probe per child (an `UPDATE … FROM` join let the planner scan
-every child of the parent per window instead). The input's columns cannot be
-returned, so a placed row is matched to its child by its new position and a
-binding by its identity. One-child windows and dependent children run the per-row
-`bind_host_file.sql` and `place_entry.sql`
-([`placement.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/acquisition/placement.rs)).
-A flat directory of 10,000 files places in about 940 statements instead of
-20,000.
-
-The session's epoch (the identity of its first operation, which later
-operations reuse) is read without a lock, so a live owner's unit never waits
-on, or is refused by, a `begin` that waits for another process's lane. Only
-while the epoch is still zero does a `begin` hold a mutex across its
-transaction, so two first `begin`s cannot both claim one: the second waits
-and reuses the first's. `abandoned` and `discard_abandoned` wait for such a
-first `begin` too, so its new operation is never taken for an abandoned one
-([`epoch.rs`](../../../../engine/crates/layerfs-persistence/src/acquisition/epoch.rs),
-shared with PostgreSQL). Only Project Init begins operations in production,
-from one thread.
+`init_operation`, `init_entry` and `init_host_file` held the rows of an import
+until layerfs-project#544; [Project Init](../project-init/README.md) now keeps
+them in memory. Nothing reads or writes the tables, but they stay in the
+format: a Store is still created with them, so an older version can import into
+it. The rows a killed import of such a version left hurt nothing. The next
+[compaction](#compaction-rebuild) deletes them. Until then the engine's
+[audit](diagnostics.md#inventory-and-coverage) counts them; `store doctor` and
+`store verify` show no count.
 
 ## Merge records
 
