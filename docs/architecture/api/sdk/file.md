@@ -732,8 +732,9 @@ answers every line the answer holds. In the shell
 the JSON comes from stdin, or from `--from <file>`. A unified diff can
 add, modify or delete UTF-8 regular files. The input and each target are
 limited to 1 MiB. Each original line and hunk position must match exactly.
-Use absolute project paths or standard Git `a/` and `b/` headers. Patch
-additions and destination records for writes, copies and moves create
+Use absolute project paths or standard Git `a/` and `b/` headers;
+`git diff -R` and `diff.mnemonicPrefix` prefixes are refused `InvalidInput`.
+Patch additions and destination records for writes, copies and moves create
 missing parents in the same Commit. A folder scope's ancestors must
 already exist. The result includes the
 same bounded numbered preview as `file.edit` for text edits and patches.

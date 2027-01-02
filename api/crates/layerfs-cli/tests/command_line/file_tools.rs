@@ -284,6 +284,37 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
         Some(125)
     );
 
+    ok(file(&home, "apply", &[], br#"[{"op":"write","path":"/np.txt","content":"same\n"},{"op":"write","path":"/a/np.txt","content":"same\n"}]"#));
+    let missing = |p| {
+        let out = refused_json(file(&home, "stat", &[p, "--json"], b""));
+        assert_eq!(out.get_text("error"), Some("NotFound"), "{p}: {out:?}");
+    };
+    for patch in [
+        "diff --git c/add.txt i/add.txt\n--- /dev/null\n+++ i/add.txt\n@@ -0,0 +1 @@\n+x\n",
+        "diff --git b/np.txt a/np.txt\n--- b/np.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-same\n",
+        "diff --git b/np2.txt b/np2.txt\n--- /dev/null\n+++ b/np2.txt\n@@ -0,0 +1 @@\n+x\n",
+        "diff --git a/np.txt a/np.txt\n--- a/np.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-same\n",
+    ] {
+        let out = refused_json(file(
+            &home,
+            "apply",
+            &["--patch", "-", "--json"],
+            patch.as_bytes(),
+        ));
+        assert_eq!(
+            (out.get_text("error"), out.get_text("message")),
+            (
+                Some("InvalidInput"),
+                Some("a git patch must name its files a/<path> and b/<path>")
+            )
+        );
+    }
+    for p in ["/i/add.txt", "/b/np2.txt", "/np2.txt"] {
+        missing(p);
+    }
+    ok(file(&home, "stat", &["/a/np.txt"], b""));
+    ok(file(&home, "stat", &["/np.txt"], b""));
+
     ok(call(&home, &["branch", "fork", "s/p", "scoped.dev", "dev"]));
     let scoped = file(
         &home,
