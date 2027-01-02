@@ -51,7 +51,7 @@ fn selected_profiles_init_100_and_1000_pass_the_full_namespace_oracle() {
             )
             .unwrap();
             let storage = storage(h.storage.clone());
-            let initialized = fixture.run_with(&storage, &h.history, &h.acquisition);
+            let initialized = fixture.run_beside(&storage, &h.history, Some(&fixture.path));
             fixture.verify_namespace(&storage, &h.history, &initialized);
             // The provider-backed root is the one the memory ports derive.
             let memory = support::storage(std::sync::Arc::new(
@@ -60,11 +60,6 @@ fn selected_profiles_init_100_and_1000_pass_the_full_namespace_oracle() {
             let reference = fixture.run(&memory, &memory_history::MemoryHistory::default());
             assert_eq!(initialized.root, reference.root);
             assert_eq!(initialized.entries, reference.entries);
-            // Nothing of the operation is left: no record, no working row.
-            use layerfs_storage::port::acquisition::Acquisition as _;
-            assert!(h.acquisition.abandoned(None, 8).unwrap().is_empty());
-            let work = initialized.namespace_work;
-            assert_eq!(work.backing_rows, 2 * count as u64 + 11);
             println!(
                 "DIAGNOSTIC {selected:?}-init-{count} SQL={:?} namespace={:?}",
                 h.diagnostics().unwrap(),
@@ -80,6 +75,7 @@ fn selected_profiles_init_100_and_1000_pass_the_full_namespace_oracle() {
 fn attempt(
     fixture: &Fixture,
     handles: &SqliteHandles,
+    store_folder: &std::path::Path,
 ) -> Result<layerfs_project::Initialized, layerfs_project::ProjectError> {
     use layerfs_history::{HistoryName, LayerStackId};
     use layerfs_project::{init, InitRequest};
@@ -91,7 +87,7 @@ fn attempt(
             &handles.history,
             InitRequest {
                 source: &fixture.source,
-                acquisition: &handles.acquisition,
+                store_folder: Some(store_folder),
                 stack: LayerStackId::from_authority([19; 16]),
                 name: HistoryName::new("main").unwrap(),
                 scope_seed: [29; 32],
@@ -117,40 +113,32 @@ fn create(store: &std::path::Path, acquisition: SqliteAcquisitionSchema) -> Sqli
     .unwrap()
 }
 
-/// A Store created without the acquisition tables has no working state for
-/// Init, and there is no second acquisition algorithm to fall back to.
+/// Init writes no row of its own to the Store, so one created without the
+/// tables older versions kept such rows in takes a project too.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn a_store_without_acquisition_tables_refuses_init() {
+fn a_store_without_acquisition_tables_takes_a_project() {
     use layerfs_history::{HistoryCatalog, LayerStackId};
-    use layerfs_project::ProjectError;
-    use layerfs_storage::port::{acquisition::AcquisitionError, PersistenceError};
     let fixture = Fixture::new(20);
-    let handles = create(
-        &fixture.path.join("store.sqlite"),
-        SqliteAcquisitionSchema::Absent,
-    );
-    let error = attempt(&fixture, &handles).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            ProjectError::Acquisition(AcquisitionError::Persistence(
-                PersistenceError::BackendUnavailable
-            ))
-        ),
-        "{error:?}"
+    let store = fixture.path.join("store.sqlite");
+    let handles = create(&store, SqliteAcquisitionSchema::Absent);
+    let initialized = attempt(&fixture, &handles, &fixture.path).unwrap();
+    fixture.verify_namespace(
+        &storage(handles.storage.clone()),
+        &handles.history,
+        &initialized,
     );
     let stack = LayerStackId::from_authority([19; 16]);
-    assert!(handles.history.layer_stack(stack).unwrap().is_none());
+    assert!(handles.history.layer_stack(stack).unwrap().is_some());
 }
 
-/// The Store's own directory is acquisition backing: a Store inside the source
-/// would be read while it is written and acquired as part of the root.
+/// A Store inside the source would be read while it is written and imported
+/// as part of the root.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn a_store_inside_the_source_is_refused_before_an_operation_begins() {
+fn a_store_inside_the_source_is_refused_before_anything_begins() {
+    use layerfs_history::{HistoryCatalog, LayerStackId};
     use layerfs_project::ProjectError;
-    use layerfs_storage::port::acquisition::Acquisition as _;
     let fixture = Fixture::new(5);
     let inside = fixture.source.join("d0/state");
     std::fs::create_dir(&inside).unwrap();
@@ -158,23 +146,13 @@ fn a_store_inside_the_source_is_refused_before_an_operation_begins() {
         &inside.join("store.sqlite"),
         SqliteAcquisitionSchema::Tables,
     );
-    let error = attempt(&fixture, &handles).unwrap_err();
+    let error = attempt(&fixture, &handles, &inside).unwrap_err();
     assert!(
-        matches!(error, ProjectError::BackingInsideSource),
+        matches!(error, ProjectError::StoreInsideSource),
         "{error:?}"
     );
-    // No operation was begun, so a later session finds nothing abandoned and
-    // this session's first operation is the Store's first.
-    let owner = handles
-        .acquisition
-        .begin(&layerfs_storage::port::acquisition::Begin {
-            source_device: 1,
-            source_inode: 1,
-            stack: [0; 16],
-            scope: layerfs_content::ObjectId::for_bytes(b"scope"),
-        })
-        .unwrap();
-    assert_eq!((owner.operation, owner.epoch), (1, 1));
+    let stack = LayerStackId::from_authority([19; 16]);
+    assert!(handles.history.layer_stack(stack).unwrap().is_none());
 }
 
 /// Owner direction 2026-11-23: Normal is the sole active development

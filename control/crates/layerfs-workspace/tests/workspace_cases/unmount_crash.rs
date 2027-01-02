@@ -750,7 +750,7 @@ fn force_expires_before_sending_when_the_sandbox_turn_is_held() {
 }
 
 #[test]
-fn force_reply_lost_and_token_still_ready_does_not_cancel_commands() {
+fn force_reply_lost_and_token_still_ready_keeps_the_workspace() {
     let (home, sent, mode, record) = mounted("ready-unconfirmed");
     let cmd = command(&home);
     let original = std::fs::read(&cmd).unwrap();
@@ -764,7 +764,7 @@ fn force_reply_lost_and_token_still_ready_does_not_cancel_commands() {
     let witness = json_path(&home).exists() && !record.exists();
     no_attempt(&home);
     let now = std::fs::read(&cmd).unwrap();
-    assert!(!closed(&home));
+    assert!(closed(&home), "its commands end before the detach");
     cleanup(&home);
     assert_eq!(calls, ["status", "revoke", "force", "status"]);
     assert_eq!(

@@ -819,7 +819,7 @@ active.
 | `Unavailable` | the machine's worker is of another build | no `fix`: the message names `layerfs machine start <machine>` with the CLI meant, which replaces the worker and closes the Sandboxes on the machine |
 | `Unavailable` | the machine's record has no `vm_name` (the Store is `blocked`, `outdated`), or a live read found its VM gone (`blocked`, `missing`; LF14); it carries `blocked_by {machine, reason}` and nothing is dialled (LF10) | `fix`: the machine's own, `layerfs store remove <store> && … && layerfs machine remove <machine>` (UI2-8) |
 | `Busy` | a machine operation holds the machine, or a compaction of the Store runs here or in the worker; it carries `op` (`{name: compact, phase, started_at}`) | |
-| `Busy` | PostgreSQL: an import into the Store runs, on any host (raised `BusyOp`). It can name an older import that was killed; if that one was marked uncertain, the kind is `Unresolved` | run it again after the import |
+| `Busy` | an import into the Store runs, on PostgreSQL also one of another host (raised `BusyOp`). On PostgreSQL it can name an older import that was killed; if that one was marked uncertain, the kind is `Unresolved` | run it again after the import |
 | `Busy` | PostgreSQL: another connection held a table for longer than the lock timeout (30 s unless set); it carries no detail | run it again |
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
 | `Stopped` | stopped by the caller before install (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite and `null` for PostgreSQL) | |

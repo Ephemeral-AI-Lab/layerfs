@@ -1055,7 +1055,8 @@ Gates on every kept change:
 
 - No scan, sort, automatic index or statement re-prepare on a request path.
 - No resident container that grows with files, bytes, directories or
-  mutations; state lives in indexed rows or in fixed-capacity caches.
+  mutations; state lives in indexed rows or in fixed-capacity caches. One
+  exception: a project import's list of files, at most 1 GiB.
 - No limit, queue, buffer, cache lifetime, thread count or timeout raised as
   the fix.
 - Permission checks, kernel writeback (off by default; state the arm when a

@@ -12,7 +12,7 @@ use crate::{Cancelled, Stop};
 use layerfs_home::disk::{log_line, now_ms, write_entity};
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -276,9 +276,38 @@ pub fn settle_until(dir: &Path, workspace: Option<&str>, deadline: Instant) -> R
     for workspace in &closing {
         marked = marked.and(exec::mark_closed(dir, workspace));
     }
-    let stops: Vec<Stop> = (exec::listed(dir, workspace)?.into_iter())
+    end_recorded(exec::listed(dir, workspace)?, deadline)?;
+    marked
+}
+
+/// Ends the commands of `workspaces`, whose mounts are about to go: one that
+/// ran on would take the bare folder for its Workspace. What is left may have
+/// been sent `SIGKILL` and wait on the mount itself: then the mount has to go
+/// first, in the rest of the time, before [`settle_until`] ends it. So has the
+/// command this process is part of, or no one would be left to take the mount.
+pub fn settle_mounted(dir: &Path, workspaces: &[&str], deadline: Instant) -> Result<()> {
+    let now = Instant::now();
+    let until = now + deadline.saturating_duration_since(now) * 3 / 4;
+    let mut commands = Vec::new();
+    for workspace in workspaces {
+        // A full disk refuses the mark but must not stop what frees it:
+        // `settle_until` marks again, and tells.
+        let _ = exec::mark_closed(dir, workspace);
+        commands.extend(exec::listed(dir, Some(workspace))?);
+    }
+    let own = nix::unistd::getpgrp().as_raw();
+    commands.retain(|(_, record)| {
+        !matches!(record.stop, Some(Stop::Group { pgid, .. }) if i64::from(pgid) == i64::from(own))
+    });
+    match end_recorded(commands, until) {
+        Err(why) if why.message == crate::runtime::stop::STUCK => Ok(()),
+        ended => ended,
+    }
+}
+
+fn end_recorded(commands: Vec<(PathBuf, ExecRecord)>, deadline: Instant) -> Result<()> {
+    let stops: Vec<Stop> = (commands.into_iter())
         .filter_map(|(_, record)| record.stop)
         .collect();
-    crate::runtime::stop::end_all(&stops, deadline).map_err(failed)?;
-    marked
+    crate::runtime::stop::end_all(&stops, deadline).map_err(failed)
 }

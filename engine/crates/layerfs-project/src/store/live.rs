@@ -12,14 +12,16 @@
 //! schema (#533 step 10b); its selection decides which. The Init
 //! is the same on both: only the opened handles differ.
 use crate::init::init_unknown_state;
-use crate::store::{live_open::Opened, InitError};
+use crate::store::{
+    live_open::{file_folder, Opened},
+    InitError,
+};
 use crate::{CommandUser, InitCounters, InitStep, Initialized, ProjectError};
 use layerfs_history::{
     BranchId, BranchSnapshot, HistoryCatalog, HistoryCatalogConfig, HistoryError, HistoryName,
     HistoryResult, LayerStackId, LayerStackRecord, Page,
 };
 use layerfs_persistence::{SealedStore, SqliteAcquisitionSchema, SqliteHandles, StoreSelection};
-use layerfs_storage::port::{acquisition::AcquisitionError, PersistenceError};
 use layerfs_storage::{Storage, StoragePolicy};
 use layerfs_telemetry::timer::{Active, TimingScope};
 use std::{
@@ -31,8 +33,7 @@ use std::{
     time::Instant,
 };
 
-/// A new Store with no project yet, created with the acquisition tables so
-/// projects can be added to it later.
+/// A new Store with no project yet; projects are added to it later.
 #[derive(Debug)]
 pub struct CreateRequest {
     /// New Store file, explicit Normal profile; must not exist. For
@@ -175,7 +176,7 @@ pub(crate) fn add_with_stop(
             history,
             crate::InitRequest {
                 source: &request.source,
-                acquisition: handles.acquisition(),
+                store_folder: file_folder(&request.store),
                 stack: request.stack,
                 name: request.stack_name.clone(),
                 scope_seed: request.scope_seed,
@@ -192,7 +193,7 @@ pub(crate) fn add_with_stop(
                 history.initialize_project(stack, request.branch, request.branch_name.clone())
             },
         )
-        .map_err(refused_acquisition)?;
+        .map_err(import_error)?;
         counters.step(InitStep::Seal);
         initialized = Some(imported);
         let sqlite_version = handles.version();
@@ -214,23 +215,12 @@ pub(crate) fn add_with_stop(
     }
 }
 
-/// A Store without the acquisition tables refuses the first acquisition
-/// unit, before anything is scanned or written: that is [`InitError::NoAcquisition`].
-/// Another add still working in the same Store holds its rows: [`InitError::Busy`].
-fn refused_acquisition(error: ProjectError) -> InitError {
-    match &error {
-        ProjectError::Acquisition(AcquisitionError::Persistence(
-            PersistenceError::BackendUnavailable,
-        )) => InitError::NoAcquisition,
-        ProjectError::Acquisition(AcquisitionError::Persistence(PersistenceError::Refused {
-            status,
-        })) if status == "acquisition working rows remain" => InitError::Busy,
-        // The catalog's collision query read the holder (live, retired or
-        // deleted) and wrote nothing: keep its typed state for the SDK.
-        ProjectError::History(HistoryError::NameTaken(state)) => {
-            InitError::NameTaken(state.clone())
-        }
-        _ => InitError::Project(error),
+/// The catalog's collision query read the holder of a taken name (live,
+/// retired or deleted) and wrote nothing: keep its typed state for the SDK.
+fn import_error(error: ProjectError) -> InitError {
+    match error {
+        ProjectError::History(HistoryError::NameTaken(state)) => InitError::NameTaken(state),
+        error => InitError::Project(error),
     }
 }
 

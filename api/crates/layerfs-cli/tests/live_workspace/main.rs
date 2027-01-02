@@ -469,6 +469,57 @@ fn no_command_outlives_an_unmount() {
     });
 }
 
+/// Runs for as long as it can, for it takes no `SIGTERM`, and leaves `<at>/bare`
+/// if its mount went before it. A dead mount refuses `opendir` in another way.
+fn watching(at: &Path) -> String {
+    let at = at.display();
+    format!(
+        r#"exec perl -MErrno=ENOENT -MCwd -e '$SIG{{TERM}} = "IGNORE"; $| = 1; my $at = getcwd;
+        open my $runs, ">", "{at}/runs"; while (1) {{ next if -e "$at/name.txt";
+        opendir(my $bare, $at) || $! == ENOENT or next; open my $seen, ">", "{at}/bare"; exit }}'"#
+    )
+}
+
+fn ends_before_its_mount(tag: &str, killed: bool) {
+    let place = Place::new(tag);
+    place.mount("a", "one", "a");
+    let at = place.folder.join("tmp");
+    let watcher = place.start(&["workspace", "exec", "host:a", &watching(&at)]);
+    until("the command runs", || at.join("runs").exists());
+    if killed {
+        place.kill_daemons();
+    }
+    place.ok(&["workspace", "unmount", "host:a"]);
+    let ended = watcher.wait_with_output().unwrap();
+    let bare = at.join("bare").exists();
+    assert!(!bare, "it outlived its mount: {}", said(&ended));
+}
+
+#[test]
+fn an_unmount_ends_a_command_before_it_takes_its_mount() {
+    ends_before_its_mount("order", false);
+}
+
+#[test]
+fn an_unmount_ends_a_command_before_it_takes_a_dead_daemons_mount() {
+    ends_before_its_mount("dead-order", true);
+}
+
+/// The unmount is part of what it ends, and still takes the mount.
+#[test]
+fn a_command_can_unmount_its_own_workspace() {
+    let place = Place::new("own");
+    place.mount("a", "one", "a");
+    let command = format!(
+        "cd / && LAYERFS_ROOT={} LAYERFS_BUILD={} LAYERFS_CALLER=claude_code_live_workspace_test {} workspace unmount host:a",
+        place.folder.join("root").display(),
+        place.folder.join("build").display(),
+        env!("CARGO_BIN_EXE_layerfs")
+    );
+    place.call(&["workspace", "exec", "host:a", &command]);
+    assert_eq!(place.mounts(), Vec::<PathBuf>::new());
+}
+
 #[test]
 fn no_command_outlives_a_killed_daemon_and_an_unmount() {
     none_outlives("kill-unmount", |place| {

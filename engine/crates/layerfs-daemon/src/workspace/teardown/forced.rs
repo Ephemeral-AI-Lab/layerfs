@@ -68,7 +68,7 @@ impl Service {
     }
 
     /// First exchange of destructive unmount. Revoke publication before
-    /// attempting detach, leaving command settlement until after detach.
+    /// attempting detach; Control ends the commands between the two.
     /// Lost replies can be reconciled with the same generation only.
     pub(crate) fn revoke_for_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         let ticket = self.stage_unmount(token)?;

@@ -179,7 +179,7 @@ fn a_mounted_sequential_read_reads_ahead_on_postgresql() {
             &handles.history,
             InitRequest {
                 source: &source,
-                acquisition: &handles.acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([23; 16]),
                 name: HistoryName::new("installed").unwrap(),
                 scope_seed: [31; 32],

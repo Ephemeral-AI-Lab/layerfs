@@ -29,7 +29,7 @@ use nix::fcntl::{openat, AtFlags, OFlag};
 use nix::sys::stat::{fchmodat, fstatat, mkdirat, utimensat, FchmodatFlags, Mode, UtimensatFlags};
 use nix::sys::time::TimeSpec;
 use nix::unistd::{symlinkat, unlinkat, UnlinkatFlags};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -45,9 +45,12 @@ pub fn folder(root: &Path, id: &str) -> PathBuf {
 /// What staging folder `dir` holds, as [`CopyCounts`] counts a copy:
 /// entries (the folder itself included), regular files and their bytes. A
 /// symlink is one entry and no file; a socket, FIFO or device file is
-/// refused (a copy never holds one).
+/// refused (a copy never holds one). One folder is open at a time, and only
+/// the names of the folders still to read are held, however deep they are.
 pub fn counts(dir: &Path) -> Result<CopyCounts> {
-    fn walk(dir: &Path, counts: &mut CopyCounts) -> Result<()> {
+    /// Counts what `dir` holds; answers the names of its folders.
+    fn read(dir: &Path, counts: &mut CopyCounts) -> Result<Vec<OsString>> {
+        let mut folders = Vec::new();
         let entries =
             fs::read_dir(dir).map_err(|e| failed(format_args!("{}: {e}", dir.display())))?;
         for entry in entries {
@@ -61,7 +64,7 @@ pub fn counts(dir: &Path) -> Result<CopyCounts> {
                 continue;
             }
             if kind.is_dir() {
-                walk(&at, counts)?;
+                folders.push(entry.file_name());
             } else if kind.is_file() {
                 counts.files = counts.files.saturating_add(1);
                 counts.bytes = counts.bytes.saturating_add(meta.len());
@@ -72,13 +75,24 @@ pub fn counts(dir: &Path) -> Result<CopyCounts> {
                 )));
             }
         }
-        Ok(())
+        Ok(folders)
     }
     let mut counts = CopyCounts {
         entries: 1,
         ..CopyCounts::default()
     };
-    walk(dir, &mut counts)?;
+    // for the folder read last and each one above it, those left in it
+    let mut left = vec![read(dir, &mut counts)?];
+    let mut at = dir.to_owned();
+    while let Some(folders) = left.last_mut() {
+        if let Some(name) = folders.pop() {
+            at.push(name);
+            left.push(read(&at, &mut counts)?);
+        } else {
+            left.pop();
+            at.pop();
+        }
+    }
     Ok(counts)
 }
 
@@ -144,6 +158,12 @@ fn apply(dir: &Path, part: &[u8]) -> Result<u64> {
 
 /// The folders a [`Writer`] holds open below its staging folder, at most.
 const HELD: usize = 8;
+
+/// Whether `name` is one entry's name in a folder: not empty, `.` or `..`,
+/// and no path.
+pub fn plain(name: &[u8]) -> bool {
+    !(matches!(name, b"" | b"." | b"..") || name.contains(&b'/') || name.contains(&0))
+}
 
 /// Writes records under a staging folder. It holds that folder open and the
 /// last ones on the way to its last record: a folder is opened from the one
@@ -278,7 +298,6 @@ impl Writer {
     /// message, and the entry's name there. Only plain names are taken: no
     /// `.`, `..` or empty one.
     fn place<'a>(&mut self, path: &'a [u8]) -> Result<(PathBuf, &'a [u8])> {
-        let plain = |name: &[u8]| !(matches!(name, b"" | b"." | b"..") || name.contains(&0));
         if !path.split(|&b| b == b'/').all(plain) {
             let path = String::from_utf8_lossy(path);
             return Err(failed(format_args!("an entry path {path:?} is not plain")));
@@ -389,7 +408,13 @@ pub fn remove(dir: &Path) -> Result<()> {
     // each folder's path below `dir`, and whether it was emptied
     let mut pending = vec![(Vec::new(), false)];
     while let Some((path, emptied)) = pending.pop() {
-        let at = dir.join(OsStr::from_bytes(&path));
+        // Joining an empty path adds a slash, which can put the staging
+        // folder itself over the system path limit.
+        let at = if path.is_empty() {
+            dir.to_path_buf()
+        } else {
+            dir.join(OsStr::from_bytes(&path))
+        };
         let refusal = |e: Errno| io_refusal(&at, e.into());
         let (folder, name) = split(&path);
         if !path.is_empty() {

@@ -10,6 +10,67 @@ use std::{
     },
 };
 
+#[test]
+fn project_verify_reports_a_missing_pack_below_the_ceiling() {
+    let f = Fixture::new();
+    let home = f.home();
+    let raw = f.raw();
+    let pid: i64 = raw
+        .query_row(
+            "SELECT pack_id FROM object_location WHERE role=10",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    ok(
+        home,
+        "branch.fork",
+        [
+            ("project", t(PROJECT)),
+            ("name", t("work")),
+            ("from", t("main")),
+        ],
+    );
+    ok(
+        home,
+        "file.write",
+        [
+            ("project", t(PROJECT)),
+            ("branch", t("work")),
+            ("path", t("/other")),
+            ("content", t("second pack")),
+        ],
+    );
+    let project = || ok(home, "project.verify", [("project", t(PROJECT))]);
+    assert_eq!(project().get_text("status"), Some("ok"));
+    let triggers = raw
+        .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='pack'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    raw.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for (name, _) in &triggers {
+        raw.execute_batch(&format!("DROP TRIGGER \"{name}\""))
+            .unwrap();
+    }
+    assert_eq!(
+        raw.execute(
+            "DELETE FROM pack WHERE pack_id=?1 AND pack_id < (SELECT max(pack_id) FROM pack)",
+            [pid]
+        )
+        .unwrap(),
+        1
+    );
+    for (_, sql) in triggers {
+        raw.execute_batch(&sql).unwrap();
+    }
+    let answer = project();
+    assert_eq!(answer.get_text("status"), Some("error"));
+    assert!(answer.get_int("problems_count").unwrap() > 0);
+}
+
 const PROJECT: &str = "shop/app";
 
 fn call(home: &Path, method: &str, args: SdkValue, events: &mut dyn FnMut(SdkValue)) -> SdkValue {

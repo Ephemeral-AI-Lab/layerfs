@@ -1486,7 +1486,7 @@ fn generate_report() -> String {
     .unwrap();
     writeln!(
         out,
-        "  lifecycle guard (`unfinished_init_or_merge_rows_refuse_compaction`), which"
+        "  lifecycle guard (`unfinished_merge_rows_refuse_compaction_and_import_rows_do_not`), which"
     )
     .unwrap();
     writeln!(out, "  is not a crash arm. Those arms still kill a").unwrap();

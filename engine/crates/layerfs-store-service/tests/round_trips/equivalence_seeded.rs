@@ -243,7 +243,7 @@ fn init_facts(done: &Initialized) -> String {
     let w = &done.namespace_work;
     format!(
         "init root={} head={} root_serial={} entries={} unique_files={} regular_aliases={} \
-         namespace_entries={} jobs={} directory_children={} wide_directories={}",
+         namespace_entries={} directory_children={} directory_bindings={}",
         hex(done.root.as_bytes()),
         hex(done.stack.head_layer.as_slice()),
         done.root_serial,
@@ -251,9 +251,8 @@ fn init_facts(done: &Initialized) -> String {
         w.unique_files,
         w.regular_aliases,
         w.entries,
-        w.jobs,
         w.directory_children,
-        w.wide_directories,
+        w.directory_bindings,
     )
 }
 
@@ -590,9 +589,9 @@ fn run_backend(
 ) -> (Vec<String>, Vec<String>) {
     let dir = work.join(backend.name());
     private_dir(&dir);
-    let request = |acquisition| InitRequest {
+    let request = || InitRequest {
         source,
-        acquisition,
+        store_folder: None,
         stack: LayerStackId::from_authority([tag; 16]),
         name: HistoryName::new(PROJECT).unwrap(),
         scope_seed: [tag; 32],
@@ -618,12 +617,7 @@ fn run_backend(
                 SqliteHandles::create(config, StoragePolicy::frozen_default(), &catalog()).unwrap();
             let storage = Storage::new(handles.storage.clone()).unwrap();
             let done = Timing::disabled("init", |timing| {
-                init(
-                    &storage,
-                    &handles.history,
-                    request(&handles.acquisition),
-                    timing,
-                )
+                init(&storage, &handles.history, request(), timing)
             })
             .0
             .unwrap();
@@ -641,12 +635,7 @@ fn run_backend(
                     .unwrap();
             let storage = Storage::new(handles.storage.clone()).unwrap();
             let done = Timing::disabled("init", |timing| {
-                init(
-                    &storage,
-                    &handles.history,
-                    request(&handles.acquisition),
-                    timing,
-                )
+                init(&storage, &handles.history, request(), timing)
             })
             .0
             .unwrap();

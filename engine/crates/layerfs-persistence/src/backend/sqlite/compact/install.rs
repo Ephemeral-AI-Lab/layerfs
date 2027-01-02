@@ -7,12 +7,10 @@ use super::op::{
 };
 use super::types::{db_error, io_error, MarkTuple};
 use super::verify::{file_tuple, open_immutable};
-use crate::backend::seam::Param;
-use crate::backend::sqlite::acquisition::AcquisitionProvider;
+use crate::backend::error::BackendError;
 use crate::backend::sqlite::lane::writer_admission::Writer;
 use crate::backend::sqlite::lifecycle::seal::SealedFacts;
 use crate::backend::sqlite::session::connection::Session;
-use crate::gc::admission::intents::OwnerView;
 use crate::gc::compact::{
     receipt, CompactFailpoint, CompactPath, CompactReceipt, CompactRequest, CompactResidue,
     OwnerLiveness, ReceiptFacts,
@@ -21,9 +19,7 @@ use crate::gc::metrics::RunMetrics;
 use layerfs_history::error::{HistoryError, HistoryResult, OpConflict};
 use layerfs_history::records::{GcIntentKind, GcScopeKind};
 use layerfs_history::HistoryCatalog;
-use layerfs_storage::port::acquisition::{Acquisition, AcquisitionError, Owner};
-use layerfs_storage::port::PersistenceError;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -390,21 +386,12 @@ pub(crate) fn settle_leftover(
         .map(|report| report.receipt(before, op.history_rows, residue)))
 }
 
-fn acquisition_error(error: AcquisitionError) -> HistoryError {
-    match error {
-        AcquisitionError::Persistence(PersistenceError::Busy) => HistoryError::Busy,
-        AcquisitionError::Persistence(PersistenceError::Uncertain) => HistoryError::UnknownOutcome,
-        _ => HistoryError::Integrity("acquisition cleanup"),
-    }
-}
-
-/// Refuse live work and legacy gc_op before discarding abandoned Init rows.
-pub(crate) fn prepare_working_rows(
-    session: &std::sync::Arc<Session>,
-    acquisition: &AcquisitionProvider,
-) -> HistoryResult<()> {
+/// Refuse what an older engine may still be at: its `gc_op` row, its merge
+/// rows. Answers whether an import of a version before layerfs-project#544
+/// left rows.
+pub(crate) fn refuse_older_work(session: &std::sync::Arc<Session>) -> HistoryResult<bool> {
     if std::fs::symlink_metadata(&session.path).is_err() {
-        return Ok(());
+        return Ok(false);
     }
     let (connection, writer) = session.admitted_read_only()?;
     if let Some(writer) = writer {
@@ -428,129 +415,19 @@ pub(crate) fn prepare_working_rows(
             "compaction refused: live working rows remain in merge_operation/merge_record",
         ));
     }
-    let has_init_op = table_present(&connection, "init_operation")?;
-    let mut init_ops: Vec<(i64, i64, Vec<u8>)> = Vec::new();
-    if has_init_op {
-        let mut stmt = connection
-            .prepare("SELECT operation_id, owner_epoch, stack_id FROM init_operation ORDER BY operation_id")
-            .map_err(db_error)?;
-        let rows = stmt
-            .query_map(params![], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(db_error)?;
-        for row in rows {
-            init_ops.push(row.map_err(db_error)?);
-        }
-    }
-    struct InitIntentRow {
-        op_id: Vec<u8>,
-        scope_id: Vec<u8>,
-        state: String,
-        runtime: Option<String>,
-        boot: Option<String>,
-    }
-    let mut intents: Vec<InitIntentRow> = Vec::new();
-    let has_gc_intent = !init_ops.is_empty() && table_present(&connection, "gc_intent")?;
-    if has_gc_intent {
-        let mut stmt = connection
-            .prepare(
-                "SELECT op_id, scope_id, state, owner_runtime, owner_boot FROM gc_intent \
-                 WHERE state <> 'done' AND kind = 'init' AND scope_kind = 'project'",
-            )
-            .map_err(db_error)?;
-        let rows = stmt
-            .query_map(params![], |row| {
-                Ok(InitIntentRow {
-                    op_id: row.get(0)?,
-                    scope_id: row.get(1)?,
-                    state: row.get(2)?,
-                    runtime: row.get(3)?,
-                    boot: row.get(4)?,
-                })
-            })
-            .map_err(db_error)?;
-        for row in rows {
-            intents.push(row.map_err(db_error)?);
-        }
-    }
-    let mut orphan_deletes = Vec::new();
-    for table in ["init_host_file", "init_entry"] {
-        let predicate = if has_init_op {
-            format!(" WHERE NOT EXISTS (SELECT 1 FROM init_operation o WHERE o.operation_id = {table}.operation_id)")
-        } else {
-            String::new()
-        };
-        if exists(table, &predicate)? {
-            orphan_deletes.push(format!("DELETE FROM {table}{predicate}"));
-        }
-    }
-    let _ = connection.close();
-    if init_ops.is_empty() && orphan_deletes.is_empty() {
-        return Ok(());
-    }
-    let self_epoch = acquisition.active_epoch();
-    let owners = OwnerView::now();
-    let mut dead_intent_ops: Vec<Vec<u8>> = Vec::new();
-    for (_op_id, owner_epoch, stack_id) in &init_ops {
-        let Ok(epoch) = u64::try_from(*owner_epoch) else {
-            return Err(HistoryError::Integrity("init operation owner epoch"));
-        };
-        if self_epoch != 0 && epoch == self_epoch {
-            return Err(HistoryError::BusyWorkingRows(
-                "compaction refused: live working rows remain in init_operation/init_entry/init_host_file",
-            ));
-        }
-        let mut scope = vec![49u8];
-        scope.extend_from_slice(stack_id);
-        for intent in &intents {
-            if intent.scope_id != scope {
-                continue;
+    Ok(exists("init_operation", "")? || exists("init_entry", "")? || exists("init_host_file", "")?)
+}
+
+/// Deletes the rows an import of a version before layerfs-project#544 left. The
+/// caller holds the lane, and no import that may live is registered: the rows
+/// could be its own.
+pub(crate) fn discard_older_rows(session: &Session) -> HistoryResult<()> {
+    session
+        .run::<_, BackendError>(true, |tx| {
+            for table in ["init_host_file", "init_entry", "init_operation"] {
+                tx.query(&format!("DELETE FROM {table}"), Vec::new())?;
             }
-            if intent.state == "live"
-                && intent.runtime.is_some()
-                && intent.boot.is_some()
-                && !owners.owner_dead(intent.runtime.as_deref(), intent.boot.as_deref(), false)
-            {
-                return Err(HistoryError::BusyWorkingRows(
-                    "compaction refused: live working rows remain in init_operation/init_entry/init_host_file",
-                ));
-            }
-            if !dead_intent_ops.contains(&intent.op_id) {
-                dead_intent_ops.push(intent.op_id.clone());
-            }
-        }
-    }
-    for (op_id, owner_epoch, _) in &init_ops {
-        let operation =
-            u64::try_from(*op_id).map_err(|_| HistoryError::Integrity("init operation id"))?;
-        let epoch = u64::try_from(*owner_epoch)
-            .map_err(|_| HistoryError::Integrity("init operation owner epoch"))?;
-        let owner = Owner { operation, epoch };
-        loop {
-            match acquisition.discard_abandoned(owner, 4096) {
-                Ok(discarded) if discarded.remaining_rows == 0 => break,
-                Ok(_) => {}
-                Err(AcquisitionError::Stale) => break,
-                Err(error) => return Err(acquisition_error(error)),
-            }
-        }
-    }
-    if !dead_intent_ops.is_empty() || !orphan_deletes.is_empty() {
-        session
-            .run::<_, crate::backend::error::BackendError>(true, |tx| {
-                for sql in &orphan_deletes {
-                    tx.query(sql, Vec::new())?;
-                }
-                if has_gc_intent {
-                    for intent_op in &dead_intent_ops {
-                        tx.query(
-                            "DELETE FROM gc_intent WHERE op_id = ?1 AND state <> 'done'",
-                            vec![Param::Bytes(intent_op.clone())],
-                        )?;
-                    }
-                }
-                Ok(())
-            })
-            .map_err(HistoryError::from)?;
-    }
-    Ok(())
+            Ok(())
+        })
+        .map_err(HistoryError::from)
 }

@@ -183,10 +183,12 @@ impl SqlitePackLayout {
         }
     }
 }
-/// Explicit creation-only selection of the initial-acquisition working tables.
+/// Explicit creation-only selection of the import tables (`init_*`), where
+/// imports before layerfs-project#544 kept their rows. Nothing uses them now;
+/// they stay in the format for older versions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SqliteAcquisitionSchema {
-    /// Schema versions 96 to 98: no acquisition tables; acquisition is unavailable.
+    /// Schema versions 96 to 98: no acquisition tables; an older version cannot import.
     #[default]
     Absent,
     /// Schema versions 102 to 104: the same pack layouts with the acquisition tables.

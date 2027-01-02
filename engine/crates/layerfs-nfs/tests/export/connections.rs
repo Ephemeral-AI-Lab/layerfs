@@ -220,6 +220,58 @@ fn a_client_is_served_on_while_others_keep_connecting() {
 }
 
 #[test]
+fn named_connections_sending_empty_non_final_fragments_close_and_free_their_slots() {
+    let (base, rig, server) = serving("empty-fragment");
+    let address = server.local_addr();
+    let mut first = Client::connect(address, UID, GID);
+    let root = first.mnt("/");
+
+    let mut mnt = Writer::new();
+    mnt.u32(7).u32(0).u32(2).u32(MOUNT).u32(3).u32(1);
+    mnt.u32(0).u32(0).u32(0).u32(0);
+    mnt.opaque(b"/");
+    let mnt = mnt.into_bytes();
+
+    let mut bad: Vec<_> = (1..CONNECTIONS_HELD)
+        .map(|_| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            write_record(&mut stream, &mnt).unwrap();
+            assert!(Records::new().read(&mut stream).unwrap().is_some());
+            stream
+        })
+        .collect();
+    refused(address);
+
+    // Keep the peer sockets open while sending zero-length non-final fragments
+    // (both at the start of a chain and after a non-empty fragment): the export
+    // must drop those connections itself and release their CONNECTIONS_HELD slots.
+    for (at, stream) in bad.iter_mut().enumerate() {
+        let poison: &[u8] = if at % 2 == 0 {
+            &[0; 8]
+        } else {
+            &[0, 0, 0, 4, b'a', b'b', b'c', b'd', 0, 0, 0, 0]
+        };
+        io::Write::write_all(stream, poison).unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !bad.iter_mut().all(closed) || !matches!(answer(address), Ok(Some(_))) {
+        assert!(
+            Instant::now() < deadline,
+            "empty non-final fragments close their named connections and free slots"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(server.fenced().is_none());
+    first.getattr(&root).unwrap();
+    let mut next = Client::connect(address, UID, GID);
+    assert_eq!(next.mnt("/"), root);
+    drop((first, next, bad));
+    stopped(base, rig, server);
+}
+
+#[test]
 fn an_export_with_every_connection_taken_stops_promptly() {
     for named in [false, true] {
         let (base, rig, server) = serving(if named { "stop-named" } else { "stop" });

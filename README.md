@@ -25,6 +25,15 @@
   <a href="https://discord.gg/8mmAMCDc2"><img src="https://img.shields.io/badge/Discord-join-5865F2.svg?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
+<a name="layerfs-vs-cloudflare-computer"></a>
+<p align="center">
+  <strong>32 scripted coding agents finished 14.2× faster on LayerFS in one local benchmark.</strong><br>
+  From setup through verification, LayerFS took <strong>3.34 s</strong> and Cloudflare Computer took <strong>47.49 s</strong>.
+  Both retained all 32 changesets.<br>
+  <a href="docs/cloudflare-computer.md">See all 20 comparisons</a> ·
+  <a href="https://ephemeral-ai-lab.github.io/layerfs-vs-cloudflare-computer/">Interactive report</a>
+</p>
+
 > [!WARNING]
 > **Machine management and built-in SQLite backups are planned for removal in a later release.**
 >

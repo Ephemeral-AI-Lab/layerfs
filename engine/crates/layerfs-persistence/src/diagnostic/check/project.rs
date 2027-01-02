@@ -1,41 +1,27 @@
-//! One project's data (call surface 2.0, `project verify`): every
-//! object reachable from main's head and from the head of each of the
-//! project's live Branches, what a mount of any of them can reach, read once
-//! and checked in one pinned read view. Nothing is written to the Store.
-//!
-//! The checks are the whole-Store scan's ([`super::store`]), on a smaller
-//! set: each tree's namespace is qualified ([`qualify_root`]) and each
-//! object is located, reconstructed by the shared [`Reader`], admitted and
-//! its stored children's context checked, as the scan checks every stored
-//! row. The set is the closure of the heads' roots over each object's
-//! references instead of every row of the object table.
-//!
-//! Memory does not follow the project's size: the heads, the visited set
-//! and the queue of objects still to read live in the private SQLite
-//! temporary database of [`Scratch`], outside the Store, removed when the
-//! check's connection closes; resident state is bounded windows of
-//! identities and the Readers' caches. An object two of the project's trees
-//! share is read once; a second project's check has its own visited set.
+//! One project's data (`project verify`): every object reachable from main's
+//! head and each live Branch's head, checked once in one pinned read view.
 use super::super::{
     pipeline::{Pipeline, Window},
-    reader::{Locations, Reader, OBJECTS},
+    reader::{Locations, Reader, OBJECTS, PACK_BYTES},
     scratch::Scratch,
     view::View,
     Observation, Options, Outcome, Update,
 };
+use super::batch;
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
 use layerfs_content::{
     filesystem::{
         topology::{qualify_root, QualificationWork, RootContext},
-        FilesystemRoot, FilesystemRootId, InodeScope,
+        FilesystemRootId, InodeScope,
     },
-    FinalizedObject, ObjectId, ObjectRole,
+    object::hex::hex,
+    ObjectId,
 };
 use layerfs_history::LayerStackId;
 use layerfs_storage::{StorageError, StorageResult};
-use layerfs_telemetry::timer::Timing;
 use rusqlite::{params, OptionalExtension};
+use std::collections::HashMap;
 
 /// The check id every observation of this audit carries.
 pub const CHECK: &str = "project.data";
@@ -59,8 +45,6 @@ pub struct ProjectCoverage {
 pub(crate) type Progress<'a> = dyn FnMut(u64, u64) + 'a;
 
 /// Audits project `stack` in `view`, pinned to packs at or below `ceiling`.
-/// Each problem is one observation with id [`CHECK`]: `Fail` for a
-/// concrete inconsistency, `Unknown` for something that could not be read.
 pub(crate) fn run(
     view: &dyn View,
     ceiling: i64,
@@ -92,10 +76,16 @@ struct Audit<'a, 'o> {
     coverage: ProjectCoverage,
 }
 
-/// The project's stack row: its scope and profile.
 struct Stack {
     scope: Vec<u8>,
     profile: Vec<u8>,
+}
+
+struct PendingHead {
+    table: &'static str,
+    node: Vec<u8>,
+    rank: i64,
+    label: String,
 }
 
 impl Audit<'_, '_> {
@@ -105,19 +95,34 @@ impl Audit<'_, '_> {
         stack: LayerStackId,
         progress: &mut Progress<'_>,
     ) -> Result<(), BackendError> {
-        self.scratch.0.execute_batch("CREATE TABLE heads(root BLOB NOT NULL,rank INTEGER NOT NULL,label TEXT NOT NULL,PRIMARY KEY(root,rank,label)) WITHOUT ROWID; CREATE TABLE visited(id BLOB PRIMARY KEY,parent BLOB,done INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID; CREATE INDEX visited_pending ON visited(done,id);").map_err(sql)?;
+        self.scratch
+            .0
+            .execute_batch(
+                "CREATE TABLE heads(root BLOB NOT NULL,rank INTEGER NOT NULL,label TEXT NOT NULL,PRIMARY KEY(root,rank,label)) WITHOUT ROWID;
+                 CREATE TABLE visited(id BLOB PRIMARY KEY,parent BLOB,done INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+                 CREATE INDEX visited_pending ON visited(done,id);",
+            )
+            .map_err(sql)?;
         let Some(found) = self.heads(stack)? else {
             return Ok(());
         };
-        let reader =
-            Reader::new(self.view, ceiling, self.options).map_err(|_| BackendError::Integrity)?;
+        let shared = super::super::shared::SharedContext::default();
+        let policy_full = self.view.policy().map_err(|_| BackendError::Integrity)?;
+        let reader = Reader::with_shared(
+            self.view.content(),
+            policy_full,
+            ceiling,
+            self.options,
+            Some(shared.clone()),
+        )
+        .map_err(|_| BackendError::Integrity)?;
         let total: i64 = (self.scratch.0)
             .query_row("SELECT count(DISTINCT root) FROM heads", [], |r| r.get(0))
             .map_err(sql)?;
         let total = u64::try_from(total).unwrap_or(0);
         progress(0, total);
         let view = self.view;
-        view.pipeline(ceiling, self.options, &mut |pipeline| {
+        view.pipeline(ceiling, self.options, Some(shared), &mut |pipeline| {
             let mut after = Vec::<u8>::new();
             while let Some((root, label)) = self.next_tree(&after)? {
                 self.options.check()?;
@@ -161,9 +166,6 @@ impl Audit<'_, '_> {
         (self.observer)(observation);
     }
 
-    /// Resolves the stack's heads into the scratch `heads` table: main's
-    /// head Layer and each live Branch's newest node, by their roots. `None`
-    /// when the Store holds no live project with this id.
     fn heads(&mut self, stack: LayerStackId) -> Result<Option<Stack>, BackendError> {
         let id = stack.as_slice().to_vec();
         let rows = self.view.query("SELECT CASE WHEN blob_length(scope_id)=32 THEN scope_id END,CASE WHEN blob_length(profile_id)=32 THEN profile_id END,CASE WHEN blob_length(head_layer_id)=33 THEN head_layer_id END FROM layer_stack s WHERE layer_stack_id=?1 AND NOT EXISTS(SELECT 1 FROM layer_stack_retired r WHERE r.layer_stack_id=s.layer_stack_id)", vec![Param::Bytes(id.clone())])?;
@@ -188,7 +190,15 @@ impl Audit<'_, '_> {
                 return Ok(None);
             }
         };
-        self.head(&id, "layer", &head, 0, "main")?;
+        self.resolve_heads(
+            &id,
+            vec![PendingHead {
+                table: "layer",
+                node: head,
+                rank: 0,
+                label: "main".to_owned(),
+            }],
+        )?;
         let malformed = self.view.query(
             "SELECT count(*) FROM branch b WHERE layer_stack_id=?1 AND b.name<>'main'
              AND (blob_length(branch_id)!=17 OR byte_length(name)>63)
@@ -214,6 +224,7 @@ impl Audit<'_, '_> {
             if rows.is_empty() {
                 break;
             }
+            let mut batch = Vec::new();
             for row in rows {
                 after = row.get(0)?;
                 let name = format!("Branch {}", row.get::<String>(1)?);
@@ -222,74 +233,103 @@ impl Audit<'_, '_> {
                     row.get::<Option<Vec<u8>>>(2)?,
                     row.get::<i64>(4)? != 0,
                 ) {
-                    (Some(commit), _, _) => self.head(&id, "\"commit\"", &commit, 1, &name)?,
+                    (Some(commit), _, _) => batch.push(PendingHead {
+                        table: "\"commit\"",
+                        node: commit,
+                        rank: 1,
+                        label: name,
+                    }),
                     (None, _, true) => {
+                        self.coverage.heads += 1;
                         self.report(Outcome::Fail, format!("{name} names a malformed head"));
                     }
-                    (None, Some(layer), false) => self.head(&id, "layer", &layer, 1, &name)?,
+                    (None, Some(layer), false) => batch.push(PendingHead {
+                        table: "layer",
+                        node: layer,
+                        rank: 1,
+                        label: name,
+                    }),
                     (None, None, false) => {
-                        self.report(Outcome::Fail, format!("{name} names no head and no base"))
+                        self.coverage.heads += 1;
+                        self.report(Outcome::Fail, format!("{name} names no head and no base"));
                     }
                 }
             }
+            self.resolve_heads(&id, batch)?;
         }
         Ok(Some(Stack { scope, profile }))
     }
 
-    /// Records the root of head `node` (a row of `table`) under `label`, or
-    /// reports a head that is missing or belongs to another project.
-    fn head(
-        &mut self,
-        stack: &[u8],
-        table: &str,
-        node: &[u8],
-        rank: i64,
-        label: &str,
-    ) -> Result<(), BackendError> {
-        self.coverage.heads += 1;
-        let key = if table == "layer" {
-            "layer_id"
-        } else {
-            "commit_id"
-        };
-        let rows = self.view.query(
-            &format!("SELECT layer_stack_id,CASE WHEN blob_length(root_id)=32 THEN root_id END FROM {table} WHERE {key}=?1"),
-            vec![Param::Bytes(node.to_vec())],
-        )?;
-        let found = match rows.first() {
-            Some(row) => Some((row.get::<Vec<u8>>(0)?, row.get::<Option<Vec<u8>>>(1)?)),
-            None => None,
-        };
-        match found {
-            Some((owner, Some(root))) if owner == stack => {
-                (self.scratch.0)
-                    .execute(
-                        "INSERT OR IGNORE INTO heads(root,rank,label) VALUES(?1,?2,?3)",
-                        params![root, rank, label],
-                    )
-                    .map_err(sql)?;
+    fn resolve_heads(&mut self, stack: &[u8], heads: Vec<PendingHead>) -> Result<(), BackendError> {
+        let mut found = HashMap::new();
+        for (table, key) in [("layer", "layer_id"), ("\"commit\"", "commit_id")] {
+            let mut ids: Vec<Vec<u8>> = heads
+                .iter()
+                .filter(|h| h.table == table)
+                .map(|h| h.node.clone())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            for chunk in ids.chunks(16) {
+                let placeholders = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let params = chunk.iter().cloned().map(Param::Bytes).collect();
+                let rows = self.view.query(
+                    &format!(
+                        "SELECT {key},layer_stack_id,CASE WHEN blob_length(root_id)=32 THEN root_id END FROM {table} WHERE {key} IN ({placeholders})"
+                    ),
+                    params,
+                )?;
+                for row in rows {
+                    found.insert(
+                        (table, row.get::<Vec<u8>>(0)?),
+                        (row.get::<Vec<u8>>(1)?, row.get::<Option<Vec<u8>>>(2)?),
+                    );
+                }
             }
-            Some((owner, _)) if owner != stack => self.report(
-                Outcome::Fail,
-                format!(
-                    "the head of {label} ({}) belongs to another project",
-                    hex(node)
+        }
+        for head in heads {
+            self.coverage.heads += 1;
+            match found.get(&(head.table, head.node.clone())) {
+                Some((owner, Some(root))) if owner.as_slice() == stack => {
+                    (self.scratch.0)
+                        .execute(
+                            "INSERT OR IGNORE INTO heads(root,rank,label) VALUES(?1,?2,?3)",
+                            params![root, head.rank, head.label],
+                        )
+                        .map_err(sql)?;
+                }
+                Some((owner, _)) if owner.as_slice() != stack => self.report(
+                    Outcome::Fail,
+                    format!(
+                        "the head of {} ({}) belongs to another project",
+                        head.label,
+                        hex(&head.node)
+                    ),
                 ),
-            ),
-            Some(_) => self.report(
-                Outcome::Fail,
-                format!("the head of {label} ({}) names a malformed root", hex(node)),
-            ),
-            None => self.report(
-                Outcome::Fail,
-                format!("the head of {label} ({}) is missing", hex(node)),
-            ),
+                Some(_) => self.report(
+                    Outcome::Fail,
+                    format!(
+                        "the head of {} ({}) names a malformed root",
+                        head.label,
+                        hex(&head.node)
+                    ),
+                ),
+                None => self.report(
+                    Outcome::Fail,
+                    format!(
+                        "the head of {} ({}) is missing",
+                        head.label,
+                        hex(&head.node)
+                    ),
+                ),
+            }
         }
         Ok(())
     }
 
-    /// The first root after `after`, with the label of its first head
-    /// (main before any Branch).
     fn next_tree(&mut self, after: &[u8]) -> Result<Option<(Vec<u8>, String)>, BackendError> {
         (self.scratch.0)
             .query_row(
@@ -301,8 +341,6 @@ impl Audit<'_, '_> {
             .map_err(sql)
     }
 
-    /// One tree: its namespace qualified, then every object it reaches that
-    /// no tree read before.
     fn tree(
         &mut self,
         reader: &Reader<'_>,
@@ -311,6 +349,116 @@ impl Audit<'_, '_> {
         root: &[u8],
         label: &str,
     ) -> Result<(), BackendError> {
+        (self.scratch.0)
+            .execute(
+                "INSERT OR IGNORE INTO visited(id,parent) VALUES(?1,NULL)",
+                [root],
+            )
+            .map_err(sql)?;
+        let policy = self
+            .view
+            .policy()
+            .map_err(|_| BackendError::Integrity)?
+            .construction();
+        let shared_loc = reader.shared_locations();
+        loop {
+            self.options.check()?;
+            let batch: Vec<(u64, Vec<u8>, Option<Vec<u8>>)> = {
+                let mut statement = (self.scratch.0)
+                    .prepare_cached(
+                        "SELECT id,parent FROM visited WHERE done=0 ORDER BY id LIMIT ?1",
+                    )
+                    .map_err(sql)?;
+                let rows = statement
+                    .query_map([OBJECTS as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(sql)?;
+                rows.enumerate()
+                    .map(|(ord, row)| row.map(|(id, parent)| (ord as u64, id, parent)))
+                    .collect::<Result<_, _>>()
+                    .map_err(sql)?
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let mut locations = Locations::default();
+            let frontier_ids = batch
+                .iter()
+                .map(|(_, id, _)| ObjectId::from_bytes(id))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| BackendError::Integrity)?;
+            locations.fetch_shared(
+                self.view.content(),
+                &frontier_ids,
+                self.options,
+                shared_loc.as_ref(),
+            );
+            self.options.check()?;
+            let mut retired_wave: Vec<Checked> = Vec::with_capacity(batch.len());
+            let mut to_fetch = Vec::with_capacity(batch.len());
+            for item in batch {
+                let oid = ObjectId::from_bytes(&item.1).map_err(|_| BackendError::Integrity)?;
+                let valid_chunk = matches!(
+                    locations.get(&oid),
+                    Some(Ok(m)) if !m.duplicate && m.first.as_ref().is_some_and(|r| {
+                        r.location.object_id == oid && reader.chunk_len(&r.location).is_some()
+                    })
+                );
+                if valid_chunk {
+                    retired_wave.push((item.0, item.1, item.2, Ok(Some((Vec::new(), None)))));
+                } else {
+                    to_fetch.push(item);
+                }
+            }
+            // Sort once by physical pack (keeping logical `ordinal` assigned above)
+            // and cut windows directly by actual pack bytes (<= PACK_BYTES).
+            to_fetch.sort_by_key(|(_, id, _)| {
+                ObjectId::from_bytes(id)
+                    .ok()
+                    .and_then(|id| locations.pack_id(&id))
+            });
+            let mut queue = pipeline.ordered(|items: Vec<Checked>| retired_wave.extend(items));
+            let mut items = to_fetch.into_iter().peekable();
+            while items.peek().is_some() {
+                let mut window = Window::default();
+                let mut last = None;
+                let mut group = Vec::new();
+                let mut ids = Vec::new();
+                while let Some((_, id, _)) = items.peek() {
+                    let id = ObjectId::from_bytes(id).map_err(|_| BackendError::Integrity)?;
+                    let pack = locations
+                        .get(&id)
+                        .and_then(|m| m.as_ref().ok()?.first.as_ref())
+                        .map(|m| m.pack);
+                    if let Some(pack) = pack.filter(|p| Some(p.pack_id) != last) {
+                        let bytes = window.bytes.saturating_add(pack.length);
+                        if !group.is_empty() && bytes > PACK_BYTES {
+                            break;
+                        }
+                        window.bytes = bytes;
+                        last = Some(pack.pack_id);
+                        window.packs.push((pack.pack_id, pack.length));
+                    }
+                    ids.push(id);
+                    group.push(items.next().ok_or(BackendError::Integrity)?);
+                }
+                let rows = locations.take(&ids);
+                queue.push(window, move |state, window, options| {
+                    let packs = state.packs(window, options)?;
+                    state.reader.stage(rows, packs);
+                    let checked = batch::check_items(state.reader, &ids, policy, options, true)?;
+                    Ok(group
+                        .into_iter()
+                        .zip(checked)
+                        .map(|((ord, id, parent), res)| (ord, id, parent, res))
+                        .collect())
+                })?;
+            }
+            queue.finish()?;
+            // Restore original ID-ordered frontier order before emitting findings
+            // and applying first-parent labels in `visited`.
+            retired_wave.sort_by_key(|c| c.0);
+            self.retire(retired_wave, label)?;
+        }
         self.scratch.clear().map_err(|_| BackendError::Capacity)?;
         let qualified = (|| {
             let context = RootContext {
@@ -338,103 +486,12 @@ impl Audit<'_, '_> {
             );
         }
         self.scratch.clear().map_err(|_| BackendError::Capacity)?;
-        (self.scratch.0)
-            .execute(
-                "INSERT OR IGNORE INTO visited(id,parent) VALUES(?1,NULL)",
-                [root],
-            )
-            .map_err(sql)?;
-        let policy = self
-            .view
-            .policy()
-            .map_err(|_| BackendError::Integrity)?
-            .construction();
-        loop {
-            self.options.check()?;
-            let mut batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = {
-                let mut statement = (self.scratch.0)
-                    .prepare("SELECT id,parent FROM visited WHERE done=0 ORDER BY id LIMIT ?1")
-                    .map_err(sql)?;
-                let rows = statement
-                    .query_map([OBJECTS as i64], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .map_err(sql)?;
-                rows.collect::<Result<_, _>>().map_err(sql)?
-            };
-            if batch.is_empty() {
-                return Ok(());
-            }
-            // SQLite acquires the frontier on one connection. Group that
-            // frontier by physical pack before cutting the checker windows,
-            // so neighboring chunk IDs share one acquisition.
-            let mut locations = Locations::default();
-            if pipeline.feeds_local_checker() {
-                let ids = batch
-                    .iter()
-                    .map(|(id, _)| ObjectId::from_bytes(id))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| BackendError::Integrity)?;
-                locations.fetch(self.view.content(), &ids, self.options);
-                self.options.check()?;
-                batch.sort_by_key(|(id, _)| {
-                    ObjectId::from_bytes(id)
-                        .ok()
-                        .and_then(|id| locations.pack_id(&id))
-                });
-            }
-            let mut pending = std::collections::VecDeque::new();
-            for chunk in batch.chunks(256) {
-                let items = chunk.to_vec();
-                let ids = items
-                    .iter()
-                    .map(|(id, _)| ObjectId::from_bytes(id))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| BackendError::Integrity)?;
-                let window = Window {
-                    locations: pipeline.feeds_local_checker().then(|| locations.take(&ids)),
-                    ids,
-                    packs: Vec::new(),
-                };
-                pending.push_back(pipeline.submit(window, move |reader, input, options| {
-                    let mut ordered = items.into_iter().enumerate().collect::<Vec<_>>();
-                    ordered.sort_by_key(|(_, (id, _))| {
-                        ObjectId::from_bytes(id)
-                            .ok()
-                            .and_then(|id| input.pack_id(&id))
-                    });
-                    input.install(reader);
-                    let mut checked = Vec::with_capacity(ordered.len());
-                    for cohort in ordered.chunks(48) {
-                        let ids = cohort
-                            .iter()
-                            .map(|(_, (id, _))| ObjectId::from_bytes(id))
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|_| BackendError::Integrity)?;
-                        options.check()?;
-                        reader.child_packs(&ids);
-                        for (index, (id, parent)) in cohort {
-                            options.check()?;
-                            let visited = visit(reader, policy, id);
-                            options.check()?;
-                            checked.push((*index, (id.clone(), parent.clone(), visited)));
-                        }
-                    }
-                    checked.sort_by_key(|(index, _)| *index);
-                    Ok(checked.into_iter().map(|(_, result)| result).collect())
-                })?);
-                if pending.len() == pipeline.width() {
-                    let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
-                    self.retire(pipeline.receive(ticket)?, label)?;
-                }
-            }
-            for ticket in pending {
-                self.retire(pipeline.receive(ticket)?, label)?;
-            }
-        }
+        Ok(())
     }
 
     fn retire(&mut self, batch: Vec<Checked>, label: &str) -> Result<(), BackendError> {
         let mut reached = Vec::new();
-        for (id, parent, inspected) in &batch {
+        for (_, id, parent, inspected) in &batch {
             self.options.check()?;
             self.coverage.objects += 1;
             match inspected {
@@ -477,13 +534,13 @@ impl Audit<'_, '_> {
         let tx = self.scratch.0.transaction().map_err(sql)?;
         {
             let mut mark = tx
-                .prepare("UPDATE visited SET done=1 WHERE id=?1")
+                .prepare_cached("UPDATE visited SET done=1 WHERE id=?1")
                 .map_err(sql)?;
-            for (id, _, _) in &batch {
+            for (_, id, _, _) in &batch {
                 mark.execute([id]).map_err(sql)?;
             }
             let mut visit = tx
-                .prepare("INSERT OR IGNORE INTO visited(id,parent) VALUES(?1,?2)")
+                .prepare_cached("INSERT OR IGNORE INTO visited(id,parent) VALUES(?1,?2)")
                 .map_err(sql)?;
             for (child, parent) in reached {
                 self.options.check()?;
@@ -496,40 +553,12 @@ impl Audit<'_, '_> {
     }
 }
 
-type Checked = (Vec<u8>, Option<Vec<u8>>, StorageResult<Option<Visited>>);
-
-/// Reads and checks one object as the whole-Store scan does: `None` when
-/// the Store does not hold it; else its children, which are visited even
-/// when its own check failed, and that failure. A failure of its children's
-/// context check that a missing child explains is left to that child.
-fn visit(
-    reader: &Reader<'_>,
-    policy: layerfs_content::ConstructionPolicy,
-    id: &[u8],
-) -> StorageResult<Option<Visited>> {
-    let id = ObjectId::from_bytes(id)?;
-    let Some(location) = reader.location(id)? else {
-        return Ok(None);
-    };
-    let object = admit(reader, policy, id, &location)?;
-    let children = object.references().to_vec();
-    let failed = Timing::disabled("diagnostic.context", |timing| {
-        object.validate_stored_children(reader, policy, timing.child("context"))
-    })
-    .0;
-    let failed = match failed {
-        Ok(()) => None,
-        Err(error) => {
-            let mut missing = false;
-            reader.locations(&children);
-            for child in &children {
-                missing |= reader.location(*child)?.is_none();
-            }
-            (!missing).then_some(StorageError::Content(error))
-        }
-    };
-    Ok(Some((children, failed)))
-}
+type Checked = (
+    u64,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    StorageResult<Option<(Vec<ObjectId>, Option<StorageError>)>>,
+);
 
 /// Admits a namespace object and returns its logical outgoing references.
 pub(in crate::diagnostic) fn children(
@@ -540,43 +569,10 @@ pub(in crate::diagnostic) fn children(
     if !location.role.has_references() {
         return Ok(Vec::new());
     }
-    admit(reader, policy, location.object_id, location).map(|object| object.references().to_vec())
+    batch::admit_verified_one(reader, location.object_id, *location, policy)
+        .map(|object| object.references().to_vec())
 }
-
-fn admit(
-    reader: &Reader<'_>,
-    policy: layerfs_content::ConstructionPolicy,
-    id: ObjectId,
-    location: &layerfs_storage::location::ObjectLocation,
-) -> StorageResult<FinalizedObject> {
-    let canonical = reader.read(id)?;
-    if canonical.len() != location.canonical_length {
-        return Err(StorageError::Integrity("canonical length"));
-    }
-    let scope = if location.role == ObjectRole::FilesystemRoot {
-        FilesystemRoot::decode(&canonical)?.scope()
-    } else {
-        InodeScope::from_object(ObjectId::for_bytes(b"diagnostic-local-grammar"))
-    };
-    Timing::disabled("diagnostic.admit", |timing| {
-        FinalizedObject::admit(
-            id,
-            location.role,
-            canonical,
-            policy,
-            scope,
-            timing.child("admit"),
-        )
-        .map_err(StorageError::from)
-    })
-    .0
-}
-
-/// An object's children and the failure of its own check, if it failed.
-type Visited = (Vec<ObjectId>, Option<StorageError>);
 
 fn sql(_: rusqlite::Error) -> BackendError {
     BackendError::Capacity
 }
-
-use layerfs_content::object::hex::hex;

@@ -8,14 +8,20 @@ pub(super) fn node(canonical: &[u8], reader: &dyn AuthenticatedObjects) -> Conte
     match mapping::decode_node(canonical)? {
         ExtentNode::Leaf { extents, .. } => {
             for extent in extents {
-                let canonical = reader.read_canonical(extent.payload_object_id())?;
-                let payload =
-                    mapping::decode_chunk_payload(codec::decode_bytes_object(&canonical)?)?;
+                let id = extent.payload_object_id();
+                let length = match reader.cached_chunk_payload_len(id) {
+                    Some(length) => length,
+                    None => {
+                        let canonical = reader.read_canonical(id)?;
+                        mapping::decode_chunk_payload(codec::decode_bytes_object(&canonical)?)?
+                            .len()
+                    }
+                };
                 let end = extent
                     .source_offset()
                     .checked_add(extent.logical_length())
                     .ok_or(ContentError::LengthOverflow)?;
-                if u64::from(end) > payload.len() as u64 {
+                if u64::from(end) > length as u64 {
                     return Err(ContentError::InvalidRecord("extent payload slice"));
                 }
             }

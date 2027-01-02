@@ -241,6 +241,32 @@ pub const SAVE_PENDING_BASE_BYTES: usize = 256 * 1024;
 /// object that would cross the bound publishes its base first, as before, so
 /// the bound costs round trips and never storage or correctness.
 pub const SAVE_DEFERRED_BYTES: usize = 1024 * 1024;
+/// Objects of one wave of a project import's Save (`Save::for_import`,
+/// layerfs-project#544) where a read is a round trip
+/// ([`crate::port::PackPersistence::batched_chain_reads`]), in place of
+/// [`BATCH_OBJECT_LIMIT`]: every wave costs a locate and a publication, and a
+/// tree of very small files fills many. So many new files, each with a ring
+/// row, fit one publication of [`TRANSACTION_ROW_LIMIT`] rows. A wave that also
+/// carries many files the wave before held back for their bases takes a second
+/// one. This and the four below cost memory and, for very small files, CPU: a
+/// local database would gain nothing and keeps a Commit's.
+pub const IMPORT_BATCH_OBJECTS: usize = 3_500;
+/// Canonical bytes of such a wave, where a publication could carry more.
+/// PostgreSQL takes a publication in one message up to half as many pack
+/// bytes, which a wave twice as long mostly passes. Files that do not shrink to
+/// half would pass it too and only need more waves, so after a wave of those the
+/// next one has the publication's whole size (`PendingBatch::follow`).
+pub const IMPORT_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// Such a Save, in place of [`SAVE_PENDING_BASE_BYTES`]: with it and
+/// [`IMPORT_DEFERRED_BYTES`] a base is seldom published early for one similar
+/// file.
+pub const IMPORT_PENDING_BASE_BYTES: usize = 8 * 1024 * 1024;
+/// Such a Save, in place of [`SAVE_DEFERRED_BYTES`].
+pub const IMPORT_DEFERRED_BYTES: usize = 8 * 1024 * 1024;
+/// Such a Save, in place of [`SAVE_OWN_PACK_BYTES`]: it has no spill, so it
+/// reads a pack it dropped, the base of a later similar file, back from the
+/// Store.
+pub const IMPORT_OWN_PACK_BYTES: usize = 64 * 1024 * 1024;
 /// Decoded values one pooled reader may retain across one wave.
 ///
 /// Owner: one pooled reader. Bound: this many canonical decoded value bytes. Live

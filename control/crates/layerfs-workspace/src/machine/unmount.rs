@@ -192,17 +192,19 @@ fn unmount_inner(
                     "daemon has not confirmed detach custody",
                 ));
             }
+            // Commands that cannot be read are told of while a Commit still works.
+            layerfs_sandbox::record::exec::listed(&state.directory, Some(&wsid))?;
             // The daemon invalidates any older ticket before granting this
             // one. An admitted detach can never obtain a second ticket.
-            Some(
-                state
-                    .controls
-                    .dial()
-                    .recovery(remaining()?, |control| {
-                        workspace(control).revoke_for_unmount(token)
-                    })?
-                    .map_err(refusal::failure)?,
-            )
+            let ticket = state
+                .controls
+                .dial()
+                .recovery(remaining()?, |control| {
+                    workspace(control).revoke_for_unmount(token)
+                })?
+                .map_err(refusal::failure)?;
+            layerfs_sandbox::exec::settle::settle_mounted(&state.directory, &[&wsid], deadline)?;
+            Some(ticket)
         };
         Some(
             state

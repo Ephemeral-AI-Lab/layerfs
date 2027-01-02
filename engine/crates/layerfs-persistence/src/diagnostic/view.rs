@@ -20,6 +20,7 @@ pub(crate) trait View: Mechanics + HistoryStatements {
         &self,
         ceiling: i64,
         options: Options<'_>,
+        shared: Option<super::shared::SharedContext>,
         run: &mut RunContent<'_>,
     ) -> Result<(), BackendError>;
     fn content(&self) -> &dyn ObjectReads;
@@ -32,7 +33,7 @@ pub(crate) trait View: Mechanics + HistoryStatements {
         loop {
             options.check()?;
             let rows = self.query(
-                "SELECT object_id,pack_id,role,canonical_length FROM object_location
+                "SELECT object_id,pack_id,group_number,record_number,role,canonical_length FROM object_location
                  WHERE blob_length(object_id)=32 AND object_id>?1 ORDER BY object_id LIMIT 4096",
                 vec![Param::Bytes(after)],
             )?;
@@ -52,9 +53,10 @@ impl View for crate::backend::Transaction<'_> {
         &self,
         ceiling: i64,
         options: Options<'_>,
+        shared: Option<super::shared::SharedContext>,
         run: &mut RunContent<'_>,
     ) -> Result<(), BackendError> {
-        local_pipeline(self, ceiling, options, run)
+        local_pipeline(self, ceiling, options, shared, run)
     }
     fn content(&self) -> &dyn ObjectReads {
         self
@@ -80,9 +82,12 @@ impl View for crate::backend::postgresql::session::transaction::Transaction<'_> 
         &self,
         ceiling: i64,
         options: Options<'_>,
+        shared: Option<super::shared::SharedContext>,
         run: &mut RunContent<'_>,
     ) -> Result<(), BackendError> {
-        crate::backend::postgresql::diagnostic::readers::with_readers(self, ceiling, options, run)
+        crate::backend::postgresql::diagnostic::readers::with_readers(
+            self, ceiling, options, shared, run,
+        )
     }
     fn content(&self) -> &dyn ObjectReads {
         self
@@ -93,11 +98,9 @@ impl View for crate::backend::postgresql::session::transaction::Transaction<'_> 
         page: &mut dyn FnMut(Vec<Record>) -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
         options.check()?;
-        // One cursor walks the locators in the order of the unique
-        // `object_location_object_id` key, a page at a time, skipping none.
         self.batch(
             "DECLARE layerfs_verify_inventory NO SCROLL CURSOR FOR
-             SELECT object_id,pack_id,role::bigint,canonical_length::bigint FROM object_location
+             SELECT object_id,pack_id,group_number::bigint,record_number::bigint,role::bigint,canonical_length::bigint FROM object_location
              WHERE octet_length(object_id)=32
              ORDER BY object_id",
         )?;
@@ -117,8 +120,6 @@ impl View for crate::backend::postgresql::session::transaction::Transaction<'_> 
         Ok(self.query("SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname=$1 AND c.relkind IN ('r','p')",vec![Param::Text(name.to_owned())])?.first().ok_or(BackendError::Integrity)?.get::<i64>(0)?!=0)
     }
     fn query(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Record>, BackendError> {
-        // Diagnostic statements use numbered SQLite parameters. PostgreSQL's
-        // schema is checked by Settings and set locally in this transaction.
         let mut sql = sql.to_owned();
         for index in (1..=16).rev() {
             sql = sql.replace(&format!("?{index}"), &format!("${index}"));
@@ -131,10 +132,11 @@ pub(crate) fn local_pipeline(
     view: &dyn View,
     ceiling: i64,
     options: Options<'_>,
+    shared: Option<super::shared::SharedContext>,
     run: &mut RunContent<'_>,
 ) -> Result<(), BackendError> {
     let policy = view.policy().map_err(|_| BackendError::Integrity)?;
-    Pipeline::local(view, policy, ceiling, options, run)
+    Pipeline::local(view, policy, ceiling, options, shared, run)
 }
 
 macro_rules! object_reads {
@@ -165,18 +167,18 @@ macro_rules! object_reads {
 
 object_reads!(
     crate::backend::Transaction<'_>,
-    crate::backend::metadata_locations::diagnostic_rows,
+    crate::backend::sqlite::metadata::locations::diagnostic_rows,
     super::reader::packs_one_at_a_time
 );
+// PostgreSQL diagnostic reads use `ahead = 0` without connection-private
+// HeldBlocks, avoiding unrelated corrupt blocks and 5x16 MiB duplication;
+// decoded values are shared once via `SharedContext.values` (32,768 entries).
 object_reads!(
     crate::backend::postgresql::session::transaction::Transaction<'_>,
     crate::backend::postgresql::metadata::locations::diagnostic_rows,
     crate::backend::postgresql::diagnostic::content::packs
 );
 
-// These markers deliberately distinguish portable BLOB widths from text bytes.
-// SQLite length(TEXT) stops at NUL and counts characters; never use it as a
-// pre-extraction memory guard. PostgreSQL bytea already enforces storage class.
 fn adapt(sql: &str, sqlite: bool) -> String {
     let mut sql = sql.to_owned();
     for (marker, blob) in [("blob_length(", true), ("byte_length(", false)] {

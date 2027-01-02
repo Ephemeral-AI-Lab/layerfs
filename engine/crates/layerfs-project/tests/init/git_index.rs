@@ -4,10 +4,7 @@
 //! of another machine ([`ELSEWHERE`]); the object names are git's own
 //! (`git hash-object`).
 #![cfg(unix)]
-use crate::support::{
-    self, memory_acquisition::MemoryAcquisition, memory_history::MemoryHistory,
-    memory_metadata::MemoryMetadata,
-};
+use crate::support::{self, memory_history::MemoryHistory, memory_metadata::MemoryMetadata};
 use layerfs_content::filesystem::inode_number;
 use layerfs_content::filesystem::root::FilesystemRootId;
 use layerfs_content::filesystem::tree::attribute::read::{read_portable, AttributeReadWork};
@@ -153,11 +150,10 @@ impl Imported {
         let done = fixture.run(&store, &MemoryHistory::default());
         Self { store, done }
     }
-    /// [`Self::new`] over a backing whose files are to lie in `place`.
+    /// [`Self::new`] into a Store in the folder `place`, where copies go.
     fn placed_in(place: PathBuf, fixture: &Fixture) -> Self {
         let store = support::storage(Arc::new(MemoryMetadata::default()));
-        let acquisition = MemoryAcquisition::placed_in(place);
-        let done = fixture.run_with(&store, &MemoryHistory::default(), &acquisition);
+        let done = fixture.run_beside(&store, &MemoryHistory::default(), Some(&place));
         Self { store, done }
     }
     /// The bytes of the file at `path` and its modification time in seconds.
@@ -531,4 +527,34 @@ fn an_index_with_a_checksum_keeps_a_right_one() {
     let after = checksum("06538e46ba54ac3510fc11bd936c63a40551b28a");
     let expected = index(2, &tracked, |entry| shown(entry, 4), &after);
     assert_eq!(imported.file(".git/index").0, expected);
+}
+
+/// A link of a wide folder is compared as any other, whatever order the host
+/// lists the folder in.
+#[test]
+fn a_link_in_a_wide_folder_has_its_entry_filled() {
+    use std::os::unix::fs::MetadataExt;
+    for names in [511, 512, 600] {
+        let fixture = Fixture::new(0);
+        let wide = fixture.source.join("wide");
+        fs::create_dir(&wide).unwrap();
+        for n in 1..names {
+            fs::write(wide.join(format!("n{n:04}")), b"").unwrap();
+        }
+        symlink("same", wide.join("link")).unwrap();
+        let tracked = [entry("wide/link", LINK, SAME, 4)];
+        let git = fixture.source.join(".git/index");
+        write(&git, &index(2, &tracked, elsewhere, &UNCHECKED));
+        let link = fs::symlink_metadata(wide.join("link")).unwrap();
+        let imported = Imported::new(&fixture);
+        let inode = imported.inode("wide/link");
+        let stat = |entry: &Entry| {
+            let mut stat = shown(entry, inode);
+            (stat[0], stat[1]) = (link.mtime() as u32, link.mtime_nsec() as u32);
+            (stat[2], stat[3]) = (stat[0], stat[1]);
+            stat
+        };
+        let file = imported.file(".git/index").0;
+        assert_eq!(file, index(2, &tracked, stat, &UNCHECKED), "{names} names");
+    }
 }

@@ -2,8 +2,8 @@
 //! SQLite file or a PostgreSQL schema.
 use crate::store::InitError;
 use layerfs_persistence::{HistoryProvider, SqliteHandles, StoreSelection};
-use layerfs_storage::port::{acquisition::Acquisition, PackPersistence};
-use std::sync::Arc;
+use layerfs_storage::port::PackPersistence;
+use std::{path::Path, sync::Arc};
 
 /// One writable session on the live Store.
 pub(crate) enum Opened {
@@ -44,13 +44,6 @@ impl Opened {
         }
     }
 
-    pub(crate) fn acquisition(&self) -> &dyn Acquisition {
-        match self {
-            Self::Sqlite(handles) => &handles.acquisition,
-            Self::Postgres(handles) => &handles.acquisition,
-        }
-    }
-
     /// The engine version: SQLite's, or `postgresql <server version>`.
     pub(crate) fn version(&self) -> String {
         match self {
@@ -68,8 +61,15 @@ impl Opened {
     }
 }
 
-/// Creates the new PostgreSQL schema `store` selects, holding no project,
-/// with the acquisition tables projects are added through.
+/// The folder of a Store that is a file; an import must not read it.
+pub(crate) fn file_folder(selection: &StoreSelection) -> Option<&Path> {
+    match selection {
+        StoreSelection::Sqlite(config) => config.path.parent(),
+        StoreSelection::Postgres(_) => None,
+    }
+}
+
+/// Creates the new PostgreSQL schema `store` selects, holding no project.
 pub(crate) fn create_postgresql(
     selection: &StoreSelection,
     policy: layerfs_storage::StoragePolicy,

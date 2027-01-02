@@ -5,7 +5,7 @@
 //! open adds the GC tables, and the position columns with their serial
 //! backfill, to a Store written before them (additive, as on SQLite), and
 //! every other mismatch is refused.
-//! [`PostgresHandles::create`] makes a new empty one with Init's acquisition
+//! [`PostgresHandles::create`] makes a new empty one with the import
 //! tables (#533 step 10b). Projects reach it only by Init; nothing converts
 //! a SQLite Store (step 10c).
 use crate::backend::{
@@ -27,24 +27,20 @@ use layerfs_history::{CatalogId, HistoryCatalogConfig};
 use layerfs_storage::{port::PersistenceError, StoragePolicy};
 use std::sync::Arc;
 
-pub use crate::backend::postgresql::acquisition::PostgresAcquisition;
 pub use crate::backend::postgresql::lane::LaneHold as PostgresLaneHold;
 pub use provider::PostgresStorage;
 
-/// Physical, history and acquisition handles over one PostgreSQL session.
+/// Physical and history handles over one PostgreSQL session.
 pub struct PostgresHandles {
     /// Bounded pack publication/read/allocation port.
     pub storage: Arc<PostgresStorage>,
     /// History authority validated at open.
     pub history: HistoryProvider,
-    /// Init's acquisition working state over the same session. Every unit is
-    /// refused unless the schema was made with the acquisition tables.
-    pub acquisition: PostgresAcquisition,
 }
 
 impl PostgresHandles {
     /// Creates the schema `selection.schema`, which must not exist, holding
-    /// an empty Store with Init's acquisition tables, the frozen `policy`
+    /// an empty Store with the import tables, the frozen `policy`
     /// and the catalog authority `history`, in one transaction; then opens
     /// it writable. An existing schema of that name is refused
     /// (`Refused { status: "schema exists" }`) with nothing written.
@@ -282,7 +278,7 @@ impl PostgresHandles {
                 }
             }
         }
-        let (incarnation, tables) = (checked.incarnation, checked.acquisition);
+        let incarnation = checked.incarnation;
         let binding = checked.binding.clone();
         // Spec §5.2/§10: every write transaction this session runs compares
         // `history_meta.catalog_incarnation` with the generation the open read.
@@ -297,7 +293,6 @@ impl PostgresHandles {
                     binding,
                     _lease: None,
                 }),
-                acquisition: PostgresAcquisition::new(session.clone(), tables),
                 history: HistoryProvider {
                     sqlite_writer: None,
                     engine: Engine::Postgres(session),

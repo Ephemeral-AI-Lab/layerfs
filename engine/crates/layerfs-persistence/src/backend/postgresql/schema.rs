@@ -9,7 +9,7 @@
 //! tables are absent: group-row layouts are SQLite physical choices. A
 //! schema made by [`create`] also has Init's acquisition tables (#533 step
 //! 10b, `acquisition.sql`), recorded in its schema source; one an earlier
-//! release imported from SQLite has none and refuses acquisition. An open
+//! release imported from SQLite has none. An open
 //! migrates nothing: a schema version 2 to 7 Store is refused by name and any
 //! other schema mismatch is `Integrity` (`store upgrade` converts versions 6
 //! and 7).
@@ -183,12 +183,10 @@ pub(crate) fn create(
     Ok(())
 }
 
-/// What an open's check read: the catalog's incarnation, whether the schema
-/// has the acquisition tables, the recorded binding, the frozen policy and
-/// the server's version.
+/// What an open's check read: the catalog's incarnation, the recorded binding,
+/// the frozen policy and the server's version.
 pub(crate) struct Checked {
     pub(crate) incarnation: u64,
-    pub(crate) acquisition: bool,
     pub(crate) binding: Vec<u8>,
     pub(crate) policy: StoragePolicy,
     pub(crate) server_version: String,
@@ -256,7 +254,7 @@ pub(crate) fn check(
         .map_err(|_| BackendError::Unknown)
         .map(|state| matches!(state.client, super::session::driver::Driver::Diagnostic(_)))?;
     let probe = (session.writable && !observational).then(super::session::attempt::nonce);
-    let (row, acquisition) = match check {
+    let row = match check {
         PostgresCheck::Full if observational => diagnostic::row(session)?,
         PostgresCheck::Full => {
             let sql = format!(
@@ -288,7 +286,7 @@ pub(crate) fn check(
             if text(&row, 0)? != source(acquisition) || text(&row, 1)? != definition {
                 return Err(BackendError::Integrity.into());
             }
-            (row, acquisition)
+            row
         }
         PostgresCheck::Light => {
             let sql = light_sql(s, probe.as_deref(), BACKEND_START);
@@ -296,7 +294,7 @@ pub(crate) fn check(
             light_row(single(groups.into_iter().next().unwrap_or_default())?)?
         }
     };
-    checked(row, acquisition, binding, probe)
+    checked(row, binding, probe)
 }
 
 /// The Light check's one statement over schema `s`.
@@ -312,9 +310,9 @@ fn light_sql(s: &str, probe: Option<&str>, start: &str) -> String {
     )
 }
 
-/// The Light check's own columns of `row`: the schema source's length and
-/// the acquisition tables present.
-fn light_row(row: SimpleQueryRow) -> Result<(SimpleQueryRow, bool), PersistenceError> {
+/// Compares the Light check's own columns of `row`, the schema source's length
+/// and the acquisition tables present, and gives `row` back.
+fn light_row(row: SimpleQueryRow) -> Result<SimpleQueryRow, PersistenceError> {
     refuse_pre_2_0(&row, 2)?;
     let acquisition = match int(&row, 1)? {
         0 => false,
@@ -324,7 +322,7 @@ fn light_row(row: SimpleQueryRow) -> Result<(SimpleQueryRow, bool), PersistenceE
     if int(&row, 0)? != source(acquisition).len() as i64 {
         return Err(BackendError::Integrity.into());
     }
-    Ok((row, acquisition))
+    Ok(row)
 }
 
 /// Whether a held session (#819 P-B) serves one more call: the Light check
@@ -344,8 +342,7 @@ pub(crate) fn serves_within(
 ) -> bool {
     let sql = light_sql(schema, None, NO_START);
     client.serves(&sql, timeout, first, |row| {
-        let checked = light_row(row)
-            .and_then(|(row, acquisition)| checked(row, acquisition, Some(binding), None));
+        let checked = light_row(row).and_then(|row| checked(row, Some(binding), None));
         checked.is_ok_and(|checked| same(&checked))
     })
 }
@@ -354,7 +351,6 @@ pub(crate) fn serves_within(
 /// compared with `binding` when given.
 fn checked(
     row: SimpleQueryRow,
-    acquisition: bool,
     binding: Option<&[u8]>,
     probe: Option<String>,
 ) -> Result<Checked, PersistenceError> {
@@ -385,7 +381,6 @@ fn checked(
         .map_err(|_| PersistenceError::Malformed)?;
     Ok(Checked {
         incarnation: incarnation as u64,
-        acquisition,
         binding: recorded,
         policy,
         server_version: text(&row, at + 11)?.to_owned(),

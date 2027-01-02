@@ -79,17 +79,12 @@ struct Start {
 }
 
 impl PinnedSnapshot {
-    /// The exported entry's name when it is a file or symlink: the export
-    /// writes that one entry, named so in staging, and places it as the
-    /// destination. `None` for a folder, which becomes the destination.
-    pub(super) fn entry(&self) -> Option<&[u8]> {
-        (self.start.entry.value.kind != InodeKind::Directory).then(|| {
-            self.start
-                .prefix
-                .rsplit(|b| *b == b'/')
-                .next()
-                .unwrap_or(&[])
-        })
+    /// The name in staging when the exported entry is a file or symlink: the
+    /// export writes that one entry and places it as the destination. Not its
+    /// own name, which can be too long there although the destination fits.
+    /// `None` for a folder, which becomes the destination.
+    pub(super) fn entry(&self) -> Option<&'static [u8]> {
+        (self.start.entry.value.kind != InodeKind::Directory).then_some(b"f")
     }
 }
 
@@ -431,7 +426,7 @@ pub(super) fn stream_snapshot(
     let mut part = Vec::with_capacity(PART_LIMIT.min(256 << 10));
     let mut counts = Counts::default();
     if let Some(name) = pinned.entry() {
-        // one file or symlink: written under its own name in staging
+        // one file or symlink, the only entry in staging
         let leaf = Leaf {
             rel: name,
             value: &start.entry.value,

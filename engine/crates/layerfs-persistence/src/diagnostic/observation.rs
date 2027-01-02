@@ -136,6 +136,21 @@ pub enum Update {
     },
     /// Absolute object count from the Store inventory.
     Objects(u64),
+    /// Content verification totals and cumulative progress (objects, packs, pack bytes).
+    ContentProgress {
+        /// Canonical objects attempted so far.
+        objects: u64,
+        /// Total canonical objects in the Store inventory.
+        objects_total: u64,
+        /// Physical packs audited so far.
+        packs: u64,
+        /// Total physical packs in the Store inventory.
+        packs_total: u64,
+        /// Physical pack bytes audited so far.
+        bytes: u64,
+        /// Total physical pack bytes in the Store inventory.
+        bytes_total: u64,
+    },
     /// Absolute namespace count from historical root qualification.
     Trees(u64),
     /// Absolute live head count from the Store inventory.

@@ -81,7 +81,7 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 | Flavor not `AUTH_NONE`/`AUTH_UNIX`, bad body, or more than 16 groups | `MSG_DENIED` / `AUTH_ERROR` `AUTH_TOOWEAK` | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Unknown program; wrong version | `PROG_UNAVAIL`; `PROG_MISMATCH` 3..3 | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Unknown procedure; bad arguments | `PROC_UNAVAIL`; `GARBAGE_ARGS` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
-| Record over `RECORD_LIMIT` (2 MiB) | Read error; the connection ends | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
+| Record over `RECORD_LIMIT` (2 MiB), or empty non-final fragment | Read error; the connection shuts down | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs), [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 
 `Reader` bounds-checks every read and declared length; `Writer` pads opaque
 data to four bytes. A reply is written as one last fragment.
@@ -423,9 +423,9 @@ or container, where the environment is passed differently.
                on macOS, sync(2) elsewhere), close_files, Commit
  Drain:        on an idle Workspace the same flush alone, on macOS ended after 60 s
                (a status sends it first)
- Unmount:      revoke admission, attempt forced client unmount
-               (umount -f, or umount -f -l on Linux), verify the mount table
-               and settle commands of the revoked generation. Stop the server
+ Unmount:      revoke admission, settle commands of the revoked generation,
+               attempt forced client unmount (umount -f, or umount -f -l on
+               Linux) and verify the mount table. Stop the server
                (inline waits up to drain_wait, otherwise retirement waits),
                revoke the export and close when safe. Not detached: the entry
                keeps its Exported, revoked; unmount:still_mounted.

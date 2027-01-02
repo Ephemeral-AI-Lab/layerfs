@@ -1,8 +1,9 @@
-//! A command that writes to the mount of a daemon that was killed: macOS ends
-//! it only once the mount is gone, whatever signal it gets.
+//! A command and the mount it works in, when the Workspace is closed. One that
+//! writes to the mount of a killed daemon is ended by macOS only once the mount
+//! is gone, whatever signal it gets.
 #![cfg(target_os = "macos")]
 use crate::common::{finish, layerfs, remove_home, run, tempdir, text};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -63,11 +64,12 @@ impl Drop for Place {
     }
 }
 
-/// A Workspace and a command that writes to its mount.
-fn writing() -> (Place, Child) {
+/// A home with Workspace `box:w`, which holds `name.txt`.
+fn mounted() -> Place {
     let place = Place(tempdir("dead-daemon"));
     let source = place.0.join("source");
     std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("name.txt"), "a").unwrap();
     for words in [
         &["home", "init"][..],
         &["store", "create", "a"],
@@ -88,8 +90,13 @@ fn writing() -> (Place, Child) {
         let done = run(&mut layerfs(&place.0, words));
         assert!(done.status.success(), "{words:?}: {}", text(&done.stderr));
     }
-    let mounts = place.mounts();
-    assert_eq!(mounts.len(), 1, "{mounts:?}");
+    assert_eq!(place.mounts().len(), 1, "{:?}", place.mounts());
+    place
+}
+
+/// A Workspace and a command that writes to its mount.
+fn writing() -> (Place, Child) {
+    let place = mounted();
     let write = "exec dd if=/dev/zero of=big bs=1m count=4000";
     let writer = layerfs(&place.0, &["workspace", "exec", "box:w", write])
         .stdout(Stdio::null())
@@ -97,7 +104,7 @@ fn writing() -> (Place, Child) {
         .spawn()
         .unwrap();
     let begun = Instant::now();
-    let big = PathBuf::from(&mounts[0]).join("big");
+    let big = PathBuf::from(&place.mounts()[0]).join("big");
     while !std::fs::metadata(&big).is_ok_and(|file| file.len() > 1 << 25) {
         assert!(begun.elapsed() < SOON, "nothing is written");
         std::thread::sleep(Duration::from_millis(5));
@@ -118,12 +125,20 @@ fn closed(place: &Place, writer: Child, close: &[&str]) -> Option<i32> {
 }
 
 const REMOVE: [&str; 4] = ["sandbox", "remove", "box", "--force"];
+const UNMOUNT: [&str; 3] = ["workspace", "unmount", "box:w"];
 
 #[test]
 fn a_writer_on_a_dead_daemons_mount_does_not_hold_a_forced_remove() {
     let (place, writer) = writing();
     place.kill_daemons();
     closed(&place, writer, &REMOVE);
+}
+
+#[test]
+fn a_writer_on_a_dead_daemons_mount_does_not_hold_an_unmount() {
+    let (place, writer) = writing();
+    place.kill_daemons();
+    closed(&place, writer, &UNMOUNT);
 }
 
 #[test]
@@ -141,9 +156,49 @@ fn a_forced_remove_ends_a_command_before_it_takes_its_mount() {
     assert_eq!(closed(&place, writer, &REMOVE), Some(143));
 }
 
-/// A record that cannot be read: no command is signalled.
+/// Runs for as long as it can, for it takes no `SIGTERM`, and leaves `<at>/bare`
+/// if its mount went before it. A dead mount refuses `opendir` in another way.
+fn watching(at: &Path) -> String {
+    let at = at.display();
+    format!(
+        r#"exec perl -MErrno=ENOENT -MCwd -e '$SIG{{TERM}} = "IGNORE"; $| = 1; my $at = getcwd;
+        open my $runs, ">", "{at}/runs"; while (1) {{ next if -e "$at/name.txt";
+        opendir(my $bare, $at) || $! == ENOENT or next; open my $seen, ">", "{at}/bare"; exit }}'"#
+    )
+}
+
+fn ends_before_its_mount(killed: bool) {
+    let place = mounted();
+    let watch = watching(&place.0);
+    let watcher = layerfs(&place.0, &["workspace", "exec", "box:w", &watch])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let begun = Instant::now();
+    while !place.0.join("runs").exists() {
+        assert!(begun.elapsed() < SOON, "the command does not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if killed {
+        place.kill_daemons();
+    }
+    closed(&place, watcher, &UNMOUNT);
+    assert!(!place.0.join("bare").exists(), "it outlived its mount");
+}
+
 #[test]
-fn a_forced_remove_leaves_the_mount_to_a_command_it_did_not_kill() {
+fn an_unmount_ends_a_command_before_it_takes_its_mount() {
+    ends_before_its_mount(false);
+}
+
+#[test]
+fn an_unmount_ends_a_command_before_it_takes_a_dead_daemons_mount() {
+    ends_before_its_mount(true);
+}
+
+/// A record that cannot be read: no command is signalled.
+fn unread_record_keeps_the_mount(killed: bool, close: &[&str]) {
     let (place, writer) = writing();
     let mounts = place.mounts();
     let sandbox = PathBuf::from(&mounts[0])
@@ -157,10 +212,55 @@ fn a_forced_remove_leaves_the_mount_to_a_command_it_did_not_kill() {
         .unwrap()
         .join("exec-unread.json");
     std::fs::write(&unread, "{}").unwrap();
-    place.kill_daemons();
-    let refused = run(&mut layerfs(&place.0, &REMOVE));
+    if killed {
+        place.kill_daemons();
+    }
+    let refused = run(&mut layerfs(&place.0, close));
     assert!(!refused.status.success(), "{}", text(&refused.stdout));
     assert_eq!(place.mounts(), mounts);
     std::fs::remove_file(unread).unwrap();
-    closed(&place, writer, &REMOVE);
+    if !killed {
+        let status = run(&mut layerfs(
+            &place.0,
+            &["workspace", "status", "box:w", "--detail"],
+        ));
+        let status = text(&status.stdout);
+        assert!(status.contains(r#""state":"ready""#), "{status}");
+    }
+    closed(&place, writer, close);
+}
+
+#[test]
+fn a_forced_remove_leaves_the_mount_to_a_command_it_did_not_kill() {
+    unread_record_keeps_the_mount(true, &REMOVE);
+}
+
+#[test]
+fn an_unmount_leaves_a_dead_daemons_mount_to_a_command_it_did_not_kill() {
+    unread_record_keeps_the_mount(true, &UNMOUNT);
+}
+
+#[test]
+fn an_unmount_that_cannot_read_a_command_leaves_the_workspace_as_it_is() {
+    unread_record_keeps_the_mount(false, &UNMOUNT);
+}
+
+/// The unmount is part of what it ends, and still takes the mount.
+#[test]
+fn a_command_can_unmount_its_own_workspace() {
+    let place = mounted();
+    let unmount = layerfs(&place.0, &UNMOUNT);
+    let words = unmount.get_args().map(|word| word.to_str().unwrap());
+    let root = unmount.get_envs().find(|(name, _)| *name == "LAYERFS_ROOT");
+    let command = format!(
+        "cd / && LAYERFS_CALLER=cargo LAYERFS_ROOT={} {} {}",
+        Path::new(root.unwrap().1.unwrap()).display(),
+        Path::new(unmount.get_program()).display(),
+        words.collect::<Vec<_>>().join(" ")
+    );
+    run(&mut layerfs(
+        &place.0,
+        &["workspace", "exec", "box:w", &command],
+    ));
+    assert_eq!(place.mounts(), Vec::<String>::new());
 }

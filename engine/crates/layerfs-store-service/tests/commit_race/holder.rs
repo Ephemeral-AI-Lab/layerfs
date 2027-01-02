@@ -283,7 +283,7 @@ fn the_calls_that_publish_refuse_once_their_label_is_gone() {
     let storage = Storage::new(handles.storage.clone()).unwrap();
     let request = layerfs_project::InitRequest {
         source: &source,
-        acquisition: &handles.acquisition,
+        store_folder: None,
         stack: created,
         name: HistoryName::new("created").unwrap(),
         scope_seed: [0x47; 32],
