@@ -23,6 +23,7 @@ use crate::merge::plan::codec::{put_entry, Cursor};
 use crate::merge::plan::spill::{
     single, Run, RunReader, RunWriter, ABSORB, BOUND, DROP, LEFT, REVIVE_ALL, SURVIVE,
 };
+use crate::object::inode_leaf::InodeKind;
 
 /// One entry a side deleted and the other, `place`'s, changed.
 fn put_deleted(place: Place, b: &EntryFacts, kept: &EntryFacts) -> Vec<u8> {
@@ -180,15 +181,19 @@ impl Ctx<'_, '_> {
 
     fn deleted_file(&mut self, place: Place, b: EntryFacts, kept: EntryFacts) -> ContentResult<()> {
         let s = kept.serial;
-        let home = self.file_home(place, kept)?;
+        let side = self.side(place);
+        let (home, path) = self.file_decision_home(place, kept)?;
         let (parent, name) = home.clone();
         let named = self.name_in(BASE, parent, &name)?;
         let own = named == Some(s);
-        if place == Place::From && self.marked(REVIVE_ALL, s)? && !own {
+        if place == Place::From
+            && self.marked(REVIVE_ALL, s)?
+            && !own
+            && self.base_place(side, s)?.is_none()
+        {
             // Kept where `from` moved it.
             return Ok(());
         }
-        let path = join(&self.path(self.side(place), parent)?, &name);
         let there = self.instead(place, s, &home, &path)?;
         // A file the other side put at this name of a folder both hold.
         let rival = match there.filter(|(_, there)| !is_directory(Some(there.value))) {
@@ -199,7 +204,6 @@ impl Ctx<'_, '_> {
             // Decided at the name, which `from` changed.
             return Ok(());
         }
-        let side = self.side(place);
         if (rival && own)
             || self
                 .decider
@@ -208,8 +212,60 @@ impl Ctx<'_, '_> {
             self.set_held(s, place)?;
             self.keep_folder(place, parent)?;
             self.settle_name(parent, &name)?;
+            if !(rival && own) && kept.value.namespace_ref_count > 1 {
+                let home_folder = self.kept_as(parent)?;
+                let paths = self.all_paths(side, s)?;
+                for link in paths.iter() {
+                    let (parent_path, link_name) = split(link);
+                    let link_parent = self.at(side, parent_path)?;
+                    let folder = self.kept_as(link_parent)?;
+                    let link_name = PathName::new(link_name)?;
+                    if folder == home_folder && link_name == name {
+                        continue;
+                    }
+                    let other_bound = match place {
+                        Place::From => self.bound(folder, &link_name)?[2],
+                        Place::Into => self.bound(folder, &link_name)?[1],
+                    };
+                    if other_bound.is_none()
+                        && self
+                            .instead(place, s, &(link_parent, link_name.clone()), link)?
+                            .is_none()
+                    {
+                        self.keep_folder(place, link_parent)?;
+                        self.settle_name(link_parent, &link_name)?;
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Where `place`'s side holds and decides a file: when `/.lww` matches any
+    /// hard link of a multi-linked file, the highest-precedence matching link;
+    /// otherwise its base name when still bound there, else its first BFS link.
+    fn file_decision_home(
+        &mut self,
+        place: Place,
+        file: EntryFacts,
+    ) -> ContentResult<((u64, PathName), String)> {
+        let side = self.side(place);
+        if !self.decider.rules.is_empty()
+            && file.value.kind != InodeKind::Directory
+            && file.value.namespace_ref_count > 1
+        {
+            let paths = self.all_paths(side, file.serial)?;
+            if let Some((matched, _)) = self.decider.rules.matching_any(&paths) {
+                let matched = matched.to_owned();
+                let (parent_path, name) = split(&matched);
+                let parent = self.at(side, parent_path)?;
+                let name = PathName::new(name)?;
+                return Ok(((parent, name), matched));
+            }
+        }
+        let home = self.file_home(place, file)?;
+        let path = join(&self.path(side, home.0)?, &home.1);
+        Ok((home, path))
     }
 
     /// Where `place`'s side holds a file: at its base name when it still binds
@@ -249,7 +305,11 @@ impl Ctx<'_, '_> {
             };
             return Ok(there.map(|there| (folder, there)));
         }
-        if path != self.path(BASE, serial)? {
+        if self
+            .resolver
+            .entry(BASE, path)?
+            .is_none_or(|base| base.serial != serial)
+        {
             return Ok(None);
         }
         let Some(there) = self.resolver.entry(other, path)? else {
@@ -270,8 +330,7 @@ impl Ctx<'_, '_> {
         let mut entries = RunReader::new(files, true);
         while let Some(bytes) = entries.next(self.spill)? {
             let (place, b, kept) = read_deleted(bytes)?;
-            let home = self.file_home(place, kept)?;
-            let path = join(&self.path(self.side(place), home.0)?, &home.1);
+            let (home, path) = self.file_decision_home(place, kept)?;
             if self.held(kept.serial)? == Some(place) {
                 self.kept_file(place, &home, &path, b, kept)?;
             } else if !self.made_again(place, &home, &path, b, kept)?
@@ -366,11 +425,17 @@ impl Ctx<'_, '_> {
             Place::From => [was, entry, None],
             Place::Into => [was, None, entry],
         };
+        let lww_path = match entry {
+            Some(entry) if was.is_some_and(|was| was.serial == entry.serial) => {
+                self.rule_path(self.side(place), entry.serial, path)?
+            }
+            _ => path.to_owned(),
+        };
         let ordered = self.by_side(entries);
-        let kept = self.decider.gets(&mut self.resolver, path, ordered)?;
+        let kept = self.decider.gets(&mut self.resolver, &lww_path, ordered)?;
         let other = self.side(place.other());
         if kept.is_some_and(|(kept, rule)| kept == other && rule.is_some()) {
-            self.decide(path, entries)?;
+            self.decide(&lww_path, entries)?;
         }
         Ok(())
     }
@@ -408,7 +473,7 @@ impl Ctx<'_, '_> {
             // Kept against what the other side put there.
             Some(kept.value)
         } else {
-            let [f, i] = [from, !from].map(|here| Some(kept).filter(|_| here));
+            let [f, i] = [from, !from].map(|here| here.then_some(kept));
             let result = self.decide(path, [Some(b), f, i])?;
             let change = Change {
                 serial: s,
@@ -462,10 +527,35 @@ impl Ctx<'_, '_> {
             // Its content did not change.
             return Ok(false);
         }
-        let (folder, name) = (self.kept_as(home.0)?, &home.1);
-        if there.is_none() && self.in_result(folder)? && self.named(folder, name)?.is_none() {
-            self.name_decided(folder, name, None)?;
-            self.settle_name(folder, name)?;
+        if kept.value.namespace_ref_count > 1 {
+            let home_folder = self.kept_as(home.0)?;
+            let paths = self.all_paths(side, kept.serial)?;
+            for link in paths.iter() {
+                let (parent_path, name) = split(link);
+                let parent = self.at(side, parent_path)?;
+                let folder = self.kept_as(parent)?;
+                let name = PathName::new(name)?;
+                if there.is_some() && folder == home_folder && name == home.1 {
+                    continue;
+                }
+                let other_bound = match place {
+                    Place::From => self.bound(folder, &name)?[2],
+                    Place::Into => self.bound(folder, &name)?[1],
+                };
+                if self.in_result(folder)?
+                    && self.named(folder, &name)?.is_none()
+                    && other_bound.is_none()
+                {
+                    self.name_decided(folder, &name, None)?;
+                    self.settle_name(folder, &name)?;
+                }
+            }
+        } else if there.is_none() {
+            let (folder, name) = (self.kept_as(home.0)?, &home.1);
+            if self.in_result(folder)? && self.named(folder, name)?.is_none() {
+                self.name_decided(folder, name, None)?;
+                self.settle_name(folder, name)?;
+            }
         }
         Ok(true)
     }
@@ -527,7 +617,7 @@ impl Ctx<'_, '_> {
             {
                 continue;
             }
-            let path = self.path(self.from, f.serial)?;
+            let path = self.decision_path(self.from, f.serial)?;
             let value = match self.decide(&path, [Some(b), Some(f), None])? {
                 Some(Ok(kept)) => kept.value,
                 Some(Err((_, written))) => written,

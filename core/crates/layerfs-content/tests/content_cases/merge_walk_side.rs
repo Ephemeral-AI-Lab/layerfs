@@ -23,13 +23,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use layerfs_content::compare::{name_from_hints, BindingHints, NamingWork};
+use layerfs_content::compare::{name_from_hints, paths_from_hints, BindingHints, NamingWork};
 use layerfs_content::filesystem::tree::attribute::patch::visit_keys;
 use layerfs_content::filesystem::tree::attribute::{
     build_attribute_tree, decode_attribute_page, emit_value, read_portable, read_value,
     AttributeEntry, AttributeKey, AttributePage, AttributeReadWork, PortableMetadata,
 };
-use layerfs_content::filesystem::tree::entries::{list_directory, locate, TreeTable};
+use layerfs_content::filesystem::tree::entries::{list_directory, locate, locate_all, TreeTable};
 use layerfs_content::filesystem::{scope_for_seed, FilesystemRootId, SymlinkTarget};
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::merge::{
@@ -2975,5 +2975,1092 @@ fn a_lane_that_takes_theirs_whole_checks_the_rules_it_is_given() {
         assert_eq!(taken.root, next);
         let loaded = taken.rules.map(|rules| rules.rules().is_empty());
         assert_eq!(loaded, reloads.then_some(false));
+    }
+}
+
+/// A hard-linked file whose non-first BFS path matches `/.lww` must resolve
+/// consistently by LWW regardless of sibling directory alphabetical order,
+/// both with and without `BindingHints`, across every walk side and the lane
+/// (#1838).
+#[test]
+fn lww_evaluates_every_hard_link_path() {
+    for sibling in ["keep", "zzz"] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        let sibling_path = format!("/{sibling}/a");
+        base.write("/.lww", "ruled/**\n")
+            .mkdir(&format!("/{sibling}"))
+            .mkdir("/ruled")
+            .write(&sibling_path, "base\n")
+            .link(&sibling_path, "/ruled/a");
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours.write(&sibling_path, "ours\n");
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs.write("/ruled/a", "theirs\n");
+        let roots = roots(&pool, &base, &ours, &theirs);
+        let hints = Hints::of(&[&base, &ours, &theirs]);
+
+        for walk in [WalkSide::Ours, WalkSide::Theirs, WalkSide::Smaller] {
+            let unhinted = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+            assert!(
+                unhinted.outcome.conflicts.is_empty(),
+                "sibling={sibling} walk={walk:?} conflicts={:?}",
+                unhinted.outcome.conflicts
+            );
+            assert_eq!(
+                unhinted.outcome.lww.len(),
+                1,
+                "sibling={sibling} walk={walk:?}"
+            );
+            assert_eq!(
+                (
+                    unhinted.outcome.lww[0].path.as_str(),
+                    unhinted.outcome.lww[0].rule.as_str(),
+                    unhinted.outcome.lww[0].kept_ours,
+                ),
+                ("/ruled/a", "ruled/**", false),
+                "sibling={sibling} walk={walk:?}"
+            );
+            let content = held(&pool, unhinted.outcome.root, "/ruled/a");
+            assert!(
+                content
+                    .as_deref()
+                    .is_some_and(|line| line.contains(" \"theirs\\n\"")),
+                "sibling={sibling} walk={walk:?}: {content:?}"
+            );
+            assert_eq!(
+                held(&pool, unhinted.outcome.root, &sibling_path),
+                content,
+                "both hard links share resolved content"
+            );
+        }
+
+        let laned = lane(&pool, roots, &hints, WalkSide::Theirs).expect("lane merge");
+        assert!(laned.hinted, "sibling={sibling} lane stayed hinted");
+        assert!(
+            laned.conflicts.is_empty(),
+            "sibling={sibling} lane conflicts={:?}",
+            laned.conflicts
+        );
+        assert_eq!(laned.lww.len(), 1, "sibling={sibling} lane");
+        assert_eq!(
+            (
+                laned.lww[0].path.as_str(),
+                laned.lww[0].rule.as_str(),
+                laned.lww[0].kept_ours,
+            ),
+            ("/ruled/a", "ruled/**", false),
+            "sibling={sibling} lane"
+        );
+    }
+}
+
+/// Across hard links, the highest-precedence positive rule in `/.lww` wins
+/// regardless of directory order; negation clears only the path it negates.
+#[test]
+fn lww_hard_link_rule_precedence_and_negation() {
+    // Later rule in `/.lww` wins even when an earlier rule matches the first BFS path.
+    for (first_dir, second_dir) in [("a_first", "z_second"), ("z_first", "a_second")] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        let p1 = format!("/{first_dir}/x");
+        let p2 = format!("/{second_dir}/x");
+        base.write("/.lww", &format!("{first_dir}/**\n{second_dir}/**\n"))
+            .mkdir(&format!("/{first_dir}"))
+            .mkdir(&format!("/{second_dir}"))
+            .write(&p1, "base\n")
+            .link(&p1, &p2);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours.write(&p1, "ours\n");
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs.write(&p2, "theirs\n");
+        let roots = roots(&pool, &base, &ours, &theirs);
+        for walk in [WalkSide::Ours, WalkSide::Theirs] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+            assert!(merged.outcome.conflicts.is_empty());
+            assert_eq!(merged.outcome.lww.len(), 1);
+            assert_eq!(
+                (
+                    merged.outcome.lww[0].path.as_str(),
+                    merged.outcome.lww[0].rule.as_str(),
+                    merged.outcome.lww[0].kept_ours,
+                ),
+                (p2.as_str(), format!("{second_dir}/**").as_str(), false)
+            );
+        }
+    }
+
+    // Negation on one link does not hide a positive match on another link;
+    // negating the only matching link restores normal conflict markers.
+    for (rules_text, expect_lww) in [("*\n!keep/**\n", true), ("ruled/**\n!ruled/a\n", false)] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        base.write("/.lww", rules_text)
+            .mkdir("/keep")
+            .mkdir("/ruled")
+            .write("/keep/a", "base\n")
+            .link("/keep/a", "/ruled/a");
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours.write("/keep/a", "ours\n");
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs.write("/ruled/a", "theirs\n");
+        let roots = roots(&pool, &base, &ours, &theirs);
+        for walk in [WalkSide::Ours, WalkSide::Theirs] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+            if expect_lww {
+                assert!(merged.outcome.conflicts.is_empty(), "{rules_text:?}");
+                assert_eq!(merged.outcome.lww.len(), 1, "{rules_text:?}");
+                assert_eq!(merged.outcome.lww[0].path, "/ruled/a");
+            } else {
+                assert!(merged.outcome.lww.is_empty(), "{rules_text:?}");
+                assert_eq!(
+                    conflict_kinds(&merged),
+                    vec![("/keep/a", ConflictKind::Content)]
+                );
+            }
+        }
+    }
+}
+
+/// Modify-vs-delete on a hard-linked file evaluates `/.lww` across every link,
+/// both when deletion wins and when modification wins, including inside
+/// deleted folders that survive for sibling edits (#1838).
+#[test]
+fn lww_hard_link_modify_delete() {
+    for sibling in ["keep", "zzz"] {
+        for (edit_clock, del_clock, expect_deleted) in
+            [(2_000_000, 3_000_000, true), (4_000_000, 3_000_000, false)]
+        {
+            for swap in [false, true] {
+                let pool = Pool::default();
+                let mut base = Model::new();
+                let sibling_path = format!("/{sibling}/a");
+                base.write("/.lww", "ruled/**\n")
+                    .mkdir(&format!("/{sibling}"))
+                    .mkdir("/ruled")
+                    .write(&sibling_path, "base\n")
+                    .link(&sibling_path, "/ruled/a");
+                let (mut ours, mut theirs) = if !swap {
+                    let mut o = base.fork(10_000, edit_clock);
+                    o.write(&sibling_path, "edited\n");
+                    let mut t = base.fork(20_000, del_clock);
+                    t.rm(&sibling_path).rm("/ruled/a");
+                    (o, t)
+                } else {
+                    let mut o = base.fork(10_000, del_clock);
+                    o.rm(&sibling_path).rm("/ruled/a");
+                    let mut t = base.fork(20_000, edit_clock);
+                    t.write(&sibling_path, "edited\n");
+                    (o, t)
+                };
+                // Touch folders so deletion mtime reflects `del_clock`.
+                if !swap {
+                    theirs.touch("/ruled").touch(&format!("/{sibling}"));
+                } else {
+                    ours.touch("/ruled").touch(&format!("/{sibling}"));
+                }
+                let roots = roots(&pool, &base, &ours, &theirs);
+                let hints = Hints::of(&[&base, &ours, &theirs]);
+                let walk_ours = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("ours");
+                let walk_theirs =
+                    merge(&pool, roots, WalkSide::Theirs, RulesFrom::Ours).expect("theirs");
+                let laned = lane(&pool, roots, &hints, WalkSide::Theirs).expect("lane");
+                assert_eq!(
+                    logical(&pool, &walk_ours),
+                    logical(&pool, &walk_theirs),
+                    "sibling={sibling} edit={edit_clock} del={del_clock} swap={swap}"
+                );
+                assert_eq!(
+                    dump(&pool, laned.root),
+                    dump(&pool, walk_ours.outcome.root),
+                    "lane tree mismatch sibling={sibling} edit={edit_clock} del={del_clock} swap={swap}"
+                );
+                assert_eq!(laned.lww, walk_ours.outcome.lww);
+                assert_eq!(laned.conflicts, walk_ours.outcome.conflicts);
+                assert!(
+                    walk_ours.outcome.conflicts.is_empty(),
+                    "sibling={sibling} edit={edit_clock} del={del_clock} swap={swap} conflicts={:?}",
+                    walk_ours.outcome.conflicts
+                );
+                assert_eq!(walk_ours.outcome.lww.len(), 1);
+                assert_eq!(
+                    (
+                        walk_ours.outcome.lww[0].path.as_str(),
+                        walk_ours.outcome.lww[0].rule.as_str(),
+                        walk_ours.outcome.lww[0].deleted,
+                    ),
+                    ("/ruled/a", "ruled/**", expect_deleted)
+                );
+                if expect_deleted {
+                    assert!(held(&pool, walk_ours.outcome.root, &sibling_path).is_none());
+                    assert!(held(&pool, walk_ours.outcome.root, "/ruled/a").is_none());
+                } else {
+                    for p in [&sibling_path, "/ruled/a"] {
+                        let present = held(&pool, walk_ours.outcome.root, p);
+                        assert!(
+                            present
+                                .as_deref()
+                                .is_some_and(|line| line.contains(" \"edited\\n\"")),
+                            "sibling={sibling} swap={swap} path={p}: {present:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Both parent directories deleted on one side while surviving for sibling
+    // files: LWW deletion must clear every link of the ruled-out inode.
+    for sibling in ["keep", "zzz"] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        let sdir = format!("/{sibling}");
+        let spath = format!("{sdir}/a");
+        base.write("/.lww", "ruled/**\n")
+            .mkdir(&sdir)
+            .mkdir("/ruled")
+            .write(&spath, "base\n")
+            .link(&spath, "/ruled/a")
+            .write(&format!("{sdir}/stay"), "s0\n")
+            .write("/ruled/stay", "r0\n");
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours.write(&spath, "edited\n")
+            .write(&format!("{sdir}/stay"), "s1\n")
+            .write("/ruled/stay", "r1\n");
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs
+            .rm(&spath)
+            .rm(&format!("{sdir}/stay"))
+            .rm(&sdir)
+            .rm("/ruled/a")
+            .rm("/ruled/stay")
+            .rm("/ruled")
+            .touch("/");
+        let roots = roots(&pool, &base, &ours, &theirs);
+        let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+        assert!(merged
+            .outcome
+            .lww
+            .iter()
+            .any(|d| d.path == "/ruled/a" && d.deleted));
+        assert!(held(&pool, merged.outcome.root, &spath).is_none());
+        assert!(held(&pool, merged.outcome.root, "/ruled/a").is_none());
+    }
+}
+
+/// Randomized property test: across random hard-link topologies, directory
+/// depths, `/.lww` rule sets (including negations), hints/no-hints, and
+/// `WalkSide::Ours`/`WalkSide::Theirs`, `/.lww` resolution is invariant to
+/// sibling directory alphabetical ordering and matches the multi-link oracle
+/// (#1838).
+#[test]
+fn lww_hard_link_random_topologies_are_order_invariant() {
+    let mut rng = Random(0x1838_u64.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let dir_tags = ["alpha", "beta", "gamma", "delta", "eps"];
+    let file_names = ["a.txt", "b.gen", "c.bin", "d.log"];
+
+    for trial in 0..60 {
+        let link_count = 2 + rng.below(4); // 2..=5 hard links
+        let mut raw_specs = Vec::new();
+        let mut used = BTreeSet::new();
+        while raw_specs.len() < link_count {
+            let depth = 1 + rng.below(3);
+            let mut comps = Vec::with_capacity(depth);
+            for _ in 0..depth {
+                comps.push(dir_tags[rng.below(dir_tags.len())]);
+            }
+            let fname = file_names[rng.below(file_names.len())];
+            let key = (comps.clone(), fname);
+            if used.insert(key.clone()) {
+                raw_specs.push(key);
+            }
+        }
+
+        // Build random /.lww rules referencing a subset of tags/extensions, plus negations.
+        let mut rule_lines = Vec::new();
+        let rule_count = 1 + rng.below(4);
+        for _ in 0..rule_count {
+            let neg = if rng.below(4) == 0 { "!" } else { "" };
+            let pat = match rng.below(3) {
+                0 => format!("{neg}{}/**", dir_tags[rng.below(dir_tags.len())]),
+                1 => format!("{neg}**/{}", file_names[rng.below(file_names.len())]),
+                _ => format!("{neg}**/{}/**", dir_tags[rng.below(dir_tags.len())]),
+            };
+            rule_lines.push(pat);
+        }
+        let lww_text = format!("{}\n", rule_lines.join("\n"));
+        let parsed_rules = layerfs_content::merge::Rules::of(&rule_lines);
+
+        let ours_clock = 2_000_000 + (rng.below(3) as i64) * 100;
+        let theirs_clock = 2_000_000 + (rng.below(3) as i64) * 100;
+        let modify_delete = rng.below(4) == 0;
+
+        // Run each topology twice: with an unrelated sibling directory prefixed
+        // with "aa_" (sorts first) vs "zz_" (sorts last), and verify identical
+        // LWW resolution and content winner.
+        let mut summary_pair = Vec::new();
+        for unrelated_prefix in ["aa_", "zz_"] {
+            let pool = Pool::default();
+            let mut base = Model::new();
+            base.write("/.lww", &lww_text);
+
+            let mut link_paths = Vec::new();
+            let mut created_dirs = BTreeSet::<String>::new();
+            let mut ensure_dir = |model: &mut Model, comps: &[String]| {
+                let mut cur = String::new();
+                for c in comps {
+                    cur.push('/');
+                    cur.push_str(c);
+                    if created_dirs.insert(cur.clone()) {
+                        model.mkdir(&cur);
+                    }
+                }
+                cur
+            };
+
+            // Add an extra non-matching hard link whose top directory flips sort order.
+            let extra_dir = format!("{unrelated_prefix}unmatched");
+            let extra_parent = ensure_dir(&mut base, std::slice::from_ref(&extra_dir));
+            let extra_path = format!("{extra_parent}/unmatched.keep");
+            base.write(&extra_path, "base\n");
+            link_paths.push(extra_path.clone());
+
+            for (comps, fname) in &raw_specs {
+                let owned: Vec<String> = comps.iter().map(|s| (*s).to_owned()).collect();
+                let parent = ensure_dir(&mut base, &owned);
+                let full = format!("{parent}/{fname}");
+                base.link(&extra_path, &full);
+                link_paths.push(full);
+            }
+
+            // Sort link_paths in exact BFS order for oracle check.
+            fn bfs_key(p: &str) -> (usize, Vec<&str>) {
+                let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+                (parts.len(), parts)
+            }
+            link_paths.sort_by(|a, b| bfs_key(a).cmp(&bfs_key(b)));
+
+            let mut ours = base.fork(10_000, ours_clock);
+            ours.write(&extra_path, "ours\n");
+            ours.node(&extra_path).mtime = ours_clock;
+            let mut theirs = base.fork(20_000, theirs_clock);
+            if modify_delete {
+                for p in &link_paths {
+                    theirs.rm(p);
+                }
+                for d in &created_dirs {
+                    theirs.node(d).mtime = theirs_clock;
+                }
+                theirs.node("/").mtime = theirs_clock;
+            } else {
+                theirs.write(&extra_path, "theirs\n");
+                theirs.node(&extra_path).mtime = theirs_clock;
+            }
+
+            let roots = roots(&pool, &base, &ours, &theirs);
+            let serial = ours.get(&extra_path);
+
+            // Verify locate_all and paths_from_hints agree identically on BFS path list.
+            let ours_tree = TreeTable::open(&pool, roots[1]).expect("ours tree");
+            let located = locate_all(
+                &pool,
+                &ours_tree,
+                serial,
+                link_paths.len() as u64,
+                usize::MAX,
+            )
+            .expect("locate_all");
+            assert_eq!(located, link_paths, "trial={trial} locate_all mismatch");
+            let hints = Hints::of(&[&base, &ours, &theirs]);
+            let mut naming = NamingWork::default();
+            let hinted_paths = paths_from_hints(&pool, &hints, &ours_tree, serial, &mut naming)
+                .expect("paths_from_hints")
+                .expect("complete hints");
+            assert_eq!(
+                hinted_paths, link_paths,
+                "trial={trial} paths_from_hints mismatch"
+            );
+
+            let walk_ours = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("ours");
+            let walk_theirs =
+                merge(&pool, roots, WalkSide::Theirs, RulesFrom::Ours).expect("theirs");
+            assert_eq!(
+                logical(&pool, &walk_ours),
+                logical(&pool, &walk_theirs),
+                "trial={trial} prefix={unrelated_prefix} walk-side mismatch"
+            );
+
+            // Check against independent multi-link oracle.
+            let expected_match = parsed_rules.matching_any(&link_paths);
+            match expected_match {
+                Some((exp_path, exp_rule)) => {
+                    assert!(
+                        walk_ours.outcome.conflicts.is_empty(),
+                        "trial={trial} expected LWW at {exp_path}, got conflicts {:?}",
+                        walk_ours.outcome.conflicts
+                    );
+                    assert_eq!(walk_ours.outcome.lww.len(), 1, "trial={trial}");
+                    assert_eq!(
+                        (
+                            walk_ours.outcome.lww[0].path.as_str(),
+                            walk_ours.outcome.lww[0].rule.as_str(),
+                        ),
+                        (exp_path, exp_rule.pattern.as_str()),
+                        "trial={trial}"
+                    );
+                }
+                None => {
+                    assert!(
+                        walk_ours.outcome.lww.is_empty(),
+                        "trial={trial} expected conflict, got lww {:?}",
+                        walk_ours.outcome.lww
+                    );
+                    assert_eq!(
+                        walk_ours.outcome.conflicts.len(),
+                        1,
+                        "trial={trial} expected 1 conflict"
+                    );
+                }
+            }
+
+            // Also verify lane merge with complete hints matches when both sides hold the file.
+            if !modify_delete {
+                let laned = lane(&pool, roots, &hints, WalkSide::Theirs).expect("lane");
+                assert!(laned.hinted, "trial={trial} lane stayed hinted");
+                assert_eq!(
+                    laned.lww, walk_ours.outcome.lww,
+                    "trial={trial} lane lww differs from unhinted"
+                );
+                assert_eq!(
+                    laned.conflicts.len(),
+                    walk_ours.outcome.conflicts.len(),
+                    "trial={trial} lane conflicts differ"
+                );
+            }
+
+            let lww_sig: Vec<(String, String, bool, bool)> = walk_ours
+                .outcome
+                .lww
+                .iter()
+                .map(|d| (d.path.clone(), d.rule.clone(), d.kept_ours, d.deleted))
+                .collect();
+            let conflict_kinds: Vec<ConflictKind> =
+                walk_ours.outcome.conflicts.iter().map(|c| c.kind).collect();
+            summary_pair.push((lww_sig, conflict_kinds));
+        }
+
+        assert_eq!(
+            summary_pair[0], summary_pair[1],
+            "trial={trial} outcome flipped when unrelated sibling prefix changed"
+        );
+    }
+}
+
+/// When `ruled_out` clears links of a multi-linked inode whose parent folder
+/// absorbed a recreated directory from the other side, any rival directory
+/// (empty or non-empty) at the ruled link must be preserved intact (#1838).
+#[test]
+fn lww_hard_link_ruled_out_absorbed_folder_preserves_other_dir() {
+    for with_child in [false, true] {
+        for swap in [false, true] {
+            let pool = Pool::default();
+            let mut base = Model::new();
+            base.write("/.lww", "ruled/a\n")
+                .mkdir("/keep")
+                .mkdir("/ruled")
+                .write("/keep/a", "base\n")
+                .link("/keep/a", "/ruled/a")
+                .write("/ruled/stay", "r0\n");
+
+            let make_recreated = |mut m: Model| {
+                m.rm("/keep/a")
+                    .rm("/ruled/a")
+                    .rm("/ruled/stay")
+                    .rm("/ruled")
+                    .mkdir("/ruled")
+                    .mkdir("/ruled/a");
+                if with_child {
+                    m.write("/ruled/a/precious.txt", "precious\n");
+                }
+                m.node("/keep").mtime = 3_000_000;
+                m.node("/ruled").mtime = 3_000_000;
+                m.node("/ruled/a").mtime = 3_000_000;
+                m
+            };
+            let make_edited = |mut m: Model| {
+                m.write("/keep/a", "edited\n").write("/ruled/stay", "r1\n");
+                m.node("/keep/a").mtime = 2_000_000;
+                m
+            };
+
+            let (ours, theirs) = if !swap {
+                (
+                    make_recreated(base.fork(10_000, 3_000_000)),
+                    make_edited(base.fork(20_000, 2_000_000)),
+                )
+            } else {
+                (
+                    make_edited(base.fork(10_000, 2_000_000)),
+                    make_recreated(base.fork(20_000, 3_000_000)),
+                )
+            };
+
+            let roots = roots(&pool, &base, &ours, &theirs);
+            let walk_ours = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours)
+                .expect("absorbed folder merge must not fail");
+            let walk_theirs = merge(&pool, roots, WalkSide::Theirs, RulesFrom::Ours)
+                .expect("absorbed folder merge theirs must not fail");
+            assert_eq!(
+                logical(&pool, &walk_ours),
+                logical(&pool, &walk_theirs),
+                "with_child={with_child} swap={swap}"
+            );
+            assert!(
+                walk_ours
+                    .outcome
+                    .conflicts
+                    .iter()
+                    .all(|c| c.path == "/ruled/stay"),
+                "with_child={with_child} swap={swap} unexpected conflicts={:?}",
+                walk_ours.outcome.conflicts
+            );
+            assert_eq!(walk_ours.outcome.lww.len(), 1);
+            assert_eq!(
+                (
+                    walk_ours.outcome.lww[0].path.as_str(),
+                    walk_ours.outcome.lww[0].kept_ours,
+                    walk_ours.outcome.lww[0].deleted,
+                ),
+                ("/ruled/a", !swap, false),
+                "with_child={with_child} swap={swap}"
+            );
+            assert!(held(&pool, walk_ours.outcome.root, "/keep/a").is_none());
+            if with_child {
+                assert!(
+                    held(&pool, walk_ours.outcome.root, "/ruled/a/precious.txt").is_some(),
+                    "with_child={with_child} swap={swap} lost /ruled/a/precious.txt"
+                );
+            } else {
+                assert!(
+                    held(&pool, walk_ours.outcome.root, "/ruled/a").is_some(),
+                    "with_child={with_child} swap={swap} silently deleted empty /ruled/a"
+                );
+            }
+        }
+    }
+}
+
+/// When one side edits a multi-linked file and the other deletes the unmatched
+/// link while replacing the LWW-matched link with a rival file, `WalkSide::Ours`,
+/// `WalkSide::Theirs`, and the publication lane must agree identically with a
+/// single accurate `LwwDecision` (`deleted: false`) regardless of sibling order
+/// (#1838).
+#[test]
+fn lww_hard_link_rival_at_matched_link() {
+    for sibling in ["keep", "zzz"] {
+        for (edit_clock, rival_clock, edit_wins) in
+            [(2_000_000, 3_000_000, false), (4_000_000, 3_000_000, true)]
+        {
+            let pool = Pool::default();
+            let mut base = Model::new();
+            let sp = format!("/{sibling}/a");
+            base.write("/.lww", "ruled/**\n")
+                .mkdir(&format!("/{sibling}"))
+                .mkdir("/ruled")
+                .write(&sp, "base\n")
+                .link(&sp, "/ruled/a");
+
+            let mut ours = base.fork(10_000, edit_clock);
+            ours.write(&sp, "ours_edit\n");
+            ours.node(&sp).mtime = edit_clock;
+
+            let mut theirs = base.fork(20_000, rival_clock);
+            theirs
+                .rm(&sp)
+                .rm("/ruled/a")
+                .write("/ruled/a", "theirs_rival\n");
+            theirs.node(&format!("/{sibling}")).mtime = rival_clock;
+            theirs.node("/ruled/a").mtime = rival_clock;
+
+            let roots = roots(&pool, &base, &ours, &theirs);
+            let hints = Hints::of(&[&base, &ours, &theirs]);
+            let walk_ours = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("ours");
+            let walk_theirs =
+                merge(&pool, roots, WalkSide::Theirs, RulesFrom::Ours).expect("theirs");
+            let laned = lane(&pool, roots, &hints, WalkSide::Theirs).expect("lane");
+
+            assert_eq!(logical(&pool, &walk_ours), logical(&pool, &walk_theirs));
+            assert_eq!(
+                dump(&pool, laned.root),
+                dump(&pool, walk_ours.outcome.root),
+                "sibling={sibling} edit_wins={edit_wins} lane root mismatch"
+            );
+            assert_eq!(laned.lww, walk_ours.outcome.lww);
+            assert_eq!(laned.conflicts, walk_ours.outcome.conflicts);
+            assert!(walk_ours.outcome.conflicts.is_empty());
+            assert_eq!(walk_ours.outcome.lww.len(), 1);
+            assert_eq!(
+                (
+                    walk_ours.outcome.lww[0].path.as_str(),
+                    walk_ours.outcome.lww[0].kept_ours,
+                    walk_ours.outcome.lww[0].deleted,
+                ),
+                ("/ruled/a", edit_wins, false)
+            );
+            assert!(held(&pool, walk_ours.outcome.root, &sp).is_none());
+            let expected_body = if edit_wins {
+                " \"ours_edit\\n\""
+            } else {
+                " \"theirs_rival\\n\""
+            };
+            let ruled = held(&pool, walk_ours.outcome.root, "/ruled/a");
+            assert!(
+                ruled
+                    .as_deref()
+                    .is_some_and(|line| line.contains(expected_body)),
+                "sibling={sibling} edit_wins={edit_wins} ruled={ruled:?}"
+            );
+        }
+    }
+}
+
+/// Rival file at an unmatched link (both in-place replacement and deleted-then-
+/// remade parent folder) must be invariant to sibling directory alphabetical
+/// order and agree across `WalkSide::Ours`, `WalkSide::Theirs`, `lane`, and
+/// mirrored sides (#1838).
+#[test]
+fn lww_hard_link_rival_at_unmatched_link_order_invariant() {
+    // 1. In-place rival at /<sib>/a + delete at /ruled/a, both directions & clocks.
+    for (edit_clock, rival_clock, edit_wins) in
+        [(2_000_000, 3_000_000, false), (4_000_000, 3_000_000, true)]
+    {
+        for swap in [false, true] {
+            let mut sigs = Vec::new();
+            for sibling in ["keep", "zzz"] {
+                let pool = Pool::default();
+                let mut base = Model::new();
+                let sp = format!("/{sibling}/a");
+                base.write("/.lww", "ruled/**\n")
+                    .mkdir(&format!("/{sibling}"))
+                    .mkdir("/ruled")
+                    .write(&sp, "base\n")
+                    .link(&sp, "/ruled/a");
+
+                let make_edit = |mut m: Model| {
+                    m.write(&sp, "edited\n");
+                    m.node(&sp).mtime = edit_clock;
+                    m
+                };
+                let make_rival = |mut m: Model| {
+                    m.rm("/ruled/a").rm(&sp).write(&sp, "rival\n");
+                    m.node("/ruled").mtime = rival_clock;
+                    m.node(&sp).mtime = rival_clock;
+                    m
+                };
+                let (ours, theirs) = if !swap {
+                    (
+                        make_edit(base.fork(10_000, edit_clock)),
+                        make_rival(base.fork(20_000, rival_clock)),
+                    )
+                } else {
+                    (
+                        make_rival(base.fork(10_000, rival_clock)),
+                        make_edit(base.fork(20_000, edit_clock)),
+                    )
+                };
+
+                let roots = roots(&pool, &base, &ours, &theirs);
+                let hints = Hints::of(&[&base, &ours, &theirs]);
+                let walk_ours = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("ours");
+                let walk_theirs =
+                    merge(&pool, roots, WalkSide::Theirs, RulesFrom::Ours).expect("theirs");
+                let laned = lane(&pool, roots, &hints, WalkSide::Theirs).expect("lane");
+
+                assert_eq!(logical(&pool, &walk_ours), logical(&pool, &walk_theirs));
+                assert_eq!(
+                    dump(&pool, laned.root),
+                    dump(&pool, walk_ours.outcome.root),
+                    "sibling={sibling} swap={swap} edit_wins={edit_wins} lane mismatch"
+                );
+                assert_eq!(laned.lww, walk_ours.outcome.lww);
+                assert_eq!(laned.conflicts, walk_ours.outcome.conflicts);
+                assert!(walk_ours.outcome.conflicts.is_empty());
+                assert_eq!(walk_ours.outcome.lww.len(), 1);
+                assert_eq!(
+                    (
+                        walk_ours.outcome.lww[0].path.as_str(),
+                        walk_ours.outcome.lww[0].deleted,
+                    ),
+                    ("/ruled/a", !edit_wins)
+                );
+                assert!(held(&pool, walk_ours.outcome.root, &sp)
+                    .as_deref()
+                    .is_some_and(|line| line.contains(" \"rival\\n\"")));
+                assert_eq!(
+                    held(&pool, walk_ours.outcome.root, "/ruled/a").is_some(),
+                    edit_wins
+                );
+                sigs.push((
+                    walk_ours.outcome.conflicts.len(),
+                    walk_ours.outcome.lww.clone(),
+                ));
+            }
+            assert_eq!(
+                sigs[0], sigs[1],
+                "swap={swap} edit_wins={edit_wins} sibling order flipped"
+            );
+        }
+    }
+
+    // 2. Deleted & remade parent folders (`made_again`): remaking /<sib>/a vs
+    //    remaking /ruled/a must both be sibling-order invariant.
+    for remake_ruled in [false, true] {
+        let mut sigs = Vec::new();
+        for sibling in ["keep", "zzz"] {
+            let pool = Pool::default();
+            let mut base = Model::new();
+            let sdir = format!("/{sibling}");
+            let sp = format!("{sdir}/a");
+            base.write("/.lww", "ruled/**\n")
+                .mkdir(&sdir)
+                .mkdir("/ruled")
+                .write(&sp, "base\n")
+                .link(&sp, "/ruled/a");
+            let mut ours = base.fork(10_000, 2_000_000);
+            ours.write(&sp, "ours\n");
+            ours.node(&sp).mtime = 2_000_000;
+            let mut theirs = base.fork(20_000, 3_000_000);
+            theirs.rm(&sp).rm(&sdir).rm("/ruled/a").rm("/ruled");
+            if remake_ruled {
+                theirs.mkdir("/ruled").write("/ruled/a", "theirs_remade\n");
+                theirs.node("/ruled/a").mtime = 3_000_000;
+            } else {
+                theirs.mkdir(&sdir).write(&sp, "theirs_remade\n");
+                theirs.node(&sp).mtime = 3_000_000;
+            }
+            theirs.node("/").mtime = 3_000_000;
+
+            let roots = roots(&pool, &base, &ours, &theirs);
+            let walk_ours = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("ours");
+            let walk_theirs =
+                merge(&pool, roots, WalkSide::Theirs, RulesFrom::Ours).expect("theirs");
+            assert_eq!(logical(&pool, &walk_ours), logical(&pool, &walk_theirs));
+            assert!(
+                walk_ours.outcome.conflicts.is_empty(),
+                "remake_ruled={remake_ruled} sibling={sibling} conflicts={:?}",
+                walk_ours.outcome.conflicts
+            );
+            assert_eq!(walk_ours.outcome.lww.len(), 1);
+            assert_eq!(
+                (
+                    walk_ours.outcome.lww[0].path.as_str(),
+                    walk_ours.outcome.lww[0].kept_ours,
+                    walk_ours.outcome.lww[0].deleted,
+                ),
+                ("/ruled/a", false, !remake_ruled)
+            );
+            sigs.push(walk_ours.outcome.lww.clone());
+        }
+        assert_eq!(sigs[0], sigs[1], "remake_ruled={remake_ruled}");
+    }
+}
+
+/// Per-name replacement (`was != now`) where the replacement inode is also
+/// hard-linked to a surviving path elsewhere must evaluate `/.lww` at the
+/// replaced entry name across `changed_names`, `gone_file`, `rivals::firm`, and
+/// `names::collide`, never reading an unrelated parent's mtime or reporting
+/// `deleted: true` for the surviving link (#1838).
+#[test]
+fn lww_hard_link_replaced_inode_in_deleted_folder_consistency() {
+    for (lww_rule, expect_lww) in [("ruled/**\n", false), ("keep/**\n", true)] {
+        // (a) Deleted folder with no other edits (`changed_names` / `gone_file`).
+        {
+            let pool = Pool::default();
+            let mut base = Model::new();
+            base.write("/.lww", lww_rule)
+                .mkdir("/keep")
+                .mkdir("/ruled")
+                .write("/keep/a", "base\n");
+            let mut ours = base.fork(10_000, 2_000_000);
+            ours.rm("/keep/a")
+                .write("/keep/a", "ours_new\n")
+                .link("/keep/a", "/ruled/a");
+            ours.node("/keep/a").mtime = 2_000_000;
+            let mut theirs = base.fork(20_000, 3_000_000);
+            theirs.rm("/keep/a").rm("/keep");
+            theirs.node("/").mtime = 3_000_000;
+            theirs.node("/ruled").mtime = 3_000_000;
+
+            let roots = roots(&pool, &base, &ours, &theirs);
+            let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+            assert!(held(&pool, merged.outcome.root, "/ruled/a")
+                .as_deref()
+                .is_some_and(|line| line.contains(" \"ours_new\\n\"")));
+            for d in &merged.outcome.lww {
+                if d.deleted {
+                    assert!(
+                        held(&pool, merged.outcome.root, &d.path).is_none(),
+                        "rule={lww_rule:?} reported deleted=true for surviving path {}",
+                        d.path
+                    );
+                }
+            }
+            if expect_lww {
+                assert!(merged.outcome.conflicts.is_empty());
+                assert_eq!(merged.outcome.lww.len(), 1);
+                assert_eq!(
+                    (
+                        merged.outcome.lww[0].path.as_str(),
+                        merged.outcome.lww[0].deleted,
+                    ),
+                    ("/keep/a", true)
+                );
+                assert!(held(&pool, merged.outcome.root, "/keep/a").is_none());
+            } else {
+                assert!(merged.outcome.lww.is_empty());
+                assert_eq!(
+                    conflict_kinds(&merged),
+                    vec![("/keep/a", ConflictKind::ModifyDelete)]
+                );
+            }
+        }
+
+        // (b) Deleted folder surviving for a sibling edit (`names::collide`).
+        {
+            let pool = Pool::default();
+            let mut base = Model::new();
+            base.write("/.lww", lww_rule)
+                .mkdir("/keep")
+                .mkdir("/ruled")
+                .write("/keep/a", "base\n")
+                .write("/keep/stay", "s0\n");
+            let mut ours = base.fork(10_000, 2_000_000);
+            ours.rm("/keep/a")
+                .write("/keep/a", "ours_new\n")
+                .link("/keep/a", "/ruled/a")
+                .write("/keep/stay", "s1\n");
+            ours.node("/keep/a").mtime = 2_000_000;
+            let mut theirs = base.fork(20_000, 3_000_000);
+            theirs.rm("/keep/a").rm("/keep/stay").rm("/keep");
+            theirs.node("/").mtime = 3_000_000;
+            theirs.node("/ruled").mtime = 3_000_000;
+
+            let roots = roots(&pool, &base, &ours, &theirs);
+            let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+            assert!(held(&pool, merged.outcome.root, "/ruled/a").is_some());
+            if expect_lww {
+                assert!(
+                    merged.outcome.conflicts.iter().all(|c| c.path != "/keep/a"),
+                    "rule={lww_rule:?} conflicts={:?}",
+                    merged.outcome.conflicts
+                );
+                assert!(merged
+                    .outcome
+                    .lww
+                    .iter()
+                    .any(|d| d.path == "/keep/a" && d.deleted));
+                assert!(held(&pool, merged.outcome.root, "/keep/a").is_none());
+            } else {
+                assert!(merged.outcome.lww.is_empty());
+                assert!(merged
+                    .outcome
+                    .conflicts
+                    .iter()
+                    .any(|c| c.path == "/keep/a" && c.kind == ConflictKind::ModifyDelete));
+            }
+        }
+
+        // (c) Remade folder vs rival file (`rivals::firm`).
+        {
+            let pool = Pool::default();
+            let mut base = Model::new();
+            base.write("/.lww", lww_rule)
+                .mkdir("/keep")
+                .mkdir("/ruled")
+                .write("/keep/a", "base\n");
+            let mut ours = base.fork(10_000, 2_000_000);
+            ours.rm("/keep/a")
+                .rm("/keep")
+                .mkdir("/keep")
+                .write("/keep/a", "ours_new\n")
+                .link("/keep/a", "/ruled/a");
+            ours.node("/keep").mtime = 2_000_000;
+            ours.node("/keep/a").mtime = 2_000_000;
+            let mut theirs = base.fork(20_000, 3_000_000);
+            theirs
+                .rm("/keep/a")
+                .rm("/keep")
+                .write("/keep", "theirs_file\n");
+            theirs.node("/keep").mtime = 3_000_000;
+            theirs.node("/ruled").mtime = 3_000_000;
+            theirs.node("/").mtime = 3_000_000;
+
+            let roots = roots(&pool, &base, &ours, &theirs);
+            let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+            assert!(held(&pool, merged.outcome.root, "/ruled/a").is_some());
+            if expect_lww {
+                assert!(
+                    merged.outcome.conflicts.is_empty(),
+                    "rule={lww_rule:?} conflicts={:?}",
+                    merged.outcome.conflicts
+                );
+                assert!(held(&pool, merged.outcome.root, "/keep")
+                    .as_deref()
+                    .is_some_and(|line| line.contains(" \"theirs_file\\n\"")));
+            } else {
+                assert_eq!(conflict_kinds(&merged), vec![("/keep", ConflictKind::Type)]);
+            }
+        }
+    }
+}
+
+/// `paths_from_hints` records partial `NamingWork` even when a hint lookup
+/// returns an error mid-climb, matching `name_from_hints` (#1838).
+#[test]
+fn lww_paths_from_hints_error_records_partial_work() {
+    struct FailOnParent {
+        inner: Hints,
+        fail_serial: u64,
+    }
+    impl BindingHints for FailOnParent {
+        fn bindings_of(&self, serial: u64) -> ContentResult<Vec<(u64, PathName)>> {
+            if serial == self.fail_serial {
+                return Err(ContentError::MissingObject);
+            }
+            self.inner.bindings_of(serial)
+        }
+    }
+
+    let pool = Pool::default();
+    let mut model = Model::new();
+    model
+        .mkdir("/keep")
+        .mkdir("/ruled")
+        .write("/keep/a", "base\n")
+        .link("/keep/a", "/ruled/a");
+    let root = tree(&pool, &model, None);
+    let table = TreeTable::open(&pool, root).expect("tree");
+    let file_serial = model.get("/keep/a");
+    let parent_serial = model.get("/keep");
+    let hints = FailOnParent {
+        inner: Hints::of(&[&model]),
+        fail_serial: parent_serial,
+    };
+
+    let mut work = NamingWork::default();
+    let err = paths_from_hints(&pool, &hints, &table, file_serial, &mut work)
+        .expect_err("must fail closed on hint error");
+    assert!(matches!(err, ContentError::MissingObject));
+    assert_eq!(work.inodes, 1);
+    assert!(
+        work.climbed >= 2,
+        "expected child + parent climbed: {work:?}"
+    );
+    assert!(
+        work.bindings >= 2,
+        "expected child + parent bindings: {work:?}"
+    );
+    assert!(work.reads >= 1, "expected object reads recorded: {work:?}");
+}
+
+/// When one side moves a directory holding an LWW-matched hard link, replaces
+/// the file inside the moved directory, and unlinks the other hard link while
+/// the other side edits the shared inode in place, `names.rs::decide_name`
+/// must compare against `self.into`'s path (never `slot_path`) so the edit is
+/// never silently lost (#1838).
+#[test]
+fn lww_hard_link_moved_dir_replaces_matched_link() {
+    // 1. Ours moves /keep -> /moved_keep, replaces /moved_keep/a (older),
+    //    unlinks /ruled/a; theirs edits S in place (newer); /.lww = keep/**.
+    {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        base.write("/.lww", "keep/**\n")
+            .mkdir("/keep")
+            .mkdir("/ruled")
+            .write("/keep/a", "base\n")
+            .link("/keep/a", "/ruled/a");
+
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours.mv("/keep", "/moved_keep")
+            .rm("/moved_keep/a")
+            .write("/moved_keep/a", "ours_older_replacement\n")
+            .rm("/ruled/a");
+        ours.node("/moved_keep").mtime = 2_000_000;
+        ours.node("/moved_keep/a").mtime = 2_000_000;
+        ours.node("/ruled").mtime = 2_000_000;
+
+        let mut theirs = base.fork(20_000, 4_000_000);
+        theirs.write("/keep/a", "theirs_newer_edit\n");
+        theirs.node("/keep/a").mtime = 4_000_000;
+
+        let roots = roots(&pool, &base, &ours, &theirs);
+        let walk_ours = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("ours");
+        let walk_theirs = merge(&pool, roots, WalkSide::Theirs, RulesFrom::Ours).expect("theirs");
+        assert_eq!(logical(&pool, &walk_ours), logical(&pool, &walk_theirs));
+        assert_eq!(
+            conflict_kinds(&walk_ours),
+            vec![("/moved_keep/a", ConflictKind::Content)],
+            "theirs edit must not be silently dropped: lww={:?}",
+            walk_ours.outcome.lww
+        );
+    }
+
+    // 2. Mirrored: theirs moves /keep -> /moved_keep, replaces /moved_keep/a
+    //    (older), unlinks /ruled/a; ours edits S in place (newer).
+    {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        base.write("/.lww", "keep/**\n")
+            .mkdir("/keep")
+            .mkdir("/ruled")
+            .write("/keep/a", "base\n")
+            .link("/keep/a", "/ruled/a");
+
+        let mut ours = base.fork(10_000, 4_000_000);
+        ours.write("/keep/a", "ours_newer_edit\n");
+        ours.node("/keep/a").mtime = 4_000_000;
+
+        let mut theirs = base.fork(20_000, 2_000_000);
+        theirs
+            .mv("/keep", "/moved_keep")
+            .rm("/moved_keep/a")
+            .write("/moved_keep/a", "theirs_older_replacement\n")
+            .rm("/ruled/a");
+        theirs.node("/moved_keep").mtime = 2_000_000;
+        theirs.node("/moved_keep/a").mtime = 2_000_000;
+        theirs.node("/ruled").mtime = 2_000_000;
+
+        let roots = roots(&pool, &base, &ours, &theirs);
+        let hints = Hints::of(&[&base, &ours, &theirs]);
+        let walk_ours = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("ours");
+        let walk_theirs = merge(&pool, roots, WalkSide::Theirs, RulesFrom::Ours).expect("theirs");
+        let laned = lane(&pool, roots, &hints, WalkSide::Theirs).expect("lane");
+
+        assert_eq!(logical(&pool, &walk_ours), logical(&pool, &walk_theirs));
+        assert!(walk_ours.outcome.conflicts.is_empty());
+        assert_eq!(walk_ours.outcome.lww.len(), 1);
+        assert_eq!(
+            (
+                walk_ours.outcome.lww[0].path.as_str(),
+                walk_ours.outcome.lww[0].kept_ours,
+                walk_ours.outcome.lww[0].deleted,
+            ),
+            ("/keep/a", true, false)
+        );
+        assert!(held(&pool, walk_ours.outcome.root, "/moved_keep/a")
+            .as_deref()
+            .is_some_and(|line| line.contains(" \"ours_newer_edit\\n\"")));
+        // Lane names on theirs (`/moved_keep/a`), so it preserves both edits as
+        // a Content conflict rather than silently dropping ours' edit.
+        assert!(
+            !laned.conflicts.is_empty()
+                || held(&pool, laned.root, "/moved_keep/a")
+                    .as_deref()
+                    .is_some_and(|line| line.contains(" \"ours_newer_edit\\n\"")),
+            "lane silently dropped ours edit: conflicts={:?} lww={:?}",
+            laned.conflicts,
+            laned.lww
+        );
     }
 }

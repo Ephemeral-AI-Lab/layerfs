@@ -150,7 +150,20 @@ come from one side: `RulesFrom::Ours` for `branch.merge`,
 The last matching rule decides. A path both sides changed that a rule matches
 takes the side whose entry has the newer modification time, ours on a tie: the
 entry's own, also where that side holds it at another path. A deleted path takes
-the time of its nearest surviving parent directory.
+the time of its nearest surviving parent directory. When a file or symlink has
+multiple hard-linked paths on the naming side, per-inode decisions (concurrent
+edits to a shared inode, or an edit against
+deletion of a shared base inode) evaluate `/.lww` against every hard-linked path
+(collected via `paths_from_hints` or `locate_all` in breadth-first order) and
+the highest-precedence positive rule match decides (ties broken in breadth-first
+path order), so the outcome does not depend on sibling directory alphabetical
+order. On modify-vs-delete of a shared base inode, the winning matched path
+anchors the decision: if the edit wins, non-rival links survive; if deletion
+wins, every surviving non-rival link is cleared. Per-name replacements (a new
+inode replacing a different base inode at a specific directory entry) evaluate
+`/.lww` at that replaced entry's path so an unrelated surviving hard link of
+the new inode neither supplies the deletion timestamp nor is reported as
+deleted.
 
 The loader reads each admitted path once. It visits those files in reverse
 include order to keep the last occurrence of each source rule, so nested

@@ -3,24 +3,28 @@
 //! Where each folder ends is settled in [`super::settle`].
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use super::names::{Listing, Mode, PathSlot};
 use super::settle::Place;
 use super::walk::{built, is_directory, listing, Ctx};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
-use crate::filesystem::tree::entries::{join, list_directory, locate};
+use crate::filesystem::tree::entries::{join, list_directory, locate, locate_all};
 use crate::merge::decide::entries::{BASE, THEIRS};
 use crate::merge::plan::rows::ChangeWriter;
 use crate::merge::plan::spill::{
     first, pair, single, Run, Spill, SpillStack, BOUND, DONE, DROP, EXTRA, LOST, MOVED, PATH,
     REVIVE, REVIVE_ALL, TARGET,
 };
-use crate::object::inode_leaf::InodeValue;
+use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::ObjectId;
 
 /// Paths one merge keeps named in memory before its records take them.
 const NAMED_PATHS: usize = 4096;
+
+/// Multi-linked inodes whose full hard-link path lists are cached in memory.
+const MULTI_PATHS: usize = 1024;
 
 /// Children whose values are read together.
 const CHILDREN: usize = 256;
@@ -94,6 +98,93 @@ impl Ctx<'_, '_> {
         let path = path.ok_or(ContentError::InvalidRecord("merge serial without a path"))?;
         self.named_path(side, serial, &path)?;
         Ok(path)
+    }
+
+    /// Every path of `serial` on `side`, in breadth-first order.
+    pub(super) fn all_paths(&mut self, side: usize, serial: u64) -> ContentResult<Rc<[String]>> {
+        if let Some(paths) = self.multi_paths.get(&(side, serial)) {
+            return Ok(Rc::clone(paths));
+        }
+        let Some(value) = self.value(side, serial)? else {
+            return Err(ContentError::InvalidRecord("merge serial without a path"));
+        };
+        if value.kind == InodeKind::Directory || value.namespace_ref_count <= 1 {
+            return Ok(Rc::from([self.path(side, serial)?]));
+        }
+        let tree = self.resolver.trees[side];
+        let mut paths = None;
+        if let Some(hints) = self.hints {
+            paths = crate::compare::paths_from_hints(
+                self.reader,
+                hints,
+                &tree,
+                serial,
+                &mut self.naming,
+            )?;
+        }
+        let paths = match paths {
+            Some(paths) => paths,
+            None => {
+                self.hinted = false;
+                locate_all(
+                    self.reader,
+                    &tree,
+                    serial,
+                    value.namespace_ref_count,
+                    usize::MAX,
+                )?
+            }
+        };
+        let first = paths
+            .first()
+            .ok_or(ContentError::InvalidRecord("merge serial without a path"))?;
+        self.named_path(side, serial, first)?;
+        let paths: Rc<[String]> = Rc::from(paths);
+        if self.multi_paths.len() >= MULTI_PATHS {
+            self.multi_paths.clear();
+        }
+        self.multi_paths.insert((side, serial), Rc::clone(&paths));
+        Ok(paths)
+    }
+
+    /// The path used to decide `serial` on `side`: when `/.lww` rules exist and
+    /// `serial` has multiple hard links, every link is checked and the
+    /// highest-precedence matching path wins; otherwise the first BFS path.
+    pub(super) fn decision_path(&mut self, side: usize, serial: u64) -> ContentResult<String> {
+        if self.decider.rules.is_empty()
+            || self
+                .value(side, serial)?
+                .is_none_or(|v| v.kind == InodeKind::Directory || v.namespace_ref_count <= 1)
+        {
+            return self.path(side, serial);
+        }
+        let paths = self.all_paths(side, serial)?;
+        if let Some((matched, _)) = self.decider.rules.matching_any(&paths) {
+            return Ok(matched.to_owned());
+        }
+        Ok(paths[0].clone())
+    }
+
+    /// Like [`Self::decision_path`], returning `fallback` when no hard link
+    /// matches `/.lww` (or the inode is not multi-linked).
+    pub(super) fn rule_path(
+        &mut self,
+        side: usize,
+        serial: u64,
+        fallback: &str,
+    ) -> ContentResult<String> {
+        if self.decider.rules.is_empty()
+            || self
+                .value(side, serial)?
+                .is_none_or(|v| v.kind == InodeKind::Directory || v.namespace_ref_count <= 1)
+        {
+            return Ok(fallback.to_owned());
+        }
+        let paths = self.all_paths(side, serial)?;
+        if let Some((matched, _)) = self.decider.rules.matching_any(&paths) {
+            return Ok(matched.to_owned());
+        }
+        Ok(fallback.to_owned())
     }
 
     /// The path of `serial` on one side, when this merge named it before.

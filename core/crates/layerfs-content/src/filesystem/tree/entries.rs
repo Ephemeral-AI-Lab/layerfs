@@ -289,6 +289,81 @@ pub fn locate(
     Ok(found)
 }
 
+/// Every path of `serial`, breadth first from the root.
+///
+/// The walk ends when `expected` paths have been found (when non-zero) or
+/// `limit` directories have been listed.
+pub fn locate_all(
+    reader: &dyn AuthenticatedObjects,
+    tree: &TreeTable,
+    serial: u64,
+    expected: u64,
+    limit: usize,
+) -> ContentResult<Vec<String>> {
+    if serial == tree.root_serial() {
+        return Ok(vec!["/".to_owned()]);
+    }
+    let done = |found: &[String]| expected > 0 && found.len() as u64 >= expected;
+    let mut found = Vec::new();
+    let mut queue = VecDeque::from([(tree.root_serial(), "/".to_owned())]);
+    let mut listed = 0usize;
+    while let Some((directory, path)) = queue.pop_front() {
+        if done(&found) || listed >= limit {
+            break;
+        }
+        listed += 1;
+        let Some(value) = tree.value(reader, directory)? else {
+            continue;
+        };
+        let remaining = limit - listed;
+        let mut children = Vec::new();
+        let classify = |children: &mut Vec<(PathName, u64)>,
+                        queue: &mut VecDeque<(u64, String)>|
+         -> ContentResult<()> {
+            if children.is_empty() || queue.len() == remaining {
+                return Ok(());
+            }
+            let serials: Vec<_> = children.iter().map(|(_, child)| *child).collect();
+            let values = tree.values(reader, &serials)?;
+            for ((name, child), value) in children.drain(..).zip(values) {
+                if value.is_some_and(|value| value.kind == InodeKind::Directory) {
+                    queue.push_back((child, join(&path, &name)));
+                    if queue.len() == remaining {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        visit_after(
+            reader,
+            DirectoryRoot(value.content_root),
+            None,
+            &mut DirectoryReadWork::default(),
+            |name, child, _| {
+                if child == serial {
+                    found.push(join(&path, name));
+                    if done(&found) {
+                        return Ok(false);
+                    }
+                }
+                if children.len() == KIND_WINDOW {
+                    classify(&mut children, &mut queue)?;
+                }
+                if queue.len() < remaining {
+                    children.push((name.clone(), child));
+                }
+                Ok(true)
+            },
+        )?;
+        if !done(&found) {
+            classify(&mut children, &mut queue)?;
+        }
+    }
+    Ok(found)
+}
+
 /// Every entry below one directory, depth first, paths relative to `path`.
 pub fn subtree(
     reader: &dyn AuthenticatedObjects,

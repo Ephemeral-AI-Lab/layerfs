@@ -239,6 +239,7 @@ impl Walk<'_, '_> {
             },
             objects: &mut objects,
             paths: Default::default(),
+            multi_paths: Default::default(),
             decided: 0,
             times: 0,
             bound: input.bound,
