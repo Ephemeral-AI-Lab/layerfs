@@ -191,7 +191,7 @@ fn sqlite_commit_batched_reads() {
     let handles =
         SqliteHandles::create(config.clone(), StoragePolicy::frozen_default(), &catalog()).unwrap();
     let storage = Storage::new(handles.storage.clone()).unwrap();
-    let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+    let branch = initialize(&dir, &storage, &handles.history);
     drop(storage);
     let sealed = handles.seal().unwrap();
     let config = PersistenceConfig::sqlite(&sealed.path)
@@ -215,7 +215,7 @@ fn postgresql_commit_batched_reads() {
             PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &catalog())
                 .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+        let branch = initialize(&dir, &storage, &handles.history);
         drop(storage);
         drop(handles);
         scenarios(&dir, StoreSelection::Postgres(selection.clone()), branch)
@@ -277,7 +277,6 @@ fn initialize(
     dir: &Path,
     storage: &Storage,
     history: &dyn layerfs_history::HistoryCatalog,
-    acquisition: &dyn layerfs_storage::port::acquisition::Acquisition,
 ) -> BranchId {
     let source = dir.join("source");
     std::fs::create_dir_all(&source).unwrap();
@@ -296,7 +295,7 @@ fn initialize(
             history,
             InitRequest {
                 source: &source,
-                acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([81; 16]),
                 name: HistoryName::new("cbr").unwrap(),
                 scope_seed: [81; 32],

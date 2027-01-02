@@ -417,24 +417,19 @@ Source: [history requests/outcomes](../../core/crates/layerfs-history/src/record
 `layerfs_project::init(&storage, &catalog, InitRequest, &timer)` orchestrates:
 
 ```text
-  begin acquisition operation (provider rows, not scratch files)
-         -> directory scan + attribute/target Save.finish()
-         -> file construction + file Save.finish()
+  directory scan into rows in memory; link targets into the first Save
+         -> file construction + first Save.finish()
          -> reserve scope-wide inode serials
          -> build namespace (tree Save left open)
-         -> bounded disposal + release operation (same final SQLite acknowledgment)
          -> tree Save.finish()
+         -> name hints from the rows
          -> initialize_layerstack(genesis root)
          -> Initialized { stack, root, entries, diagnostics, namespace_work, ... }
 ```
 
-`InitRequest` supplies `source`, an `acquisition` backing
-(`&dyn layerfs_storage::port::acquisition::Acquisition`, normally the Store's
-`SqliteHandles::acquisition`), explicit stack ID and name, `scope_seed`, and a fixed
-`Instant` deadline. The Store must have been created with
-`with_sqlite_acquisition(SqliteAcquisitionSchema::Tables)` (schema versions 4–6);
-on a version 1–3 Store Init is a typed `BackendUnavailable` refusal, and there is
-no upgrade operation. The Store's directory must lie outside `source`. The result acknowledges the
+`InitRequest` supplies `source`, the `store_folder` of a Store that is a file
+(`None` for PostgreSQL), explicit stack ID and name, `scope_seed`, and a fixed
+`Instant` deadline. The Store's folder must lie outside `source`. The result acknowledges the
 genesis LayerStack, not just file payload storage. The deadline is shared with
 workers; it is not a rollback boundary. Seal is a separate consuming handle lifecycle
 operation, not a substitute for either Save finish.
@@ -727,10 +722,10 @@ not a new matched pair or proof that all of the difference was caused by WAL.
 [Decision, identities and limits](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/PRE-S8-WAL-BASELINE-DECISION-20261007.md)
 retain the regression, storage delta and independent proof. No second timing
 run or claim about daemon Commit speed accompanies this choice. Overlapping
-producers own separate Storage/Save state over the same Store; Commit does not
-reuse native Init acquisition or abandoned-operation cleanup.
+producers own separate Storage/Save state over the same Store.
 
-Host Init alone uses acquisition tables and bounded incremental reclamation.
+Until layerfs-project#544 host Init alone used acquisition tables and bounded
+incremental reclamation; its rows are in memory now and those tables stay empty.
 New acquisition Stores select incremental auto-vacuum; existing mode0 Stores
 are never converted. Daemon Store ports expose neither acquisition nor explicit
 checkpoint/reclamation. Shared Stores must be in a named VM volume or on a local

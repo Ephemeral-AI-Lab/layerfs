@@ -9,8 +9,7 @@
 //!
 //! - `nested_1k`: 10 directories of 100 files (probe `init.nested_1k`);
 //! - `flat_1k`: one directory of 1,000 files (probe `init.flat_1k`): above
-//!   the 512-entry wide-directory placement (`WINDOW_ROWS`), two read
-//!   windows (`READ_WINDOW_ROWS` = 512);
+//!   512 entries, where Init took another route until layerfs-project#544;
 //! - `hardlink_window`: one directory of 50 files and 50 hard links to them,
 //!   interleaved, so a repeated (device, inode) falls inside one window;
 //! - `dir_600`: one directory of 600 files, just above 512;
@@ -22,9 +21,8 @@
 //!   dangling), and empty directories. Its times, symlinks included, are
 //!   fixed without following links;
 //! - `wide_hardlinks` (added before #818 I2): one directory of 300 files and
-//!   300 hard links to them, interleaved, so the 600-entry wide placement
-//!   meets a repeated (device, inode) every other child (I2's windows cut
-//!   before each repeat).
+//!   300 hard links to them, interleaved, so a directory above 512 entries
+//!   meets a repeated (device, inode) every other child.
 //!
 //! The larger shapes (10,000 and 4,200 files) are pinned in
 //! `init_round_trips_10k.rs` (kept apart so each binary stays well under the
@@ -54,28 +52,26 @@ use std::path::Path;
 /// directory) and I2b (a wide directory places 32 children per window, one
 /// dependency check, one host upsert and one update each, instead of two
 /// statements per child: flat_1k 2,264 -> 360, dir_600 1,416 -> 273,
-/// wide_hardlinks 1,702 -> 1,403).
+/// wide_hardlinks 1,702 -> 1,403), and layerfs-project#544 (Init keeps its
+/// rows in memory and writes none: nested_1k 289 -> 76, flat_1k 361 -> 77,
+/// wide_hardlinks 1,404 -> 65). A Save takes groups of 512 objects here, so
+/// the shapes above 512 files look up their objects once more than they would
+/// with the 3,500 an import takes on PostgreSQL.
 const SQLITE: &[InitPin] = &[
     // probe init.nested_1k at baseline: 308 statements, 24 transactions
     pin(
         "nested_1k",
-        [0, 0, 289, 24],
+        [0, 0, 76, 10],
         9900,
         137268,
         "6ac312b34cca5d86",
     ),
     // probe init.flat_1k at baseline: 2,284 statements, 25 transactions
-    pin(
-        "flat_1k",
-        [0, 0, 361, 25],
-        10890,
-        137359,
-        "8a79e63caabd7530",
-    ),
+    pin("flat_1k", [0, 0, 77, 10], 10890, 137359, "8a79e63caabd7530"),
     // baseline [0, 0, 487, 23]
     pin(
         "hardlink_window",
-        [0, 0, 487, 23],
+        [0, 0, 55, 10],
         780,
         7524,
         "d767c58fa69403d6",
@@ -83,21 +79,15 @@ const SQLITE: &[InitPin] = &[
     // added before I2 (at I1: [0, 0, 1,702, 24])
     pin(
         "wide_hardlinks",
-        [0, 0, 1404, 24],
+        [0, 0, 65, 10],
         5180,
         43894,
         "e6cba9e302a3c58f",
     ),
     // baseline [0, 0, 1,428, 25]
-    pin("dir_600", [0, 0, 274, 25], 6490, 82511, "f2238ebb0be91b92"),
+    pin("dir_600", [0, 0, 68, 10], 6490, 82511, "f2238ebb0be91b92"),
     // added at I1 (no baseline row)
-    pin(
-        "mixed",
-        [0, 0, 176, 24],
-        1100005,
-        402976,
-        "186f611869dd16c6",
-    ),
+    pin("mixed", [0, 0, 58, 10], 1100005, 402976, "186f611869dd16c6"),
 ];
 
 /// PostgreSQL: session `[connects, round_trips, statements, transactions]`.
@@ -126,16 +116,16 @@ const SQLITE: &[InitPin] = &[
 // #412: a Save's small transactions take one message each: `nested_1k` 93 to
 // 87, `flat_1k` 100 to 94, `hardlink_window` 292 to 286, `wide_hardlinks` 703
 // to 697, `dir_600` 100 to 94 and 1 cases more.
-// layerfs-project#544: an import's Save takes waves of 3,500 objects here
-// instead of 512, so the shapes above 512 files have one wave, and one
-// membership locate, less.
+// layerfs-project#544: Init keeps its rows in memory and writes none, so a
+// case takes 42 trips whatever its shape: `nested_1k` 87, `flat_1k` 94,
+// `hardlink_window` 286 and `wide_hardlinks` 697 before.
 const POSTGRESQL: &[InitPin] = &[
     // probe init.nested_1k at baseline: [0, 229, 118, 33]
     // at I2a [0, 209, 98, 33]; at I3a [0, 158, 79, 18]; at I3c [0, 145, 88, 18]
     // at I3b C [0, 119, 93, 18]
     pin(
         "nested_1k",
-        [0, 86, 108, 18],
+        [0, 42, 45, 10],
         9900,
         137268,
         "6ac312b34cca5d86",
@@ -145,7 +135,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 129, 99, 19]
     pin(
         "flat_1k",
-        [0, 93, 117, 19],
+        [0, 42, 45, 10],
         10890,
         137359,
         "8a79e63caabd7530",
@@ -155,7 +145,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 468, 438, 18]
     pin(
         "hardlink_window",
-        [0, 286, 454, 18],
+        [0, 42, 45, 10],
         780,
         7524,
         "d767c58fa69403d6",
@@ -165,7 +155,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3c [0, 1,060, 995, 19]; at I3b C [0, 1,034, 1,000, 19]
     pin(
         "wide_hardlinks",
-        [0, 697, 1019, 19],
+        [0, 42, 45, 10],
         5180,
         43894,
         "e6cba9e302a3c58f",
@@ -173,13 +163,13 @@ const POSTGRESQL: &[InitPin] = &[
     // baseline [0, 1,438, 1,317, 37]
     // at I2a [0, 228, 107, 37]; at I3a [0, 168, 85, 19]; at I3c [0, 155, 94, 19]
     // at I3b C [0, 129, 99, 19]
-    pin("dir_600", [0, 93, 117, 19], 6490, 82511, "f2238ebb0be91b92"),
+    pin("dir_600", [0, 42, 45, 10], 6490, 82511, "f2238ebb0be91b92"),
     // added at I1 (no baseline row)
     // at I2a [0, 255, 129, 38]; at I3a [0, 189, 105, 18]; at I3c [0, 173, 116, 18]
     // at I3b C [0, 147, 121, 18]
     pin(
         "mixed",
-        [0, 104, 137, 18],
+        [0, 42, 47, 10],
         1100005,
         402976,
         "186f611869dd16c6",

@@ -290,6 +290,22 @@ owner evidence and optional `returned` bit. A reader that predates the lock
 can consider a leftover busy while its recorded process is still alive.
 The current engine can settle it immediately once the lock is free.
 
+Under the lane and before its own admission, a compaction deletes the label of
+every import that is over
+([`dead_imports.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/dead_imports.rs)
+`release_dead_imports`). An `uncertain` one is, whoever owns it: a failed
+import marks its label so when it could not release it, and this version
+publishes a project only under a `live` label. No admission settles such a label, and no
+command does for an import that made no Branch, so it would block compaction
+for good. A holder that an operator has settled and has not released yet can be
+gone for the same reason: the release then answers that there is none. A `live` one is over when its process is proven gone. The process
+alone is proof here, also when the label could not name its boot
+(`boot:unknown`, a sandbox that hides it): only this kernel can hold the Store
+open. Another boot is no proof, as a container can have a boot id of its own:
+that label stays until a compaction rebuilds the Store, and refuses nothing. A
+`live` label whose owner lives or is not proven dead (another PID namespace, no
+evidence), and a label of any other kind, refuses as everywhere else.
+
 | Step | Rule | Source |
 | --- | --- | --- |
 | Op record | Publish a locked v1 `<store>.compact-op` before marking, then replace it after verification with the original totals before renaming the Store. Sync each file and its parent directory. The constant `phase=compact` projects as `mark` to live readers. Progress never rewrites the marker and new SQLite `gc_intent.phase` values are null. | [`op.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/op.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/run.rs) |

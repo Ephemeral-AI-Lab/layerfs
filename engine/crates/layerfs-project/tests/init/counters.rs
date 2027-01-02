@@ -21,7 +21,6 @@ fn init_counts_every_entry_and_each_file_identity_once() {
     .unwrap();
     let storage = storage(Arc::new(memory_metadata::MemoryMetadata::default()));
     let history = memory_history::MemoryHistory::default();
-    let acquisition = memory_acquisition::MemoryAcquisition::default();
     let counters = Arc::new(InitCounters::new());
     assert_eq!(counters.read().step, InitStep::Scan);
     let initialized = Timing::disabled("project.init", |scope| {
@@ -30,7 +29,7 @@ fn init_counts_every_entry_and_each_file_identity_once() {
             &history,
             InitRequest {
                 source: &fixture.source,
-                acquisition: &acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([19; 16]),
                 name: HistoryName::new("main").unwrap(),
                 scope_seed: [29; 32],

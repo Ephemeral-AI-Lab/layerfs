@@ -7,6 +7,14 @@
 //! both files or to neither.
 //! Array forms bind whole columns, so many rows cost one round trip.
 use crate::backend::error::BackendError;
+use std::sync::LazyLock;
+
+/// The shared insert of a label with one answer more, so it costs no message.
+static INSERT_IMPORT: LazyLock<String> = LazyLock::new(|| {
+    let insert = include_str!("../../../../sql/sqlite/gc/intent/insert.sql").trim_end();
+    let insert = insert.trim_end_matches(';');
+    format!("{insert}, set_config('idle_session_timeout','0',false);")
+});
 
 pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
     match key {
@@ -36,6 +44,7 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
             "../../../../sql/postgresql/gc/epoch_share.sql"
         )),
         "gc_epoch_lock" => Ok(include_str!("../../../../sql/postgresql/gc/epoch_lock.sql")),
+        "gc_intent_insert_import" => Ok(&INSERT_IMPORT),
         "gc_lock_xact_shared" => Ok(include_str!(
             "../../../../sql/postgresql/gc/lock_xact_shared.sql"
         )),

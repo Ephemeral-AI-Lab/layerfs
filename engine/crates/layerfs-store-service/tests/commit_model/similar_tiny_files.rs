@@ -181,7 +181,7 @@ fn on_sqlite(label: &str, run: Scenarios) -> Vec<Measured> {
     let handles =
         SqliteHandles::create(config.clone(), StoragePolicy::frozen_default(), &catalog()).unwrap();
     let storage = Storage::new(handles.storage.clone()).unwrap();
-    let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+    let branch = initialize(&dir, &storage, &handles.history);
     drop(storage);
     let sealed = handles.seal().unwrap();
     let config = PersistenceConfig::sqlite(&sealed.path)
@@ -206,7 +206,7 @@ fn on_postgresql(label: &str, tag: &str, run: Scenarios) -> Option<Vec<Measured>
             PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &catalog())
                 .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+        let branch = initialize(&dir, &storage, &handles.history);
         drop(storage);
         drop(handles);
         run(
@@ -278,12 +278,7 @@ fn similar(path: &str) -> Vec<u8> {
 }
 
 /// Inits a project of [`FILES`] distinct tiny files and forks Branch `work`.
-fn initialize(
-    dir: &Path,
-    storage: &Storage,
-    history: &dyn HistoryCatalog,
-    acquisition: &dyn layerfs_storage::port::acquisition::Acquisition,
-) -> BranchId {
+fn initialize(dir: &Path, storage: &Storage, history: &dyn HistoryCatalog) -> BranchId {
     let source = dir.join("source");
     for n in 0..FILES {
         let path = source.join(seeded(n).trim_start_matches('/'));
@@ -296,7 +291,7 @@ fn initialize(
             history,
             InitRequest {
                 source: &source,
-                acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([81; 16]),
                 name: HistoryName::new(PROJECT).unwrap(),
                 scope_seed: [81; 32],

@@ -76,7 +76,7 @@ impl Rig {
                 &handles.history,
                 InitRequest {
                     source,
-                    acquisition: &handles.acquisition,
+                    store_folder: None,
                     stack: LayerStackId::from_authority([72; 16]),
                     name: HistoryName::new("nfs").unwrap(),
                     scope_seed: [73; 32],

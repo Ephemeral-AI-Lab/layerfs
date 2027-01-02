@@ -1,7 +1,7 @@
 //! One Store holds many projects (#506): an empty Store takes projects
 //! added through its writer lane, a taken name is refused before anything
 //! is written, a Store made by Init takes a second project, and a Store
-//! without the acquisition tables is refused before any scan.
+//! without the acquisition tables takes one too.
 use layerfs_content::{
     file::FileView,
     filesystem::{tree::entries::TreeTable, FilesystemRootId},
@@ -198,22 +198,20 @@ fn a_store_made_by_init_takes_a_second_project() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// An import writes no working row, so a Store made without the tables older
+/// versions kept them in takes a project as any other.
 #[test]
-fn a_store_without_acquisition_tables_is_refused_before_any_scan() {
+fn a_store_without_acquisition_tables_takes_a_project() {
     let directory = directory("absent");
     let path = directory.join("store.sqlite");
-    // created without the acquisition tables (schema 16): no project can be added
     SqliteHandles::create(store(&path), StoragePolicy::frozen_default(), &catalog())
         .unwrap()
         .seal()
         .unwrap();
-    let refused = add(&path, source(&directory, "late", b"x"), "late", 50);
-    assert!(
-        matches!(refused, Err(InitError::NoAcquisition)),
-        "{refused:?}"
-    );
+    add(&path, source(&directory, "late", b"x"), "late", 50).unwrap();
     let handles = SqliteHandles::open_writable(store(&path), BINDING, CURSOR).unwrap();
-    assert!(projects(&handles.history).unwrap().is_empty());
+    assert_eq!(projects(&handles.history).unwrap().len(), 1);
+    assert_eq!(read(&handles, "late", "src/main.txt"), b"x");
     drop(handles);
     fs::remove_dir_all(&directory).unwrap();
 }

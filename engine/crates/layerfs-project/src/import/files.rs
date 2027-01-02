@@ -1,9 +1,9 @@
 //! Constructs each host regular-file identity once into the single Save owner.
 //!
-//! The owning thread alone reads the backing and accepts objects. It feeds a
-//! fixed job queue from the backed identity stream; constructors return bounded
-//! ordered batches, and each constructed root is recorded against its identity
-//! in bounded write windows. Neither queue grows with the acquired root.
+//! The owning thread alone touches the rows and accepts objects. It feeds a
+//! fixed job queue from the first names of the files; constructors return
+//! bounded ordered batches, and each constructed root is noted in the row of
+//! its file. Neither queue grows with the source.
 //!
 //! The owner hands objects to the Save in job order, whatever order the
 //! constructors finish in (layerfs-project#284): each constructor answers on
@@ -13,23 +13,23 @@
 //! its objects arrive in (the similarity ring proposes the last similar object
 //! stored as a delta base), so an Init of the same tree now sends the same
 //! statements every time.
-use crate::backing::{Backing, Stamp, WINDOW_ROWS};
-use crate::error::ProjectError as Failure;
-use crate::error::{content, malformed, storage, SourceRefusal};
+use crate::error::{content, storage, ProjectError as Failure, SourceRefusal};
 use crate::{
     batch::{BatchProducer, Event, ImportBatch, QUEUE_SLOTS},
-    import::{git_index::GitIndexes, observe::InitStep, sha1::Sha1},
-    namespace::ImportProgress,
+    import::{
+        git_index::GitIndexes,
+        observe::{ImportProgress, InitStep},
+        rows::{Rows, Walk},
+        sha1::Sha1,
+        stamp::Stamp,
+    },
 };
 use layerfs_content::{construct_stream, ObjectId};
-use layerfs_storage::port::acquisition::{self, WRITE_WINDOW_ROWS};
 use layerfs_storage::{Save, Storage};
 use layerfs_telemetry::timer::Timing;
 use std::{
     collections::VecDeque,
-    ffi::{OsStr, OsString},
     fs::{self, File},
-    os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -39,25 +39,18 @@ use std::{
 };
 
 const INIT_WORKERS: usize = 4;
+/// Jobs that wait for a constructor.
+const JOBS: usize = 512;
 
 /// The first path of one host identity with the evidence it must keep matching.
 struct Job {
-    /// Canonical position, shared by every later path of the identity.
-    id: u64,
+    /// The number of that path, shared by every later path of the identity.
+    id: u32,
     path: PathBuf,
     stamp: Stamp,
 }
-impl Job {
-    fn of(job: acquisition::Job) -> Self {
-        Self {
-            id: job.position,
-            stamp: Stamp::from_identity(&job.host),
-            path: PathBuf::from(OsString::from_vec(job.host_path)),
-        }
-    }
-}
 
-/// Constructs every host identity once and records its root in backing.
+/// Constructs every host identity once and notes its root in its row.
 ///
 /// Returns the tree's logical bytes: each constructed identity's length once
 /// per path that names it (its first path and every later alias), which is
@@ -66,8 +59,7 @@ impl Job {
 /// A git index of `indexes` is counted here but set aside: the tree save
 /// constructs it, once every file it names was compared with it.
 pub(crate) fn save_files(
-    backing: &Backing<'_>,
-    aliases: usize,
+    rows: &mut Rows,
     store: &Storage,
     save: &Save<'_>,
     indexes: &GitIndexes,
@@ -79,17 +71,16 @@ pub(crate) fn save_files(
     let stop = progress.stop().map(Arc::clone);
     progress.counters.step(InitStep::Files);
     let counters = Arc::clone(&progress.counters);
-    let (feed, jobs) = mpsc::sync_channel::<Job>(WINDOW_ROWS);
+    let (feed, jobs) = mpsc::sync_channel::<Job>(JOBS);
     let jobs = Mutex::new(jobs);
-    let mut host_files = backing.jobs();
-    let mut roots: Vec<(u64, ObjectId)> = Vec::new();
+    let mut first_names = Walk::default();
     let mut logical = std::thread::scope(|workers| -> Result<u128, Failure> {
         let mut feed = Some(feed);
         // The bytes of the indexes set aside.
         let mut aside = 0u128;
         // Each job's constructor, in job order: noted while the job queue is
         // held, so the notes come in the order the jobs were fed.
-        let (took, taken) = mpsc::channel::<(u64, usize)>();
+        let (took, taken) = mpsc::channel::<(u32, usize)>();
         // Per constructor: its output, and the events of a batch read from
         // it that belong to later jobs.
         let mut outputs = Vec::with_capacity(INIT_WORKERS);
@@ -147,21 +138,25 @@ pub(crate) fn save_files(
         // The one job the full queue handed back, offered again before the next.
         let mut held: Option<Job> = None;
         // The job whose objects the Save takes now, and its constructor.
-        let mut current: Option<(u64, usize)> = None;
+        let mut current: Option<(u32, usize)> = None;
         loop {
             progress.tick()?;
             while let Some(sender) = &feed {
                 let job = match held.take() {
                     Some(job) => job,
-                    None => match host_files.next()? {
-                        Some(job) => Job::of(job),
+                    None => match rows.next_file(&mut first_names) {
+                        Some((id, path)) => Job {
+                            id,
+                            path,
+                            stamp: rows.stamp(id),
+                        },
                         None => {
                             feed = None;
                             break;
                         }
                     },
                 };
-                if indexes.set_aside(&job.path, job.id, job.stamp) {
+                if indexes.set_aside(&job.path, u64::from(job.id), job.stamp) {
                     counters.built(job.stamp.len);
                     aside += u128::from(job.stamp.len);
                     continue;
@@ -213,25 +208,19 @@ pub(crate) fn save_files(
                 match event {
                     Event::Object(object) => save.accept(object).map_err(storage)?,
                     Event::Done(id, result) => {
-                        if id as u64 != job {
-                            return Err(malformed());
+                        if id != job as usize {
+                            return Err(Failure::Inconsistent("a file was built out of turn"));
                         }
-                        roots.push((job, result?));
+                        rows.set_root(job, result?);
                         finished += 1;
                         current = None;
-                        if roots.len() == WRITE_WINDOW_ROWS {
-                            backing.complete_files(&mut roots)?;
-                        }
                         break;
                     }
                 }
             }
         }
     })?;
-    backing.complete_files(&mut roots)?;
-    if aliases > 0 {
-        logical += check_aliases(backing, progress)?;
-    }
+    logical += check_aliases(rows, progress)?;
     Ok(logical)
 }
 
@@ -242,7 +231,7 @@ pub(crate) fn save_files(
 /// that let it refill the queue.
 fn next_job(
     jobs: &Mutex<mpsc::Receiver<Job>>,
-    (took, me): (&mpsc::Sender<(u64, usize)>, usize),
+    (took, me): (&mpsc::Sender<(u32, usize)>, usize),
     producer: &mut BatchProducer<'_>,
 ) -> Option<Job> {
     if let Ok(queue) = jobs.try_lock() {
@@ -260,33 +249,16 @@ fn next_job(
 }
 
 /// Every later path of a constructed identity must still name that same file.
-///
-/// Entries stream in acquisition order, so later paths of one directory share
-/// one path read and adjacent later paths of one identity share one evidence read.
 /// Returns the later paths' logical bytes: the identity's length once per path.
-fn check_aliases(backing: &Backing<'_>, progress: &mut ImportProgress) -> Result<u128, Failure> {
+fn check_aliases(rows: &Rows, progress: &mut ImportProgress) -> Result<u128, Failure> {
     let mut logical = 0u128;
-    let mut entries = backing.entries();
-    let mut directory: Option<(u64, PathBuf)> = None;
-    let mut first: Option<(u64, Stamp)> = None;
-    while let Some(entry) = entries.next()? {
+    if rows.aliases() == 0 {
+        return Ok(logical);
+    }
+    let mut later_names = Walk::later_names();
+    while let Some((position, path)) = rows.next_file(&mut later_names) {
         progress.tick()?;
-        let Some(canonical) = entry.canonical.filter(|first| *first != entry.position) else {
-            continue;
-        };
-        let parent = entry.key.parent.ok_or_else(malformed)?;
-        if directory.as_ref().is_none_or(|(held, _)| *held != parent) {
-            let path = OsString::from_vec(backing.directory_path(parent)?);
-            directory = Some((parent, PathBuf::from(path)));
-        }
-        if first.is_none_or(|(held, _)| held != canonical) {
-            let job = backing.job(canonical)?;
-            first = Some((canonical, Stamp::from_identity(&job.host)));
-        }
-        let (Some((_, directory)), Some((_, stamp))) = (&directory, &first) else {
-            return Err(malformed());
-        };
-        let path = directory.join(OsStr::from_bytes(&entry.key.name));
+        let stamp = rows.stamp(position);
         let found = fs::symlink_metadata(&path).map_err(Failure::unreadable(&path))?;
         if !stamp.matches_file(&found) {
             return Err(Failure::refused(SourceRefusal::Changed, path));
@@ -400,7 +372,7 @@ fn construct_file(
     }
     if let Some(entry) = tracked {
         if blob.is_none_or(|content| entry.names(content)) {
-            entry.fill(job.id, &job.stamp)?;
+            entry.fill(u64::from(job.id), &job.stamp)?;
         }
     }
     Ok(built.root)

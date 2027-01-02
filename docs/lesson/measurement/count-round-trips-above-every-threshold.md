@@ -36,7 +36,8 @@ Ten times the files cost 38 times the trips. Two per-file loops did it, and neit
 shows at 1k files in small directories:
 
 - **Wide directories.** `scan.rs` (`engine/crates/layerfs-project/src/import/scan.rs`)
-  routes a directory with `WINDOW_ROWS` (512) or more children to `place_wide`. Its
+  routed a directory of 512 or more children to `place_wide` (until
+  layerfs-project#544, which has one route in memory). Its
   PostgreSQL `place_children` (`backend/postgresql/acquisition/writes.rs` in
   `layerfs-persistence`) sends one insert and one update per child. The server showed
   exactly 1,000 of each at 1k flat and 10,000 at 10k flat.

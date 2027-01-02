@@ -12,23 +12,20 @@ use layerfs_content::{
 };
 use layerfs_history::{HistoryCatalog, HistoryName, LayerStackId};
 use layerfs_project::{init, InitRequest, Initialized};
-use layerfs_storage::{
-    port::{acquisition::Acquisition, PackPersistence},
-    Storage,
-};
+use layerfs_storage::{port::PackPersistence, Storage};
 use layerfs_telemetry::timer::Timing;
 use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::MetadataExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
-pub mod memory_acquisition;
+pub mod at_first_publication;
 pub mod memory_history;
 #[path = "../../../../../core/crates/layerfs-storage/tests/support/memory_metadata.rs"]
 pub mod memory_metadata;
@@ -67,19 +64,15 @@ impl Fixture {
             expected,
         }
     }
-    /// Init over a fresh memory acquisition backing, which must end empty.
     pub fn run(&self, storage: &Storage, history: &dyn HistoryCatalog) -> Initialized {
-        let acquisition = memory_acquisition::MemoryAcquisition::default();
-        let initialized = self.run_with(storage, history, &acquisition);
-        assert_eq!(acquisition.issued(), 1);
-        assert!(acquisition.operations().is_empty());
-        initialized
+        self.run_beside(storage, history, None)
     }
-    pub fn run_with(
+    /// [`Self::run`] into a Store in `store_folder`.
+    pub fn run_beside(
         &self,
         storage: &Storage,
         history: &dyn HistoryCatalog,
-        acquisition: &dyn Acquisition,
+        store_folder: Option<&Path>,
     ) -> Initialized {
         Timing::disabled("project.init", |scope| {
             init(
@@ -87,7 +80,7 @@ impl Fixture {
                 history,
                 InitRequest {
                     source: &self.source,
-                    acquisition,
+                    store_folder,
                     stack: LayerStackId::from_authority([19; 16]),
                     name: HistoryName::new("main").unwrap(),
                     scope_seed: [29; 32],

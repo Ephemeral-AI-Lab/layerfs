@@ -16,7 +16,7 @@ use layerfs_storage::{port::PersistenceError, Storage, StorageError, StoragePoli
 use layerfs_telemetry::timer::{Active, TimingScope};
 use std::{fmt, path::PathBuf, sync::Arc, time::Instant};
 
-/// One host Project Init. The Store is created once with acquisition tables.
+/// One host Project Init, into a Store it creates.
 #[derive(Debug)]
 pub struct InitRequest {
     /// Complete source directory, with no Git-ignore filtering.
@@ -75,7 +75,7 @@ pub enum InitError {
     Persistence(PersistenceError),
     /// Storage construction.
     Storage(StorageError),
-    /// Complete host import, including original acquisition custody.
+    /// Complete host import.
     Project(ProjectError),
     /// First Branch publication.
     History(HistoryError),
@@ -83,13 +83,6 @@ pub enum InitError {
     /// It is `NameTaken` whether the holder is live, retired or deleted;
     /// nothing was written.
     NameTaken(Box<NameTakenState>),
-    /// Adding a project (#506): the Store was made without the acquisition
-    /// tables (schema versions 16 to 18), refused before anything was
-    /// scanned or written. LayerFS adds no tables to an existing Store.
-    NoAcquisition,
-    /// Adding a project (#506): another add is still working in this Store
-    /// (its acquisition rows remain); nothing was begun.
-    Busy,
 }
 impl fmt::Display for InitFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -133,7 +126,7 @@ pub(crate) fn initialize(
             &handles.history,
             layerfs_project::InitRequest {
                 source: &request.source,
-                acquisition: &handles.acquisition,
+                store_folder: request.store.path.parent(),
                 stack: request.stack,
                 name: request.stack_name.clone(),
                 scope_seed: request.scope_seed,
@@ -239,8 +232,7 @@ impl ProjectApi {
     ) -> Result<SealedProject, Box<InitFailure>> {
         initialize(request, timer, counters)
     }
-    /// Creates and seals one Store holding no project yet, with the
-    /// acquisition tables projects are added through (#506).
+    /// Creates and seals one Store holding no project yet (#506).
     pub fn create_store(
         &self,
         request: super::live::CreateRequest,
@@ -249,10 +241,9 @@ impl ProjectApi {
     }
     /// Creates the PostgreSQL schema `request.store` selects
     /// ([`PersistenceConfig::postgresql`]), which must not exist, as an
-    /// empty Store with the acquisition tables projects are added through
-    /// (#533 step 10b), in one transaction. An existing schema is refused
-    /// `Persistence(Refused { status: "schema exists" })` with nothing
-    /// written.
+    /// empty Store (#533 step 10b), in one transaction. An existing schema is
+    /// refused `Persistence(Refused { status: "schema exists" })` with
+    /// nothing written.
     pub fn create_postgresql_store(
         &self,
         request: super::live::CreateRequest,

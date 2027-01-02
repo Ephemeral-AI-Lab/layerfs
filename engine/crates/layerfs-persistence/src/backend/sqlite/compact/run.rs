@@ -11,6 +11,7 @@ use super::staged::StagedLocators;
 use super::types::{io_error, seal_error};
 use super::verify::{live_tuple, sealed_state, verify, VerifyInput};
 use crate::backend::seam::Param;
+use crate::gc::admission::dead_imports::release_dead_imports;
 use crate::gc::compact::{
     rebuild_pays, receipt, CompactFailpoint, CompactKeptWaste, CompactPath, CompactReceipt,
     CompactRequest, CompactResidue, ReceiptFacts,
@@ -125,6 +126,7 @@ impl SqliteHandles {
             let generation = u64::try_from(live.generation)
                 .map_err(|_| HistoryError::Integrity("Store generation"))?;
             metrics.generation_before = generation;
+            release_dead_imports(&history)?;
             if let Some(installed) = settle_leftover(
                 &history,
                 &store,

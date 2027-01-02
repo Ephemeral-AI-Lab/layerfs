@@ -24,7 +24,7 @@ use support::Temp;
 
 const BINDING: &[u8] = b"sqlite-compact-test-binding";
 
-fn create_store() -> (Temp, SqliteHandles, PathBuf) {
+pub(crate) fn create_store() -> (Temp, SqliteHandles, PathBuf) {
     let temp = Temp::new("sqlite-compact");
     let path = temp.join("store.sqlite");
     let handles = SqliteHandles::create(
@@ -41,7 +41,7 @@ fn create_store() -> (Temp, SqliteHandles, PathBuf) {
     (temp, handles, path)
 }
 
-fn reopen(path: &Path) -> SqliteHandles {
+pub(crate) fn reopen(path: &Path) -> SqliteHandles {
     SqliteHandles::open_writable(
         PersistenceConfig::sqlite(path.to_path_buf())
             .with_sqlite_profile(SqlitePersistenceProfile::Normal),
@@ -58,7 +58,7 @@ fn beside(store: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn request(op: u8) -> CompactRequest {
+pub(crate) fn request(op: u8) -> CompactRequest {
     CompactRequest {
         op_id: [op; 16],
         ..CompactRequest::default()
@@ -91,7 +91,7 @@ fn visited_path(store: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn whole_file(handles: &SqliteHandles, bytes: &[u8]) -> ObjectId {
+pub(crate) fn whole_file(handles: &SqliteHandles, bytes: &[u8]) -> ObjectId {
     let object = FinalizedObject::new(
         ObjectRole::WholeFile,
         encode_whole_file_payload(bytes).unwrap(),

@@ -1,4 +1,5 @@
-//! Backed acquisition yields the root the whole-namespace constructor derives.
+//! Import numbers entries breadth first by name, and yields the root and name
+//! hints the whole-namespace constructor and a reader of the tree derive.
 #![cfg(unix)]
 use crate::support;
 use layerfs_content::filesystem::tree::directory::read::{list_after, DirectoryReadWork};
@@ -6,9 +7,13 @@ use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::{scope_for_seed, DirectoryRoot, FilesystemRootId};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
-    build_filesystem, DirectoryUpdate, DiscardingConsumer, FilesystemInput, FilesystemObjects,
-    FilesystemResources, InodeUpdate,
+    build_filesystem, compare::new_bindings, DirectoryUpdate, DiscardingConsumer, FilesystemInput,
+    FilesystemObjects, FilesystemResources, InodeUpdate,
 };
+use layerfs_history::{catalog::write_bindings, BindingHint};
+use layerfs_persistence::HINT_BATCH_ROWS;
+use layerfs_project::Initialized;
+use layerfs_storage::Storage;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
@@ -19,14 +24,11 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use support::{
-    memory_acquisition::MemoryAcquisition, memory_history::MemoryHistory,
-    memory_metadata::MemoryMetadata, Fixture,
-};
+use support::{memory_history::MemoryHistory, memory_metadata::MemoryMetadata, Fixture};
 
 const WIDE: usize = 1300;
 
-/// Acquisition order the contract fixes: breadth first, children by name bytes,
+/// The order the contract fixes: breadth first, children by name bytes,
 /// later paths of one host regular file sharing its first position.
 fn expected_positions(fixture: &Fixture) -> BTreeMap<String, u64> {
     let mut positions = BTreeMap::from([(String::new(), 0)]);
@@ -67,6 +69,35 @@ fn expected_positions(fixture: &Fixture) -> BTreeMap<String, u64> {
     positions
 }
 
+/// Every path has the serial its position gives it.
+fn check_positions(store: &Storage, done: &Initialized, expected: &BTreeMap<String, u64>) {
+    let reader = store.reader().unwrap();
+    let tree = TreeTable::open(&reader, FilesystemRootId(done.root)).unwrap();
+    assert_eq!(done.entries as usize, expected.len());
+    for (path, position) in expected {
+        let serial = tree.at(&reader, path).unwrap();
+        assert_eq!(serial, Some(done.root_serial + position), "{path}");
+    }
+}
+
+/// The names recorded are those a reader finds in the saved tree, in the same
+/// batches: what a Store makes of a batch depends on its rows alone.
+fn check_hints(store: &Storage, done: &Initialized, history: &MemoryHistory) {
+    let reader = store.reader().unwrap();
+    let tree = TreeTable::open(&reader, FilesystemRootId(done.root)).unwrap();
+    let mut read: Vec<Vec<BindingHint>> = Vec::new();
+    write_bindings(
+        HINT_BATCH_ROWS,
+        |rows| {
+            read.push(rows.to_vec());
+            Ok(())
+        },
+        |visit| new_bindings(&reader, None, &tree, visit),
+    )
+    .unwrap();
+    assert_eq!(*history.bindings.lock().unwrap(), read);
+}
+
 #[test]
 fn wide_nested_aliased_root_equals_the_whole_namespace_constructor() {
     let fixture = Fixture::new(0);
@@ -74,7 +105,7 @@ fn wide_nested_aliased_root_equals_the_whole_namespace_constructor() {
     for directory in ["wide/zz-dir", "empty", "a/b/c", "a/empty-too"] {
         fs::create_dir_all(source.join(directory)).unwrap();
     }
-    // Created in descending order: name order is the backing's, not the host's.
+    // Created in descending order: name order is Init's, not the host's.
     for n in (0..WIDE).rev() {
         let body = vec![(n % 251) as u8; n % 97 + 1];
         fs::write(source.join(format!("wide/n{n:05}")), body).unwrap();
@@ -97,26 +128,14 @@ fn wide_nested_aliased_root_equals_the_whole_namespace_constructor() {
     assert_eq!(work.regular_aliases, 2);
     assert_eq!(work.unique_files, WIDE + 2);
     assert_eq!(work.directory_bindings, expected.len() - 1);
-    assert_eq!(work.wide_directories, 1);
-    assert_eq!(work.child_window_rows, 512);
-    // One working row per entry and one per host identity, all removed.
-    assert_eq!(work.backing_rows, (expected.len() + WIDE + 2) as u64);
-    assert!(work.backing_bytes > 0);
     let left: Vec<_> = fs::read_dir(&fixture.path)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(left, [std::ffi::OsString::from("input")]);
 
-    // The same source through read windows of 37 rows resumes every stream
-    // many times and derives the identical root.
-    let narrow = MemoryAcquisition::with_read_rows(37);
-    let other = support::storage(Arc::new(MemoryMetadata::default()));
-    let again = fixture.run_with(&other, &MemoryHistory::default(), &narrow);
-    assert_eq!(again.root, initialized.root);
-    assert_eq!(narrow.largest_windows().0, 37);
-    assert!(narrow.operations().is_empty());
-    assert!(again.namespace_work.read_units > 5 * work.read_units);
+    check_positions(&store, &initialized, &expected);
+    check_hints(&store, &initialized, &history);
 
     // Read the published tree back and restate it as one whole-namespace input.
     let reader = store.reader().unwrap();
@@ -127,13 +146,6 @@ fn wide_nested_aliased_root_equals_the_whole_namespace_constructor() {
         (serial, inode(serial))
     };
     let root_serial = initialized.root_serial;
-    for (path, position) in &expected {
-        assert_eq!(
-            resolve(path).0,
-            root_serial + position,
-            "position of {path}"
-        );
-    }
     let (_, alias) = resolve("a/b/alias-two");
     assert_eq!(alias.kind, InodeKind::RegularFile);
     assert_eq!(alias.namespace_ref_count, 3);
@@ -213,18 +225,46 @@ fn wide_nested_aliased_root_equals_the_whole_namespace_constructor() {
         build_filesystem(&mut objects, &input, None).unwrap()
     };
     assert_eq!(rebuilt.root.0, initialized.root);
-    println!(
-        "S9_BACKED_ACQUISITION entries={} work={work:?}",
-        initialized.entries
-    );
+    println!("S9_POSITIONS entries={} work={work:?}", initialized.entries);
 }
 
-/// Children that fill many read and write windows before the one directory
-/// is placed, with target bytes far larger than any window could hold.
+/// Folders of a few names around 512, which older versions numbered by
+/// another way: files, folders and links between them, and names of files in
+/// one of the other folders.
+#[test]
+fn folders_of_511_to_513_names_are_numbered_alike() {
+    let fixture = Fixture::new(0);
+    for width in [511, 512, 513] {
+        let folder = fixture.source.join(format!("w{width}"));
+        fs::create_dir(&folder).unwrap();
+        for n in (0..width).rev() {
+            let name = folder.join(format!("n{:03}", n * 7919 % width));
+            match n % 16 {
+                0 => fs::create_dir(name).unwrap(),
+                1 => symlink(format!("to-{n}"), name).unwrap(),
+                2 if width > 511 => {
+                    let other = format!("w511/n{:03}", n * 7919 % 511);
+                    fs::hard_link(fixture.source.join(other), name).unwrap();
+                }
+                _ => fs::write(name, format!("{width}-{n}")).unwrap(),
+            }
+        }
+    }
+    let store = support::storage(Arc::new(MemoryMetadata::default()));
+    let history = MemoryHistory::default();
+    let initialized = fixture.run(&store, &history);
+    assert_eq!(initialized.namespace_work.directory_children, 513);
+    assert_eq!(initialized.namespace_work.regular_aliases, 64);
+    check_positions(&store, &initialized, &expected_positions(&fixture));
+    check_hints(&store, &initialized, &history);
+}
+
+/// Names that fill several batches of hints, and link targets that are far
+/// larger together than what is kept of them.
 const VERY_WIDE: usize = 17_000;
 
 #[test]
-fn very_wide_directory_is_ordered_through_many_windows() {
+fn a_very_wide_folder_of_links_is_in_name_order() {
     let fixture = Fixture::new(0);
     let wide = fixture.source.join("wide");
     fs::create_dir(&wide).unwrap();
@@ -241,26 +281,21 @@ fn very_wide_directory_is_ordered_through_many_windows() {
     assert_eq!(initialized.entries as usize, VERY_WIDE + 2);
     assert_eq!(work.directory_children, VERY_WIDE);
     assert_eq!(work.directory_bindings, VERY_WIDE + 1);
-    assert_eq!((work.jobs, work.unique_files), (0, 0));
-    assert_eq!(work.wide_directories, 1);
-    assert_eq!(work.backing_rows, VERY_WIDE as u64 + 2);
-    assert!(work.read_window_rows <= 512 && work.write_window_rows <= 4096);
-    assert!(work.write_window_bytes <= 1024 * 1024);
+    assert_eq!(work.unique_files, 0);
+    // The targets alone are over 16 MB; the blocks of the rows are under 5.
+    assert!(work.rows_bytes < 5 << 20, "{work:?}");
+    check_hints(&store, &initialized, &history);
 
     let reader = store.reader().unwrap();
     let tree = TreeTable::open(&reader, FilesystemRootId(initialized.root)).unwrap();
-    let inode = |serial| tree.value(&reader, serial).unwrap().expect("bound inode");
-    let resolve = |path: &str| {
-        let serial = tree.at(&reader, path).unwrap().expect(path);
-        (serial, inode(serial))
-    };
-    let (parent, wide) = resolve("wide");
+    let parent = tree.at(&reader, "wide").unwrap().unwrap();
     assert_eq!(parent, initialized.root_serial + 1);
+    let directory = tree.value(&reader, parent).unwrap().unwrap();
     let (mut after, mut listed) = (None, 0usize);
     loop {
         let page = list_after(
             &reader,
-            DirectoryRoot(wide.content_root),
+            DirectoryRoot(directory.content_root),
             after.as_ref(),
             500,
             1 << 16,
@@ -279,6 +314,8 @@ fn very_wide_directory_is_ordered_through_many_windows() {
     }
     assert_eq!(listed, VERY_WIDE);
     let last = format!("wide/s{:05}", VERY_WIDE - 1);
-    assert_eq!(resolve(&last).1.kind, InodeKind::Symlink);
-    println!("S9_BACKED_ACQUISITION_WIDE work={work:?}");
+    let last = tree.at(&reader, &last).unwrap().unwrap();
+    let last = tree.value(&reader, last).unwrap().unwrap();
+    assert_eq!(last.kind, InodeKind::Symlink);
+    println!("S9_POSITIONS_WIDE work={work:?}");
 }

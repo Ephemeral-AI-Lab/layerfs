@@ -343,9 +343,7 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
                 ],
             );
             let copied = total();
-            // 240 until layerfs-project#544: an import's groups end at 8 MiB, so
-            // the files lie in other packs.
-            assert_eq!(exported - before, 241, "large project.export");
+            assert_eq!(exported - before, 240, "large project.export");
             assert_eq!(copied - exported, 3139, "large file.cp --from main");
         } else {
             assert_eq!(

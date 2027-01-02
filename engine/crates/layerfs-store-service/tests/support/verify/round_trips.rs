@@ -373,9 +373,9 @@ impl Store {
         around: &mut dyn FnMut(bool, Option<&mut Server>),
     ) -> InitOutcome {
         freeze_times(source);
-        let request = |acquisition| InitRequest {
+        let request = || InitRequest {
             source,
-            acquisition,
+            store_folder: None,
             stack: stack(),
             name: HistoryName::new(PROJECT).unwrap(),
             scope_seed: [81; 32],
@@ -392,12 +392,7 @@ impl Store {
             let before = handles.diagnostics().unwrap();
             let started = Instant::now();
             let done = Timing::disabled("init", |timing| {
-                init(
-                    &storage,
-                    &handles.history,
-                    request(&handles.acquisition),
-                    timing,
-                )
+                init(&storage, &handles.history, request(), timing)
             })
             .0
             .unwrap();
@@ -419,12 +414,7 @@ impl Store {
         let server_before = self.snapshot();
         let started = Instant::now();
         let done = Timing::disabled("init", |timing| {
-            init(
-                &storage,
-                &handles.history,
-                request(&handles.acquisition),
-                timing,
-            )
+            init(&storage, &handles.history, request(), timing)
         })
         .0
         .unwrap();

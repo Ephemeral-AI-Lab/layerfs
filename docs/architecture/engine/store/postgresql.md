@@ -184,7 +184,8 @@ compaction holds one already and never retains the URL.
 | `COMMIT` refused (deferred constraint) | the error; counted as a rollback | same |
 | A body that ignored a statement's refusal and returned success (#768) | The transaction ends with `SELECT 1; COMMIT`: in an aborted transaction the `SELECT` answers `25P02` and the `COMMIT` never runs, so the session sends `ROLLBACK` and answers the first refusal it saw in that transaction (else `Integrity`), definite and counted as a rollback. That holds when the body sent nothing after the refused statement: a statement it sends after it answers `25P02`, which has no definite rule, so the transaction is `Unknown` and the session quarantined. A bare `COMMIT` there would be answered with the tag `ROLLBACK` and no error, which reads as success. A failed `ROLLBACK` quarantines: `Unknown` | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
 | The guard `SELECT` itself refused with another definite error (a `statement_timeout`, a cancel) | The server skipped the `COMMIT` and left the transaction aborted: the session sends `ROLLBACK` and answers that error, definite. After a refused `COMMIT` (a deferred constraint) the same `ROLLBACK` finds no transaction and only warns. A failed `ROLLBACK` quarantines. Not covered by a test: neither error can be made to hit the instant `SELECT 1` deterministically | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
-| `round_trips` | each exchange that waits for the server; the handshake is not one | same |
+| A connection with no traffic for a minute | TCP keepalives, 10 s apart, so a network that forgets quiet connections keeps it (a project import sends nothing while it reads the folder); `keepalives`, `keepalives_idle` and `keepalives_interval` in the URL win. They do not help against a server or pooler that ends idle sessions. A quiet connection whose server stops answering ends after two to three minutes, not after two hours | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs) |
+| `round_trips` | each exchange that waits for the server; the handshake is not one | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
 | `prepares`, `connects` | statement-cache misses and COPY statements; new connections (session and lane, a reopen included) | same |
 | `connect_ns`, `probe_connects`, `returned_bytes` | connection handshake wall time, `Connector::ask` connections (the pooler probe, and those that end a lost reply's backend; separate from `connects`), and wire column payload bytes returned (layerfs-project#290 R0) | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs), [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
 | `reopens`, `last_reopen_ms` | writer reopens that settled and served (a failed attempt is not counted), and the wall-clock time of the last one in ms since the Unix epoch ([Writer reopen](#writer-reopen)) | [`reopen.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs) |
@@ -1910,8 +1911,8 @@ statement to `COMMIT`, never while it waits for the previous wave.
 [Publication peers](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/publication.rs)
 
 **Namespace Init's Saves (#818 I3c), a merge's and a publication's.** Init's
-three Saves (prerequisite, files, tree), built with `Save::for_import`, and the
-one Save of a `branch.merge` or `branch.publish`, built with
+two Saves (links and files; tree), built with `Save::for_import`, and the one
+Save of a `branch.merge` or `branch.publish`, built with
 `Save::publishing_in_flights`, have a flag of their
 own apart from captured output: every publication, finish included, goes
 through the same flight where eligible (`publish_captured_tail`: an

@@ -214,7 +214,7 @@ impl Drop for State {
 /// nothing here changes it ([`Tls`]).
 #[derive(Clone)]
 pub(crate) struct Connector {
-    pub(super) config: Config,
+    pub(crate) config: Config,
     /// The selection's `closes_at`.
     pub(super) closes_at: Option<Instant>,
     /// Ends every connection of this connector's session, for good.
@@ -237,6 +237,7 @@ impl Connector {
         if writable && is_multihost(&config) {
             return Err(BackendError::MultiHost);
         }
+        super::keepalive::ask_when_quiet(&mut config, &selection.url);
         if config.get_hostaddrs().is_empty() {
             if let [Host::Tcp(host)] = config.get_hosts() {
                 if host.eq_ignore_ascii_case("localhost") {
