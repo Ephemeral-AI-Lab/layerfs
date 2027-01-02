@@ -97,7 +97,15 @@ over another agent's file shows nothing there (rule 9).
 
 **A patch:** `--- a/<path>` and `+++ b/<path>` per file; a new file is
 `--- /dev/null`, a deleted one `+++ /dev/null`. `diff --git` and `index`
-lines are accepted; `diff -r …` and `Only in …` lines are refused. Context
+lines are accepted; non-standard `diff --git` headers whose two names differ
+(`git diff -R`, `diff.mnemonicPrefix`, or mismatched custom or empty
+`--src-prefix`/`--dst-prefix`, including single-side `x/f b/f` adds and
+`a/f x/f` deletes), identical `b/<path> b/<path>` adds and
+`a/<path> a/<path>` deletes (ambiguous between `--no-prefix` under `/b/` or
+`/a/` and `git diff --no-index --no-prefix a b` targeting `/<path>`; any
+other identical pair is read as `--no-prefix`, so
+`--src-prefix=x/ --dst-prefix=x/` targets `/x/<path>`),
+`diff -r …` and `Only in …` lines are refused `InvalidInput`. Context
 and removed lines must match the head exactly, at the hunk's own line
 numbers: there is no fuzz, so a hunk whose lines moved is refused
 `Conflict` and is rebuilt from the head. Take a base with

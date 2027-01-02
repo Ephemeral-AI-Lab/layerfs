@@ -51,9 +51,9 @@ pub fn changes(input: &str) -> Result<SdkValue> {
     let mut rest = lines.as_slice();
     let mut changes = Vec::new();
     while let Some(head) = rest.first().map(|line| header(line)) {
-        let git = head.starts_with("diff --git ");
+        let git = head.strip_prefix("diff --git ");
         let mut mode = None;
-        if git {
+        if git.is_some() {
             rest = &rest[1..];
             while let Some(line) = rest.first().map(|line| header(line)) {
                 if let Some(bits) = line.strip_prefix("new file mode ") {
@@ -81,15 +81,17 @@ pub fn changes(input: &str) -> Result<SdkValue> {
         };
         let (action, name) = match (old, new) {
             ("/dev/null", "/dev/null") => return Err(invalid("both patch paths are /dev/null")),
-            ("/dev/null", new) => (Action::Add, new.strip_prefix("b/").unwrap_or(new)),
-            (old, "/dev/null") => (Action::Delete, old.strip_prefix("a/").unwrap_or(old)),
+            ("/dev/null", new) => (Action::Add, single_path(git, new, "b/")?),
+            (old, "/dev/null") => (Action::Delete, single_path(git, old, "a/")?),
             (old, new) => {
                 let (old, new) = match (old.strip_prefix("a/"), new.strip_prefix("b/")) {
                     (Some(old), Some(new)) => (old, new),
                     _ => (old, new),
                 };
                 if old != new {
-                    return Err(invalid("patch renames are unsupported; use file mv"));
+                    return Err(invalid(
+                        "patch paths differ: use a/ and b/ prefixes, or file mv to rename",
+                    ));
                 }
                 (Action::Modify, new)
             }
@@ -127,6 +129,33 @@ pub fn changes(input: &str) -> Result<SdkValue> {
 
 fn header(line: &str) -> &str {
     line.trim_end_matches(['\r', '\n'])
+}
+
+fn single_path<'a>(git: Option<&str>, name: &'a str, prefix: &str) -> Result<&'a str> {
+    if name.starts_with('/') {
+        return Ok(name);
+    }
+    let stripped = name.strip_prefix(prefix);
+    let Some(git) = git else {
+        return Ok(stripped.unwrap_or(name));
+    };
+    let pair = |a: &str, b: &str| git.strip_prefix(a).and_then(|s| s.strip_prefix(' ')) == Some(b);
+    let standard = |p: &str| {
+        git.strip_prefix("a/")
+            .and_then(|s| s.strip_prefix(p))
+            .and_then(|s| s.strip_prefix(" b/"))
+            == Some(p)
+    };
+    if standard(name) || (stripped.is_none() && pair(name, name)) {
+        return Ok(name);
+    }
+    stripped
+        .filter(|p| {
+            standard(p)
+                || (prefix == "b/" && pair("/dev/null", name))
+                || (prefix == "a/" && pair(name, "/dev/null"))
+        })
+        .ok_or_else(|| invalid("a git patch must name its files a/<path> and b/<path>"))
 }
 
 fn filename<'a>(line: &'a str, prefix: &str) -> Result<&'a str> {

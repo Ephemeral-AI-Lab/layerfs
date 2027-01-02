@@ -316,3 +316,39 @@ fn a_failed_read_keeps_no_store_call_workspace() {
     }
     fixture.cleanup();
 }
+
+#[test]
+fn patch_changes_prefix_resolution_controls() {
+    use layerfs_store_service::filesystem::change::patch::changes;
+    for (patch, want) in [
+        ("diff --git a/my file.txt b/my file.txt\n--- a/my file.txt\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", ("delete", "/my file.txt")),
+        ("diff --git src/my file.txt src/my file.txt\n--- /dev/null\n+++ src/my file.txt\t\n@@ -0,0 +1 @@\n+x\n", ("add", "/src/my file.txt")),
+        ("diff --git a/b/new.txt b/b/new.txt\n--- /dev/null\n+++ b/b/new.txt\n@@ -0,0 +1 @@\n+x\n", ("add", "/b/new.txt")),
+        ("diff --git a/b/new.txt b/b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+x\n", ("add", "/b/new.txt")),
+        ("diff --git a/a/old.txt b/a/old.txt\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", ("delete", "/a/old.txt")),
+        ("diff --git a/new.txt a/new.txt\n--- /dev/null\n+++ a/new.txt\n@@ -0,0 +1 @@\n+x\n", ("add", "/a/new.txt")),
+        ("diff --git b/old.txt b/old.txt\n--- b/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", ("delete", "/b/old.txt")),
+        ("diff --git a/x b/x\n--- /dev/null\n+++ /x\n@@ -0,0 +1 @@\n+x\n", ("add", "/x")),
+        ("diff --git /dev/null b/x\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+x\n", ("add", "/x")),
+        ("diff --git a/x /dev/null\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", ("delete", "/x")),
+        ("diff --git a/x b/x\n--- /dev/null\n+++ x\n@@ -0,0 +1 @@\n+x\n", ("add", "/x")),
+    ] {
+        let SdkValue::List(items) = changes(patch).expect(patch) else { panic!() };
+        assert_eq!((items[0].get_text("action"), items[0].get_text("path")), (Some(want.0), Some(want.1)), "{patch}");
+    }
+    let bad = "a git patch must name its files a/<path> and b/<path>";
+    for (patch, want) in [
+        ("diff --git c/x i/x\n--- /dev/null\n+++ i/x\n@@ -0,0 +1 @@\n+x\n", bad),
+        ("diff --git b/x a/x\n--- /dev/null\n+++ a/x\n@@ -0,0 +1 @@\n+x\n", bad),
+        ("diff --git b/x a/x\n--- b/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", bad),
+        ("diff --git b/my file.txt b/my file.txt\n--- /dev/null\n+++ b/my file.txt\t\n@@ -0,0 +1 @@\n+x\n", bad),
+        ("diff --git a/old.txt a/old.txt\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", bad),
+        ("diff --git a/b/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+x\n", bad),
+        ("diff --git a/old.txt b/a/old.txt\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n", bad),
+        ("diff --git a/ok.txt b/ok.txt\n--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1 @@\n+ok\ndiff --git c/bad.txt i/bad.txt\n--- /dev/null\n+++ i/bad.txt\n@@ -0,0 +1 @@\n+x\n", bad),
+        ("diff --git b/x a/x\n--- b/x\n+++ a/x\n@@ -1 +1 @@\n-a\n+b\n", "patch paths differ: use a/ and b/ prefixes, or file mv to rename"),
+    ] {
+        let err = changes(patch).expect_err(patch);
+        assert_eq!((err.code.as_str(), err.message.as_str()), ("InvalidInput", want), "{patch}");
+    }
+}

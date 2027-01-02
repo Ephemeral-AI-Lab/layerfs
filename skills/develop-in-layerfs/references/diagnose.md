@@ -73,6 +73,8 @@ Patch refusals from `file apply --patch` ([format](cli.md#files-and-history)):
 | `Conflict`: `patch does not match <path> at line N` | the file at the head differs from the patch's base there: another Commit changed it, or the base was taken with `jq -r`. Read it at the head again, rebuild the patch, apply with `--unchanged-since` |
 | `NotFound`: `NoSuchPath`, `<path> does not exist` | the patch changes a path that does not exist: a new file needs `--- /dev/null` |
 | `InvalidInput`: `expected the "--- " patch file header` | a line before a file's `---` header is not a diff header: drop `diff -r …` and `Only in …` lines |
+| `InvalidInput`: `a git patch must name its files a/<path> and b/<path>` | an add or delete uses a non-standard `diff --git` header whose two names differ (`-R`, `diff.mnemonicPrefix`, mismatched custom or empty `--src-prefix`/`--dst-prefix`, single-side `x/f b/f` or `a/f x/f`) or an ambiguous `b/<path> b/<path>` add / `a/<path> a/<path>` delete (`--no-prefix` or `--no-index --no-prefix a b`): regenerate with `--src-prefix=a/ --dst-prefix=b/` (for `-R`, swap them: `--src-prefix=b/ --dst-prefix=a/`), or for `--no-index a b` rewrite `---`/`+++` to absolute project paths |
+| `InvalidInput`: `patch paths differ: use a/ and b/ prefixes, or file mv to rename` | a modify's `---` and `+++` paths differ: regenerate with `a/` and `b/` prefixes as in the row above (`--src-prefix=b/ --dst-prefix=a/` with `-R`), or rename with `file mv` |
 
 ## Common failures
 
