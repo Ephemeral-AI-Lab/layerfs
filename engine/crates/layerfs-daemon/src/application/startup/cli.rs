@@ -78,6 +78,7 @@ fn run() -> Result<(), ApplicationError> {
         listener.local_addr().map_err(ApplicationError::Io)?
     );
     io::stdout().flush().map_err(ApplicationError::Io)?;
+    application.reader_after_ready();
     if let Some(idle) = idle {
         super::idle::watch(&application, idle).map_err(ApplicationError::Io)?;
     }

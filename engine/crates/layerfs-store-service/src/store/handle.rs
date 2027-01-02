@@ -476,6 +476,10 @@ impl Store {
             prefill_failures: self.counts.prefill_failures.load(Ordering::Relaxed),
         }
     }
+    /// Whether a post-readiness idle Store reader prefill can still be claimed.
+    pub fn should_prefill_reader(&self) -> bool {
+        self.readers.should_prefill()
+    }
     /// Opens one idle Store reader ahead of the first mount, once, on a
     /// Store with shared readers (PostgreSQL); the reader set's `prefill`.
     /// The daemon calls it after it reported ready, on a thread of its own.

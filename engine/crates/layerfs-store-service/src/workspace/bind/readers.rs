@@ -26,6 +26,9 @@ pub const POOL_CAP: usize = 8;
 /// Quarantined causes kept for reporting. Older causes retire into the
 /// cumulative reader counters instead of growing the list without bound.
 const QUARANTINE_CAUSES: usize = POOL_CAP;
+/// Maximum time one demand waits for an in-flight post-readiness prefill
+/// across all wakeups before opening another pooled reader.
+const PREFILL_WAIT_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadAdmissionError {
@@ -64,6 +67,8 @@ struct State {
     lent_owner: BTreeMap<usize, Arc<AtomicBool>>,
     checking: BTreeMap<usize, Arc<ReadSession>>,
     opening: usize,
+    prefilling: bool,
+    prefill_waiters: usize,
     closing: usize,
     quarantined: Vec<Arc<ReadSession>>,
     opening_failures: Vec<(usize, Arc<PortError>)>,
@@ -141,6 +146,7 @@ pub(crate) struct ReadSet {
 struct OpeningGuard<'a> {
     state: &'a Mutex<State>,
     ready: &'a Condvar,
+    prefill: bool,
     active: bool,
 }
 impl Drop for OpeningGuard<'_> {
@@ -148,7 +154,23 @@ impl Drop for OpeningGuard<'_> {
         if self.active {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.opening -= 1;
+            if self.prefill {
+                state.prefilling = false;
+            }
             self.ready.notify_all();
+        }
+    }
+}
+
+struct PrefillWaitGuard<'a> {
+    state: &'a Mutex<State>,
+    active: bool,
+}
+impl Drop for PrefillWaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.prefill_waiters = state.prefill_waiters.saturating_sub(1);
         }
     }
 }
@@ -315,6 +337,8 @@ impl ReadSet {
                 lent_owner: BTreeMap::new(),
                 checking: BTreeMap::new(),
                 opening: 0,
+                prefilling: false,
+                prefill_waiters: 0,
                 closing: 0,
                 quarantined: Vec::new(),
                 opening_failures: Vec::new(),
@@ -344,6 +368,11 @@ impl ReadSet {
         self.shared
     }
 
+    /// Whether a post-readiness idle reader prefill can still be claimed.
+    pub fn should_prefill(&self) -> bool {
+        self.shared && !self.prefill_claimed.load(Ordering::Acquire)
+    }
+
     /// Opens one idle reader after readiness on shared readers (PostgreSQL,
     /// #64). Once per Store, only when the pool is still empty and has room;
     /// an unknown-outcome failure consumes one pool slot for the daemon's life.
@@ -370,11 +399,13 @@ impl ReadSet {
             };
             state.next = next;
             state.opening += 1;
+            state.prefilling = true;
             index
         };
         let mut opening_guard = OpeningGuard {
             state: &self.state,
             ready: &self.ready,
+            prefill: true,
             active: true,
         };
         let opened =
@@ -387,6 +418,7 @@ impl ReadSet {
             Err(poison) => {
                 let mut state = poison.into_inner();
                 state.opening -= 1;
+                state.prefilling = false;
                 opening_guard.active = false;
                 self.ready.notify_all();
                 drop(state);
@@ -395,6 +427,7 @@ impl ReadSet {
             }
         };
         state.opening -= 1;
+        state.prefilling = false;
         opening_guard.active = false;
         match opened {
             Ok(reader) => {
@@ -403,6 +436,7 @@ impl ReadSet {
                     || (state.mounted.is_empty() && state.idle.len() >= POOL_MIN)
                 {
                     state.closing += 1;
+                    self.ready.notify_all();
                     drop(state);
                     let mut closing_guard = ClosingGuard {
                         state: &self.state,
@@ -424,7 +458,7 @@ impl ReadSet {
                 self.counts
                     .readers_prefilled
                     .fetch_add(1, Ordering::Relaxed);
-                self.ready.notify_one();
+                self.ready.notify_all();
                 Some(Ok(()))
             }
             Err(error) => {
@@ -433,10 +467,8 @@ impl ReadSet {
                 let error = Arc::new(PortError::Storage(error));
                 if unknown {
                     state.opening_failures.push((index, error.clone()));
-                    self.ready.notify_all();
-                } else {
-                    self.ready.notify_one();
                 }
+                self.ready.notify_all();
                 Some(Err(error))
             }
         }
@@ -494,6 +526,7 @@ impl ReadSet {
         self: &Arc<Self>,
         closing: &Arc<AtomicBool>,
     ) -> Result<ReaderLease, Arc<PortError>> {
+        let mut prefill_deadline: Option<Instant> = None;
         loop {
             let mut state = self
                 .state
@@ -508,6 +541,41 @@ impl ReadSet {
                 return Err(Arc::new(PortError::ReadAdmission(
                     ReadAdmissionError::NoReaders,
                 )));
+            }
+            if state.idle.is_empty() && state.prefilling && state.prefill_waiters == 0 {
+                // One demand joins the in-flight post-readiness prefill under a
+                // single deadline across wakeups; concurrent extra demands open
+                // reader #2 without head-of-line delay.
+                let now = Instant::now();
+                let deadline = *prefill_deadline.get_or_insert(now + PREFILL_WAIT_LIMIT);
+                if let Some(remaining) = deadline
+                    .checked_duration_since(now)
+                    .filter(|d| !d.is_zero())
+                {
+                    state.prefill_waiters += 1;
+                    let mut wait_guard = PrefillWaitGuard {
+                        state: &self.state,
+                        active: true,
+                    };
+                    let wait_start = Instant::now();
+                    let (mut next_state, _) = self
+                        .ready
+                        .wait_timeout(state, remaining)
+                        .map_err(|_| Arc::new(PortError::Poisoned))?;
+                    next_state.prefill_waiters = next_state.prefill_waiters.saturating_sub(1);
+                    wait_guard.active = false;
+                    drop(next_state);
+                    let elapsed = wait_start.elapsed();
+                    layerfs_telemetry::timer::waits::add(
+                        layerfs_telemetry::timer::waits::Wait::ReadSession,
+                        elapsed,
+                    );
+                    self.pool_wait_ns.fetch_add(
+                        elapsed.as_nanos().min(u64::MAX as u128) as u64,
+                        Ordering::Relaxed,
+                    );
+                    continue;
+                }
             }
             if let Some(candidate) = state.idle.pop() {
                 state.checking.insert(candidate.index, candidate.clone());
@@ -571,6 +639,7 @@ impl ReadSet {
                 let mut opening_guard = OpeningGuard {
                     state: &self.state,
                     ready: &self.ready,
+                    prefill: false,
                     active: true,
                 };
                 self.counts.readers_opened.fetch_add(1, Ordering::Relaxed);

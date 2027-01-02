@@ -403,19 +403,37 @@ impl Application {
     ) -> Result<crate::workspace::Success, crate::workspace::Failure> {
         self.control_operation(&call.request, reserved)
     }
-    /// After the daemon reported ready (a `Hello` answered ControlReady was
-    /// sent), opens one idle Store reader on a thread of its own, so the
-    /// first mount takes it instead of connecting (#64, owner decision
-    /// 2026-11-06). It never delays readiness, opens at most once per Store
-    /// (later calls return at once) and only where readers are shared
-    /// (PostgreSQL). A failure is written to the daemon's log and counted
-    /// (`ReuseWork::prefill_failures`), never tried again.
-    fn reader_after_ready(&self) {
+    /// After the daemon reported ready (right after `LAYERFS_DAEMON_LISTEN`
+    /// is flushed in the CLI, or as an idempotent fallback when a `Hello`
+    /// answers `ControlReady`), opens one idle Store reader on a thread of its
+    /// own, so the first mount joins or takes it instead of connecting (#64,
+    /// owner decision 2026-11-06). It never delays readiness, spawns at most
+    /// one thread per Application lifetime, and spawns none when readers are
+    /// not shared (SQLite). A failure is written to the daemon's log and
+    /// counted (`ReuseWork::prefill_failures`), never tried again.
+    pub(crate) fn reader_after_ready(&self) {
+        if self
+            .prefill_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         let state = self.state.lock();
         let Some(service) = state.startup.service.clone() else {
             return;
         };
         drop(state);
+        if !service.store.should_prefill_reader() {
+            self.prefill_started
+                .store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if self
+            .prefill_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
         let store = service.store.clone();
         let spawned = std::thread::Builder::new()
             .name("layerfs-idle-reader".into())

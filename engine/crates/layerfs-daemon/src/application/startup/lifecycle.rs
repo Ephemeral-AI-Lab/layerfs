@@ -55,6 +55,9 @@ pub struct Application {
     pub(crate) session: super::session::SessionFacts,
     /// Heap watcher for Commit replies, unmounts and read pauses (layerfs-project#352).
     pub(crate) quiet: Arc<layerfs_os::process::heap::Quiet>,
+    /// Set once the daemon has started (or skipped on non-shared Stores) the
+    /// one-time post-readiness idle reader prefill thread.
+    pub(crate) prefill_started: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Application {
@@ -271,6 +274,7 @@ impl Application {
             changed: Condvar::new(),
             session: super::session::SessionFacts::default(),
             quiet,
+            prefill_started: std::sync::atomic::AtomicBool::new(false),
         }))
     }
     /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;
