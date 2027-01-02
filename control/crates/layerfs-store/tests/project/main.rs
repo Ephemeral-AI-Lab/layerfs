@@ -1,4 +1,5 @@
 mod add_unknown;
+mod deep_copy;
 mod delete;
 mod delete_frames;
 mod delete_store;

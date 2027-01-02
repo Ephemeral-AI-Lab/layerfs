@@ -52,8 +52,8 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
   each changed directory version with its own locate and value read:
   `record_directory_bindings` (`engine/crates/layerfs-store-service/src/workspace/commit/hints.rs`)
   over `directory_bindings` (`core/crates/layerfs-content/src/compare/tree.rs`), and
-  in Project Init `record_new_bindings`
-  (`engine/crates/layerfs-project/src/import/hints.rs`) over `new_bindings`.
+  in Project Init, until layerfs-project#544, `record_new_bindings` over
+  `new_bindings` (the names come from memory now, `import/publish.rs`).
 - **Cost seen.** C4s4 (10,000 files added in 3,942 directories): 15,570 locates and
   1,558 value reads at `ca4be0bf3c`, about 15 s (estimated). After F1 the
   `bindings` phase fell from 11,403 to 2,056 trips (measured,
@@ -205,8 +205,8 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
   (`core/crates/layerfs-content/src/filesystem/construction/statistics.rs`, called from
   `engine/crates/layerfs-project/src/import/run.rs`) reads each file's root alone,
   hidden until the 4,096-entry locator cache overflows. A directory of 512+ entries
-  (`WINDOW_ROWS`) is placed by `place_children` (`postgresql/acquisition/writes.rs`
-  in `layerfs-persistence`): per child, `INSERT init_host_file`, then `UPDATE init_entry`.
+  was placed, until layerfs-project#544, by `place_children` (`postgresql/acquisition/writes.rs`
+  in `layerfs-persistence`, deleted with it): per child, `INSERT init_host_file`, then `UPDATE init_entry`.
 - **Cost seen.** 1k files in one directory: 2,246 trips (229–286 in ten); 10k in
   one: 31,041, ~3 trips a file. `logical_size`: no locates at 1k files, 10,142 at
   10k (measured, [#818 counts](https://github.com/Ephemeral-AI-Lab/layerfs/issues/818#issuecomment-7203068532)).

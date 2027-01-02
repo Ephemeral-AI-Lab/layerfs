@@ -69,7 +69,7 @@ impl LocatorMatch {
             self.first = Some(row);
         }
     }
-    fn is_metadata(&self) -> bool {
+    pub(super) fn is_metadata(&self) -> bool {
         self.first
             .as_ref()
             .is_some_and(|r| r.pack.domain == PackDomain::Metadata)
@@ -430,9 +430,6 @@ impl<'a> Reader<'a> {
     pub(in crate::diagnostic) fn reads(&self) -> &dyn ObjectReads {
         self.input.read
     }
-    pub(in crate::diagnostic) fn set_locations(&self, locations: Locations) {
-        self.input.locations.replace(locations);
-    }
     pub(super) fn stage(&self, locations: Locations, packs: Packs) {
         self.input.locations.replace(locations);
         self.input.packs.replace(packs);
@@ -473,23 +470,34 @@ impl<'a> Reader<'a> {
     pub(in crate::diagnostic) fn cached_pack_id(&self, id: &ObjectId) -> Option<i64> {
         self.input.locations.borrow().pack_id(id)
     }
-    pub(in crate::diagnostic) fn child_pack_map(&self, ids: &[ObjectId]) -> BTreeMap<i64, usize> {
-        self.input.locations.borrow().packs(ids)
+    pub(in crate::diagnostic) fn cached_pack(
+        &self,
+        id: &ObjectId,
+    ) -> Option<layerfs_storage::location::PackInfo> {
+        Some(
+            self.input
+                .locations
+                .borrow()
+                .get(id)?
+                .as_ref()
+                .ok()?
+                .first
+                .as_ref()?
+                .pack,
+        )
     }
-    /// Worker-local residency only so `sub_bytes` never undercounts packs peers can evict.
-    pub(in crate::diagnostic) fn is_local_pack_resident(&self, pack_id: i64) -> bool {
-        self.input.packs.borrow().contains_key(&pack_id)
-            || self.input.child_packs.borrow().contains_key(&pack_id)
-            || self.state.borrow().packs.contains_key(&pack_id)
+    pub(in crate::diagnostic) fn chunk_len(&self, loc: &ObjectLocation) -> Option<usize> {
+        if loc.role != ObjectRole::Chunk || loc.pack_id > self.ceiling {
+            return None;
+        }
+        let fact = self.input.shared.as_ref()?.chunks.get(&loc.object_id)?;
+        (fact.canonical_len == loc.canonical_length).then_some(fact.payload_len as usize)
     }
     pub(in crate::diagnostic) fn shared_locations(&self) -> Option<SharedLocator<LocatorMatch>> {
         self.input.shared.as_ref().map(|s| s.locations.clone())
     }
     pub(in crate::diagnostic) fn shared_packs(&self) -> Option<SharedPacks> {
         self.input.shared.as_ref().map(|s| s.packs.clone())
-    }
-    pub(in crate::diagnostic) fn chunk_fact(&self, id: &ObjectId) -> Option<ChunkFact> {
-        self.input.shared.as_ref()?.chunks.get(id)
     }
     pub(in crate::diagnostic) fn record_chunk_fact(&self, id: ObjectId, fact: ChunkFact) {
         if let Some(shared) = &self.input.shared {
@@ -515,7 +523,9 @@ impl<'a> Reader<'a> {
             && self.has_one_location(id).is_ok_and(|ok| ok)
         {
             if let Some(shared) = &self.input.shared {
-                shared.canonical.insert(id, std::sync::Arc::from(bytes));
+                shared
+                    .canonical
+                    .cache_bytes(id, std::sync::Arc::from(bytes), bytes.len());
             }
         }
     }
@@ -541,91 +551,35 @@ impl<'a> Reader<'a> {
             self.state.borrow(),
             input.child_packs.borrow_mut(),
         );
-        let (wanted, keep) = {
-            let locations = input.locations.borrow();
-            (
-                locations.packs(ids),
-                if keep_ids.is_empty() {
-                    BTreeMap::new()
-                } else {
-                    locations.packs(keep_ids)
-                },
-            )
-        };
-        let mut resident: usize = held
+        let locations = input.locations.borrow();
+        let wanted = locations.packs(ids);
+        let keep = locations.packs(keep_ids);
+        // Only these packs can help the current wave. On overflow, leave
+        // speculative bases to the ordinary on-demand reader.
+        held.retain(|id, _| wanted.contains_key(id) || keep.contains_key(id));
+        let mut bytes = held
             .values()
-            .filter_map(|r| r.as_ref().ok())
-            .map(|p| p.info().length)
-            .sum();
-        let evict_for = |held: &mut Packs, resident: &mut usize, need: usize| {
-            if resident.saturating_add(need) <= PACK_BYTES {
-                return;
-            }
-            let drop_ids: Vec<i64> = held
-                .keys()
-                .copied()
-                .filter(|id| !keep.contains_key(id))
-                .collect();
-            for id in drop_ids {
-                if let Some(Ok(p)) = held.remove(&id) {
-                    *resident = resident.saturating_sub(p.info().length);
-                }
-                if resident.saturating_add(need) <= PACK_BYTES {
-                    break;
-                }
-            }
-        };
+            .flatten()
+            .fold(0usize, |n, p| n.saturating_add(p.info().length));
         let mut missing = Vec::new();
         for (id, len) in wanted {
             if primary.contains_key(&id) || state.packs.contains_key(&id) || held.contains_key(&id)
             {
                 continue;
             }
-            if let Some(shared_pack) = input.shared.as_ref().and_then(|s| s.packs.get(id)) {
-                let pack_len = shared_pack.info().length;
-                if pack_len <= PACK_BYTES {
-                    evict_for(&mut held, &mut resident, pack_len);
-                    if resident.saturating_add(pack_len) <= PACK_BYTES {
-                        resident = resident.saturating_add(pack_len);
-                        held.insert(id, Ok(shared_pack));
-                    }
-                }
-            } else {
-                missing.push((id, len));
+            if bytes.saturating_add(len) > PACK_BYTES && (bytes > 0 || !keep.is_empty()) {
+                break;
             }
+            bytes = bytes.saturating_add(len);
+            missing.push((id, len));
         }
-        let mut cursor = 0usize;
-        while cursor < missing.len() && input.options.check().is_ok() {
-            let (mut bytes, mut end) = (0usize, cursor);
-            while end < missing.len()
-                && (end == cursor || bytes.saturating_add(missing[end].1) <= PACK_BYTES)
-            {
-                bytes = bytes.saturating_add(missing[end].1);
-                end += 1;
-            }
-            evict_for(&mut held, &mut resident, bytes);
-            if resident.saturating_add(bytes) > PACK_BYTES {
-                if !keep.is_empty() {
-                    break;
-                }
-                held.clear();
-                resident = 0;
-            }
-            let fetched = fetch_packs_shared(
+        if !missing.is_empty() && input.options.check().is_ok() {
+            held.extend(fetch_packs_shared(
                 input.read,
-                &missing[cursor..end],
+                &missing,
                 input.options,
                 input.shared.as_ref().map(|s| &s.packs),
-            );
-            resident = resident.saturating_add(
-                fetched
-                    .values()
-                    .flatten()
-                    .map(|p| p.info().length)
-                    .sum::<usize>(),
-            );
-            held.extend(fetched);
-            cursor = end;
+            ));
         }
     }
     pub(in crate::diagnostic) fn peek_delta_base(&self, id: ObjectId) -> Option<ObjectId> {
@@ -708,10 +662,19 @@ impl<'a> Reader<'a> {
         }
     }
     pub fn location(&self, id: ObjectId) -> StorageResult<Option<ObjectLocation>> {
-        if let Some(first) = self.input.lookup(id)?.first {
+        let row = self.input.lookup(id)?;
+        if row.duplicate {
+            return Err(StorageError::Integrity("duplicate object locator"));
+        }
+        if let Some(first) = row.first {
             return Ok(Some(first.location));
         }
-        Ok(self.input.read.location(&id)?)
+        // A locator omitted by the pack join can still exist in SQLite.
+        // Its absent pack is concrete damage, not an unavailable read.
+        match self.input.read.location(&id)? {
+            Some(_) => Err(StorageError::ObjectMissing(id)),
+            None => Ok(None),
+        }
     }
     pub fn has_one_location(&self, id: ObjectId) -> StorageResult<bool> {
         let m = self.input.lookup(id)?;
@@ -781,6 +744,13 @@ impl<'a> Reader<'a> {
 }
 
 impl AuthenticatedObjects for Reader<'_> {
+    fn cached_chunk_payload_len(&self, id: ObjectId) -> Option<usize> {
+        let loc = self.cached_location(&id)?;
+        if loc.object_id != id {
+            return None;
+        }
+        self.chunk_len(&loc)
+    }
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         if ids.len() > 1 {
             let misses: Vec<_> = ids

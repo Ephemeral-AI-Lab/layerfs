@@ -24,7 +24,7 @@ use support::Temp;
 
 const BINDING: &[u8] = b"sqlite-compact-test-binding";
 
-fn create_store() -> (Temp, SqliteHandles, PathBuf) {
+pub(crate) fn create_store() -> (Temp, SqliteHandles, PathBuf) {
     let temp = Temp::new("sqlite-compact");
     let path = temp.join("store.sqlite");
     let handles = SqliteHandles::create(
@@ -41,7 +41,7 @@ fn create_store() -> (Temp, SqliteHandles, PathBuf) {
     (temp, handles, path)
 }
 
-fn reopen(path: &Path) -> SqliteHandles {
+pub(crate) fn reopen(path: &Path) -> SqliteHandles {
     SqliteHandles::open_writable(
         PersistenceConfig::sqlite(path.to_path_buf())
             .with_sqlite_profile(SqlitePersistenceProfile::Normal),
@@ -58,7 +58,7 @@ fn beside(store: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn request(op: u8) -> CompactRequest {
+pub(crate) fn request(op: u8) -> CompactRequest {
     CompactRequest {
         op_id: [op; 16],
         ..CompactRequest::default()
@@ -91,7 +91,7 @@ fn visited_path(store: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn whole_file(handles: &SqliteHandles, bytes: &[u8]) -> ObjectId {
+pub(crate) fn whole_file(handles: &SqliteHandles, bytes: &[u8]) -> ObjectId {
     let object = FinalizedObject::new(
         ObjectRole::WholeFile,
         encode_whole_file_payload(bytes).unwrap(),
@@ -1496,7 +1496,7 @@ fn acquisition_rows(path: &Path) -> i64 {
         .sum()
 }
 
-fn create_with(
+pub(super) fn create_with(
     layout: SqlitePackLayout,
     acquisition: SqliteAcquisitionSchema,
 ) -> (Temp, SqliteHandles, PathBuf) {
@@ -2392,71 +2392,42 @@ fn acquisition_layout_opens_compacts_and_clears_working_rows() {
     );
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
-    // Dead-owner init working rows without a live owner are discarded during
-    // compaction and do not block the none path.
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    connection
-        .execute(
-            "INSERT INTO init_operation(owner_epoch,phase,source_device,source_inode,stack_id,scope) \
-             VALUES(1,1,zeroblob(8),zeroblob(8),zeroblob(16),zeroblob(32))",
-            [],
-        )
-        .unwrap();
-    drop(connection);
-    let reopened_dead = reopen(&path);
-    let receipt = reopened_dead.compact(&request(27)).unwrap();
+    // Rows an older import left block nothing and go, also when no pack is dead
+    // and the run rebuilds nothing.
+    let left = || {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(&crate::old_import::rows(false, [3; 16], 4))
+            .unwrap();
+    };
+    left();
+    assert_eq!(acquisition_rows(&path), 10);
+    let first = generation(&handles);
+    drop(handles);
+    let receipt = reopen(&path).compact(&request(27)).unwrap();
     assert_eq!(receipt.path, CompactPath::None);
-    assert_eq!(acquisition_rows(&path), 0, "abandoned init rows cleared");
-
-    // Live working rows on an active session refuse compaction with a working-rows message.
-    use layerfs_storage::port::acquisition::{Acquisition as _, Begin};
-    handles
-        .acquisition
-        .begin(&Begin {
-            source_device: 1,
-            source_inode: 2,
-            stack: [0x22; 16],
-            scope: ObjectId::from_bytes(&[0x33; 32]).unwrap(),
-        })
-        .unwrap();
-    let error = handles.compact(&request(28)).unwrap_err();
-    assert!(
-        matches!(error, layerfs_history::HistoryError::BusyWorkingRows(_)),
-        "a live acquisition must refuse the compaction: {error:?}"
-    );
-    assert!(
-        error.to_string().contains("working rows"),
-        "refusal should name working rows: {error}"
-    );
-
-    // Clear the live acquisition row from outside; the none path then leaves the
-    // acquisition tables and takes no rebuild.
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    connection
-        .execute("DELETE FROM init_operation", [])
-        .unwrap();
-    drop(connection);
-    let none_handles = reopen(&path);
-    let receipt = none_handles.compact(&request(28)).unwrap();
-    assert_eq!(receipt.path, CompactPath::None);
+    assert_eq!(receipt.generation_after, first);
+    assert_eq!(acquisition_rows(&path), 0);
+    assert!(located(&reopen(&path), live));
     let reopened = reopen(&path);
     assert_eq!(
         reopened.profile().acquisition,
         SqliteAcquisitionSchema::Tables
     );
 
-    // A rebuild clears the working rows and keeps the acquisition tables.
+    // A rebuild copies the acquisition tables empty.
     let dead = whole_file(&reopened, b"a wholly dead pack with acquisition tables");
     let before = generation(&reopened);
+    left();
     let mut source = crate::fixtures::table_rows(&path);
     let receipt = reopened.compact(&request(29)).unwrap();
     let mut rebuilt = crate::fixtures::table_rows(&path);
-    // Only live pack units survive. Init scratch must be empty at rest.
+    // Only live pack units survive.
     let old_units = source.remove("pack_unit").unwrap();
     let new_units = rebuilt.remove("pack_unit").unwrap();
     assert!(new_units > 0 && new_units < old_units);
-    for table in ["init_operation", "init_entry", "init_host_file"] {
-        assert_eq!(source.remove(table), Some(0), "{table}");
+    for (table, rows) in crate::old_import::TABLES.into_iter().zip([1, 5, 4]) {
+        assert_eq!(source.remove(table), Some(rows), "{table}");
         assert_eq!(rebuilt.remove(table), Some(0), "{table}");
     }
     let (_plain, _handles, plain_path) = create_store();
@@ -2672,8 +2643,8 @@ fn compact_object_bytes(handles: &SqliteHandles, id: ObjectId) -> Vec<u8> {
 
 /// Legacy SQL `gc_op` row on a format-5 Store (layerfs-project#471 PR-6a):
 /// ordinary open/read and current upgrade leave it untouched; compaction
-/// refuses `Busy` before deleting abandoned Init rows, preserving the row,
-/// heads, totals and abandoned working rows; deleting it unblocks compaction.
+/// refuses `Busy` before it changes anything, preserving the row, heads,
+/// totals and the rows an older import left; deleting it unblocks compaction.
 #[test]
 fn a_legacy_gc_op_row_refuses_compact_and_survives_open_and_upgrade() {
     use layerfs_persistence::upgrade::{upgrade_sqlite, UpgradeOutcome, UpgradeRequest};
@@ -2699,7 +2670,7 @@ fn a_legacy_gc_op_row_refuses_compact_and_survives_open_and_upgrade() {
     let live_bytes = compact_object_bytes(&handles, live);
     let _dead = whole_file(&handles, b"dead");
 
-    // Abandoned Init row from a dead epoch: a normal compact would discard it.
+    // A row an older import left: a compaction drops it.
     {
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection

@@ -12,7 +12,7 @@ use layerfs_content::{
     ObjectId,
 };
 use layerfs_history::{CommitId, LayerId, LayerStackId};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 pub(crate) fn run(
     view: &dyn View,
@@ -34,7 +34,7 @@ fn inspect(
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
-    scratch.0.execute_batch("CREATE TABLE nodes(id BLOB PRIMARY KEY,kind INTEGER NOT NULL,stack BLOB NOT NULL,root BLOB NOT NULL,parent BLOB,base BLOB,second BLOB,source BLOB,source_branch BLOB,serial INTEGER,done INTEGER NOT NULL DEFAULT 0,height INTEGER,depth INTEGER,newest INTEGER,run BLOB,overwrote INTEGER NOT NULL DEFAULT 0,branch BLOB) WITHOUT ROWID; CREATE TABLE edges(child BLOB NOT NULL,parent BLOB NOT NULL,PRIMARY KEY(child,parent)) WITHOUT ROWID; CREATE INDEX parent_edges ON edges(parent,child); CREATE TABLE stacks(id BLOB PRIMARY KEY,scope BLOB NOT NULL,profile BLOB NOT NULL,head BLOB NOT NULL) WITHOUT ROWID; CREATE TABLE branches(id BLOB PRIMARY KEY,stack BLOB NOT NULL,base BLOB NOT NULL,head BLOB,fork BLOB) WITHOUT ROWID; CREATE TABLE contexts(root BLOB,scope BLOB,profile BLOB,PRIMARY KEY(root,scope,profile)) WITHOUT ROWID;").map_err(sql)?;
+    scratch.0.execute_batch("CREATE TABLE nodes(id BLOB PRIMARY KEY,kind INTEGER NOT NULL,stack BLOB NOT NULL,root BLOB NOT NULL,parent BLOB,base BLOB,second BLOB,source BLOB,source_branch BLOB,serial INTEGER,height INTEGER,depth INTEGER,newest INTEGER,run BLOB,overwrote INTEGER NOT NULL DEFAULT 0,branch BLOB) WITHOUT ROWID; CREATE TABLE edges(child BLOB NOT NULL,parent BLOB NOT NULL,PRIMARY KEY(child,parent)) WITHOUT ROWID; CREATE INDEX parent_edges ON edges(parent,child); CREATE TABLE stacks(id BLOB PRIMARY KEY,scope BLOB NOT NULL,profile BLOB NOT NULL,head BLOB NOT NULL) WITHOUT ROWID; CREATE TABLE branches(id BLOB PRIMARY KEY,stack BLOB NOT NULL,base BLOB NOT NULL,head BLOB,fork BLOB) WITHOUT ROWID; CREATE TABLE contexts(root BLOB,scope BLOB,profile BLOB,PRIMARY KEY(root,scope,profile)) WITHOUT ROWID;").map_err(sql)?;
     super::facts::run(view, stack, options, observer)?;
     let mut failures = 0u64;
     inventory(view, scratch, stack, options, observer, &mut failures)?;
@@ -52,8 +52,8 @@ fn inspect(
         let mut rows=stmt.query([]).map_err(sql)?;
         while let Some(row)=rows.next().map_err(sql)? {options.check()?;failures+=1;let entity:Vec<u8>=row.get(0).map_err(sql)?;emit(observer,id,Outcome::Fail,format!("{}: {message}",hex(&entity)));}
     }
-    scratch.0.execute("INSERT OR IGNORE INTO edges(child,parent) SELECT id,parent FROM nodes WHERE parent IS NOT NULL",[]).map_err(sql)?;
-    // Cut 6: O(V + E) indexed in-degree peeling via parent_edges(parent, child).
+    // Inventory has already inserted every semantic edge. Missing parents
+    // have their own findings and must not create spurious cycles.
     scratch
         .0
         .execute_batch(
@@ -66,87 +66,64 @@ fn inspect(
              CREATE INDEX indeg_ready ON indeg(rem, id);",
         )
         .map_err(sql)?;
-    const READY_CAP: usize = 256;
-    let mut ready: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
-    let mut topo_seq = 0i64;
+    // Calculate lineage while each node's parents are available. No second
+    // traversal or topological sequence is needed. Only unvisited IDs remain.
+    let db = &scratch.0;
+    let mut ready = db
+        .prepare("SELECT id FROM indeg WHERE rem=0 LIMIT 1")
+        .map_err(sql)?;
+    let mut compute = db.prepare("UPDATE nodes SET height=CASE WHEN kind=2 THEN COALESCE((SELECT p.height+1 FROM nodes p WHERE p.id=nodes.parent),0) END,depth=CASE WHEN kind=1 THEN COALESCE((SELECT p.depth+1 FROM nodes p WHERE p.id=nodes.parent),1) END,newest=CASE WHEN kind=1 THEN max(CASE WHEN parent IS NULL THEN (SELECT b.height FROM nodes b WHERE b.id=nodes.base) ELSE (SELECT p.newest FROM nodes p WHERE p.id=nodes.parent) END,COALESCE((SELECT COALESCE(s.newest,s.height) FROM nodes s WHERE s.id=nodes.second),0)) END WHERE id=?1").map_err(sql)?;
+    let mut remove = db.prepare("DELETE FROM indeg WHERE id=?1").map_err(sql)?;
+    let mut advance = db
+        .prepare(
+            "UPDATE indeg SET rem=rem-1 WHERE id IN (
+             SELECT child FROM edges WHERE parent=?1 AND child>?2 ORDER BY child LIMIT 256
+         ) RETURNING id",
+        )
+        .map_err(sql)?;
+    // The scratch journal lives in memory. Bound the number of changed rows
+    // per transaction even when a single parent has millions of children.
+    let mut tx = db.unchecked_transaction().map_err(sql)?;
+    let mut writes = 0;
     loop {
         options.check()?;
-        if ready.is_empty() {
-            let mut stmt = scratch
-                .0
-                .prepare_cached("SELECT id FROM indeg WHERE rem=0 ORDER BY id LIMIT 256")
-                .map_err(sql)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, Vec<u8>>(0))
-                .map_err(sql)?;
-            let page = rows.collect::<Result<Vec<_>, _>>().map_err(sql)?;
-            ready.extend(page);
-            if ready.is_empty() {
+        let Some(id) = ready
+            .query_row([], |r| r.get::<_, Vec<u8>>(0))
+            .optional()
+            .map_err(sql)?
+        else {
+            break;
+        };
+        compute.execute([&id]).map_err(sql)?;
+        remove.execute([&id]).map_err(sql)?;
+        writes += 2;
+        let mut after = Vec::new();
+        loop {
+            options.check()?;
+            // SQLite does not guarantee RETURNING order.
+            let mut count = 0;
+            for child in advance
+                .query_map(params![id, after], |r| r.get::<_, Vec<u8>>(0))
+                .map_err(sql)?
+            {
+                after = after.max(child.map_err(sql)?);
+                count += 1;
+            }
+            writes += count;
+            if writes >= 256 {
+                tx.commit().map_err(sql)?;
+                tx = db.unchecked_transaction().map_err(sql)?;
+                writes = 0;
+            }
+            if count < 256 {
                 break;
             }
         }
-        let tx = scratch.0.transaction().map_err(sql)?;
-        {
-            let mut mark_done = tx
-                .prepare_cached("UPDATE nodes SET done=?1 WHERE id=?2")
-                .map_err(sql)?;
-            let mut mark_indeg = tx
-                .prepare_cached("UPDATE indeg SET rem=-1 WHERE id=?1")
-                .map_err(sql)?;
-            let mut children = tx
-                .prepare_cached(
-                    "SELECT e.child FROM edges e JOIN indeg d ON d.id=e.child WHERE e.parent=?1 AND e.child>?2 AND d.rem>0 ORDER BY e.child LIMIT 256",
-                )
-                .map_err(sql)?;
-            let mut dec = tx
-                .prepare_cached("UPDATE indeg SET rem=rem-1 WHERE id=?1 RETURNING rem")
-                .map_err(sql)?;
-            for _ in 0..READY_CAP {
-                let Some(id) = ready.pop_front() else {
-                    break;
-                };
-                options.check()?;
-                topo_seq += 1;
-                mark_done
-                    .execute(params![topo_seq, id.as_slice()])
-                    .map_err(sql)?;
-                mark_indeg.execute([id.as_slice()]).map_err(sql)?;
-                let mut after_child = Vec::<u8>::new();
-                loop {
-                    options.check()?;
-                    let child_ids = children
-                        .query_map(params![id.as_slice(), after_child.as_slice()], |r| {
-                            r.get::<_, Vec<u8>>(0)
-                        })
-                        .map_err(sql)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(sql)?;
-                    let done_children = child_ids.len() < 256;
-                    if let Some(last) = child_ids.last() {
-                        after_child = last.clone();
-                    }
-                    for cid in child_ids {
-                        let rem: i64 =
-                            dec.query_row([cid.as_slice()], |r| r.get(0)).map_err(sql)?;
-                        if rem == 0 && ready.len() < READY_CAP {
-                            ready.push_back(cid);
-                        }
-                    }
-                    if done_children {
-                        break;
-                    }
-                }
-            }
-        }
-        tx.commit().map_err(sql)?;
     }
-    scratch
-        .0
-        .execute("CREATE INDEX nodes_topo ON nodes(done) WHERE done>0", [])
-        .map_err(sql)?;
-    let cyclic: i64 = scratch
-        .0
-        .query_row("SELECT count(*) FROM nodes WHERE done=0", [], |r| r.get(0))
+    tx.commit().map_err(sql)?;
+    drop((ready, compute, remove, advance));
+    let cyclic: i64 = db
+        .query_row("SELECT count(*) FROM indeg", [], |r| r.get(0))
         .map_err(sql)?;
     if cyclic > 0 {
         failures += 1;
@@ -169,6 +146,25 @@ fn inspect(
         );
     }
     Ok(())
+}
+
+// Only decoding and identity failures describe the audited Store.
+// Losing the private scratch database makes this audit incomplete.
+enum InventoryError {
+    Record(String),
+    Scratch,
+}
+
+impl From<String> for InventoryError {
+    fn from(message: String) -> Self {
+        Self::Record(message)
+    }
+}
+
+impl From<rusqlite::Error> for InventoryError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Scratch
+    }
 }
 
 fn inventory(
@@ -216,18 +212,26 @@ fn inventory(
             if rows.is_empty(){break;}
             for row in rows{
                 after=row.get(0)?;
-                let result=(||->Result<(),String>{
+                options.check()?;
+                let result=(||->Result<(),InventoryError>{
                     match kind{
-                        0=>{let s=crate::history::diagnostic_stack(&row).map_err(|e|e.to_string())?;scratch.0.execute("INSERT INTO stacks(id,scope,profile,head) VALUES(?1,?2,?3,?4)",params![s.id.as_slice(),s.scope.as_bytes().as_slice(),s.profile.as_bytes().as_slice(),s.head_layer.as_slice()]).map_err(|_|"diagnostic scratch".to_owned())?;},
-                        3=>{let b=crate::history::diagnostic_branch(&row).map_err(|e|e.to_string())?;scratch.0.execute("INSERT INTO branches(id,stack,base,head,fork) VALUES(?1,?2,?3,?4,?5)",params![b.id.as_slice(),b.stack.as_slice(),b.base_layer.as_slice(),b.head_commit.map(|v|v.as_slice().to_vec()),b.forked_from.map(|v|v.as_slice().to_vec())]).map_err(|_|"diagnostic scratch".to_owned())?;},
-                        2=>{let l=crate::history::diagnostic_layer(&row).map_err(|e|e.to_string())?;scratch.0.execute("INSERT INTO nodes(id,kind,stack,root,parent,source,source_branch,overwrote,serial) VALUES(?1,2,?2,?3,?4,?5,?6,?7,?8)",params![l.id.as_slice(),l.stack.as_slice(),l.root.as_bytes().as_slice(),l.parent.map(|v|v.as_slice().to_vec()),l.source_commit.map(|v|v.as_slice().to_vec()),l.source_branch.map(|v|v.as_slice().to_vec()),i64::try_from(l.overwrote_count).map_err(|_|"Layer overwrite count".to_owned())?,row.get::<i64>(8).map_err(|_|"Layer visibility serial".to_owned())?]).map_err(|_|"diagnostic scratch".to_owned())?;if LayerId::derive(l.stack,l.parent,l.root)!=l.id{return Err("Layer identity mismatch".to_owned());}},
-                        _=>{let c=crate::history::diagnostic_commit_graph(&row).map_err(|e|e.to_string())?;scratch.0.execute("INSERT INTO nodes(id,kind,stack,root,parent,base,second,branch,serial) VALUES(?1,1,?2,?3,?4,?5,?6,?7,?8)",params![c.id.as_slice(),c.stack.as_slice(),c.root.as_bytes().as_slice(),c.parent.map(|v|v.as_slice().to_vec()),c.base_layer.as_slice(),c.second_parent.map(|v|v.as_slice().to_vec()),c.meta.branch.map(|v|v.as_slice().to_vec()),row.get::<i64>(19).map_err(|_|"Commit visibility serial".to_owned())?]).map_err(|_|"diagnostic scratch".to_owned())?;
-                            for edge in [c.meta.merged_from,c.meta.displaced.map(layerfs_history::NodeId::Commit)].into_iter().flatten(){scratch.0.execute("INSERT OR IGNORE INTO edges VALUES(?1,?2)",params![c.id.as_slice(),edge.as_slice()]).map_err(|_|"diagnostic scratch".to_owned())?;}
-                            if CommitId::derive(c.root,c.parent,c.base_layer,c.second_parent,&c.meta)!=c.id{return Err("Commit v3 identity mismatch".to_owned());}
+                        0=>{let s=crate::history::diagnostic_stack(&row).map_err(|e|e.to_string())?;scratch.0.execute("INSERT INTO stacks(id,scope,profile,head) VALUES(?1,?2,?3,?4)",params![s.id.as_slice(),s.scope.as_bytes().as_slice(),s.profile.as_bytes().as_slice(),s.head_layer.as_slice()])?;},
+                        3=>{let b=crate::history::diagnostic_branch(&row).map_err(|e|e.to_string())?;scratch.0.execute("INSERT INTO branches(id,stack,base,head,fork) VALUES(?1,?2,?3,?4,?5)",params![b.id.as_slice(),b.stack.as_slice(),b.base_layer.as_slice(),b.head_commit.map(|v|v.as_slice().to_vec()),b.forked_from.map(|v|v.as_slice().to_vec())])?;},
+                        2=>{let l=crate::history::diagnostic_layer(&row).map_err(|e|e.to_string())?;scratch.0.execute("INSERT INTO nodes(id,kind,stack,root,parent,source,source_branch,overwrote,serial) VALUES(?1,2,?2,?3,?4,?5,?6,?7,?8)",params![l.id.as_slice(),l.stack.as_slice(),l.root.as_bytes().as_slice(),l.parent.map(|v|v.as_slice().to_vec()),l.source_commit.map(|v|v.as_slice().to_vec()),l.source_branch.map(|v|v.as_slice().to_vec()),i64::try_from(l.overwrote_count).map_err(|_|"Layer overwrite count".to_owned())?,row.get::<i64>(8).map_err(|_|"Layer visibility serial".to_owned())?])?;if LayerId::derive(l.stack,l.parent,l.root)!=l.id{return Err("Layer identity mismatch".to_owned().into());}},
+                        _=>{let c=crate::history::diagnostic_commit_graph(&row).map_err(|e|e.to_string())?;scratch.0.execute("INSERT INTO nodes(id,kind,stack,root,parent,base,second,branch,serial) VALUES(?1,1,?2,?3,?4,?5,?6,?7,?8)",params![c.id.as_slice(),c.stack.as_slice(),c.root.as_bytes().as_slice(),c.parent.map(|v|v.as_slice().to_vec()),c.base_layer.as_slice(),c.second_parent.map(|v|v.as_slice().to_vec()),c.meta.branch.map(|v|v.as_slice().to_vec()),row.get::<i64>(19).map_err(|_|"Commit visibility serial".to_owned())?])?;
+                            for edge in [c.meta.merged_from,c.meta.displaced.map(layerfs_history::NodeId::Commit)].into_iter().flatten(){scratch.0.execute("INSERT OR IGNORE INTO edges VALUES(?1,?2)",params![c.id.as_slice(),edge.as_slice()])?;}
+                            if CommitId::derive(c.root,c.parent,c.base_layer,c.second_parent,&c.meta)!=c.id{return Err("Commit v3 identity mismatch".to_owned().into());}
                         }
                     }Ok(())
                 })();
-                if let Err(message)=result{*failures+=1;emit(observer,"store.history.record",Outcome::Fail,format!("{table} {}: {message}",hex(&after)));}
+                match result {
+                    Ok(()) => {}
+                    Err(InventoryError::Scratch) => return Err(BackendError::Capacity),
+                    Err(InventoryError::Record(message)) => {
+                        *failures+=1;
+                        emit(observer,"store.history.record",Outcome::Fail,format!("{table} {}: {message}",hex(&after)));
+                    }
+                }
             }
         }
     }
@@ -239,13 +243,12 @@ pub(super) fn qualify(
     view: &dyn View,
     mut scratch: Scratch,
     pipeline: &mut super::super::pipeline::Pipeline<'_>,
-    reader: &Reader<'_>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     scratch.observe(options, |scratch| {
-        qualify_roots(scratch, pipeline, reader, options, observer)?;
-        qualify_publications(scratch, pipeline, reader, options, observer)?;
+        qualify_roots(scratch, pipeline, observer)?;
+        qualify_publications(scratch, pipeline, observer)?;
         if pipeline.is_remote() {
             if let Err(error) = view.query("SELECT 1", Vec::new()) {
                 emit(
@@ -261,213 +264,92 @@ pub(super) fn qualify(
     })
 }
 
+type Triple = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Stream three-column jobs from scratch. A live cursor replaces keyset
+/// pagination here because peer qualification owns a separate scratch DB.
+fn triples<ResultRow: Send + 'static>(
+    scratch: &Scratch,
+    pipeline: &super::super::pipeline::Pipeline<'_>,
+    query: &str,
+    check: impl Fn(&mut super::super::pipeline::PeerState<'_>, Triple) -> Result<ResultRow, BackendError>
+        + Send
+        + Copy
+        + 'static,
+    mut retire: impl FnMut(ResultRow),
+) -> Result<(), BackendError> {
+    let mut stmt = scratch.0.prepare(query).map_err(sql)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(sql)?;
+    pipeline.batches(rows.map(|r| r.map_err(sql)), 4, check, &mut retire)
+}
+
 fn qualify_publications(
     scratch: &Scratch,
-    pipeline: &mut super::super::pipeline::Pipeline<'_>,
-    reader: &Reader<'_>,
-    options: Options,
+    pipeline: &super::super::pipeline::Pipeline<'_>,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
-    let check_pub = |r: &Reader<'_>,
-                     source: &[u8],
-                     published: &[u8]|
-     -> Result<Result<(), String>, BackendError> {
-        let src =
-            FilesystemRootId(ObjectId::from_bytes(source).map_err(|_| BackendError::Integrity)?);
-        let dst =
-            FilesystemRootId(ObjectId::from_bytes(published).map_err(|_| BackendError::Integrity)?);
-        Ok(
-            layerfs_content::merge::verify_publication_times(r, src, dst)
-                .map_err(|e| e.to_string()),
-        )
-    };
-    let mut emit_pub = |id: &[u8], res: Result<(), String>| {
-        if let Err(error) = res {
-            emit(
-                observer,
-                "store.history.provenance",
-                Outcome::Fail,
-                format!("{}: {error}", hex(id)),
+    triples(
+        scratch,
+        pipeline,
+        "SELECT n.id,c.root,n.root FROM nodes n JOIN nodes c ON c.id=n.source
+         WHERE n.kind=2 AND c.kind=1 AND c.stack=n.stack AND c.root!=n.root ORDER BY n.id",
+        |state, (id, source, published)| {
+            let root = |bytes: &[u8]| {
+                ObjectId::from_bytes(bytes)
+                    .map(FilesystemRootId)
+                    .map_err(|_| BackendError::Integrity)
+            };
+            let result = layerfs_content::merge::verify_publication_times(
+                state.reader,
+                root(&source)?,
+                root(&published)?,
             );
-        }
-    };
-    type PubResult = (Vec<u8>, Result<(), String>);
-    let mut pending: std::collections::VecDeque<super::super::pipeline::Ticket<Vec<PubResult>>> =
-        std::collections::VecDeque::new();
-    let mut after_id = Vec::<u8>::new();
-    let mut stmt = scratch
-        .0
-        .prepare(
-            "SELECT n.id, c.root, n.root FROM nodes n JOIN nodes c ON c.id=n.source
-             WHERE n.id>?1 AND n.kind=2 AND c.kind=1 AND c.stack=n.stack AND c.root!=n.root
-             ORDER BY n.id LIMIT 64",
-        )
-        .map_err(sql)?;
-    loop {
-        options.check()?;
-        let page: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = stmt
-            .query_map([after_id.as_slice()], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(sql)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sql)?;
-        let Some(last) = page.last() else {
-            break;
-        };
-        after_id = last.0.clone();
-        let is_last = page.len() < 64;
-        if pipeline.is_remote() {
-            for chunk in page.chunks(4) {
-                options.check()?;
-                let window = super::super::pipeline::Window::default();
-                pipeline.poll_ready(&mut pending);
-                while !pending.is_empty()
-                    && (pending.len() >= super::super::pipeline::MAX_PENDING
-                        || !pipeline.can_fit(&window))
-                {
-                    let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
-                    for (id, res) in pipeline.receive(ticket)? {
-                        emit_pub(&id, res);
-                    }
-                }
-                let chunk = chunk.to_vec();
-                pending.push_back(pipeline.submit(window, move |state, _, options| {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for (id, source, published) in chunk {
-                        options.check()?;
-                        let res = check_pub(state.reader, &source, &published)?;
-                        options.check()?;
-                        out.push((id, res));
-                    }
-                    Ok(out)
-                })?);
+            Ok((id, result))
+        },
+        |(id, res)| {
+            if let Err(error) = res {
+                emit(
+                    observer,
+                    "store.history.provenance",
+                    Outcome::Fail,
+                    format!("{}: {error}", hex(&id)),
+                );
             }
-        } else {
-            for (id, source, published) in page {
-                options.check()?;
-                let res = check_pub(reader, &source, &published)?;
-                options.check()?;
-                emit_pub(&id, res);
-            }
-        }
-        if is_last {
-            break;
-        }
-    }
-    for ticket in pending {
-        for (id, res) in pipeline.receive(ticket)? {
-            emit_pub(&id, res);
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 fn qualify_roots(
-    scratch: &mut Scratch,
-    pipeline: &mut super::super::pipeline::Pipeline<'_>,
-    reader: &Reader<'_>,
-    options: Options,
+    scratch: &Scratch,
+    pipeline: &super::super::pipeline::Pipeline<'_>,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
-    let (mut after_root, mut after_scope, mut after_profile) =
-        (Vec::<u8>::new(), Vec::<u8>::new(), Vec::<u8>::new());
     let (mut checked, mut failed, mut incomplete) = (0u64, 0u64, false);
-    let mut pending = std::collections::VecDeque::new();
-    let mut retire_root = |(root, scope, profile, result): (Vec<u8>, Vec<u8>, Vec<u8>, _)| {
-        checked += 1;
-        Observation::update(observer, super::super::Update::Trees(checked), None);
-        record_namespace_result(
-            result,
-            &root,
-            &scope,
-            &profile,
-            &mut failed,
-            &mut incomplete,
-            observer,
-        );
-    };
-    loop {
-        options.check()?;
-        let contexts = {
-            let mut stmt = scratch
-                .0
-                .prepare_cached(
-                    "SELECT root,scope,profile FROM contexts WHERE (root,scope,profile)>(?1,?2,?3) ORDER BY root,scope,profile LIMIT 32",
-                )
-                .map_err(sql)?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        after_root.as_slice(),
-                        after_scope.as_slice(),
-                        after_profile.as_slice()
-                    ],
-                    |r| {
-                        Ok((
-                            r.get::<_, Vec<u8>>(0)?,
-                            r.get::<_, Vec<u8>>(1)?,
-                            r.get::<_, Vec<u8>>(2)?,
-                        ))
-                    },
-                )
-                .map_err(sql)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
-        };
-        if contexts.is_empty() {
-            break;
-        }
-        if let Some((r, s, p)) = contexts.last() {
-            after_root = r.clone();
-            after_scope = s.clone();
-            after_profile = p.clone();
-        }
-        if pipeline.is_remote() {
-            for batch in contexts.chunks(4) {
-                options.check()?;
-                let window = super::super::pipeline::Window::default();
-                pipeline.poll_ready(&mut pending);
-                while !pending.is_empty()
-                    && (pending.len() >= super::super::pipeline::MAX_PENDING
-                        || !pipeline.can_fit(&window))
-                {
-                    let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
-                    for item in pipeline.receive(ticket)? {
-                        retire_root(item);
-                    }
-                }
-                let batch = batch.to_vec();
-                pending.push_back(pipeline.submit(window, move |state, _, options| {
-                    let mut out = Vec::with_capacity(batch.len());
-                    let reader = state.reader;
-                    let scratch = state.scratch()?;
-                    for (root, scope, profile) in batch {
-                        options.check()?;
-                        let result = qualify_one(reader, scratch, &root, &scope, &profile)?;
-                        options.check()?;
-                        out.push((root, scope, profile, result));
-                    }
-                    Ok(out)
-                })?);
-            }
-        } else {
-            for (root, scope, profile) in contexts {
-                options.check()?;
-                let result = qualify_one(reader, scratch, &root, &scope, &profile)?;
-                options.check()?;
-                retire_root((root, scope, profile, result));
-            }
-        }
-    }
-    for ticket in pending {
-        for item in pipeline.receive(ticket)? {
-            retire_root(item);
-        }
-    }
+    triples(
+        scratch,
+        pipeline,
+        "SELECT root,scope,profile FROM contexts ORDER BY root,scope,profile",
+        |state, (root, scope, profile)| {
+            let reader = state.reader;
+            let result = qualify_one(reader, state.scratch()?, &root, &scope, &profile)?;
+            Ok((root, scope, profile, result))
+        },
+        |(root, scope, profile, result)| {
+            checked += 1;
+            Observation::update(observer, super::super::Update::Trees(checked), None);
+            record_namespace_result(
+                result,
+                &root,
+                &scope,
+                &profile,
+                &mut failed,
+                &mut incomplete,
+                observer,
+            );
+        },
+    )?;
     emit(
         observer,
         "store.namespace.summary",

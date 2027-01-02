@@ -50,7 +50,7 @@ when timing is on; disabled timing runs the same code.
 | Workspace Commit construction | `update_filesystem_streamed_backed` | [`construction/driver.rs`](../../../../engine/crates/layerfs-vfs/src/construction/driver.rs) |
 | Hidden paths taken out of a tree (`derive_root`, `materialize_commit`) | `update_filesystem_backed` | [`whiteout.rs`](../../../../engine/crates/layerfs-store-service/src/history/whiteout.rs) |
 | Branch merge | `update_filesystem_streamed_backed` | [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
-| Project Init | the primitives `build_directory`, `build_table`, `FilesystemRoot::new` | [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
+| Project Init | the primitives `build_directory`, `build_table`, `FilesystemRoot::new` | [`import/tree.rs`](../../../../engine/crates/layerfs-project/src/import/tree.rs) |
 
 A directory with no changes keeps its stored root. A content-only file change
 touches only the inode table. Restating a binding keeps the root ID. A

@@ -185,9 +185,9 @@ before the result is returned.
 
 ## Content windows
 
-A full Store audit reads locator inventory in 4,096-row pages and indexes it in private scratch by pack and identity. During the single pack sweep, each pack body is acquired once in increasing `pack_id` order, checked for length/digest/directory/record framing while filling the peer's decode caches (`audit_pack_into_cache`), and immediately used to reconstruct and authenticate its winning objects without a second pass or `locate_rows` round trips (locations are seeded in RAM from the inventory rows and fetched `PackInfo`). A dangling `object_location.pack_id` whose `pack` row is absent fails as `PersistenceError::Malformed` (`Outcome::Fail`), never `Outcome::Unknown`. Two winning locator rows for an identity are a content error, and the Store inventory still counts each physical row. Non-positive, missing, and malformed pack links still reach the catalog and object checks.
+A full Store audit reads locator inventory in 4,096-row pages and indexes it in private scratch by pack and identity. During the single pack sweep, each primary pack is scheduled once in increasing `pack_id` order, checked for length/digest/directory/record framing while filling the peer's decode caches (`audit_pack_into_cache`), and immediately used to reconstruct and authenticate its winning objects without a second pass or `locate_rows` round trips (locations are seeded in RAM from the inventory rows and fetched `PackInfo`). A dangling `object_location.pack_id` whose `pack` row is absent fails as `PersistenceError::Malformed` (`Outcome::Fail`), never `Outcome::Unknown`. Two winning locator rows for an identity are a content error, and the Store inventory still counts each physical row. Non-positive, missing, and malformed pack links still reach the catalog and object checks.
 
-Content windows carry up to 1,024 identities and 8 MiB of staged encoded bodies, with one larger supported singleton allowed alone. Project scope takes frontiers of up to 1,024 identities from its visited table and drains windows in `pack_id` order. Findings and progress retire in FIFO window order while `Pipeline::poll_ready` releases completed peers immediately via non-blocking `try_recv()`.
+Content windows carry up to 1,024 identities and 8 MiB of staged encoded bodies, with one larger supported singleton allowed alone. Project scope takes frontiers of up to 1,024 identities from its visited table and drains windows in `pack_id` order. The scheduler retires results in FIFO order. It can reuse a PostgreSQL peer when its result arrives, even if an earlier result is pending. Consecutive slices of one pack stay on the same peer. Project findings return to frontier order before the visited table records first-parent labels.
 
 SQLite keeps the read transaction on its owner thread. The owner fetches the next window while a checker reconstructs and validates the current one. Cache misses that need SQL go back to the owner. PostgreSQL uses `1 + 3` read-only `REPEATABLE READ` sessions on the admitted endpoint: one coordinator (which also runs the 1-round-trip `unnest` schema contract check) plus three connection-owning peer executors (`ahead = 0`, 3 in-flight jobs, no separate CPU worker pool or `HeldBlocks` queue). Each peer imports the coordinator's snapshot, executes its own pack fetches, decoding, authentication, and namespace/auxiliary checks against shared bounded caches, and closes cleanly on exit. The coordinator serves the same bounded pipeline over a single session only when the admitted driver has no single pinned endpoint for peers (`tx.diagnostic_peer()` returns `None`); if peer connection setup fails (`Driver::connect_peer`), `peer_fatal.fail(error)` aborts without fallback.
 
@@ -196,8 +196,8 @@ Snapshot-scoped and per-peer bounds (`diagnostic/shared.rs`, two-generation `you
 | Structure | Bound | Lifetime / past-bound behavior |
 | --- | --- | --- |
 | `SharedPacks` (metadata lane) | 12 MiB (`Arc<Vec<u8>>`) | Single audit; oldest generation evicted, refetched from snapshot |
-| `SharedPacks` (payload lane) | 44 MiB (`Arc<Vec<u8>>`) | Single audit; oldest generation evicted, refetched from snapshot |
-| `SharedCanonical` (non-`Chunk` `<= 64 KiB`) | 4 MiB | Single audit; oldest generation evicted, decoded again on miss |
+| `SharedPacks` (payload lane) | 28 MiB (`Arc<Vec<u8>>`) | Single audit; oldest generation evicted, refetched from snapshot |
+| `SharedContext.canonical` (non-`Chunk` `<= 64 KiB`) | 4 MiB | Single audit; oldest generation evicted, decoded again on miss |
 | `SharedLocator` (metadata / payload) | 8,192 / 8,192 entries | Single audit; seeded during `store::inspect`, oldest generation evicted |
 | `SharedContext.values` (inode ordinals) | 32,768 entries | Single audit; seeded from `store::blocks` (cleared on overlap), oldest generation evicted |
 | `SharedContext.chunks` | 65,536 entries | Single audit; oldest generation evicted, re-checked on miss |
@@ -205,12 +205,14 @@ Snapshot-scoped and per-peer bounds (`diagnostic/shared.rs`, two-generation `you
 | Per-peer `GroupCache` | Bounded / peer | Single audit; peer-local decompressed group cache (`DECODED_GROUP_CACHE_BYTES`) |
 | Per-peer `child_packs` | 8 MiB / peer | Single audit; peer-local dependency pack window |
 | Per-peer `Locations` | 8,192 entries / peer | Single audit; peer-local locator window |
-| Per-peer `Scratch` `MemRecords` | 512 KiB / peer | Spills before mutation to private SQLite `records` (`cache_size=-2048`) |
-| Pipeline `IN_FLIGHT_BYTES` | 64 MiB total | Across all peers; new windows wait until active bytes drop |
+| Per-peer `Scratch` | 2 MiB SQLite page cache target | Temporary database for indexed namespace records |
+| Primary pack windows | Up to three PostgreSQL windows or two SQLite windows | One job per peer or an active and a prefetched local window |
 | Pipeline `MAX_PENDING` | 6 tickets | Bounds head-of-line completion buffer across `store`, `history`, and `auxiliary` |
 | Active content window | 1,024 ids / 8 MiB / peer | Bounded; one larger supported singleton runs alone |
 
-In `history.rs` and `lineage.rs`, graph peeling runs in `O(V + E)` indexed passes; `qualify_roots` and `qualify_publications` pipeline across the three peers in `chunks(4)` without 32-root drain barriers, and `auxiliary::run` batches `file_digest` verification across peers in `chunks(8)` in exact cursor order.
+Core checks each extent against an authenticated chunk length. The reader can supply a length from this snapshot only after the chunk passed admission and payload decoding. The locator must be unique and agree on identity, role, ceiling and canonical length. A miss takes the ordinary canonical read path. A failed speculative read contributes no proof.
+
+The history walk takes a ready node from the indexed scratch table, derives lineage, then decrements its children's remaining parent counts in pages of 256. This avoids a second walk and a full scan for every generation. Root and publication checks share the ordered queue in groups of four. File digests use groups of eight.
 
 The first cancellation stops new windows and interrupts the owner's SQL and each active reader. PostgreSQL readers share a cancellation cleanup deadline, roll back before return, and are joined before the coordinator returns. SQLite closes its private scratch connections before the partial answer is returned. See [pipeline.rs](../../../../engine/crates/layerfs-persistence/src/diagnostic/pipeline.rs), [shared.rs](../../../../engine/crates/layerfs-persistence/src/diagnostic/shared.rs), [inventory.rs](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/inventory.rs), and [readers.rs](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/readers.rs).
 
@@ -224,7 +226,8 @@ The first cancellation stops new windows and interrupts the owner's SQL and each
 | `layer_lineage`, `commit_lineage`, `absorbed`, `reach` | Rebuilt independently from first parents; saved run labels validated, never invented; exact overwrite counts | yes | [`lineage.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/lineage.rs) |
 | `pack`, `pack_unit`, `object_location` | Descriptors, framing of every record, canonical identity and every pooled or delta dependency through the existing readers | shape only | [`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs), [`reader.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/reader.rs) |
 | `inode_value_block`, `binding_hint_block`, `content_signature`, `file_digest` | 4,000-byte bound before extraction, CRC and framing including unused blocks; ring arithmetic; file bytes hashed through a bounded sink | yes, except file bytes | [`auxiliary.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/auxiliary.rs) |
-| `init_*`, `merge_operation`, `merge_record` | Row shapes, charges and owner relations; owners are never expired or deleted | yes | [`acquisition.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/acquisition.rs) |
+| `init_*` | All three tables or none; the rows an import of an older version left are counted, never a failure | yes | [`acquisition.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/acquisition.rs) |
+| `merge_operation`, `merge_record` | Row shapes and owner relations; owners are never expired or deleted | yes | [`acquisition.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/acquisition.rs) |
 
 Scans use actual row keys, not contiguous ids, and include retained rows
 outside current heads ([`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs)).

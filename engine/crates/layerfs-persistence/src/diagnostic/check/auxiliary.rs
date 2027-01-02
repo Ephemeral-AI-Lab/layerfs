@@ -132,45 +132,15 @@ pub(super) fn run(
                 }
                 Ok(())
             };
-        if let (Some(p), Some(_)) = (pipeline.as_deref_mut(), reader) {
-            if p.is_remote() && !live.is_empty() {
-                let mut pending = std::collections::VecDeque::new();
-                for chunk in live.chunks(8) {
-                    options.check()?;
-                    let window = super::super::pipeline::Window::default();
-                    p.poll_ready(&mut pending);
-                    while !pending.is_empty()
-                        && (pending.len() >= super::super::pipeline::MAX_PENDING
-                            || !p.can_fit(&window))
-                    {
-                        let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
-                        for (idx, res) in p.receive(ticket)? {
-                            outcomes[idx] = Some(res);
-                        }
-                    }
-                    let chunk = chunk.to_vec();
-                    pending.push_back(p.submit(window, move |state, _, options| {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        for (idx, digest, len, id) in chunk {
-                            options.check()?;
-                            let res = check_digest(state.reader, &digest, len, id);
-                            options.check()?;
-                            out.push((idx, res));
-                        }
-                        Ok(out)
-                    })?);
-                }
-                for ticket in pending {
-                    for (idx, res) in p.receive(ticket)? {
-                        outcomes[idx] = Some(res);
-                    }
-                }
-            } else if let Some(reader) = reader {
-                for (idx, digest, len, id) in live {
-                    options.check()?;
-                    outcomes[idx] = Some(check_digest(reader, &digest, len, id));
-                }
-            }
+        if let Some(p) = pipeline.as_deref_mut().filter(|p| p.is_remote()) {
+            p.batches(
+                live.into_iter().map(Ok),
+                8,
+                move |state, (idx, digest, len, id)| {
+                    Ok((idx, check_digest(state.reader, &digest, len, id)))
+                },
+                |(idx, res)| outcomes[idx] = Some(res),
+            )?;
         } else if let Some(reader) = reader {
             for (idx, digest, len, id) in live {
                 options.check()?;

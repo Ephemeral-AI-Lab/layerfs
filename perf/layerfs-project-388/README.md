@@ -1,6 +1,39 @@
 # PostgreSQL store/project verify (#388)
 
-Reproduces the frozen cold-cache comparison between:
+## Maintainer remeasurement
+
+Use [the Linux receipt](remeasure.json) for the revised checker. The lab's 88 GB qualification remains open. For current concurrency and cache bounds see the [diagnostic architecture](../../docs/architecture/engine/store/diagnostics.md#content-windows). The shared payload lane is now 28 MiB. Each peer has a temporary SQLite database for namespace work. One ordered queue retains up to six results.
+
+The runner requires a successful verdict for each intact measurement. It collects child resource usage with `wait4` and rejects empty, unreadable or still-resident cold inputs. Use a dedicated, disposable PostgreSQL container without automatic removal. A cold run stops and restarts it. Damage checks create their own databases from `bench_small` and require each mutation to affect one row. Include at least one non-main branch and a whole file or chunk in that template.
+
+### Local release results
+
+Wall time and peak client RSS are medians. The three builds ran in alternating forward and reverse order, with five rounds per small case and three per large case. All 63 intact CLI processes returned the same successful verdict for their respective case. The 24 damaged comparisons matched the incoming PR exactly in both exit status and JSON. Each damage mutation changed one row.
+
+| Case | Main ms | PR ms | Revised ms | Main MiB | PR MiB | Revised MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| store_verify_small | 930.4 | 543.0 | 560.2 | 91.3 | 113.5 | 108.4 |
+| project_bld_small | 828.1 | 259.4 | 246.9 | 88.7 | 101.6 | 89.2 |
+| project_src_small | 1,648.4 | 175.5 | 183.6 | 39.8 | 31.9 | 31.9 |
+| store_verify_large | 4,727.2 | 1,573.5 | 1,489.3 | 104.5 | 126.2 | 112.1 |
+| project_big_large | 16,728.5 | 2,895.0 | 2,964.7 | 117.8 | 98.6 | 81.4 |
+
+The main and incoming PR arms include upstream `6d6278eb`. The revised build includes `8e61a658`, which adds documentation and unrelated NFS edits. The receipt records the binary hashes. These are warm, isolated Linux PostgreSQL 18.7 measurements through a local TCP proxy. Each arm used its own Sandbox with the same image and limits. Server CPU, active connection counts and cold-cache proofs were unavailable. The results do not establish 88 GB throughput.
+
+For the fixture, use one Python 3.11 `random.Random(1950)` instance. Generate files in the order below with `randbytes(size)`, using consecutive indices from zero and paths `{project}/{i % 64}/{i}`. Initialize each project once in its named database with the incoming PR build. Install amcheck. For the branch-head damage case fork one branch from `src` main in the disposable template copy.
+
+| Database | Project | Files | Bytes per file |
+|---|---|---:|---:|
+| bench_small | src | 4096 | 384 |
+| bench_small | bld | 768 | 65536 |
+| bench_large | big | 2400 | 262144 |
+
+The coordinator used `make_home` and `run_cli` in each release Sandbox with the five `CASES` below. It compared the full JSON before computing medians. For damage it cloned the small database for each entry of `DAMAGES`, ran the three small commands on both builds and dropped the clone. The archived lab fixtures below differ from this local run.
+
+## Historical measurements
+
+The [original receipt](result.json) covers the following older builds and their own limits. Those timings, wire counts and restart observations have not been requalified on the revised build.
+
 - **`main`** (`6ab3f8fb3350`, `bench-main-6ab3f8 @ 32e18acf1af971`)
 - **Base `A`** (`172098711656c8cc7b945d29178901df0b802291`, `base-388-17209871 @ 325c8815a31d51`)
 - **PR `B`** (`6e3a05743908508f127dd9128bc5edacfc753380`, `gh-388-pg-store-verify @ 12f12b2e04c24b`)
@@ -57,27 +90,6 @@ RSS trade-off vs `A` (fixed bounded buffers; `B → C3` cuts peak RSS `-23.3%` t
 - **`+10 ms` RTT (`10.16–10.38 ms` calibrated)**: `A` omitted (`NOT_RUN`) where 9,618–46,855 RTs exceed the 120 s watchdog.
 - **`SIGINT` (`bench_large` at `+10.2 ms` RTT mid-content)**: `22.04 ms` to return, `0` leftover backends, `0` leftover temp bytes, `status: not_checked`, `content: {status: not_checked, reason: cancelled}`.
 - **Damaged-Store parity (`A` vs `C_fix`, 8 cases × 3 scopes = 24)**: `20/24` exact JSON (`missing_pack_row/store` fixed `6/6`), `1/24` `pack`-order exact set match (`corrupt_ordinal_block/store`, `22/22`), `3/24` >64-cap `pack`-vs-`id` order with identical `rc`, `status`, `layers`, `scanned`, and `problems_count` (`flipped_pack_byte/store` `1096`, `truncated_pack_body/store` `1098`, `bad_pack_digest/store` `1096`).
-- **Executor physical lines**: `pipeline.rs` (`504`) + `readers.rs` (`145`) = **`649` lines** after `rustfmt` and review fixes (`624` pre-review-fix, `587` pre-format; `-34.0%` vs `B` `983`).
-
-## Memory bounds (fixed; never sized by input)
-
-Byte bounds count payload bytes and exclude `HashMap`/`BTreeMap`/`Arc`/`Vec` container overhead.
-
-| Structure | Bound | Behavior past bound |
-| --- | --- | --- |
-| `SharedPacks` (meta / payload) | 12 MiB / 44 MiB | Evict oldest generation; refetch from snapshot |
-| `SharedCanonical` (non-`Chunk` `<= 64 KiB`) | 4 MiB | Evict oldest generation; decode again on miss |
-| `SharedLocator` (meta / payload) | 8,192 / 8,192 entries | Evict oldest generation; query snapshot |
-| `SharedContext.values` | 32,768 entries | Evict oldest generation; cleared on overlap; query snapshot |
-| `SharedContext.chunks` | 65,536 entries | Evict oldest generation; re-check on miss |
-| Per-peer `PackCache` | 2 MiB / peer | Evict peer-local decoded pack entries |
-| Per-peer `GroupCache` | Bounded / peer | Evict peer-local decompressed group entries (`DECODED_GROUP_CACHE_BYTES`) |
-| Per-peer `child_packs` | 8 MiB / peer | Peer-local dependency pack window |
-| Per-peer `Locations` | 8,192 entries / peer | Peer-local locator window |
-| Per-peer `Scratch` `MemRecords` | 512 KiB / peer | Spill before mutation to SQLite `records` (`cache_size=-2048`) |
-| Pipeline `IN_FLIGHT_BYTES` | 64 MiB total | Across peers; new windows wait until active bytes drop |
-| Pipeline `MAX_PENDING` | 6 tickets | Bounds head-of-line completion buffer across `store`, `history`, and `auxiliary` |
-| Active content window | 1,024 ids / 8 MiB / peer | Bounded; one larger supported singleton runs alone |
 
 ## Running `verify_pg.py`
 
@@ -88,7 +100,7 @@ export LAYERFS_BENCH_PG_URL='postgresql://127.0.0.1:5432/{db}?sslmode=disable'
 export LAYERFS_BENCH_PG_USER='layerfs'
 export LAYERFS_BENCH_PG_PASS='<password>'
 export LAYERFS_BENCH_PG_CONT='<pg-container>'   # optional: cold restarts & cgroup CPU
-export LAYERFS_BENCH_PG_DATA='<pgdata-dir>'     # optional: POSIX_FADV_DONTNEED + mincore proof
+export LAYERFS_BENCH_PG_DATA='<pgdata-dir>'     # required for cold restarts
 python3 perf/layerfs-project-388/verify_pg.py <base_bin> <change_bin> <base_sha> <change_sha>
 python3 perf/layerfs-project-388/verify_pg.py <base_bin> <change_bin> <base_sha> <change_sha> --damage
 ```
@@ -96,7 +108,7 @@ python3 perf/layerfs-project-388/verify_pg.py <base_bin> <change_bin> <base_sha>
 ## Final 88 GB check
 
 ```text
-88 GB | host/route NOT_RUN (standard 2-minute allowance only) | fixture NOT_RUN | pack bytes NOT_RUN | roots NOT_RUN
+88 GB | host/route NOT_RUN (lab fixture unavailable) | fixture NOT_RUN | pack bytes NOT_RUN | roots NOT_RUN
 raw NOT_RUN s | B NOT_RUN s | C NOT_RUN s | C NOT_RUN MiB/s | C/raw NOT_RUN %
 peak client RSS NOT_RUN MiB | scratch peak NOT_RUN GiB | PG CPU NOT_RUN s
 connections NOT_RUN | verdict parity NOT_RUN | interrupt NOT_RUN ms | leftovers NOT_RUN

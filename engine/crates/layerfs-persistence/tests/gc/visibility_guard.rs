@@ -172,7 +172,7 @@ const ALLOWED: &[Allow] = &[
 /// the former `queries/history/` set, grouped by table).
 const STATEMENT_DIRECTORIES: &[(&str, &[&str])] = &[
     ("sqlite", &["history", "gc"]),
-    ("postgresql", &["history", "gc", "acquisition"]),
+    ("postgresql", &["history", "gc"]),
 ];
 
 /// The `.sql` files under `directory`, recursively.

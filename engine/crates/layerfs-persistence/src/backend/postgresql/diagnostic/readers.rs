@@ -81,7 +81,7 @@ pub(crate) fn with_readers(
                                 peer_shared,
                             )
                             .map_err(|_| BackendError::Integrity)?;
-                            let mut state = PeerState::new(&reader, Some(Arc::clone(&peer_fatal)));
+                            let mut state = PeerState::new(&reader, Arc::clone(&peer_fatal));
                             for job in jobs {
                                 if peer_fatal.is_failed() {
                                     break;
@@ -117,7 +117,7 @@ pub(crate) fn with_readers(
         let result = run(&mut pipeline);
         drop(pipeline);
         if result.is_err() || fatal.is_failed() {
-            fatal.stop();
+            fatal.stop_and_drain(&workers);
         }
         let mut failure = fatal.error();
         for worker in workers {

@@ -1,12 +1,12 @@
 //! Bounded keyset scans, including retained rows outside current branch heads.
 use super::super::{
     emit,
-    pipeline::{PeerState, Pipeline, Ticket, Window},
+    pipeline::{PeerState, Pipeline, Window},
     reader::{Locations, Reader},
     view::View,
     Observation, Options, Outcome, Phase, Update,
 };
-use super::batch::{self, CheckItem};
+use super::batch;
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
 use layerfs_content::{object::hex::hex, ObjectRole};
@@ -15,7 +15,7 @@ use layerfs_storage::{
     port::PersistenceError,
     StorageError,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 pub(crate) fn run(
     view: &dyn View,
@@ -67,7 +67,7 @@ pub(crate) fn run(
         content(view, pipeline, policy, options, observer)?;
         super::auxiliary::run(view, Some(&reader), Some(pipeline), options, observer)?;
         if let Some(scratch) = history.take() {
-            super::history::qualify(view, scratch, pipeline, &reader, options, observer)?;
+            super::history::qualify(view, scratch, pipeline, options, observer)?;
         }
         Ok(())
     })?;
@@ -112,20 +112,25 @@ impl ProgressState {
             None,
         );
     }
-    fn retire(
-        &mut self,
-        pipeline: &mut Pipeline<'_>,
-        ticket: Ticket<WindowResult>,
-        observer: &mut dyn FnMut(Observation),
-    ) -> Result<(), BackendError> {
-        let res = pipeline.receive(ticket)?;
+    fn retire(&mut self, res: WindowResult, observer: &mut dyn FnMut(Observation)) {
+        emit(
+            observer,
+            "store.packs.progress",
+            Outcome::Pass,
+            "processing next bounded pack window",
+        );
+        emit(
+            observer,
+            "store.objects.progress",
+            Outcome::Pass,
+            "processing next bounded inventory window",
+        );
         self.packs
             .record(res.pack_count, res.pack_problems, observer);
         self.objects
             .record(res.object_count, res.object_problems, observer);
         self.bytes_done = self.bytes_done.saturating_add(res.pack_bytes);
         self.emit(observer);
-        Ok(())
     }
 }
 
@@ -144,35 +149,13 @@ fn content(
         totals: inventory.totals(),
     };
     progress.emit(observer);
-    let mut pending = VecDeque::new();
+    let mut queue = pipeline.ordered(|res| progress.retire(res, observer));
     while let Some((window, candidates)) = inventory.next(options)? {
-        emit(
-            observer,
-            "store.packs.progress",
-            Outcome::Pass,
-            "processing next bounded pack window",
-        );
-        emit(
-            observer,
-            "store.objects.progress",
-            Outcome::Pass,
-            "processing next bounded inventory window",
-        );
-        options.check()?;
-        pipeline.poll_ready(&mut pending);
-        while !pending.is_empty()
-            && (pending.len() >= super::super::pipeline::MAX_PENDING || !pipeline.can_fit(&window))
-        {
-            let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
-            progress.retire(pipeline, ticket, observer)?;
-        }
-        pending.push_back(pipeline.submit(window, move |state, window, options| {
+        queue.push(window, move |state, window, options| {
             inspect(state, window, &candidates, policy, options)
-        })?);
+        })?;
     }
-    for ticket in pending {
-        progress.retire(pipeline, ticket, observer)?;
-    }
+    queue.finish()?;
     progress.packs.emit(
         observer,
         "store.packs.summary",
@@ -241,8 +224,16 @@ fn inspect(
     options: Options<'_>,
 ) -> Result<WindowResult, BackendError> {
     let mut result = WindowResult::default();
-    let (packs, audit_packs) = state.stage_window(window, options)?;
+    let audit_packs = !window.packs.is_empty();
+    let packs = state.packs(window, options)?;
     if audit_packs {
+        for err in packs.values().filter_map(|r| r.as_ref().err()) {
+            match err {
+                PersistenceError::Uncertain => return Err(BackendError::Unknown),
+                PersistenceError::BackendUnavailable => return Err(BackendError::Closed),
+                _ => {}
+            }
+        }
         let mut needed_groups: HashMap<i64, HashSet<usize>> = HashMap::new();
         for c in candidates {
             if !c.duplicate {
@@ -280,79 +271,52 @@ fn inspect(
     // the Store primary sweep sends zero locate_rows round trips to PostgreSQL.
     let mut seeded = Locations::default();
     let mut shared_locs = Vec::new();
-    let items: Vec<CheckItem> = candidates
-        .iter()
-        .map(|c| {
+    let mut ids = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        ids.push(c.id);
+        let row = (|| {
+            let pack = packs
+                .get(&c.pack)
+                .ok_or(PersistenceError::Malformed)?
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let index = |v| usize::try_from(v).map_err(|_| PersistenceError::Malformed);
             let role = u8::try_from(c.role)
                 .ok()
-                .and_then(|r| ObjectRole::from_code(r).ok());
-            let location = (|| -> Option<ObjectLocation> {
-                Some(ObjectLocation {
-                    object_id: c.id,
-                    role: role?,
-                    canonical_length: usize::try_from(c.length).ok()?,
-                    pack_id: c.pack,
-                    group_number: usize::try_from(c.group).ok()?,
-                    record_number: usize::try_from(c.record).ok()?,
-                    base: None,
-                })
-            })();
-            let pre_error = match packs.get(&c.pack) {
-                Some(Ok(pack)) => match location {
-                    Some(loc) => {
-                        let matched = super::super::reader::LocatorMatch {
-                            first: Some(LocatedObject {
-                                location: loc,
-                                pack: pack.info(),
-                            }),
-                            duplicate: c.duplicate,
-                        };
-                        if !c.duplicate {
-                            shared_locs.push((c.id, matched.clone()));
-                        }
-                        seeded.insert(c.id, Ok(matched));
-                        None
-                    }
-                    None => {
-                        seeded.insert(c.id, Err(PersistenceError::Malformed));
-                        Some(StorageError::from(PersistenceError::Malformed))
-                    }
-                },
-                Some(Err(err)) => {
-                    seeded.insert(c.id, Err(err.clone()));
-                    Some(StorageError::from(err.clone()))
-                }
-                None => {
-                    seeded.insert(c.id, Err(PersistenceError::Malformed));
-                    Some(StorageError::from(PersistenceError::Malformed))
-                }
+                .and_then(|r| ObjectRole::from_code(r).ok())
+                .ok_or(PersistenceError::Malformed)?;
+            let location = ObjectLocation {
+                object_id: c.id,
+                role,
+                canonical_length: index(c.length)?,
+                pack_id: c.pack,
+                group_number: index(c.group)?,
+                record_number: index(c.record)?,
+                base: None,
             };
-            let pre_error = if c.duplicate {
-                Some(StorageError::Integrity("duplicate object locator"))
-            } else {
-                pre_error
-            };
-            CheckItem {
-                id: c.id,
-                location,
-                pre_error,
+            Ok(super::super::reader::LocatorMatch {
+                first: Some(LocatedObject {
+                    location,
+                    pack: pack.info(),
+                }),
+                duplicate: c.duplicate,
+            })
+        })();
+        if let Ok(m) = &row {
+            if !m.duplicate {
+                shared_locs.push((c.id, m.clone()));
             }
-        })
-        .collect();
-    if let Some(shared_loc) = state.reader.shared_locations() {
-        if !shared_locs.is_empty() {
-            shared_loc.insert_batch(shared_locs, |m| {
-                m.first.as_ref().is_some_and(|r| {
-                    r.pack.domain == layerfs_storage::location::PackDomain::Metadata
-                })
-            });
         }
+        seeded.insert(c.id, row);
     }
-    state.reader.set_locations(seeded);
-    let checked = batch::check_items(state.reader, items, policy, options, false)?;
+    if let Some(shared) = state.reader.shared_locations() {
+        shared.insert_batch(shared_locs, |m| m.is_metadata());
+    }
+    state.reader.stage(seeded, packs);
+    let checked = batch::check_items(state.reader, &ids, policy, options, false)?;
     for (candidate, status) in candidates.iter().zip(checked) {
         result.object_count += 1;
-        if let Err(error) = status.outcome {
+        if let Err(error) = status {
             let id = candidate.id;
             result.object_problems.push(
                 Observation::new(

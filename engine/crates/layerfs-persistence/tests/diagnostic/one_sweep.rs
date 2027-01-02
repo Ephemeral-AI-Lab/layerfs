@@ -226,8 +226,8 @@ fn chunk_facts_reuse_catches_second_oob_extent_leaf() {
 }
 
 #[test]
-fn history_indexed_peeling_handles_merges_cycles_and_two_sizes() {
-    for len in [64usize, 256usize] {
+fn history_indexed_peeling_handles_merges_cycles_and_page_boundaries() {
+    for len in [64usize, 256usize, 513usize] {
         let f = Fixture::new();
         let h = &f.handles.history;
         let s = h
@@ -294,7 +294,7 @@ fn history_indexed_peeling_handles_merges_cycles_and_two_sizes() {
 }
 
 #[test]
-fn scratch_mem_records_spill_past_512kib_during_namespace_qualification() {
+fn scratch_pages_large_namespaces_during_qualification() {
     use layerfs_content::{
         encode_whole_file_payload,
         filesystem::{
@@ -325,7 +325,7 @@ fn scratch_mem_records_spill_past_512kib_during_namespace_qualification() {
             mtime_nanoseconds: 0,
         }),
     };
-    // 60 subdirectories x 100 files = 6,061 inodes (> 512 KiB in Scratch MemRecords).
+    // 60 subdirectories x 100 files = 6,061 inodes (> 512 KiB of scratch records).
     let mut inode_rows: Vec<(u64, InodeValue)> = Vec::with_capacity(6061);
     let mut root_entries = Vec::with_capacity(60);
     let mut next_serial = 2u64;

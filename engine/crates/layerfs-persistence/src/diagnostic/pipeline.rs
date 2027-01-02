@@ -1,9 +1,9 @@
 //! Bounded windows between the snapshot coordinator and connection-owning peers.
 use super::reader::{
-    fetch_packs_shared, LocationRows, Locations, LocatorMatch, ObjectReads, PackRequest,
-    PackResults, Packs, Reader, PACK_BYTES,
+    fetch_packs_shared, LocationRows, ObjectReads, PackRequest, PackResults, Packs, Reader,
+    PACK_BYTES,
 };
-use super::shared::{CachedPack, SharedContext, SharedLocator, SharedPacks};
+use super::shared::{CachedPack, SharedContext};
 use super::{scratch::Scratch, view::View, Options};
 use crate::backend::error::BackendError;
 use layerfs_content::ObjectId;
@@ -14,20 +14,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-pub(in crate::diagnostic) const IN_FLIGHT_BYTES: usize = 64 * 1024 * 1024;
-pub(in crate::diagnostic) const MAX_PENDING: usize = 6;
+const MAX_PENDING: usize = 6;
 const POLL: Duration = Duration::from_millis(5);
 type PinnedPack = Option<(i64, Result<CachedPack, PersistenceError>)>;
-type Prepared = (Locations, Packs, bool);
 
 #[derive(Default)]
 pub(crate) struct Window {
-    pub ids: Vec<ObjectId>,
     pub packs: Vec<PackRequest>,
     pub bytes: usize,
     pub pinned_pack: Option<i64>,
     pub keep_pinned: bool,
-    pub(super) locations: Option<Locations>,
+    prepared: Option<Packs>,
 }
 
 /// Shared stop and originating-error signal across coordinator and PG peers.
@@ -70,6 +67,15 @@ impl FatalState {
             h.iter().for_each(rusqlite::InterruptHandle::interrupt);
         }
     }
+    /// SQLite forgets interrupts between statements. On abort keep
+    /// interrupting all scratch connections until no peer can use them.
+    pub(crate) fn stop_and_drain<T>(&self, workers: &[std::thread::ScopedJoinHandle<'_, T>]) {
+        self.stop();
+        while workers.iter().any(|worker| !worker.is_finished()) {
+            std::thread::sleep(Duration::from_millis(20));
+            self.stop();
+        }
+    }
     fn register_interrupt(&self, handle: rusqlite::InterruptHandle) {
         if let Ok(mut handles) = self.interrupts.lock() {
             if self.stopped.load(Ordering::Acquire) {
@@ -84,17 +90,15 @@ impl FatalState {
 pub(crate) struct PeerState<'a> {
     pub reader: &'a Reader<'a>,
     pinned: PinnedPack,
-    local_prepared: Option<Prepared>,
     scratch: Option<Scratch>,
-    fatal: Option<Arc<FatalState>>,
+    fatal: Arc<FatalState>,
 }
 
 impl<'a> PeerState<'a> {
-    pub(crate) fn new(reader: &'a Reader<'a>, fatal: Option<Arc<FatalState>>) -> Self {
+    pub(crate) fn new(reader: &'a Reader<'a>, fatal: Arc<FatalState>) -> Self {
         Self {
             reader,
             pinned: None,
-            local_prepared: None,
             scratch: None,
             fatal,
         }
@@ -102,122 +106,62 @@ impl<'a> PeerState<'a> {
     pub(crate) fn scratch(&mut self) -> Result<&mut Scratch, BackendError> {
         if self.scratch.is_none() {
             let scratch = Scratch::new().map_err(|_| BackendError::Capacity)?;
-            if let Some(fatal) = &self.fatal {
-                fatal.register_interrupt(scratch.interrupt_handle());
-                if fatal.stopped.load(Ordering::Acquire) {
-                    return Err(fatal.error().unwrap_or(BackendError::Cancelled));
-                }
-            }
+            self.fatal.register_interrupt(scratch.interrupt_handle());
             self.scratch = Some(scratch);
+        }
+        if self.fatal.stopped.load(Ordering::Acquire) {
+            return Err(self.fatal.error().unwrap_or(BackendError::Cancelled));
         }
         self.scratch.as_mut().ok_or(BackendError::Capacity)
     }
-    /// Fetches (or reuses the pinned pack for) `window` and installs it on `reader`.
-    pub(in crate::diagnostic) fn stage_window(
+    pub(super) fn packs(
         &mut self,
-        mut window: Window,
+        window: Window,
         options: Options<'_>,
-    ) -> Result<(Packs, bool), BackendError> {
-        let (locations, packs, audit) = match self.local_prepared.take() {
-            Some(prepared) => prepared,
-            None => fetch_window(
-                self.reader.reads(),
-                self.reader.shared_locations().as_ref(),
-                self.reader.shared_packs().as_ref(),
-                &mut self.pinned,
-                &mut window,
-                options,
-            )?,
-        };
-        if let (true, Some(pid)) = (window.keep_pinned, window.pinned_pack) {
-            if let Some(entry) = packs.get(&pid) {
-                self.pinned = Some((pid, entry.clone()));
+    ) -> Result<Packs, BackendError> {
+        options.check()?;
+        let packs = if window.packs.is_empty() {
+            match window.pinned_pack {
+                None => Packs::new(),
+                Some(pid) => Packs::from([self
+                    .pinned
+                    .take()
+                    .filter(|(id, _)| *id == pid)
+                    .ok_or(BackendError::Integrity)?]),
             }
-        }
-        let returned = if audit || window.pinned_pack.is_some() {
-            packs.clone()
         } else {
-            Packs::new()
-        };
-        self.reader.stage(locations, packs);
-        Ok((returned, audit))
-    }
-}
-
-fn fetch_window(
-    read: &dyn ObjectReads,
-    shared_loc: Option<&SharedLocator<LocatorMatch>>,
-    shared_packs: Option<&SharedPacks>,
-    pinned: &mut PinnedPack,
-    window: &mut Window,
-    options: Options<'_>,
-) -> Result<Prepared, BackendError> {
-    let reuse = window
-        .pinned_pack
-        .and_then(|pid| pinned.take().filter(|(h, _)| *h == pid));
-    let had_locations = window.locations.is_some();
-    let mut locations = window.locations.take().unwrap_or_default();
-    if !had_locations && !window.ids.is_empty() {
-        locations.fetch_shared(read, &window.ids, options, shared_loc);
-    }
-    options.check()?;
-    if let Some((pid, entry)) = reuse {
-        return Ok((locations, Packs::from([(pid, entry)]), false));
-    }
-    let audit = !window.packs.is_empty();
-    let mut bytes = 0usize;
-    let requests = if audit {
-        window.packs.clone()
-    } else {
-        locations
-            .packs(&window.ids)
-            .into_iter()
-            .enumerate()
-            .take_while(|&(i, (_, len))| {
-                bytes = bytes.saturating_add(len);
-                i == 0 || bytes <= PACK_BYTES
+            window.prepared.unwrap_or_else(|| {
+                fetch_packs_shared(
+                    self.reader.reads(),
+                    &window.packs,
+                    options,
+                    self.reader.shared_packs().as_ref(),
+                )
             })
-            .map(|(_, req)| req)
-            .collect()
-    };
-    if requests.is_empty() {
-        return Ok((locations, Packs::new(), false));
-    }
-    let packs = fetch_packs_shared(read, &requests, options, shared_packs);
-    options.check()?;
-    if audit {
-        for err in packs.values().filter_map(|r| r.as_ref().err()) {
-            match err {
-                PersistenceError::Uncertain => return Err(BackendError::Unknown),
-                PersistenceError::BackendUnavailable => return Err(BackendError::Closed),
-                _ => {}
-            }
+        };
+        options.check()?;
+        if let Some(pid) = window.pinned_pack.filter(|_| window.keep_pinned) {
+            self.pinned = Some((pid, packs.get(&pid).ok_or(BackendError::Integrity)?.clone()));
         }
+        Ok(packs)
     }
-    Ok((locations, packs, audit))
 }
 
 pub(crate) type PeerJob = Box<dyn FnOnce(&mut PeerState<'_>, Options<'_>) + Send>;
 type Read = Box<dyn FnOnce(&dyn ObjectReads, Options<'_>) + Send>;
 
-pub(crate) struct Ticket<T> {
+struct Ticket<T> {
     inner: Receiver<Result<T, BackendError>>,
-    done: Option<Result<T, BackendError>>,
+    done: Option<T>,
     peer: usize,
-    bytes: usize,
-    releases_pin: Option<i64>,
-    owns_pin: bool,
+    exclusive: bool,
 }
 
 pub(crate) struct Pipeline<'a> {
     options: Options<'a>,
     inboxes: Vec<SyncSender<PeerJob>>,
-    idle: Vec<bool>,
-    in_flight_bytes: usize,
-    in_flight_windows: usize,
-    pinned: Option<(i64, usize, usize)>,
-    fatal: Option<Arc<FatalState>>,
-    local: Option<(&'a dyn ObjectReads, Receiver<Read>)>,
+    fatal: Arc<FatalState>,
+    local: Option<(&'a dyn ObjectReads, Receiver<Option<Read>>)>,
 }
 
 impl<'a> Pipeline<'a> {
@@ -232,16 +176,20 @@ impl<'a> Pipeline<'a> {
         std::thread::scope(|scope| {
             let (jobs, queue) = mpsc::sync_channel::<PeerJob>(1);
             let (events, receive) = mpsc::channel();
+            let fatal = FatalState::new(Arc::new(AtomicBool::new(false)));
+            let worker_stop = fatal.clone();
             let worker = std::thread::Builder::new()
                 .name("verify-check".into())
                 .spawn_scoped(scope, move || {
                     let read = LocalReads { events, options };
                     let reader = Reader::with_shared(&read, policy, ceiling, options, shared)
                         .map_err(|_| BackendError::Integrity)?;
-                    let mut state = PeerState::new(&reader, None);
+                    let mut state = PeerState::new(&reader, worker_stop);
                     for job in queue {
                         options.check()?;
                         job(&mut state, options);
+                        // FIFO completion and read requests share one wakeup channel.
+                        let _ = read.events.send(None);
                     }
                     Ok(())
                 })
@@ -249,15 +197,14 @@ impl<'a> Pipeline<'a> {
             let mut pipeline = Pipeline {
                 options,
                 inboxes: vec![jobs],
-                idle: vec![true],
-                in_flight_bytes: 0,
-                in_flight_windows: 0,
-                pinned: None,
-                fatal: None,
+                fatal: fatal.clone(),
                 local: Some((view.content(), receive)),
             };
             let result = run(&mut pipeline);
             drop(pipeline);
+            if result.is_err() {
+                fatal.stop_and_drain(std::slice::from_ref(&worker));
+            }
             let worker = worker.join().map_err(|_| BackendError::Unknown)?;
             result.and_then(|value| worker.map(|()| value))
         })
@@ -268,199 +215,193 @@ impl<'a> Pipeline<'a> {
         inboxes: Vec<SyncSender<PeerJob>>,
         fatal: Arc<FatalState>,
     ) -> Self {
-        let idle = vec![true; inboxes.len()];
         Self {
             options,
             inboxes,
-            idle,
-            in_flight_bytes: 0,
-            in_flight_windows: 0,
-            pinned: None,
-            fatal: Some(fatal),
+            fatal,
             local: None,
         }
     }
 
+    pub(super) fn batches<I: Send + 'static, T: Send + 'static>(
+        &self,
+        mut rows: impl Iterator<Item = Result<I, BackendError>>,
+        size: usize,
+        check: impl Fn(&mut PeerState<'_>, I) -> Result<T, BackendError> + Send + Copy + 'static,
+        mut retire: impl FnMut(T),
+    ) -> Result<(), BackendError> {
+        let mut queue = self.ordered(|results: Vec<T>| results.into_iter().for_each(&mut retire));
+        loop {
+            self.options.check()?;
+            let batch = rows.by_ref().take(size).collect::<Result<Vec<_>, _>>()?;
+            if batch.is_empty() {
+                return queue.finish();
+            }
+            queue.push(Window::default(), move |state, _, options| {
+                batch
+                    .into_iter()
+                    .map(|row| {
+                        options.check()?;
+                        let result = check(state, row);
+                        options.check()?;
+                        result
+                    })
+                    .collect()
+            })?;
+        }
+    }
     pub(super) fn is_remote(&self) -> bool {
         self.local.is_none()
     }
-    fn fatal_err(&self) -> Option<BackendError> {
-        self.fatal.as_ref().and_then(|f| f.error())
+    pub(super) fn ordered<T: Send + 'static, F: FnMut(T)>(
+        &self,
+        retire: F,
+    ) -> Ordered<'_, 'a, T, F> {
+        Ordered {
+            pipeline: self,
+            pending: VecDeque::new(),
+            continuation: None,
+            retire,
+        }
     }
-    fn select_peer(&self, window: &Window) -> Option<usize> {
-        if self.local.is_some() {
-            return (self.in_flight_windows < 2).then_some(0);
+}
+
+/// One job per remote peer. A completed reply can wait in FIFO order while
+/// its peer takes another job. The local owner may prepare one job ahead.
+pub(super) struct Ordered<'p, 'a, T, F> {
+    pipeline: &'p Pipeline<'a>,
+    pending: VecDeque<Ticket<T>>,
+    continuation: Option<usize>,
+    retire: F,
+}
+
+impl<T: Send + 'static, F: FnMut(T)> Ordered<'_, '_, T, F> {
+    fn available(&mut self, exclusive: bool) -> Result<Option<usize>, BackendError> {
+        let p = self.pipeline;
+        p.options.check()?;
+        if let Some(err) = p.fatal.error() {
+            return Err(err);
         }
-        if let (Some(pid), Some(&(held, peer, _))) = (window.pinned_pack, self.pinned.as_ref()) {
-            return (held == pid && self.idle[peer]).then_some(peer);
+        if self.pending.len() >= MAX_PENDING {
+            return Ok(None);
         }
-        if window.bytes > PACK_BYTES {
-            return self.idle.iter().all(|&f| f).then_some(0);
+        if p.is_remote() {
+            for t in self.pending.iter_mut().filter(|t| t.done.is_none()) {
+                match t.inner.try_recv() {
+                    Ok(result) => t.done = Some(result?),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(p.fatal.error().unwrap_or(BackendError::Closed))
+                    }
+                }
+            }
         }
-        self.idle.iter().position(|&f| f)
+        let busy = |peer| {
+            self.pending
+                .iter()
+                .any(|t| t.peer == peer && t.done.is_none())
+        };
+        if self
+            .pending
+            .iter()
+            .any(|t| t.done.is_none() && (exclusive || t.exclusive))
+        {
+            return Ok(None);
+        }
+        if !p.is_remote() {
+            return Ok((self.pending.len() < 2).then_some(0));
+        }
+        Ok(match self.continuation {
+            Some(peer) => (!busy(peer)).then_some(peer),
+            None => (0..p.inboxes.len()).find(|&peer| !busy(peer)),
+        })
     }
 
-    pub fn can_fit(&self, window: &Window) -> bool {
-        if self.fatal.as_ref().is_some_and(|f| f.is_failed()) {
-            return false;
-        }
-        if self.local.is_some() {
-            return self.in_flight_windows < 2;
-        }
-        let cont = self
-            .pinned
-            .is_some_and(|(p, _, _)| Some(p) == window.pinned_pack);
-        let bytes = if cont { 0 } else { window.bytes };
-        (self.in_flight_bytes == 0 || self.in_flight_bytes.saturating_add(bytes) <= IN_FLIGHT_BYTES)
-            && self.select_peer(window).is_some()
-    }
-
-    pub fn submit<T: Send + 'static>(
+    pub(super) fn push(
         &mut self,
         mut window: Window,
         check: impl FnOnce(&mut PeerState<'_>, Window, Options<'_>) -> Result<T, BackendError>
             + Send
             + 'static,
-    ) -> Result<Ticket<T>, BackendError> {
-        if let Some(error) = self.fatal_err() {
-            return Err(error);
-        }
-        self.options.check()?;
-        let peer = self.select_peer(&window).ok_or(BackendError::Capacity)?;
-        let (pinned_pack, keep_pinned) = (window.pinned_pack, window.keep_pinned);
-        let cont = self.pinned.is_some_and(|(p, _, _)| Some(p) == pinned_pack);
-        let charge = if cont { 0 } else { window.bytes };
-        let releases_pin = (!keep_pinned).then_some(pinned_pack).flatten();
-        let local_prepared = match &self.local {
-            Some((read, _)) if !(pinned_pack.is_some() && window.packs.is_empty()) => Some(
-                fetch_window(*read, None, None, &mut None, &mut window, self.options)?,
-            ),
-            _ => None,
+    ) -> Result<(), BackendError> {
+        let p = self.pipeline;
+        let exclusive = window.bytes > PACK_BYTES;
+        let peer = loop {
+            if let Some(peer) = self.available(exclusive)? {
+                break peer;
+            }
+            self.retire_one()?;
         };
+        // Slices of an inventory pack are contiguous. Only the next job
+        // needs to remember the owner, even if the prior slice retired.
+        self.continuation = window.keep_pinned.then_some(peer);
+        if let Some((read, _)) = &p.local {
+            if !window.packs.is_empty() {
+                window.prepared = Some(fetch_packs_shared(*read, &window.packs, p.options, None));
+            }
+        }
         let (answer, inner) = mpsc::sync_channel(1);
         let job: PeerJob = Box::new(move |state, opts| {
-            state.local_prepared = local_prepared;
-            let res = opts.check().and_then(|()| check(state, window, opts));
-            state.local_prepared = None;
-            if let (Err(err), Some(fatal)) = (&res, &state.fatal) {
-                fatal.fail(*err);
+            let result = opts.check().and_then(|()| check(state, window, opts));
+            if let Err(err) = &result {
+                state.fatal.fail(*err)
             }
-            let _ = answer.send(res);
+            let _ = answer.send(result);
         });
-        if self.inboxes[peer].send(job).is_err() {
-            return Err(self.fatal_err().unwrap_or(BackendError::Closed));
-        }
-        if keep_pinned && !cont {
-            self.pinned = pinned_pack.map(|pid| (pid, peer, charge));
-        }
-        self.idle[peer] = self.local.is_some();
-        self.in_flight_windows += 1;
-        let bytes = if keep_pinned {
-            0
-        } else if releases_pin.is_some() && cont {
-            self.pinned.map_or(0, |(_, _, c)| c)
-        } else {
-            charge
-        };
-        if !cont {
-            self.in_flight_bytes = self.in_flight_bytes.saturating_add(charge);
-        }
-        Ok(Ticket {
+        p.inboxes[peer]
+            .send(job)
+            .map_err(|_| p.fatal.error().unwrap_or(BackendError::Closed))?;
+        self.pending.push_back(Ticket {
             inner,
             done: None,
             peer,
-            bytes,
-            releases_pin,
-            owns_pin: keep_pinned,
-        })
+            exclusive,
+        });
+        Ok(())
     }
-    fn release(&mut self, peer: usize, bytes: usize, releases_pin: Option<i64>) {
-        self.idle[peer] = true;
-        self.in_flight_windows = self.in_flight_windows.saturating_sub(1);
-        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
-        if releases_pin.is_some_and(|p| self.pinned.is_some_and(|(h, _, _)| h == p)) {
-            self.pinned = None;
+
+    fn retire_one(&mut self) -> Result<(), BackendError> {
+        let p = self.pipeline;
+        let ticket = self.pending.pop_front().ok_or(BackendError::Integrity)?;
+        if let Some(value) = ticket.done {
+            (self.retire)(value);
+            return Ok(());
         }
-    }
-    pub(super) fn poll_ready<T>(&mut self, pending: &mut VecDeque<Ticket<T>>) {
-        if self.local.is_some() {
-            return;
-        }
-        let fatal = self.fatal_err();
-        for ticket in pending.iter_mut().filter(|t| t.done.is_none()) {
-            let outcome = match ticket.inner.try_recv() {
-                Ok(res) => Some(res),
-                Err(TryRecvError::Disconnected) => Some(Err(fatal.unwrap_or(BackendError::Closed))),
-                Err(TryRecvError::Empty) => None,
-            };
-            if let Some(res) = outcome {
-                match res {
-                    Ok(_) => {
-                        ticket.done = Some(res);
-                        self.release(ticket.peer, ticket.bytes, ticket.releases_pin);
-                    }
-                    Err(err) => {
-                        if let Some(f) = &self.fatal {
-                            f.fail(err);
-                        }
-                        ticket.done = Some(Err(err));
-                        self.in_flight_windows = self.in_flight_windows.saturating_sub(1);
-                        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(ticket.bytes);
-                        if let Some((_, peer, charge)) = self.pinned {
-                            if peer == ticket.peer {
-                                if ticket.owns_pin {
-                                    self.in_flight_bytes =
-                                        self.in_flight_bytes.saturating_sub(charge);
-                                }
-                                self.pinned = None;
-                            }
-                        }
-                        self.idle[ticket.peer] = false;
+        let result = loop {
+            p.options.check()?;
+            if let Some(err) = p.fatal.error() {
+                return Err(err);
+            }
+            if let Some((read, events)) = &p.local {
+                match events.recv_timeout(POLL) {
+                    Ok(Some(req)) => req(*read, p.options),
+                    Ok(None) => break ticket.inner.try_recv().map_err(|_| BackendError::Closed)?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err(BackendError::Closed),
+                }
+            } else {
+                match ticket.inner.recv_timeout(POLL) {
+                    Ok(result) => break result,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(p.fatal.error().unwrap_or(BackendError::Closed))
                     }
                 }
             }
-        }
-    }
-
-    pub fn receive<T>(&mut self, ticket: Ticket<T>) -> Result<T, BackendError> {
-        if let Some(result) = ticket.done {
-            return result;
-        }
-        let result = match &self.local {
-            None => loop {
-                if let Some(err) = self.fatal_err() {
-                    break Err(err);
-                }
-                self.options.check()?;
-                match ticket.inner.recv_timeout(POLL) {
-                    Ok(res) => break res,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        break Err(self.fatal_err().unwrap_or(BackendError::Closed));
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                }
-            },
-            Some((read, events)) => loop {
-                self.options.check()?;
-                match ticket.inner.try_recv() {
-                    Ok(res) => break res,
-                    Err(TryRecvError::Disconnected) => break Err(BackendError::Closed),
-                    Err(TryRecvError::Empty) => {}
-                }
-                match events.recv_timeout(POLL) {
-                    Ok(req) => req(*read, self.options),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break Err(BackendError::Closed),
-                }
-            },
         };
-        self.release(ticket.peer, ticket.bytes, ticket.releases_pin);
-        result
+        (self.retire)(result?);
+        Ok(())
+    }
+    pub(super) fn finish(mut self) -> Result<(), BackendError> {
+        while !self.pending.is_empty() {
+            self.retire_one()?
+        }
+        Ok(())
     }
 }
 
 struct LocalReads<'a> {
-    events: mpsc::Sender<Read>,
+    events: mpsc::Sender<Option<Read>>,
     options: Options<'a>,
 }
 
@@ -475,7 +416,7 @@ impl LocalReads<'_> {
             let _ = reply.send(read(v, o));
         });
         self.events
-            .send(msg)
+            .send(Some(msg))
             .map_err(|_| PersistenceError::BackendUnavailable)?;
         answer
             .recv()

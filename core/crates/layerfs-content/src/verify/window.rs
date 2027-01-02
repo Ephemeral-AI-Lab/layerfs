@@ -20,6 +20,10 @@ impl<'a, 'b> Reader<'a, 'b> {
 }
 
 impl AuthenticatedObjects for Reader<'_, '_> {
+    fn cached_chunk_payload_len(&self, id: ObjectId) -> Option<usize> {
+        self.provider.cached_chunk_payload_len(id)
+    }
+
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         let mut result = Vec::with_capacity(ids.len());
         for id in ids {

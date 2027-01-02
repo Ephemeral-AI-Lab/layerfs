@@ -325,10 +325,9 @@ fn cancellation_interrupts_scratch_publication_analysis_and_joins() {
     }
 }
 
-/// A deadline that comes while a statement runs in scratch stops it. With
-/// O(V+E) indexed in-degree peeling the pass finishes much faster than full
-/// node scans, so this fixture holds 2,048 commits and starts 15 ms before the
-/// deadline.
+/// Exercise the graph pass under a deadline. Whether the watcher interrupts
+/// a scratch insert or the next row sees the deadline, healthy history must
+/// not be reported as corrupt.
 #[test]
 fn a_deadline_interrupts_a_running_scratch_statement() {
     use std::time::{Duration, Instant};
@@ -369,11 +368,9 @@ fn a_deadline_interrupts_a_running_scratch_statement() {
                 let start = deadline - Duration::from_millis(15);
                 std::thread::sleep(start.saturating_duration_since(Instant::now()));
             }
-            println!("SEEN {} at {:?}", o.id, began.elapsed());
             output.push(o);
         },
     );
-    println!("STOPPED {result:?} at {:?}", began.elapsed());
     assert!(result.is_err(), "{output:?}");
     assert!(began.elapsed() < Duration::from_secs(3));
     let seen = |id: &str| output.iter().any(|o| o.id == id);

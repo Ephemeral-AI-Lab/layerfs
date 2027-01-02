@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 pub(in crate::diagnostic) const SHARED_META_LOCATORS: usize = 8 * 1024;
 pub(in crate::diagnostic) const SHARED_DATA_LOCATORS: usize = 8 * 1024;
 pub(in crate::diagnostic) const SHARED_META_PACK_BYTES: usize = 12 * 1024 * 1024;
-pub(in crate::diagnostic) const SHARED_DATA_PACK_BYTES: usize = 44 * 1024 * 1024;
+pub(in crate::diagnostic) const SHARED_DATA_PACK_BYTES: usize = 28 * 1024 * 1024;
 pub(in crate::diagnostic) const SHARED_CANONICAL_META_BYTES: usize = 4 * 1024 * 1024;
 pub(in crate::diagnostic) const MAX_SHARED_CANONICAL_OBJECT: usize = 64 * 1024;
 pub(in crate::diagnostic) const SHARED_INODE_VALUES: usize = 32 * 1024;
@@ -45,6 +45,7 @@ pub(in crate::diagnostic) struct GenMap<K, V> {
     young: HashMap<K, V>,
     old: HashMap<K, V>,
     limit: usize,
+    young_bytes: usize,
 }
 
 impl<K: Eq + Hash, V> GenMap<K, V> {
@@ -53,6 +54,7 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
             young: HashMap::new(),
             old: HashMap::new(),
             limit,
+            young_bytes: 0,
         }
     }
     pub fn contains_key(&self, key: &K) -> bool {
@@ -78,10 +80,24 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
         }
         self.young.insert(key, value);
     }
+    // Byte-limited entries are immutable within one snapshot. A new
+    // generation discards every charge and entry from the old one.
+    fn cache_bytes(&mut self, key: K, value: V, bytes: usize) {
+        if bytes > self.limit || self.contains_key(&key) {
+            return;
+        }
+        if self.young_bytes.saturating_add(bytes) > self.limit {
+            self.old = std::mem::take(&mut self.young);
+            self.young_bytes = 0;
+        }
+        self.young_bytes += bytes;
+        self.young.insert(key, value);
+    }
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.young.remove(key).or_else(|| self.old.remove(key))
     }
     pub fn clear(&mut self) {
+        self.young_bytes = 0;
         self.young.clear();
         self.old.clear();
     }
@@ -96,6 +112,11 @@ impl<K: Eq + Hash, V: Clone> SharedMap<K, V> {
     }
     pub fn get(&self, key: &K) -> Option<V> {
         self.0.lock().ok()?.get(key).cloned()
+    }
+    pub fn cache_bytes(&self, key: K, value: V, bytes: usize) {
+        if let Ok(mut map) = self.0.lock() {
+            map.cache_bytes(key, value, bytes);
+        }
     }
     pub fn insert(&self, key: K, value: V) {
         if let Ok(mut map) = self.0.lock() {
@@ -117,14 +138,9 @@ impl<K: Eq + Hash, V: Clone> SharedMap<K, V> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::diagnostic) enum ChunkFact {
-    Valid {
-        canonical_len: usize,
-        payload_len: u32,
-    },
-    Missing,
-    Fail,
-    Unknown,
+pub(in crate::diagnostic) struct ChunkFact {
+    pub canonical_len: usize,
+    pub payload_len: u32,
 }
 
 #[derive(Clone)]
@@ -168,59 +184,24 @@ impl<T: Clone> SharedLocator<T> {
     }
 }
 
-struct ByteGenMap<K, V> {
-    young: HashMap<K, V>,
-    old: HashMap<K, V>,
-    young_bytes: usize,
-    gen_limit: usize,
-}
-
-impl<K: Eq + Hash, V: Clone> ByteGenMap<K, V> {
-    fn new(limit: usize) -> Self {
-        Self {
-            young: HashMap::new(),
-            old: HashMap::new(),
-            young_bytes: 0,
-            gen_limit: limit / 2,
-        }
-    }
-    fn get(&self, key: &K) -> Option<V> {
-        self.young.get(key).or_else(|| self.old.get(key)).cloned()
-    }
-    fn insert(&mut self, key: K, value: V, bytes: usize) {
-        if bytes > self.gen_limit || self.young.contains_key(&key) || self.old.contains_key(&key) {
-            return;
-        }
-        if self.young_bytes.saturating_add(bytes) > self.gen_limit {
-            self.old = std::mem::take(&mut self.young);
-            self.young_bytes = 0;
-        }
-        self.young_bytes = self.young_bytes.saturating_add(bytes);
-        self.young.insert(key, value);
-    }
-}
-
 #[derive(Clone)]
 pub(in crate::diagnostic) struct SharedPacks {
-    meta: Arc<Mutex<ByteGenMap<i64, CachedPack>>>,
-    data: Arc<Mutex<ByteGenMap<i64, CachedPack>>>,
+    meta: SharedMap<i64, CachedPack>,
+    data: SharedMap<i64, CachedPack>,
 }
 
 impl Default for SharedPacks {
     fn default() -> Self {
         Self {
-            meta: Arc::new(Mutex::new(ByteGenMap::new(SHARED_META_PACK_BYTES))),
-            data: Arc::new(Mutex::new(ByteGenMap::new(SHARED_DATA_PACK_BYTES))),
+            meta: SharedMap::new(SHARED_META_PACK_BYTES),
+            data: SharedMap::new(SHARED_DATA_PACK_BYTES),
         }
     }
 }
 
 impl SharedPacks {
     pub fn get(&self, pack_id: i64) -> Option<CachedPack> {
-        if let Some(pack) = self.meta.lock().ok().and_then(|l| l.get(&pack_id)) {
-            return Some(pack);
-        }
-        self.data.lock().ok()?.get(&pack_id)
+        self.meta.get(&pack_id).or_else(|| self.data.get(&pack_id))
     }
     pub fn insert(&self, pack: CachedPack) {
         let info = pack.info();
@@ -228,34 +209,7 @@ impl SharedPacks {
             PackDomain::Metadata => &self.meta,
             PackDomain::Payload => &self.data,
         };
-        if let Ok(mut lane) = lane.lock() {
-            lane.insert(info.pack_id, pack, info.length);
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(in crate::diagnostic) struct SharedCanonical(Arc<Mutex<ByteGenMap<ObjectId, Arc<[u8]>>>>);
-
-impl Default for SharedCanonical {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(ByteGenMap::new(
-            SHARED_CANONICAL_META_BYTES,
-        ))))
-    }
-}
-
-impl SharedCanonical {
-    pub fn get(&self, id: &ObjectId) -> Option<Arc<[u8]>> {
-        self.0.lock().ok()?.get(id)
-    }
-    pub fn insert(&self, id: ObjectId, bytes: Arc<[u8]>) {
-        let len = bytes.len();
-        if len <= MAX_SHARED_CANONICAL_OBJECT {
-            if let Ok(mut lane) = self.0.lock() {
-                lane.insert(id, bytes, len);
-            }
-        }
+        lane.cache_bytes(info.pack_id, pack, info.length);
     }
 }
 
@@ -263,7 +217,7 @@ impl SharedCanonical {
 pub(crate) struct SharedContext {
     pub(in crate::diagnostic) locations: SharedLocator<super::reader::LocatorMatch>,
     pub(in crate::diagnostic) packs: SharedPacks,
-    pub(in crate::diagnostic) canonical: SharedCanonical,
+    pub(in crate::diagnostic) canonical: SharedMap<ObjectId, Arc<[u8]>>,
     pub(in crate::diagnostic) values: SharedMap<u32, [u8; INODE_VALUE_BYTES]>,
     pub(in crate::diagnostic) chunks: SharedMap<ObjectId, ChunkFact>,
 }
@@ -273,7 +227,7 @@ impl Default for SharedContext {
         Self {
             locations: SharedLocator::default(),
             packs: SharedPacks::default(),
-            canonical: SharedCanonical::default(),
+            canonical: SharedMap::new(SHARED_CANONICAL_META_BYTES),
             values: SharedMap::new(SHARED_INODE_VALUES),
             chunks: SharedMap::new(SHARED_CHUNK_FACTS),
         }

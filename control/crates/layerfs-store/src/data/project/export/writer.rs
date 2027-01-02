@@ -49,12 +49,23 @@ impl LocalWriter {
         total: Option<u64>,
         entry: Option<Vec<u8>>,
     ) -> Result<Self> {
-        if entry.is_some() {
+        if let Some(name) = &entry {
+            // it may come from another machine, and is joined to the staging
+            // folder's path
+            if !staged::plain(name) {
+                let name = String::from_utf8_lossy(name);
+                return Err(failed(format_args!("an entry name {name:?} is not plain")));
+            }
             check_entry_destination(dest)?;
         }
         let guard = StagingGuard::create(owner, dest)?;
+        let staged = staged::Writer::open(guard.path(), true)?;
         let mut writer = Self {
-            staged: staged::Writer::open(guard.path(), true)?,
+            // one file or symlink leaves the staging folder on its own
+            staged: match entry {
+                Some(_) => staged,
+                None => staged.renamed_to(dest),
+            },
             guard,
             files: 0,
             directories: 0,

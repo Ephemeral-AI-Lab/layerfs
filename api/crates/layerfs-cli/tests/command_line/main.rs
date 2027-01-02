@@ -10,6 +10,7 @@ mod file_tools;
 mod gc_calls;
 mod global_options;
 mod history_reads;
+mod hostile_worker;
 mod logs;
 mod more_from;
 mod planned_removals;

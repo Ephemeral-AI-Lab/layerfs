@@ -122,8 +122,9 @@ pub struct SqlWork {
     pub rollbacks: u64,
     /// Complete attempted transaction wall including lock/commit work.
     pub transaction_ns: u64,
-    /// Complete attempted single-statement read wall, including session lock,
-    /// prepare, execution, typed mapping and cursor/lease release.
+    /// Always 0: the only reads it timed were those of an import's rows, which
+    /// are in memory since layerfs-project#544. It stays because telemetry
+    /// sends these counters by position, and its readers count on the order.
     pub read_snapshot_ns: u64,
     /// Attempted final body INSERTs, including units later rolled back.
     pub sealed_inserts: u64,

@@ -417,37 +417,28 @@ Source: [history requests/outcomes](../../core/crates/layerfs-history/src/record
 `layerfs_project::init(&storage, &catalog, InitRequest, &timer)` orchestrates:
 
 ```text
-  begin acquisition operation (provider rows, not scratch files)
-         -> directory scan + attribute/target Save.finish()
-         -> file construction + file Save.finish()
+  directory scan into rows in memory; link targets into the first Save
+         -> file construction + first Save.finish()
          -> reserve scope-wide inode serials
          -> build namespace (tree Save left open)
-         -> bounded disposal + release operation (same final SQLite acknowledgment)
          -> tree Save.finish()
+         -> name hints from the rows
          -> initialize_layerstack(genesis root)
          -> Initialized { stack, root, entries, diagnostics, namespace_work, ... }
 ```
 
-`InitRequest` supplies `source`, an `acquisition` backing
-(`&dyn layerfs_storage::port::acquisition::Acquisition`, normally the Store's
-`SqliteHandles::acquisition`), explicit stack ID and name, `scope_seed`, and a fixed
-`Instant` deadline. The Store must have been created with
-`with_sqlite_acquisition(SqliteAcquisitionSchema::Tables)` (schema versions 4–6);
-on a version 1–3 Store Init is a typed `BackendUnavailable` refusal, and there is
-no upgrade operation. The Store's directory must lie outside `source`. The result acknowledges the
+`InitRequest` supplies `source`, the `store_folder` of a Store that is a file
+(`None` for PostgreSQL), explicit stack ID and name, `scope_seed`, and a fixed
+`Instant` deadline. The Store's folder must lie outside `source`. The result acknowledges the
 genesis LayerStack, not just file payload storage. The deadline is shared with
 workers; it is not a rollback boundary. Seal is a separate consuming handle lifecycle
 operation, not a substitute for either Save finish.
 
 Source: [Init API](../../engine/crates/layerfs-project/src/import/run.rs).
 
-Directory construction uses bounded `Acquisition::bindings` windows containing
-name, position and canonical identity; inode and alias validation retain full
-entries. SQLite decodes typed windows directly. Single-statement reads use one
-owner-gated implicit snapshot; two-pass path reads keep their explicit transaction.
-`dispose` can remove the empty operation record in its final bounded cleanup job.
-Existing adapters derive bindings from entries and report whether explicit release
-remains. The schema, Durable guarantees and cleanup-before-publication rule remain.
+Init keeps the rows of the scan in memory and sends the Store only finished
+objects, names and history (layerfs-project#544). Before, it kept them in the
+`init_*` tables, which stay in the format for older versions.
 The [work reduction selection](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/SPACE-AND-SCALING-PLAN-20261006.md#owner-selected-work-reduction-checkpoint)
 and [lifecycle review](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/A1-ACQUISITION-CONTRACT.md#owner-selected-work-reduction-and-lifecycle-review)
 distinguish implemented access changes from compact-schema/publication proposals.
@@ -486,6 +477,9 @@ and the file root complete as construction closes.
 
   EOF -> complete mapping/file root -> accept root -> Save.finish remainder
 ```
+
+The two bounds are a Commit's. A project import on PostgreSQL takes larger ones
+([5.3](#53-bounds-and-what-they-do-not-imply)).
 
 There is no requirement to retain an entire large file before publishing its
 chunks. There is also no whole-import transaction: earlier acknowledged,
@@ -537,7 +531,7 @@ Commit/capture/snapshot paths that require a single construction producer.
 | --- | --- |
 | Small-file decision | 128 KiB default prefix/cutoff; policy is persisted |
 | Canonical object | At most 16 MiB |
-| Pending Save batch | 512 objects; ordinary canonical wave at most 4 MiB minus 1 byte |
+| Pending Save batch | 512 objects; ordinary canonical wave at most 4 MiB minus 1 byte. A project import on PostgreSQL: 3,500 objects, and 8 MiB, or 16 MiB after a wave that did not shrink to half |
 | Ordinary pack | 256 KiB maximum assembled body |
 | Metadata pooled pack | New pooled packs 64 KiB; accepted v22 pooled format 128 KiB |
 | Large singleton pack | Up to canonical limit plus 4,096 bytes framing slack |
@@ -724,13 +718,11 @@ not a new matched pair or proof that all of the difference was caused by WAL.
 [Decision, identities and limits](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/PRE-S8-WAL-BASELINE-DECISION-20261007.md)
 retain the regression, storage delta and independent proof. No second timing
 run or claim about daemon Commit speed accompanies this choice. Overlapping
-producers own separate Storage/Save state over the same Store; Commit does not
-reuse native Init acquisition or abandoned-operation cleanup.
+producers own separate Storage/Save state over the same Store.
 
-Host Init alone uses acquisition tables and bounded incremental reclamation.
-New acquisition Stores select incremental auto-vacuum; existing mode0 Stores
-are never converted. Daemon Store ports expose neither acquisition nor explicit
-checkpoint/reclamation. Shared Stores must be in a named VM volume or on a local
+New Stores have the import tables of older versions and select incremental
+auto-vacuum; existing mode0 Stores are never converted. Daemon Store ports
+expose no explicit checkpoint or reclamation. Shared Stores must be in a named VM volume or on a local
 container filesystem, never a host-share bind mount. Each daemon's overlay is a
 separate MEMORY/OFF database and receives no global-Store profile change.
 

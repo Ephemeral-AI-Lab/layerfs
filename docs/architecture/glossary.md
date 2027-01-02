@@ -9,7 +9,7 @@ LayerFS (backend, install, scope), the row gives both.
 
 | Term | Meaning | Defined in |
 | --- | --- | --- |
-| Acquisition | The working rows and operation record Project Init keeps in the Store's acquisition tables while it imports a folder; they are discarded before anything is published. | [Project Init: import](engine/project-init/README.md#import) |
+| Acquisition | The working rows Project Init kept in the Store's acquisition tables while it imported a folder, before layerfs-project#544. The tables stay in the format; Init keeps its rows in memory. | [Project Init: import](engine/project-init/README.md#import) |
 | Admission | The first-come, first-served turn each Store session gives one caller at a time before its transaction runs. Waiting for it is readiness, not a retry. | [Store: invariants](engine/store/README.md#invariants) |
 | Backend | (1) Sandbox backend: how a Sandbox's daemon runs on a machine's kernel, `process` (macOS) or `namespaces` (Linux, and every `lima`, `apple-container` and `docker` machine). (2) Store backend: SQLite or PostgreSQL behind one seam. | [Sandboxes: backends](control/sandboxes/backends.md), [Store: SQLite](engine/store/sqlite.md), [Store: PostgreSQL](engine/store/postgresql.md) |
 | Backup | A copy of one whole sqlite Store, with every project in it, held in a bucket as `<prefix>/<file>/store.sqlite`. | [Backups](control/backups/README.md) |

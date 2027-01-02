@@ -1,4 +1,5 @@
 mod export;
+mod export_entry;
 mod export_total;
 mod family;
 mod list_intersection;

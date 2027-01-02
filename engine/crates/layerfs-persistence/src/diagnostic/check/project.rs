@@ -7,7 +7,7 @@ use super::super::{
     view::View,
     Observation, Options, Outcome, Update,
 };
-use super::batch::{self, CheckItem};
+use super::batch;
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
 use layerfs_content::{
@@ -21,7 +21,7 @@ use layerfs_content::{
 use layerfs_history::LayerStackId;
 use layerfs_storage::{StorageError, StorageResult};
 use rusqlite::{params, OptionalExtension};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 /// The check id every observation of this audit carries.
 pub const CHECK: &str = "project.data";
@@ -400,7 +400,7 @@ impl Audit<'_, '_> {
                 let valid_chunk = matches!(
                     locations.get(&oid),
                     Some(Ok(m)) if !m.duplicate && m.first.as_ref().is_some_and(|r| {
-                        r.location.object_id == oid && batch::is_valid_chunk_fact(reader, &oid, &r.location)
+                        r.location.object_id == oid && reader.chunk_len(&r.location).is_some()
                     })
                 );
                 if valid_chunk {
@@ -416,63 +416,44 @@ impl Audit<'_, '_> {
                     .ok()
                     .and_then(|id| locations.pack_id(&id))
             });
-            let batch = to_fetch;
-            let mut pending = VecDeque::new();
-            let mut cursor = 0usize;
-            while cursor < batch.len() {
-                let mut pack_bytes = HashMap::new();
-                let mut window_bytes = 0usize;
-                let mut end = cursor;
-                while end < batch.len() && end - cursor < OBJECTS {
-                    let oid =
-                        ObjectId::from_bytes(&batch[end].1).map_err(|_| BackendError::Integrity)?;
-                    let added = if let Some(pid) = locations.pack_id(&oid) {
-                        if let std::collections::hash_map::Entry::Vacant(e) = pack_bytes.entry(pid)
-                        {
-                            let len = *locations.packs(&[oid]).get(&pid).unwrap_or(&0);
-                            e.insert(len);
-                            len
-                        } else {
-                            0
+            let mut queue = pipeline.ordered(|items: Vec<Checked>| retired_wave.extend(items));
+            let mut items = to_fetch.into_iter().peekable();
+            while items.peek().is_some() {
+                let mut window = Window::default();
+                let mut last = None;
+                let mut group = Vec::new();
+                let mut ids = Vec::new();
+                while let Some((_, id, _)) = items.peek() {
+                    let id = ObjectId::from_bytes(id).map_err(|_| BackendError::Integrity)?;
+                    let pack = locations
+                        .get(&id)
+                        .and_then(|m| m.as_ref().ok()?.first.as_ref())
+                        .map(|m| m.pack);
+                    if let Some(pack) = pack.filter(|p| Some(p.pack_id) != last) {
+                        let bytes = window.bytes.saturating_add(pack.length);
+                        if !group.is_empty() && bytes > PACK_BYTES {
+                            break;
                         }
-                    } else {
-                        0
-                    };
-                    if end > cursor && window_bytes.saturating_add(added) > PACK_BYTES {
-                        break;
+                        window.bytes = bytes;
+                        last = Some(pack.pack_id);
+                        window.packs.push((pack.pack_id, pack.length));
                     }
-                    window_bytes = window_bytes.saturating_add(added);
-                    end += 1;
+                    ids.push(id);
+                    group.push(items.next().ok_or(BackendError::Integrity)?);
                 }
-                let items = batch[cursor..end].to_vec();
-                let ids = items
-                    .iter()
-                    .map(|(_, id, _)| ObjectId::from_bytes(id))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| BackendError::Integrity)?;
-                let window_loc = locations.take(&ids);
-                let window = Window {
-                    locations: Some(window_loc),
-                    ids,
-                    packs: Vec::new(),
-                    bytes: window_bytes,
-                    pinned_pack: None,
-                    keep_pinned: false,
-                };
-                pipeline.poll_ready(&mut pending);
-                while !pending.is_empty() && !pipeline.can_fit(&window) {
-                    let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
-                    retired_wave.extend(pipeline.receive(ticket)?);
-                }
-                pending.push_back(pipeline.submit(window, move |state, window, options| {
-                    state.stage_window(window, options)?;
-                    visit_batch(state.reader, policy, items, options)
-                })?);
-                cursor = end;
+                let rows = locations.take(&ids);
+                queue.push(window, move |state, window, options| {
+                    let packs = state.packs(window, options)?;
+                    state.reader.stage(rows, packs);
+                    let checked = batch::check_items(state.reader, &ids, policy, options, true)?;
+                    Ok(group
+                        .into_iter()
+                        .zip(checked)
+                        .map(|((ord, id, parent), res)| (ord, id, parent, res))
+                        .collect())
+                })?;
             }
-            for ticket in pending {
-                retired_wave.extend(pipeline.receive(ticket)?);
-            }
+            queue.finish()?;
             // Restore original ID-ordered frontier order before emitting findings
             // and applying first-parent labels in `visited`.
             retired_wave.sort_by_key(|c| c.0);
@@ -578,32 +559,6 @@ type Checked = (
     Option<Vec<u8>>,
     StorageResult<Option<(Vec<ObjectId>, Option<StorageError>)>>,
 );
-
-fn visit_batch(
-    reader: &Reader<'_>,
-    policy: layerfs_content::ConstructionPolicy,
-    items: Vec<(u64, Vec<u8>, Option<Vec<u8>>)>,
-    options: Options<'_>,
-) -> Result<Vec<Checked>, BackendError> {
-    let mut check_items = Vec::with_capacity(items.len());
-    let mut meta = Vec::with_capacity(items.len());
-    for (ord, raw_id, parent) in items {
-        let oid = ObjectId::from_bytes(&raw_id).map_err(|_| BackendError::Integrity)?;
-        let loc = reader.cached_location(&oid);
-        check_items.push(CheckItem {
-            id: oid,
-            location: loc,
-            pre_error: None,
-        });
-        meta.push((ord, raw_id, parent));
-    }
-    let checked = batch::check_items(reader, check_items, policy, options, true)?;
-    Ok(meta
-        .into_iter()
-        .zip(checked)
-        .map(|((ord, raw_id, parent), c)| (ord, raw_id, parent, c.outcome))
-        .collect())
-}
 
 /// Admits a namespace object and returns its logical outgoing references.
 pub(in crate::diagnostic) fn children(

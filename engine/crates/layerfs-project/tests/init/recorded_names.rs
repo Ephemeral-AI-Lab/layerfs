@@ -1,9 +1,6 @@
 //! Init records every name of its tree in batches of one hint transaction, and
 //! a refused batch ends it with the Store's own reason and no project.
-use crate::support::{
-    self, memory_acquisition::MemoryAcquisition, memory_history::MemoryHistory, memory_metadata,
-    Fixture,
-};
+use crate::support::{self, memory_history::MemoryHistory, memory_metadata, Fixture};
 use layerfs_history::{HistoryCatalog, HistoryError, HistoryName, LayerStackId};
 use layerfs_persistence::HINT_BATCH_ROWS;
 use layerfs_project::{init, InitRequest, Initialized, ProjectError};
@@ -21,7 +18,7 @@ fn import(fixture: &Fixture, history: &MemoryHistory) -> Result<Initialized, Pro
             history,
             InitRequest {
                 source: &fixture.source,
-                acquisition: &MemoryAcquisition::default(),
+                store_folder: None,
                 stack: LayerStackId::from_authority(STACK),
                 name: HistoryName::new("main").unwrap(),
                 scope_seed: [29; 32],

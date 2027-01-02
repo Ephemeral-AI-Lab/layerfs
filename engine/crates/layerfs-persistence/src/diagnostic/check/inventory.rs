@@ -197,6 +197,7 @@ impl Inventory {
         if let Some((open_pid, open_len)) = started_pinned {
             let continues = next_pack_id == Some(open_pid);
             window.pinned_pack = Some(open_pid);
+            window.bytes = open_len;
             window.keep_pinned = continues;
             self.open_pack = continues.then_some((open_pid, open_len));
         } else {

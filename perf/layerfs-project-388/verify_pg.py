@@ -24,7 +24,6 @@ import ctypes
 import json
 import mmap
 import os
-import resource
 import shutil
 import statistics
 import subprocess
@@ -32,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 WATCHDOG_S = 120.0
@@ -69,7 +69,7 @@ DAMAGES = [
     (
         "missing_child_locator",
         "DELETE FROM layerfs.object_location"
-        " WHERE object_id = (SELECT object_id FROM layerfs.object_location WHERE role = 2 ORDER BY object_id LIMIT 1)",
+        " WHERE object_id = (SELECT object_id FROM layerfs.object_location WHERE role IN (2, 1) ORDER BY role DESC, object_id LIMIT 1)",
     ),
     (
         "corrupt_ordinal_block",
@@ -111,12 +111,14 @@ def evict_and_verify_cold(pgdata: Path):
     page = os.sysconf("SC_PAGE_SIZE")
     map_failed = ctypes.c_void_p(-1).value
     files, total_bytes, resident = 0, 0, 0
-    for dirpath, _, filenames in os.walk(pgdata):
+    def fail(error):
+        raise error
+
+    for dirpath, dirs, filenames in os.walk(pgdata, onerror=fail):
+        if any((Path(dirpath) / name).is_symlink() for name in dirs):
+            raise RuntimeError("external data directory cannot be certified cold")
         for fn in filenames:
-            try:
-                fd = os.open(os.path.join(dirpath, fn), os.O_RDONLY)
-            except OSError:
-                continue
+            fd = os.open(os.path.join(dirpath, fn), os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 st = os.fstat(fd)
                 if not st.st_size:
@@ -137,7 +139,7 @@ def evict_and_verify_cold(pgdata: Path):
                     libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(st.st_size))
             finally:
                 os.close(fd)
-    return {"verified": True, "files": files, "total_bytes": total_bytes, "resident_bytes_after": resident}
+    return {"verified": files > 0 and resident == 0, "files": files, "total_bytes": total_bytes, "resident_bytes_after": resident}
 
 
 def pg_cpu_us(container):
@@ -163,27 +165,27 @@ def pg_cpu_us(container):
 
 
 def restart_cold(container, pgdata, user):
-    if not container:
-        return {"verified": False, "reason": "no container configured"}
-    subprocess.run(
-        ["docker", "exec", container, "psql", "-U", user, "-d", "postgres", "-c", "CHECKPOINT;"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    subprocess.run(["docker", "stop", "-t", "15", container], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    proof = evict_and_verify_cold(pgdata) if pgdata else {"verified": False, "reason": "no pgdata configured"}
-    subprocess.run(["docker", "start", container], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(60):
-        r = subprocess.run(
-            ["docker", "exec", container, "pg_isready", "-U", user, "-h", "127.0.0.1"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if r.returncode == 0:
-            return proof
-        time.sleep(0.25)
-    raise RuntimeError(f"container {container} did not become ready after cold restart")
+    if not pgdata or not pgdata.is_dir():
+        raise ValueError("cold comparison requires a readable PGDATA directory")
+    quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["docker", "exec", container, "psql", "-U", user, "-d", "postgres",
+                    "-v", "ON_ERROR_STOP=1", "-c", "CHECKPOINT;"], check=True, **quiet)
+    subprocess.run(["docker", "stop", "-t", "15", container], check=True, **quiet)
+    try:
+        proof = evict_and_verify_cold(pgdata)
+        if not proof["verified"]:
+            raise RuntimeError(f"cold cache verification failed: {proof}")
+        return proof
+    finally:
+        subprocess.run(["docker", "start", container], check=True, **quiet)
+        for _ in range(60):
+            ready = subprocess.run(["docker", "exec", container, "pg_isready", "-U", user,
+                                    "-h", "127.0.0.1"], **quiet)
+            if ready.returncode == 0:
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(f"container {container} did not become ready after cold restart")
 
 
 def poll_pg_conns(container, user, db):
@@ -276,7 +278,7 @@ def run_cli(binary, home, tmp, args, container, user, db, expect_ok=True):
         nonlocal max_rss_kb, last_rss_kb, max_threads, peak_scratch
         while not stop.is_set():
             try:
-                for line in open(f"/proc/{p.pid}/status"):
+                for line in Path(f"/proc/{p.pid}/status").read_text().splitlines():
                     if line.startswith("VmHWM:"):
                         max_rss_kb = max(max_rss_kb, int(line.split()[1]))
                     elif line.startswith("VmRSS:"):
@@ -306,26 +308,37 @@ def run_cli(binary, home, tmp, args, container, user, db, expect_ok=True):
     to.start()
     te.start()
     timed_out = False
-    while p.poll() is None:
+    # poll() would reap the child and discard its CPU and peak RSS.
+    while True:
+        pid, status, rusage = os.wait4(p.pid, os.WNOHANG)
+        if pid:
+            break
         if time.perf_counter() - t0 > WATCHDOG_S:
             timed_out = True
             p.kill()
+            _, status, rusage = os.wait4(p.pid, 0)
             break
-        time.sleep(0.02)
-    _, status, rusage = os.wait4(p.pid, 0)
+        time.sleep(0.002)
+    p.returncode = os.waitstatus_to_exitcode(status)
     wall_ms = (time.perf_counter() - t0) * 1000.0
     stop.set()
     to.join(timeout=5)
     te.join(timeout=5)
+    p.stdout.close()
+    p.stderr.close()
     t.join(timeout=2)
     tc.join(timeout=2)
     cpu_after = pg_cpu_us(container)
     pg_cpu_ms = round((cpu_after - cpu_before) / 1000.0, 1) if cpu_before is not None and cpu_after is not None else None
-    rc = -1 if timed_out else os.waitstatus_to_exitcode(status)
+    rc = -1 if timed_out else p.returncode
     stdout = "".join(out_buf)
     if expect_ok and rc != 0:
         raise RuntimeError(f"{args} failed (rc={rc}, timed_out={timed_out}): {''.join(err_buf)}")
     parsed = json.loads(stdout) if stdout.strip().startswith("{") else None
+    if timed_out or not isinstance(parsed, dict) or "status" not in parsed:
+        raise RuntimeError(f"{args} did not return a verdict (rc={rc}, timed_out={timed_out})")
+    if expect_ok and parsed["status"] != "ok":
+        raise RuntimeError(f"{args} returned unsuccessful status {parsed['status']!r}")
     return {
         "rc": rc,
         "parsed": parsed,
@@ -352,24 +365,21 @@ def run_damage_parity(bin_a, bin_c, url_tpl, user, password, container, base):
         ("project:bld", ["project", "verify", "b388/bld", "--json"]),
     ]
     for dmg_name, dmg_sql in DAMAGES:
-        db = f"dmg_{dmg_name}"
-        subprocess.run(
-            ["docker", "exec", container, "psql", "-U", user, "-d", "postgres", "-v", "ON_ERROR_STOP=1",
-             "-c", f"DROP DATABASE IF EXISTS {db} WITH (FORCE);"],
-            check=True, stdout=subprocess.DEVNULL,
-        )
+        db = f"dmg_{uuid.uuid4().hex}"
         subprocess.run(
             ["docker", "exec", container, "psql", "-U", user, "-d", "postgres", "-v", "ON_ERROR_STOP=1",
              "-c", f"CREATE DATABASE {db} TEMPLATE bench_small OWNER {user};"],
             check=True, stdout=subprocess.DEVNULL,
         )
-        subprocess.run(
-            ["docker", "exec", container, "psql", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1",
-             "-c", "SET session_replication_role = replica; " + dmg_sql],
-            check=True, stdout=subprocess.DEVNULL,
-        )
         url = url_tpl.format(db=db)
         try:
+            mutation = subprocess.run(
+                ["docker", "exec", container, "psql", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1",
+                 "-c", "SET session_replication_role = replica; " + dmg_sql],
+                check=True, capture_output=True, text=True,
+            )
+            if not mutation.stdout.strip().endswith(" 1"):
+                raise RuntimeError(f"{dmg_name} must damage exactly one row: {mutation.stdout}")
             for scope_name, args in scopes:
                 ha, ta = make_home(base, url, user, password, bin_a)
                 hc, tc = make_home(base, url, user, password, bin_c)
@@ -403,8 +413,8 @@ def run_damage_parity(bin_a, bin_c, url_tpl, user, password, container, base):
         finally:
             subprocess.run(
                 ["docker", "exec", container, "psql", "-U", user, "-d", "postgres",
-                 "-c", f"DROP DATABASE IF EXISTS {db} WITH (FORCE);"],
-                stdout=subprocess.DEVNULL,
+                 "-c", f"DROP DATABASE {db};"],
+                check=True, stdout=subprocess.DEVNULL,
             )
     return {"total": len(results), "exact_json_match": exact, "semantic_match": semantic, "details": results}
 
@@ -440,6 +450,7 @@ def main():
             for name, db, cmd in selected:
                 url = url_tpl.format(db=db)
                 pairs = []
+                verdict = None
                 for i in range(args.pairs):
                     order = [(0, args.main_bin), (1, args.change_bin)] if i % 2 == 0 else [(1, args.change_bin), (0, args.main_bin)]
                     slot = [None, None]
@@ -453,11 +464,15 @@ def main():
                         finally:
                             shutil.rmtree(home, ignore_errors=True)
                             shutil.rmtree(tmp, ignore_errors=True)
-                    assert slot[0]["parsed"] == slot[1]["parsed"], f"{name}: verdict mismatch"
+                    if verdict is None:
+                        verdict = slot[0]["parsed"]
+                    if any(item["parsed"] != verdict for item in slot):
+                        raise RuntimeError(f"{name}: verdict mismatch")
                     pairs.append([{k: v for k, v in s.items() if k != "parsed"} for s in slot])
                 keys = ("time_ms", "cpu_ms", "pg_cpu_ms", "peak_rss_mib", "last_rss_mib", "scratch_peak_bytes", "threads", "pg_conns")
                 med = lambda idx, k: round(statistics.median(p[idx][k] for p in pairs if p[idx][k] is not None), 1) if any(p[idx][k] is not None for p in pairs) else None
                 out["cases"][name] = {
+                    "verdict": verdict,
                     "median_main": {k: med(0, k) for k in keys},
                     "median_change": {k: med(1, k) for k in keys},
                     "pairs": pairs,
@@ -469,6 +484,8 @@ def main():
     out_path = out_dir / "result.json"
     out_path.write_text(json.dumps(out, indent=2) + "\n")
     print(f"Saved: {out_path}")
+    if args.damage and out["damaged_parity"]["semantic_match"] != out["damaged_parity"]["total"]:
+        raise SystemExit("damaged verdict mismatch")
 
 
 if __name__ == "__main__":

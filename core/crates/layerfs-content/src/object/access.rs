@@ -278,6 +278,13 @@ pub trait AuthenticatedObjects {
         verified(ids, values)
     }
 
+    /// Payload length of an already authenticated, decoded chunk in this
+    /// view. A locator length alone is never proof. On a miss the caller
+    /// reads and validates the canonical object normally.
+    fn cached_chunk_payload_len(&self, _id: ObjectId) -> Option<usize> {
+        None
+    }
+
     /// Reads one object; a point read is a one-ID batch.
     fn read_canonical(&self, id: ObjectId) -> ContentResult<Vec<u8>> {
         single_reply(self.read_canonical_batch(std::slice::from_ref(&id))?)

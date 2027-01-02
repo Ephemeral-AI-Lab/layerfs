@@ -77,7 +77,7 @@ fn committed(url: &str, schema: &str, dir: &Path, spill_folder: bool) -> Option<
             &handles.history,
             InitRequest {
                 source: &source,
-                acquisition: &handles.acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([44; 16]),
                 name: HistoryName::new("spill").unwrap(),
                 scope_seed: [44; 32],
