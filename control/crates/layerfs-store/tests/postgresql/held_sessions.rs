@@ -647,7 +647,7 @@ fn a_compaction_that_died_before_a_reboot_does_not_refuse_the_next() {
         let run = PostgresHandles::open_writable(&selection, BINDING, [71; 32]).unwrap();
         run.history.gc_register(&label).unwrap();
         if uncertain {
-            assert!(run.history.gc_mark_uncertain(&[7; 16]).unwrap());
+            one("UPDATE layerfs.gc_intent SET state='uncertain', uncertain=TRUE WHERE kind='compaction' RETURNING op_id");
         }
         let refused = compact().unwrap_err();
         assert_eq!(refused.code, code, "{refused:?}");

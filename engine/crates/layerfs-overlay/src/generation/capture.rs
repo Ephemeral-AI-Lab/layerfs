@@ -68,6 +68,7 @@ impl Overlay {
                 .0
                 .checked_add(1)
                 .ok_or(OverlayError::Invalid("generation exhausted"))?;
+            self.capture_digests(&state)?;
             self.change_state(|current| {
                 current.captured = Some(state.active);
                 current.captured_revision = Some(state.revision);
@@ -85,10 +86,9 @@ impl Overlay {
             })
         })
     }
-    /// The serials of `changed` that a changed row of the active generation
-    /// overlaps: an inode row of the serial, or a name binding under it. Two
-    /// index seeks per serial: the work follows the list, not the rows
-    /// written since the capture (#776 R3).
+    /// Changed serials that overlap an active inode, a binding under it, or
+    /// a retained orphan. One memory probe and at most two index seeks per
+    /// serial, independent of the number of changes since capture (#776 R3).
     pub fn active_overlap(&self, changed: &[u64]) -> OverlayResult<Vec<u64>> {
         let state = self.live()?;
         let mut overlap = Vec::new();
@@ -104,7 +104,14 @@ impl Overlay {
                 )?;
                 Ok(!rows.is_empty())
             };
-            if probe(sql::INODE_IN_GENERATION)? || probe(sql::ENTRY_UNDER_IN_GENERATION)? {
+            // A merge can restore a serial we unlinked before capture (for
+            // example, a new hard link in the other Workspace). Its orphan
+            // shadows the installed inode in inode_at and read_kernel_visit.
+            // Even a deferred orphan has an owner, but no active SQL row.
+            if (self.orphan_seen.get() && self.orphan(key)?.is_some())
+                || probe(sql::INODE_IN_GENERATION)?
+                || probe(sql::ENTRY_UNDER_IN_GENERATION)?
+            {
                 overlap.push(serial);
             }
         }

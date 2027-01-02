@@ -43,8 +43,8 @@ transactions of 8,192 pages until the freelist is empty.
   comes from avoiding the rewrite, the loss from per-page relocation I/O.
 - Copy + delete alone (`prototype, no vacuum`) is the lower bound (64 s at
   10 GB) but leaves the file unshrunk (10.77 GB), so it cannot be the rebuild.
-- The existing bounded maintenance job (`RECLAMATION_PAGE_LIMIT = 512`,
-  `lifecycle/reclamation.rs`) calls `PRAGMA incremental_vacuum(pages)` once
+- The bounded maintenance job of that time (`RECLAMATION_PAGE_LIMIT = 512`,
+  `lifecycle/reclamation.rs`, removed with layerfs-project#544) calls `PRAGMA incremental_vacuum(pages)` once
   and therefore removes one page per job on this SQLite, not up to 512; a
   budget-honouring loop would be a separate fix.
 

@@ -147,7 +147,7 @@ impl Store {
     ) -> Result<BindSuccess, BindRefusal> {
         let mut phase = BindPhase::Snapshot;
         let mut snapshot = None;
-        let mut gc_op: Option<[u8; 16]> = None;
+        let mut gc_op: Option<layerfs_history::WriterLabel> = None;
         let workspace = request.workspace();
         crate::telemetry::timed("bind.reader", |_| self.readers.mount(workspace, pooled)).map_err(
             |error| BindRefusal {
@@ -205,21 +205,26 @@ impl Store {
             if place.machine.is_some() && place.sandbox.is_some() {
                 authority.sandbox_generation = place.generation.clone();
             }
-            let intent = crate::history::gc_admission::mount_intent(
+            let intent = crate::history::gc_admission::bind_intent(
                 workspace,
                 &captured,
                 Some(&project),
                 &place,
                 authority,
+                pooled,
             );
             // The bound node's markers come with the registration where the
             // provider reads them after the intent committed (PostgreSQL,
             // #768 step B); otherwise they are read after it, below.
             let mut markers = MountMarkers::NotRead;
             let node = crate::history::whiteout::node_of(&captured);
-            match (self.history()).gc_register_mount(&intent, captured.branch.stack, node) {
-                Ok(read) => {
-                    gc_op = Some(intent.op_id);
+            let op = intent.op_id;
+            match self
+                .history()
+                .gc_register_writer(intent, Some((captured.branch.stack, node)))
+            {
+                Ok((label, read)) => {
+                    gc_op = Some(label);
                     markers = read;
                 }
                 // A catalog with no GC admission at all (a test double) cannot
@@ -232,7 +237,7 @@ impl Store {
                     // gives up here (PostgreSQL); its refusal stays the
                     // answer. A mount's goes at the session's next reopen.
                     if pooled && error.unknown() {
-                        let _ = self.history().gc_release_lost(&intent.op_id);
+                        let _ = self.history().gc_release_lost(&op);
                     }
                     return Err(BindError::History(error));
                 }
@@ -273,7 +278,7 @@ impl Store {
                 pending: std::sync::Mutex::new(None),
                 logical: std::sync::Mutex::new(None),
                 removals: std::sync::Mutex::new(None),
-                release: std::sync::Mutex::new(None),
+                notices: std::sync::Mutex::new(None),
             };
             // §4.3: a mount of a node at or below a marker frontier applies
             // the whiteout, so its view hides the path and its next Commit
@@ -288,7 +293,7 @@ impl Store {
                 let _ = bound.owner.close(route);
                 let _ = owner.retire_namespace(route.namespace());
                 if let Some(op) = bound.gc_op {
-                    let _ = crate::history::gc_admission::release_or_mark(self.history(), &op);
+                    let _ = crate::history::gc_admission::release_owner(self.history(), &op.op);
                 }
                 return Err(BindError::Content {
                     error: ContentError::ProviderFailure {
@@ -301,7 +306,7 @@ impl Store {
         })();
         result.map_err(|error| {
             let error = match gc_op
-                .map(|op| crate::history::gc_admission::release_or_mark(self.history(), &op))
+                .map(|op| crate::history::gc_admission::release_owner(self.history(), &op.op))
             {
                 Some(Err(cause)) => BindError::Cleanup {
                     original: Box::new(error),

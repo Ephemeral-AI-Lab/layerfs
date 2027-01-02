@@ -32,7 +32,7 @@
             74.906,
             74.688
           ],
-          "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable; disk_kb is that same single cold sample per arm",
+          "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy; disk_kb comes from a separate frozen-clock run per arm",
           "cpu_delta_pct": -16.47,
           "wall_speedup_pct": 17.41,
           "frozen_clock_root_id_equal": true,
@@ -1970,7 +1970,7 @@
                 48.488,
                 48.676
               ],
-              "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable; disk_kb is that same single cold sample per arm",
+              "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy; disk_kb comes from a separate frozen-clock run per arm",
               "cpu_delta_pct": 5.28,
               "wall_speedup_pct": -4.51,
               "frozen_clock_root_id_equal": true,
@@ -2028,7 +2028,7 @@
                 74.906,
                 74.688
               ],
-              "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable; disk_kb is that same single cold sample per arm",
+              "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy; disk_kb comes from a separate frozen-clock run per arm",
               "cpu_delta_pct": -16.47,
               "wall_speedup_pct": 17.41,
               "frozen_clock_root_id_equal": true,
@@ -2570,7 +2570,7 @@
             67.371,
             67.824
           ],
-          "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable; disk_kb is that same single cold sample per arm",
+          "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy; disk_kb comes from a separate frozen-clock run per arm",
           "cpu_delta_pct": -11.65,
           "wall_speedup_pct": 11.98,
           "frozen_clock_root_id_equal": true,
@@ -3973,7 +3973,7 @@
                 46.203,
                 46.695
               ],
-              "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable; disk_kb is that same single cold sample per arm",
+              "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy; disk_kb comes from a separate frozen-clock run per arm",
               "cpu_delta_pct": -13.39,
               "wall_speedup_pct": 13.38,
               "frozen_clock_root_id_equal": true,
@@ -4031,7 +4031,7 @@
                 67.371,
                 67.824
               ],
-              "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable; disk_kb is that same single cold sample per arm",
+              "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy; disk_kb comes from a separate frozen-clock run per arm",
               "cpu_delta_pct": -11.65,
               "wall_speedup_pct": 11.98,
               "frozen_clock_root_id_equal": true,
@@ -4106,7 +4106,7 @@
             79.043,
             78.566
           ],
-          "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable; disk_kb is that same single cold sample per arm",
+          "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy; disk_kb comes from a separate frozen-clock run per arm",
           "cpu_delta_pct": -16.24,
           "wall_speedup_pct": 17.35,
           "frozen_clock_root_id_equal": true,
@@ -6044,7 +6044,7 @@
                 48.691,
                 55.625
               ],
-              "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable; disk_kb is that same single cold sample per arm",
+              "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy; disk_kb comes from a separate frozen-clock run per arm",
               "cpu_delta_pct": -15.17,
               "wall_speedup_pct": 15.3,
               "frozen_clock_root_id_equal": true,
@@ -6102,7 +6102,7 @@
                 79.043,
                 78.566
               ],
-              "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable; disk_kb is that same single cold sample per arm",
+              "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy; disk_kb comes from a separate frozen-clock run per arm",
               "cpu_delta_pct": -16.24,
               "wall_speedup_pct": 17.35,
               "frozen_clock_root_id_equal": true,
@@ -6577,7 +6577,7 @@
     }
   ],
   "disk_storage": {
-    "definition": "disk_kb is [main, change] growth in KiB of the SQLite Store file store.sqlite from fixture size before file.cp to size after opened.stop() / process exit (mini-bench.md: disk is the Store file). Each cell also carries store_before_bytes, store_after_bytes_median and raw store_after_bytes_raw, wal_after_bytes_median, overlay_after_bytes_median, disk_kb_relative_pct (growth relative to store_before_bytes) and raw_samples with every per-run byte count (plus main_vs_main_disk_deltas_kb inside disk_detail); store.sqlite-wal and overlay.sqlite sizes are separate from Store disk_kb.",
+    "definition": "disk_kb is [main, change] growth in KiB of the SQLite Store file store.sqlite from fixture size before file.cp to size after opened.stop() / process exit (mini-bench.md: disk is the Store file). Each cell also carries store_before_bytes, store_after_bytes_median and raw store_after_bytes_raw, wal_after_bytes_median, overlay_after_bytes_median, disk_kb_relative_pct (growth relative to store_before_bytes) and raw_samples with every per-run byte count (plus main_vs_main_disk_deltas_kb inside disk_detail); Store WAL and overlay sizes are separate from disk_kb. overlay_after_* and overlay_nlink_at_open describe the immutable overlay.sqlite template only. Only workspace_after_bytes in raw_samples measures a numbered Workspace file at close. Missing or null means unobserved.",
     "protocol": "20,000 names: 6 main-vs-main runs (3 noise pairs) then 3 predeclared AB/BA/AB pairs, cold fixture copy per sample, median of 3 pairs reported and all raw pairs kept; 100,000 names: one cold sample per arm matching cmd_large. Each child runs under `timeout --kill-after=5 110` (SIGKILL by 115 s). Frozen CLOCK_REALTIME on all disk samples so tree ids are compared exactly. Sizes are read after child exit via O_RDONLY file descriptors opened on each inode at creation/open (no locks taken, st_nlink left at 1, no polling during copies) because common.rs unlinks BENCH_RUN_DIR after opened.stop() before exiting. Two initial harness-only attempts aborted before writing any row to disk_results.json: (1) FileNotFoundError from that unlink after the first child exited 0; (2) hard-linking overlay.sqlite raised its nlink to 2 so overlay's nlink==1 allocation-file identity check refused it during open_sdk_at in 0.057 s before any timed span. Only the Python size-reading helper run_measure_keep_dir changed (switching to unlocked O_RDONLY fds; benchmark binaries and time_main/time_change sha256 unchanged), after which cmd_disk ran to completion once, keeping every produced sample without re-running. Sizes 1/1,000/10,000 carry disk_kb: null (not measured at those sizes, never interpolated).",
     "cells": [
       {
@@ -10099,7 +10099,7 @@
   },
   "measurement_notes": [
     "Timed span is exactly one file.cp call through StoreService until its committed reply (plus commit of overlay/Store state); Store open, fixture Init and checks are outside it.",
-    "Quick (20,000) and scale_small (1, 1,000, 10,000) run 3 predeclared AB/BA/AB pairs with 3 main-vs-main noise pairs; OS page cache dropped (sync + drop_caches) before every sample; fresh copy of byte-identical fixture Store SQLite per run.",
+    "Quick (20,000) and scale_small (1, 1,000, 10,000) run 3 predeclared AB/BA/AB pairs with 3 main-vs-main noise pairs. Each fresh process starts after sync and drop_caches. Copying and opening the fixture before the timer can warm its pages.",
     "cpu_ms is CLOCK_PROCESS_CPUTIME_ID of the benchmark process (all threads); process_cpu_s (getrusage of child) is also in raw_runs_ms.",
     "Exact 64-hex committed root ids are compared under frozen CLOCK_REALTIME (LD_PRELOAD freeze_rt, CLOCK_MONOTONIC real) on untimed verification runs only; timed runs never preload freeze_rt.",
     "One sample per case/arm on 100,000; small cases use the 3 predeclared pairs and are reported once without re-running for a better number.",

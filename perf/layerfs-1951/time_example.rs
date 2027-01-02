@@ -1,5 +1,5 @@
 //! Release timing entry: compiled against unmodified product crates, with
-//! no diagnostic counters linked (`perf/layerfs-1951/run_bench.py` places this
+//! no diagnostic counters linked (`perf/layerfs-1951/copy_hardlinks.py` places this
 //! file and `common.rs` under `layerfs-store-service/examples/` to build).
 #[path = "../tests/support/verify/round_trips.rs"]
 mod rt;

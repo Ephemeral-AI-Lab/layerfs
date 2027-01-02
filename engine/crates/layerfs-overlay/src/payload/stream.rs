@@ -359,7 +359,12 @@ impl Overlay {
         let state = self.source_state(source)?;
         let key = integer(serial)?;
         if let Some(orphan) = self.orphan(key)? {
-            return self.orphan_read(key, &orphan, offset, length, true);
+            // The source holds no file: whoever does may let it go between
+            // two windows of this reader.
+            if self.orphan_layer(key)?.kind == InodeKind::File {
+                return Err(OverlayError::Missing);
+            }
+            return self.orphan_read(key, &orphan, offset, length);
         }
         self.read_layers(serial, state.active.0, state.installed, offset, length)
     }

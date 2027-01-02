@@ -66,7 +66,7 @@ fn sqlite_statement_counts() {
     let handles =
         SqliteHandles::create(config.clone(), StoragePolicy::frozen_default(), &catalog()).unwrap();
     let storage = Storage::new(handles.storage.clone()).unwrap();
-    let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+    let branch = initialize(&dir, &storage, &handles.history);
     drop(storage);
     let sealed = handles.seal().unwrap();
     let config = PersistenceConfig::sqlite(&sealed.path)
@@ -101,7 +101,7 @@ fn postgresql_round_trip_counts() {
             PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &catalog())
                 .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let branch = initialize(&dir, &storage, &handles.history, &handles.acquisition);
+        let branch = initialize(&dir, &storage, &handles.history);
         drop(storage);
         drop(handles);
         let run = Run {
@@ -178,12 +178,7 @@ fn catalog() -> HistoryCatalogConfig {
 }
 
 /// Inits a one-file project and forks its `main` Branch.
-fn initialize(
-    dir: &Path,
-    storage: &Storage,
-    history: &dyn HistoryCatalog,
-    acquisition: &dyn layerfs_storage::port::acquisition::Acquisition,
-) -> BranchId {
+fn initialize(dir: &Path, storage: &Storage, history: &dyn HistoryCatalog) -> BranchId {
     let source = dir.join("source");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("seed"), b"seed\n").unwrap();
@@ -193,7 +188,7 @@ fn initialize(
             history,
             InitRequest {
                 source: &source,
-                acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([62; 16]),
                 name: HistoryName::new("rt").unwrap(),
                 scope_seed: [62; 32],

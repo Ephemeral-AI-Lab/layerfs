@@ -16,8 +16,8 @@ through `layerfs_store_service::families::call` (compiled as an example of
 `layerfs-store-service`) rather than mounted file reads through a daemon.
 
 - Fresh prebuilt SQLite Store fixtures per run (`BENCH_MODE=setup`, sha256 pinned).
-  Every timed sample copies the same byte-identical fixture `.sqlite` to a fresh
-  path, runs `sync` + writes `/proc/sys/vm/drop_caches`, and measures cold.
+  Each sample starts after `sync` and `drop_caches`. The child then copies the
+  fixture to a fresh path and opens it before timing. Those steps can warm pages.
 - Predeclared order per case: three `main`-vs-`main` noise pairs first, then three
   alternating pairs `AB, BA, AB`. `quick` (20,000) and `scale_small` (1 / 1,000 /
   10,000) each ran once (exact `scale_small` source pins and their machine-code
@@ -136,7 +136,8 @@ Provenance and machine-code identity (why `scale_small` is not re-rolled):
   - Every instruction operand (immediates other than absolute addresses, struct offsets,
     registers, scales, instruction counts and byte sizes) was compared verbatim; only
     objdump comments, bare hex branch targets, `(%rip)` displacements and absolute address
-    immediates were normalized. Both arms execute identical machine instructions.
+    immediates were normalized. The comparison pairs each arm with its own earlier build.
+    It makes no claim of identity between main and change.
   - Per `AGENTS.md` ("One sample per case and arm ... never re-run for a better result"),
     re-running `scale_small` on instruction-identical machine code would only re-roll the
     same measurement, so we keep the single completed measurement and disclose its pins.
@@ -196,9 +197,9 @@ The map is a stack-local `let mut links = HashMap::new()` inside `Mutation::copy
 `Mutation::copy_at` and is dropped on both `Ok` and `Err` return. Process RSS is
 reported separately below (`VmRSS` before, `VmHWM` peak, RSS after each of 6
 consecutive copies in one process, and RSS after a fixed 1 s idle), not inferred
-from map bytes. RSS rise across 6 copies comes from the new inodes each copy adds
-to the overlay; allocator page retention keeps RSS near the post-copy level after
-drop and after 1 s idle. Peak RSS deltas are far inside maintainer noise/16 MB budget.
+from map bytes. Each copy creates a new destination. The curves alone cannot separate
+allocator retention from other growth. At 100k names with outside aliases,
+`at` peak RSS rose from 48.926 to 55.582 MiB in one run per arm.
 
 | Case | Arm | RSS before MB | RSS after each copy MB (6 copies) | Peak HWM MB | RSS after 1 s idle MB |
 | --- | --- | ---: | --- | ---: | ---: |
@@ -226,7 +227,7 @@ not execute identical work**: `change` removes the per-copy `linking` operation-
 instruction-identity check across all 11,263 `time_main` symbols holds only between two `main` build pins,
 not between `main` and `change`. Because 100,000 names has only one unpaired sample per arm and no 100k
 `main`-vs-`main` noise pair, this measured single-sample `+5.28%` CPU (`6017.2` to `6335.1` ms) and
-`-4.51%` wall speedup (`5679` to `5936` ms, i.e. wall `+4.53%` higher in this sample) are **unresolved and
+`-4.51%` wall speedup (`5679` to `5936` ms, i.e. wall `+4.51%` higher in this sample) are **unresolved and
 noise-unmeasured at 100k** (neither proven a regression nor proven noise; `mini-bench.md` reserves
 tie-breaking an unclear result to the maintainer's one run on a quiet machine; per the no-re-roll rule we
 did not re-run 100k timings to seek a better sample). They are reported verbatim. With 3 predeclared pairs
@@ -293,7 +294,8 @@ export CP_BENCH_PROJ=<store>/<project> CP_BENCH_TASK=<task-branch>
 export CP_BENCH_OUT=<ext4-scratch>/bench_out CP_BENCH_EXP=<ext4-scratch>/bench_out/exported
 export CP_BENCH_SEED_TARGET=<warm-target-seed> CP_BENCH_CARGO_HOME=<cargo-home>
 export CP_BENCH_AGENT_HOME=<caller-home> CP_BENCH_LAYERFS_ROOT=<layerfs-root>
-export BENCH_CPUS=4-11
+export BENCH_CPUS=4-11 CARGO_BUILD_JOBS=28
+: "${LAYERFS_CALLER:?Set the LayerFS caller for this run}"
 
 python3 perf/layerfs-1951/copy_hardlinks.py build
 python3 perf/layerfs-1951/copy_hardlinks.py quick
@@ -301,21 +303,31 @@ python3 perf/layerfs-1951/copy_hardlinks.py scale_small
 python3 perf/layerfs-1951/copy_hardlinks.py diag
 python3 perf/layerfs-1951/copy_hardlinks.py rss
 python3 perf/layerfs-1951/copy_hardlinks.py large
+python3 perf/layerfs-1951/copy_hardlinks.py disk
+python3 perf/layerfs-1951/copy_hardlinks.py rss_control
 
 # For PG equivalence (defaults to the exported main and <task> from `build`):
 python3 perf/layerfs-1951/pg_equivalence.py
 
-# Pure assembly from the measured JSONs above (never re-runs any measurement):
-# Write pins.json into CP_BENCH_OUT with main_commit and task_measured_commit first,
-# and task_final_commit equal to task_measured_commit:
+# Use a fresh CP_BENCH_OUT per build pair. Assembly checks src_ids.json and
+# timing_builds.json and writes CP_BENCH_OUT/result.json. Optional pins.json
+# must match this build. The checked-in result retains the original VM data.
 python3 perf/layerfs-1951/copy_hardlinks.py result
 ```
 
 ## Store file storage (`disk_storage` in `result.json`)
 
+The 73,728-byte `overlay_after_bytes` values below measure the immutable
+`overlay.sqlite` template. The original run did not measure Workspace growth.
+New disk runs retain the first numbered Workspace file separately and record
+`workspace_after_bytes` in each raw sample when observed. This is the file's
+final size, not peak usage. Neither value contributes to `disk_kb`.
+The absence of map reclaim jobs follows from removing the map owner and
+record writes. A snapshot of queued jobs cannot count completed jobs.
+
 20,000 names: 6 main-vs-main runs (3 noise pairs) then 3 predeclared AB/BA/AB pairs, cold fixture copy per sample, median of 3 pairs reported and all raw pairs kept; 100,000 names: one cold sample per arm matching cmd_large. Each child runs under `timeout --kill-after=5 110` (SIGKILL by 115 s). Frozen CLOCK_REALTIME on all disk samples so tree ids are compared exactly. Sizes are read after child exit via O_RDONLY file descriptors opened on each inode at creation/open (no locks taken, st_nlink left at 1, no polling during copies) because common.rs unlinks BENCH_RUN_DIR after opened.stop() before exiting. Two initial harness-only attempts aborted before writing any row to disk_results.json: (1) FileNotFoundError from that unlink after the first child exited 0; (2) hard-linking overlay.sqlite raised its nlink to 2 so overlay's nlink==1 allocation-file identity check refused it during open_sdk_at in 0.057 s before any timed span. Only the Python size-reading helper run_measure_keep_dir changed (switching to unlocked O_RDONLY fds; benchmark binaries and time_main/time_change sha256 unchanged), after which cmd_disk ran to completion once, keeping every produced sample without re-running. Sizes 1/1,000/10,000 carry disk_kb: null (not measured at those sizes, never interpolated).
 
-| Size | Shape | Mode | `store_before_bytes` | `disk_kb` `[m, c]` | `disk_kb_relative_pct` `[m, c]` | `store_after_bytes` median `[m, c]` | `wal_after_bytes` median `[m, c]` | `overlay_after_bytes` median `[m, c]` | `main`-vs-`main` max pair `disk_kb` Δ KiB |
+| Size | Shape | Mode | `store_before_bytes` | `disk_kb` `[m, c]` | `disk_kb_relative_pct` `[m, c]` | `store_after_bytes` median `[m, c]` | `wal_after_bytes` median `[m, c]` | Template `overlay_after_bytes` median `[m, c]` | `main`-vs-`main` max pair `disk_kb` Δ KiB |
 | ---: | --- | --- | ---: | --- | --- | --- | --- | --- | ---: |
 | 20000 | `one_inode` | `at` | 462,848 | `[116.0, 116.0]` | `[25.6637, 25.6637]` | `[581632, 581632]` | `[0, 0]` | `[73728, 73728]` | 0.0 |
 | 20000 | `one_inode` | `ws` | 462,848 | `[116.0, 116.0]` | `[25.6637, 25.6637]` | `[581632, 581632]` | `[0, 0]` | `[73728, 73728]` | 0.0 |

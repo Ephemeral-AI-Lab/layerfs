@@ -1,6 +1,6 @@
 //! #533 step 10b: Init into a PostgreSQL Store. The same folder added to a
 //! new SQLite Store and to a new PostgreSQL schema gives the same root, and
-//! the PostgreSQL Init leaves no acquisition rows behind.
+//! Init writes no row to the tables older versions kept their work in.
 //!
 //! Needs a PostgreSQL server: set `LAYERFS_TEST_POSTGRES_URL` (for example
 //! `host=127.0.0.1 port=55433 user=postgres password=... dbname=postgres
@@ -12,6 +12,7 @@ use layerfs_content::{
 };
 use layerfs_history::{
     error::{HolderKind, HolderState, NameSource},
+    records::{GcIntent, GcIntentKind, GcScopeKind},
     BranchId, HistoryCatalog, HistoryCatalogConfig, HistoryName, LayerStackId,
 };
 use layerfs_persistence::{
@@ -58,7 +59,7 @@ impl Drop for Scratch {
     }
 }
 
-/// Nested, wide (placed in windows), aliased, linked and chunked content.
+/// Nested, wide, aliased, linked and chunked content.
 fn source(root: &Path) -> PathBuf {
     let source = root.join("source");
     for directory in ["wide/zz-dir", "empty", "a/b/c", "a/empty-too"] {
@@ -228,6 +229,26 @@ fn a_folder_inits_into_postgresql_with_the_root_sqlite_gives() {
         refused,
         Err(InitError::Persistence(PersistenceError::Refused { .. }))
     ));
+    // A row put there fails the statement, so none can come and go unseen.
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let (schema, tables) = (
+        &scratch.schema,
+        ["init_operation", "init_entry", "init_host_file"],
+    );
+    client
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.no_row() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'a row in %', TG_TABLE_NAME; END $$"
+        ))
+        .unwrap();
+    for table in tables {
+        client
+            .batch_execute(&format!(
+                "CREATE TRIGGER no_row BEFORE INSERT ON {schema}.{table} \
+                 EXECUTE FUNCTION {schema}.no_row()"
+            ))
+            .unwrap();
+    }
     let on_postgresql = add(postgresql(), &source, "app").unwrap();
 
     // The same canonical tree, Layer and Branch on both engines.
@@ -240,7 +261,10 @@ fn a_folder_inits_into_postgresql_with_the_root_sqlite_gives() {
     assert_eq!(on_postgresql.branch, on_sqlite.branch);
     assert!(on_postgresql.sqlite_version.starts_with("postgresql "));
     let work = on_postgresql.initialized.namespace_work;
-    assert_eq!((work.wide_directories, work.regular_aliases), (1, 2));
+    assert_eq!(
+        (work.directory_children, work.regular_aliases),
+        (WIDE + 2, 2)
+    );
 
     // A taken name is the typed `NameTaken`; another project is added.
     let taken = add(postgresql(), &source, "app");
@@ -284,18 +308,67 @@ fn a_folder_inits_into_postgresql_with_the_root_sqlite_gives() {
         .unwrap();
     assert_eq!(head.base_layer, on_postgresql.initialized.stack.head_layer);
 
-    // Every acquisition working row and operation record is gone.
-    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    for table in ["init_operation", "init_entry", "init_host_file"] {
+    for table in tables {
         let count: i64 = client
-            .query_one(
-                &format!("SELECT count(*) FROM {}.{table}", scratch.schema),
-                &[],
-            )
+            .query_one(&format!("SELECT count(*) FROM {schema}.{table}"), &[])
             .unwrap()
             .get(0);
         assert_eq!(count, 0, "{table}");
     }
+}
+
+/// A server that ends quiet sessions does not end an import that reads its
+/// folder for longer than that; the limit stays as it is for every other
+/// session.
+#[test]
+fn an_import_outlives_the_server_s_limit_on_quiet_sessions() {
+    let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let scratch = Scratch {
+        path: std::env::temp_dir().join(format!("lfs544-quiet-{}", std::process::id())),
+        url: url.clone(),
+        schema: format!("lfs544_quiet_{}", std::process::id()),
+    };
+    let _ = fs::remove_dir_all(&scratch.path);
+    fs::create_dir_all(&scratch.path).unwrap();
+    fs::write(scratch.path.join("README"), b"quiet").unwrap();
+    let selection = PostgresSelection::new(&url, &scratch.schema);
+    ProjectApi::new()
+        .create_postgresql_store(CreateRequest {
+            store: StoreSelection::Postgres(selection.clone()),
+            policy: StoragePolicy::frozen_default(),
+            catalog: catalog(),
+        })
+        .unwrap();
+    // The limit, for the sessions this address opens.
+    const LIMIT: &str = "-c idle_session_timeout=300ms";
+    let short = match url.contains("://") {
+        true => {
+            let and = if url.contains('?') { '&' } else { '?' };
+            let limit = LIMIT.replace(' ', "%20").replace('=', "%3D");
+            format!("{url}{and}options={limit}")
+        }
+        false => format!("{url} options='{LIMIT}'"),
+    };
+    let mut other = postgres::Client::connect(&short, postgres::NoTls).unwrap();
+    let selection = PostgresSelection::new(&short, &scratch.schema);
+    let handles = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
+    let (kind, scope) = (GcIntentKind::Init, GcScopeKind::Project);
+    let stack = LayerStackId::from_authority([9; 16]);
+    let label = GcIntent::shared([7; 16], kind, scope, stack.as_slice());
+    handles.history.gc_register(&label).unwrap();
+    // A merge's label lifts nothing.
+    let merge = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
+    let stack = LayerStackId::from_authority([10; 16]);
+    let label = GcIntent::shared([8; 16], GcIntentKind::Merge, scope, stack.as_slice());
+    merge.history.gc_register(&label).unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(other.simple_query("SELECT 1").is_err(), "no limit");
+    assert!(merge.history.gc_release(&[8; 16]).is_err(), "no limit");
+    handles.history.gc_release(&[7; 16]).unwrap();
+    handles.close();
 }
 
 /// An import whose connection ends never opens another: it publishes nothing

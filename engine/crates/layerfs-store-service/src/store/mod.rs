@@ -13,7 +13,7 @@ pub use super::workspace::commit::live::LIVE_CONFLICT_PATHS;
 pub use super::workspace::commit::merge::{Stale, StaleError, LANE_MERGE_PATHS};
 
 pub use super::workspace::bind::operation::{
-    BoundWorkspace, EntryNotifier, RequestScope, StoreOperation,
+    BoundWorkspace, KernelNotices, RequestScope, StoreOperation,
 };
 pub use super::workspace::bind::reader::StoreReader;
 pub use super::workspace::bind::readers::{

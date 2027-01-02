@@ -806,7 +806,7 @@ fn random_hardlink_scenario(store: &mut Store) {
 
 #[test]
 fn sqlite_file_cp_random_hardlinks() {
-    let mut store = Store::sqlite("w5hlrand");
+    let mut store = Store::sqlite("w5hlrand-sqlite");
     random_hardlink_scenario(&mut store);
 }
 

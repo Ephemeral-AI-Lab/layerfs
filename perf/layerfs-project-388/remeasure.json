@@ -1,0 +1,1277 @@
+{
+  "environment": "Warm Linux x86_64 Docker Sandboxes, PostgreSQL 18.7 via local TCP proxy, amcheck installed, Rust 1.85.1, release --locked --workspace --features layerfs-cli/tls --bin layerfs",
+  "cold_verified": false,
+  "order": "main, pr, fix then reverse, starting fresh for each case. 5 rounds on small, 3 on large. Each sample is one process. All verdicts compared including coverage.",
+  "main": {
+    "git": "6d6278ebd45177dd173d664d70f7bf34f943adc6",
+    "sha256": "84d569a5fd1184f3340691438b36ca5b26e7649cf4f1baa14593420048f3da62"
+  },
+  "pr": {
+    "git": "60af34f256ceac484ccb43c362eba27d43c737e6",
+    "with_main": "6d6278eb",
+    "sha256": "36a0052d2e69b4bcb1003bc576c912b39a8ef4ac0d2cded46186baf88db83a93"
+  },
+  "fix": {
+    "layerfs": "122fbce22fba60e26b53447b1e9078abee1406769ad82354052ce7028e6be612fc",
+    "with_main": "8e61a658",
+    "sha256": "96e871fb716b00f4205cfcb0aac66e76628e031d60fec52fc342b817cff23154"
+  },
+  "fixtures": {
+    "small": {
+      "packs": 267,
+      "pack_bytes": 51988509,
+      "objects": 5096
+    },
+    "large": {
+      "packs": 2656,
+      "pack_bytes": 631137485,
+      "objects": 38530
+    }
+  },
+  "cases": {
+    "store_verify_small": {
+      "verdict": {
+        "store": "b388",
+        "engine": "postgresql",
+        "status": "ok",
+        "scanned": {
+          "objects": 5096,
+          "trees": 2,
+          "heads": 2
+        },
+        "layers": [
+          {
+            "layer": "physical",
+            "status": "ok"
+          },
+          {
+            "layer": "structural",
+            "status": "ok"
+          },
+          {
+            "layer": "content",
+            "status": "ok"
+          }
+        ],
+        "problems": [],
+        "problems_count": 0
+      },
+      "main": [
+        {
+          "rc": 0,
+          "time_ms": 967.2,
+          "cpu_ms": 384.1,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 90.8,
+          "last_rss_mib": 21.2,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 905.2,
+          "cpu_ms": 367.6,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 91.3,
+          "last_rss_mib": 22.2,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 912.6,
+          "cpu_ms": 374.6,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 90.4,
+          "last_rss_mib": 21.9,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 930.4,
+          "cpu_ms": 376.2,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 92.0,
+          "last_rss_mib": 24.1,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 990.7,
+          "cpu_ms": 394.7,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 91.7,
+          "last_rss_mib": 24.0,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "pr": [
+        {
+          "rc": 0,
+          "time_ms": 574.4,
+          "cpu_ms": 288.4,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 119.2,
+          "last_rss_mib": 28.9,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 537.5,
+          "cpu_ms": 269.4,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 112.6,
+          "last_rss_mib": 36.3,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 535.1,
+          "cpu_ms": 272.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 113.5,
+          "last_rss_mib": 31.6,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 570.5,
+          "cpu_ms": 288.3,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 112.8,
+          "last_rss_mib": 38.0,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 543.0,
+          "cpu_ms": 270.0,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 114.0,
+          "last_rss_mib": 29.2,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "fix": [
+        {
+          "rc": 0,
+          "time_ms": 557.4,
+          "cpu_ms": 264.6,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 108.4,
+          "last_rss_mib": 23.9,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 584.5,
+          "cpu_ms": 299.9,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 109.1,
+          "last_rss_mib": 36.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 571.7,
+          "cpu_ms": 292.9,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 108.4,
+          "last_rss_mib": 32.8,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 556.2,
+          "cpu_ms": 278.2,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 107.1,
+          "last_rss_mib": 35.1,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 560.2,
+          "cpu_ms": 288.0,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 108.2,
+          "last_rss_mib": 35.4,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "medians": {
+        "main": {
+          "time_ms": 930.4,
+          "peak_rss_mib": 91.3,
+          "cpu_ms": 376.2
+        },
+        "pr": {
+          "time_ms": 543.0,
+          "peak_rss_mib": 113.5,
+          "cpu_ms": 272.8
+        },
+        "fix": {
+          "time_ms": 560.2,
+          "peak_rss_mib": 108.4,
+          "cpu_ms": 288.0
+        }
+      }
+    },
+    "project_bld_small": {
+      "verdict": {
+        "store": "b388",
+        "engine": "postgresql",
+        "status": "ok",
+        "scanned": {
+          "objects": 851,
+          "trees": 1,
+          "heads": 1
+        },
+        "layers": [
+          {
+            "layer": "physical",
+            "status": "not_checked",
+            "reason": "project_scope"
+          },
+          {
+            "layer": "structural",
+            "status": "ok"
+          },
+          {
+            "layer": "content",
+            "status": "ok"
+          }
+        ],
+        "problems": [],
+        "problems_count": 0,
+        "project": "b388/bld"
+      },
+      "main": [
+        {
+          "rc": 0,
+          "time_ms": 825.2,
+          "cpu_ms": 368.3,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 89.6,
+          "last_rss_mib": 19.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 905.0,
+          "cpu_ms": 387.3,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 87.8,
+          "last_rss_mib": 34.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 800.3,
+          "cpu_ms": 345.6,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 89.5,
+          "last_rss_mib": 28.9,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 828.1,
+          "cpu_ms": 373.1,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 88.7,
+          "last_rss_mib": 19.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 879.4,
+          "cpu_ms": 387.4,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 87.7,
+          "last_rss_mib": 34.6,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "pr": [
+        {
+          "rc": 0,
+          "time_ms": 255.8,
+          "cpu_ms": 184.5,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 94.8,
+          "last_rss_mib": 19.6,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 270.5,
+          "cpu_ms": 198.5,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 101.6,
+          "last_rss_mib": 20.3,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 233.6,
+          "cpu_ms": 181.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 101.6,
+          "last_rss_mib": 21.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 259.4,
+          "cpu_ms": 198.2,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 100.6,
+          "last_rss_mib": 22.0,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 288.0,
+          "cpu_ms": 209.4,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 102.0,
+          "last_rss_mib": 20.2,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "fix": [
+        {
+          "rc": 0,
+          "time_ms": 275.4,
+          "cpu_ms": 207.3,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 81.0,
+          "last_rss_mib": 23.1,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 246.9,
+          "cpu_ms": 192.5,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 89.2,
+          "last_rss_mib": 22.4,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 242.9,
+          "cpu_ms": 191.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 89.4,
+          "last_rss_mib": 23.4,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 239.9,
+          "cpu_ms": 191.1,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 92.9,
+          "last_rss_mib": 25.3,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 270.0,
+          "cpu_ms": 209.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 88.9,
+          "last_rss_mib": 20.4,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "medians": {
+        "main": {
+          "time_ms": 828.1,
+          "peak_rss_mib": 88.7,
+          "cpu_ms": 373.1
+        },
+        "pr": {
+          "time_ms": 259.4,
+          "peak_rss_mib": 101.6,
+          "cpu_ms": 198.2
+        },
+        "fix": {
+          "time_ms": 246.9,
+          "peak_rss_mib": 89.2,
+          "cpu_ms": 192.5
+        }
+      }
+    },
+    "project_src_small": {
+      "verdict": {
+        "store": "b388",
+        "engine": "postgresql",
+        "status": "ok",
+        "scanned": {
+          "objects": 4246,
+          "trees": 1,
+          "heads": 1
+        },
+        "layers": [
+          {
+            "layer": "physical",
+            "status": "not_checked",
+            "reason": "project_scope"
+          },
+          {
+            "layer": "structural",
+            "status": "ok"
+          },
+          {
+            "layer": "content",
+            "status": "ok"
+          }
+        ],
+        "problems": [],
+        "problems_count": 0,
+        "project": "b388/src"
+      },
+      "main": [
+        {
+          "rc": 0,
+          "time_ms": 1648.4,
+          "cpu_ms": 468.3,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 40.1,
+          "last_rss_mib": 25.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 1640.0,
+          "cpu_ms": 470.9,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 39.6,
+          "last_rss_mib": 23.6,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 1707.8,
+          "cpu_ms": 483.2,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 39.8,
+          "last_rss_mib": 20.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 1787.3,
+          "cpu_ms": 502.4,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 39.8,
+          "last_rss_mib": 20.0,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 1648.1,
+          "cpu_ms": 475.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 40.2,
+          "last_rss_mib": 20.3,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "pr": [
+        {
+          "rc": 0,
+          "time_ms": 166.8,
+          "cpu_ms": 87.9,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 31.8,
+          "last_rss_mib": 27.8,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 177.5,
+          "cpu_ms": 99.0,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 31.9,
+          "last_rss_mib": 28.8,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 168.9,
+          "cpu_ms": 90.5,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 32.2,
+          "last_rss_mib": 29.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 175.5,
+          "cpu_ms": 92.4,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 31.9,
+          "last_rss_mib": 27.6,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 182.4,
+          "cpu_ms": 99.3,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 32.2,
+          "last_rss_mib": 27.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "fix": [
+        {
+          "rc": 0,
+          "time_ms": 183.6,
+          "cpu_ms": 100.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 31.5,
+          "last_rss_mib": 27.4,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 181.7,
+          "cpu_ms": 99.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 31.9,
+          "last_rss_mib": 27.0,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 186.2,
+          "cpu_ms": 105.6,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 31.9,
+          "last_rss_mib": 27.8,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 199.4,
+          "cpu_ms": 109.4,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 31.9,
+          "last_rss_mib": 26.5,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 172.9,
+          "cpu_ms": 96.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 31.9,
+          "last_rss_mib": 27.3,
+          "scratch_peak_bytes": 0,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "medians": {
+        "main": {
+          "time_ms": 1648.4,
+          "peak_rss_mib": 39.8,
+          "cpu_ms": 475.8
+        },
+        "pr": {
+          "time_ms": 175.5,
+          "peak_rss_mib": 31.9,
+          "cpu_ms": 92.4
+        },
+        "fix": {
+          "time_ms": 183.6,
+          "peak_rss_mib": 31.9,
+          "cpu_ms": 100.8
+        }
+      }
+    },
+    "store_verify_large": {
+      "verdict": {
+        "store": "b388",
+        "engine": "postgresql",
+        "status": "ok",
+        "scanned": {
+          "objects": 38530,
+          "trees": 1,
+          "heads": 1
+        },
+        "layers": [
+          {
+            "layer": "physical",
+            "status": "ok"
+          },
+          {
+            "layer": "structural",
+            "status": "ok"
+          },
+          {
+            "layer": "content",
+            "status": "ok"
+          }
+        ],
+        "problems": [],
+        "problems_count": 0
+      },
+      "main": [
+        {
+          "rc": 0,
+          "time_ms": 4709.3,
+          "cpu_ms": 2752.5,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 104.5,
+          "last_rss_mib": 22.3,
+          "scratch_peak_bytes": 2170880,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 4727.2,
+          "cpu_ms": 2779.3,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 105.4,
+          "last_rss_mib": 23.0,
+          "scratch_peak_bytes": 2170880,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 4770.6,
+          "cpu_ms": 2781.2,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 102.6,
+          "last_rss_mib": 23.2,
+          "scratch_peak_bytes": 2170880,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "pr": [
+        {
+          "rc": 0,
+          "time_ms": 1500.7,
+          "cpu_ms": 1248.0,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 126.2,
+          "last_rss_mib": 98.3,
+          "scratch_peak_bytes": 2375680,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 1573.5,
+          "cpu_ms": 1239.5,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 127.0,
+          "last_rss_mib": 86.1,
+          "scratch_peak_bytes": 2375680,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 1633.7,
+          "cpu_ms": 1292.7,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 123.9,
+          "last_rss_mib": 77.2,
+          "scratch_peak_bytes": 2375680,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "fix": [
+        {
+          "rc": 0,
+          "time_ms": 1489.3,
+          "cpu_ms": 1111.6,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 111.0,
+          "last_rss_mib": 101.4,
+          "scratch_peak_bytes": 2375680,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 1457.3,
+          "cpu_ms": 1113.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 112.1,
+          "last_rss_mib": 102.8,
+          "scratch_peak_bytes": 2375680,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 1519.5,
+          "cpu_ms": 1150.6,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 113.0,
+          "last_rss_mib": 85.4,
+          "scratch_peak_bytes": 2375680,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "medians": {
+        "main": {
+          "time_ms": 4727.2,
+          "peak_rss_mib": 104.5,
+          "cpu_ms": 2779.3
+        },
+        "pr": {
+          "time_ms": 1573.5,
+          "peak_rss_mib": 126.2,
+          "cpu_ms": 1248.0
+        },
+        "fix": {
+          "time_ms": 1489.3,
+          "peak_rss_mib": 112.1,
+          "cpu_ms": 1113.8
+        }
+      }
+    },
+    "project_big_large": {
+      "verdict": {
+        "store": "b388",
+        "engine": "postgresql",
+        "status": "ok",
+        "scanned": {
+          "objects": 38530,
+          "trees": 1,
+          "heads": 1
+        },
+        "layers": [
+          {
+            "layer": "physical",
+            "status": "not_checked",
+            "reason": "project_scope"
+          },
+          {
+            "layer": "structural",
+            "status": "ok"
+          },
+          {
+            "layer": "content",
+            "status": "ok"
+          }
+        ],
+        "problems": [],
+        "problems_count": 0,
+        "project": "b388/big"
+      },
+      "main": [
+        {
+          "rc": 0,
+          "time_ms": 16689.9,
+          "cpu_ms": 10246.8,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 116.2,
+          "last_rss_mib": 29.8,
+          "scratch_peak_bytes": 4759552,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 16728.5,
+          "cpu_ms": 10284.3,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 119.4,
+          "last_rss_mib": 31.3,
+          "scratch_peak_bytes": 4759552,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 18597.2,
+          "cpu_ms": 11183.6,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 117.8,
+          "last_rss_mib": 36.6,
+          "scratch_peak_bytes": 4759552,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "pr": [
+        {
+          "rc": 0,
+          "time_ms": 2873.7,
+          "cpu_ms": 1950.3,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 98.1,
+          "last_rss_mib": 87.9,
+          "scratch_peak_bytes": 4755456,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 2895.0,
+          "cpu_ms": 1951.7,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 100.8,
+          "last_rss_mib": 91.2,
+          "scratch_peak_bytes": 4755456,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 3352.2,
+          "cpu_ms": 2171.1,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 98.6,
+          "last_rss_mib": 86.1,
+          "scratch_peak_bytes": 4755456,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "fix": [
+        {
+          "rc": 0,
+          "time_ms": 2879.0,
+          "cpu_ms": 1936.9,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 81.4,
+          "last_rss_mib": 71.9,
+          "scratch_peak_bytes": 4755456,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 2964.7,
+          "cpu_ms": 2018.9,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 81.3,
+          "last_rss_mib": 68.3,
+          "scratch_peak_bytes": 4755456,
+          "threads": 7,
+          "pg_conns": null
+        },
+        {
+          "rc": 0,
+          "time_ms": 3456.1,
+          "cpu_ms": 2168.1,
+          "pg_cpu_ms": null,
+          "peak_rss_mib": 82.1,
+          "last_rss_mib": 72.8,
+          "scratch_peak_bytes": 4755456,
+          "threads": 7,
+          "pg_conns": null
+        }
+      ],
+      "medians": {
+        "main": {
+          "time_ms": 16728.5,
+          "peak_rss_mib": 117.8,
+          "cpu_ms": 10284.3
+        },
+        "pr": {
+          "time_ms": 2895.0,
+          "peak_rss_mib": 98.6,
+          "cpu_ms": 1951.7
+        },
+        "fix": {
+          "time_ms": 2964.7,
+          "peak_rss_mib": 81.4,
+          "cpu_ms": 2018.9
+        }
+      }
+    }
+  },
+  "damage_pr_vs_fix": {
+    "flipped_pack_byte/store_verify_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        493,
+        493
+      ]
+    },
+    "flipped_pack_byte/project_bld_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "ok",
+        "ok"
+      ],
+      "problems": [
+        0,
+        0
+      ]
+    },
+    "flipped_pack_byte/project_src_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        492,
+        492
+      ]
+    },
+    "missing_pack_row/store_verify_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        84,
+        84
+      ]
+    },
+    "missing_pack_row/project_bld_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        2,
+        2
+      ]
+    },
+    "missing_pack_row/project_src_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        1,
+        1
+      ]
+    },
+    "truncated_pack_body/store_verify_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        495,
+        495
+      ]
+    },
+    "truncated_pack_body/project_bld_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        2,
+        2
+      ]
+    },
+    "truncated_pack_body/project_src_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        494,
+        494
+      ]
+    },
+    "bad_pack_digest/store_verify_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        493,
+        493
+      ]
+    },
+    "bad_pack_digest/project_bld_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "ok",
+        "ok"
+      ],
+      "problems": [
+        0,
+        0
+      ]
+    },
+    "bad_pack_digest/project_src_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        492,
+        492
+      ]
+    },
+    "missing_child_locator/store_verify_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        2,
+        2
+      ]
+    },
+    "missing_child_locator/project_bld_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "ok",
+        "ok"
+      ],
+      "problems": [
+        0,
+        0
+      ]
+    },
+    "missing_child_locator/project_src_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        1,
+        1
+      ]
+    },
+    "corrupt_ordinal_block/store_verify_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        3,
+        3
+      ]
+    },
+    "corrupt_ordinal_block/project_bld_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "ok",
+        "ok"
+      ],
+      "problems": [
+        0,
+        0
+      ]
+    },
+    "corrupt_ordinal_block/project_src_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        2,
+        2
+      ]
+    },
+    "bad_file_digest_hint/store_verify_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        1,
+        1
+      ]
+    },
+    "bad_file_digest_hint/project_bld_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "ok",
+        "ok"
+      ],
+      "problems": [
+        0,
+        0
+      ]
+    },
+    "bad_file_digest_hint/project_src_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "ok",
+        "ok"
+      ],
+      "problems": [
+        0,
+        0
+      ]
+    },
+    "bad_branch_head/store_verify_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        1,
+        1
+      ]
+    },
+    "bad_branch_head/project_bld_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "ok",
+        "ok"
+      ],
+      "problems": [
+        0,
+        0
+      ]
+    },
+    "bad_branch_head/project_src_small": {
+      "exact": true,
+      "semantic": true,
+      "status": [
+        "error",
+        "error"
+      ],
+      "problems": [
+        2,
+        2
+      ]
+    }
+  }
+}

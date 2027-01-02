@@ -33,10 +33,6 @@ use layerfs_persistence::gc::metrics::CompactMetricsCapture;
 use layerfs_persistence::{
     CompactFailpoint, CompactPath, CompactRequest, PostgresHandles, PostgresSelection,
 };
-use layerfs_storage::port::acquisition::{
-    Acquisition, AcquisitionError, Begin, EntryKey, HostIdentity, NewEntry, Owner, EVIDENCE_BYTES,
-    WRITE_WINDOW_ROWS,
-};
 use layerfs_storage::{port::PackPersistence, Storage, StoragePolicy};
 use support::metrics::{assert_bounded, metric, value};
 use support::{branch_id, name, stack};
@@ -673,7 +669,7 @@ fn an_uncertain_intent_records_an_unresolved_refusal() {
     )
     .with_phase(Some("mark"));
     handles.history.gc_register(&intent).unwrap();
-    handles.history.gc_mark_uncertain(&dead).unwrap();
+    crate::legacy(&mut schema.client(), &dead, "uncertain", "");
 
     let capture = CompactMetricsCapture::start();
     let error = handles.compact(&request(24)).unwrap_err();
@@ -2867,111 +2863,16 @@ fn an_unrecorded_schema_at_the_store_scratch_name_is_exists() {
     assert_eq!(schema.count("gc_op"), 0, "the adopted op is settled");
 }
 
-// --- F50-1: Phase C must never touch a live Init ---------------------------
+// --- F50-1: Phase C must never touch the import tables ---------------------
 
 /// The advisory key the test-only parking trigger waits on. It is not a Store
 /// key: those derive from the catalog identity (`blake3("layerfs/advisory/v1")`).
 const PARK_KEY: i64 = 0x4c46_5350_4331;
 
-fn init_meta(mode: u32) -> layerfs_content::filesystem::tree::attribute::PortableMetadata {
-    layerfs_content::filesystem::tree::attribute::PortableMetadata {
-        mode,
-        mtime_seconds: 0,
-        mtime_nanoseconds: 0,
-    }
-}
-
-fn init_root_entry() -> NewEntry {
-    NewEntry {
-        key: EntryKey {
-            parent: None,
-            name: Vec::new(),
-        },
-        position: Some(0),
-        kind: layerfs_content::inode_leaf::InodeKind::Directory,
-        metadata: init_meta(0o755),
-        target_root: None,
-        host_path: Some(b"/source".to_vec()),
-        host: None,
-    }
-}
-
-fn init_file_entry(position: u64) -> NewEntry {
-    NewEntry {
-        key: EntryKey {
-            parent: Some(0),
-            name: format!("f{position:06}").into_bytes(),
-        },
-        position: Some(position),
-        kind: layerfs_content::inode_leaf::InodeKind::RegularFile,
-        metadata: init_meta(0o644),
-        target_root: None,
-        host_path: Some(format!("/source/f{position:06}").into_bytes()),
-        host: Some(HostIdentity {
-            device: 1,
-            inode: position,
-            evidence: [7; EVIDENCE_BYTES],
-        }),
-    }
-}
-
-fn init_root_of(position: u64) -> ObjectId {
-    ObjectId::for_bytes(&position.to_be_bytes())
-}
-
-/// Starts an Init in the port's session and commits its root and `files`
-/// regular files, as a live Init's walk does before the compaction reaches
-/// Phase C.
-pub(crate) fn begin_init(port: &dyn Acquisition, files: u64) -> Owner {
-    let owner = port
-        .begin(&Begin {
-            source_device: 1,
-            source_inode: 2,
-            stack: [3; 16],
-            scope: ObjectId::for_bytes(b"live-init"),
-        })
-        .expect("Init begin");
-    port.put_entries(owner, &[init_root_entry()])
-        .expect("Init root");
-    for start in (1..=files).step_by(2_000) {
-        let window: Vec<_> = (start..=files.min(start + 1_999))
-            .map(init_file_entry)
-            .collect();
-        port.put_entries(owner, &window).expect("Init files");
-    }
-    owner
-}
-
-/// Completes and releases the Init whose rows Phase C must have left alone.
-fn finish_init(port: &dyn Acquisition, owner: Owner, files: u64) {
-    for start in (1..=files).step_by(2_000) {
-        let roots: Vec<_> = (start..=files.min(start + 1_999))
-            .map(|n| (n, init_root_of(n)))
-            .collect();
-        port.complete_files(owner, &roots).expect("Init file roots");
-    }
-    port.set_directory_roots(owner, &[(0, ObjectId::for_bytes(b"root"))])
-        .expect("Init directory root");
-    assert_eq!(
-        port.work(owner).expect("Init work").held_rows,
-        1 + 2 * files
-    );
-    loop {
-        if port
-            .dispose(owner, WRITE_WINDOW_ROWS)
-            .expect("Init dispose")
-            .released
-        {
-            break;
-        }
-    }
-    assert_eq!(port.work(owner), Err(AcquisitionError::Stale));
-}
-
 /// A statement trigger on `content_signature` — the first table the batched
 /// Phase C always deletes from, whether or not a dead layer stack exists — parks
-/// Phase C until the test unlocks [`PARK_KEY`], so the Init really begins after
-/// the `unfinished_work` check and while the cleanup transaction is open.
+/// Phase C until the test unlocks [`PARK_KEY`], so the rows really come while
+/// the cleanup transaction is open.
 fn park_phase_c(schema: &Schema) {
     let mut client = schema.client();
     client
@@ -3021,19 +2922,16 @@ fn wait_for_phase_c_park(schema: &Schema) {
     panic!("the Phase C cleanup was not parked");
 }
 
-/// F50-1: Phase C must never delete a live Init's working rows. The
-/// `unfinished_work` check refuses a Store that already holds Init rows, but an
-/// Init that begins after that check is live: Phase C used to empty the three
-/// tables wholesale, so the run rolled back on the FK (`23503`) after the swap
-/// had committed, or silently deleted an empty `init_operation` whose next
-/// write then failed.
+/// F50-1: Phase C must never delete rows of the import tables. The admission
+/// emptied them, so rows that are there now came later: Phase C used to empty
+/// the three tables wholesale, so the run rolled back on the FK (`23503`)
+/// after the swap had committed, or took the rows of a live import.
 ///
-/// The test parks Phase C on a test-only statement trigger, starts and commits
-/// a well-formed Init in another session while the cleanup transaction waits,
-/// then lets the run finish. The Init's record, entries and host binds survive,
-/// and the Init still completes.
+/// The test parks Phase C on a test-only statement trigger and writes rows as
+/// an import of an older version leaves them while the cleanup transaction
+/// waits.
 #[test]
-fn phase_c_never_deletes_a_live_init() {
+fn phase_c_never_touches_the_import_tables() {
     let Some(url) = url() else { return };
     let schema = Schema::new(&url, "live_init");
     schema.drop_scratch();
@@ -3042,7 +2940,6 @@ fn phase_c_never_deletes_a_live_init() {
     initialize(&setup, 1, live);
     let _dead = whole_file(&setup, b"a pack the rebuild collects");
     let before = generation(&setup);
-    let files = 8_u64;
 
     // Park Phase C: the batched cleanup's first signature delete always runs,
     // and the statement trigger waits on a key this connection holds.
@@ -3054,19 +2951,12 @@ fn phase_c_never_deletes_a_live_init() {
     let child = spawn_round(schema.selection.clone(), schema.binding.clone(), 55, None);
     wait_for_phase_c_park(&schema);
 
-    // A live Init starts now: its session opens after the swap committed at
-    // `G + 1` (a session opened before the swap is fenced at `G` and could not
-    // begin), and its operation begins after `unfinished_work` while Phase C
-    // is still running. Its working rows commit and stay open.
-    let init = schema.open();
-    let owner = begin_init(&init.acquisition, files);
-    let entries = 1 + i64::try_from(files).unwrap();
-    assert_eq!(schema.count("init_operation"), 1);
-    assert_eq!(schema.count("init_entry"), entries);
-    assert_eq!(
-        schema.count("init_host_file"),
-        i64::try_from(files).unwrap()
-    );
+    schema
+        .client()
+        .batch_execute(&crate::old_import::rows(true, [3; 16], 8))
+        .unwrap();
+    let rows = || crate::old_import::TABLES.map(|table| schema.count(table));
+    assert_eq!(rows(), [1, 9, 8]);
 
     // Release Phase C and let the compaction finish.
     control
@@ -3078,30 +2968,7 @@ fn phase_c_never_deletes_a_live_init() {
     assert_eq!(receipt.generation_after, before + 1);
     assert_settled(&schema, 55);
 
-    // Phase C left the live operation's record and every working row alone.
-    assert_eq!(
-        schema.count("init_operation"),
-        1,
-        "a live operation record survives Phase C"
-    );
-    assert_eq!(
-        schema.count("init_entry"),
-        entries,
-        "live entries survive Phase C"
-    );
-    assert_eq!(
-        schema.count("init_host_file"),
-        i64::try_from(files).unwrap(),
-        "live host binds survive Phase C"
-    );
-
-    // ... and it still completes: roots, directory root, then release.
-    finish_init(&init.acquisition, owner, files);
-    assert_eq!(
-        schema.count("init_operation"),
-        0,
-        "the Init released its own record"
-    );
+    assert_eq!(rows(), [1, 9, 8]);
     unpark_phase_c(&schema);
     clean(&schema.open());
 }
@@ -3310,6 +3177,7 @@ fn admission_peer_follows_incarnation_after_compaction() {
     let _dead = whole_file(&handles, b"unreachable-before-compaction");
 
     let make_mount = |tag: u8| GcIntent {
+        generation: 0,
         op_id: [tag; 16],
         kind: GcIntentKind::Mount,
         scope_kind: GcScopeKind::Branch,
@@ -3359,7 +3227,11 @@ fn abandoned_init_rows_discarded_and_live_init_refuses() {
     let stale_owner = schema.create();
     let genesis = filesystem_root(&stale_owner, 1);
     initialize(&stale_owner, 1, genesis);
-    let _owner = begin_init(&stale_owner.acquisition, 4);
+    let old_rows = |stack| {
+        let sql = crate::old_import::rows(true, stack, 4);
+        schema.client().batch_execute(&sql).unwrap();
+    };
+    old_rows([3; 16]);
     assert_eq!(schema.count("init_operation"), 1);
     drop(stale_owner);
 
@@ -3380,14 +3252,7 @@ fn abandoned_init_rows_discarded_and_live_init_refuses() {
             LayerStackId::from_authority([0x44; 16]).as_slice(),
         ))
         .unwrap();
-    live.acquisition
-        .begin(&Begin {
-            source_device: 1,
-            source_inode: 2,
-            stack: [0x44; 16],
-            scope: ObjectId::from_bytes(&[0x55; 32]).unwrap(),
-        })
-        .unwrap();
+    old_rows([0x44; 16]);
     let err = live.compact(&request(11)).unwrap_err();
     assert!(
         matches!(&err, layerfs_history::HistoryError::BusyOp(state) if state.kind == GcIntentKind::Init),

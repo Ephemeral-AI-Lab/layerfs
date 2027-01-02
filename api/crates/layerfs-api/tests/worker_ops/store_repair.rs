@@ -1,9 +1,4 @@
-//! Operator repair of a Branch's mount holders on the Store a Docker worker
-//! holds: preview, settle, release and `settle_legacy` run in that worker,
-//! the preview answers the typed holder view, and the worker's read-only
-//! diagnostic reports the same state without settling anything. The lean
-//! schema keeps no Store-side audit table; release retains the done row and
-//! the bounded audit read reports it.
+//! Exact holder repair and historical audit pages through a worker.
 use crate::worker_store;
 
 use layerfs_history::records::{GcIntent, GcIntentKind, GcScopeKind};
@@ -123,8 +118,8 @@ fn request(action: &str, op: Option<u8>, legacy: bool) -> RepairRequest {
         op: op.map(|op| hex(&[op; 16])),
         legacy,
         force: false,
-        expect_dead: false,
-        operator: Some("alice".to_owned()),
+        expect_dead: action == "drop",
+        operator: None,
         limit: None,
         cursor: None,
     }
@@ -169,7 +164,7 @@ fn diagnostic_holders(placed: &worker_store::Placed) -> Vec<SdkValue> {
 }
 
 #[test]
-fn repair_previews_settles_and_releases_through_the_worker() {
+fn repair_previews_and_drops_through_the_worker() {
     let placed = worker_store::placed_seeded("repair", seed, serve);
 
     // The typed read-only view over the live worker path: owner, place and
@@ -212,83 +207,43 @@ fn repair_previews_settles_and_releases_through_the_worker() {
         .expect("the legacy holder");
     assert_eq!(legacy.get("legacy"), Some(&SdkValue::Bool(true)));
 
-    // Release without settle is refused; a settle of a holder that still
-    // looks live is refused `InUse` unless forced, and marks the one op.
-    let refused = layerfs_store::admin::with_users::repair(
-        &placed.home,
-        &request("release", Some(0x21), false),
-    )
-    .unwrap_err();
-    assert_eq!(refused.code, "Conflict", "{refused:?}");
-    let refused = layerfs_store::admin::with_users::repair(
-        &placed.home,
-        &request("settle", Some(0x21), false),
-    )
-    .unwrap_err();
-    assert_eq!(refused.code, "InUse", "{refused:?}");
-    assert!(
-        refused
-            .detail
-            .get_text("fix")
-            .is_some_and(|fix| fix.ends_with("--force")),
-        "{refused:?}"
-    );
+    for action in ["settle", "settle_legacy", "release"] {
+        let error = layerfs_store::admin::with_users::repair(
+            &placed.home,
+            &request(action, Some(0x21), false),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "InvalidInput");
+    }
     let forced = RepairRequest {
         force: true,
-        ..request("settle", Some(0x21), false)
+        expect_dead: false,
+        ..request("drop", Some(0x21), false)
     };
-    layerfs_store::admin::with_users::repair(&placed.home, &forced).expect("a forced settle");
-    let preview = repair(&placed, "preview", None, false);
-    let settled = holders(&preview)
-        .iter()
-        .find(|row| row.get_text("operation") == Some("21".repeat(16).as_str()))
-        .expect("the settled holder");
-    assert_eq!(settled.get_text("status"), Some("uncertain"));
-
-    repair(&placed, "release", Some(0x21), false);
-    let preview = repair(&placed, "preview", None, false);
-    assert_eq!(holders(&preview).len(), 1, "the released holder is gone");
-
-    // `settle_legacy` marks only the row with no owner or place evidence.
-    let settled = repair(&placed, "settle_legacy", None, false);
-    assert_eq!(settled.get_int("settled"), Some(1));
-    repair(&placed, "release", Some(0x31), false);
-
-    let preview = repair(&placed, "preview", None, false);
-    assert_eq!(holders(&preview).len(), 0, "no holder remains");
-
-    // Both releases retained their row on the worker host, and the same
-    // repair route answers the bounded audit.
-    let audit = repair(&placed, "audit", None, false);
-    let Some(SdkValue::List(rows)) = audit.get("items") else {
-        panic!("audit items: {audit:?}");
-    };
-    let releases: Vec<_> = rows
-        .iter()
-        .filter(|row| {
-            row.get_text("evidence")
-                .is_some_and(|evidence| evidence.starts_with("action=release;"))
-        })
-        .collect();
-    assert_eq!(releases.len(), 2, "both releases: {audit:?}");
-    for row in &releases {
-        let evidence = row.get_text("evidence").expect("evidence");
-        assert!(evidence.contains("operator=alice"), "{row:?}");
-    }
-    assert_eq!(rows.len(), 2, "no worker preview wrote a row: {audit:?}");
+    let result = layerfs_store::admin::with_users::repair(&placed.home, &forced).unwrap();
+    assert_eq!(result.get_text("status"), Some("released"));
+    assert_eq!(holders(&repair(&placed, "preview", None, false)).len(), 1);
+    assert!(holders(&repair(&placed, "audit", None, false)).is_empty());
     placed.remove();
 }
 
 /// The worker judges with the view this home sends, not its own: once the
 /// host home records the tombstone of the live holder's Sandbox generation
 /// (and no Sandbox record of that name), the worker's preview calls the
-/// holder `dead` and a `settle` without `--force` succeeds, where it was
-/// `live` and refused `InUse` before. The audit cursor crosses to the worker
-/// and back as the last row's `(updated_ms, op)`; one the call cannot read
-/// is `InvalidInput`.
+/// holder dead. A checked drop succeeds, and the old audit still pages.
 #[test]
 fn the_worker_judges_with_the_sent_view_and_pages_the_audit_by_key() {
-    let placed = worker_store::placed_seeded("repair-view", seed, serve);
+    let placed = worker_store::placed_seeded(
+        "repair-view",
+        |home| {
+            seed(home);
+            let record = StoreRecord::read(home, "shop").unwrap().unwrap();
+            let open = OpenArgs::of_record(home, "shop", &record).unwrap();
+            let branch = branch_named(&open, "app", "main").unwrap();
+            seed_audit(&open, "app", branch.as_slice());
+        },
+        serve,
+    );
     let liveness = |placed: &worker_store::Placed| {
         let preview = repair(placed, "preview", None, false);
         let row = holders(&preview)
@@ -305,12 +260,10 @@ fn the_worker_judges_with_the_sent_view_and_pages_the_audit_by_key() {
         liveness(&placed),
         (Some("live".to_owned()), Some(SdkValue::Bool(false)))
     );
-    let refused = layerfs_store::admin::with_users::repair(
-        &placed.home,
-        &request("settle", Some(0x21), false),
-    )
-    .unwrap_err();
-    assert_eq!(refused.code, "InUse", "{refused:?}");
+    let refused =
+        layerfs_store::admin::with_users::repair(&placed.home, &request("drop", Some(0x21), false))
+            .unwrap_err();
+    assert_eq!(refused.code, "Conflict", "{refused:?}");
 
     // The host home now holds the tombstone of generation `generation:1` of
     // Sandbox `box` on machine `box`, and no Sandbox record: dead.
@@ -325,11 +278,10 @@ fn the_worker_judges_with_the_sent_view_and_pages_the_audit_by_key() {
         liveness(&placed),
         (Some("dead".to_owned()), Some(SdkValue::Bool(true)))
     );
-    let settled = repair(&placed, "settle", Some(0x21), false);
-    assert_eq!(settled.get_text("status"), Some("uncertain"), "{settled:?}");
-    repair(&placed, "release", Some(0x21), false);
-    repair(&placed, "settle_legacy", None, false);
-    repair(&placed, "release", Some(0x31), false);
+    assert_eq!(
+        repair(&placed, "drop", Some(0x21), false).get_text("status"),
+        Some("released")
+    );
 
     // Two retained rows, one a page: the cursor names the first row's
     // place, the second page holds the other row and ends.
@@ -357,7 +309,7 @@ fn the_worker_judges_with_the_sent_view_and_pages_the_audit_by_key() {
     ops.sort();
     assert_eq!(
         ops,
-        vec![Some("21".repeat(16)), Some("31".repeat(16))],
+        vec![Some("51".repeat(16)), Some("52".repeat(16))],
         "each row once"
     );
     assert_eq!(second.get("next_cursor"), Some(&SdkValue::Null));
@@ -377,5 +329,42 @@ fn the_worker_judges_with_the_sent_view_and_pages_the_audit_by_key() {
         let refused = page(Some(made)).unwrap_err();
         assert_eq!(refused.code, "InvalidInput", "{refused:?}");
     }
+    placed.remove();
+}
+
+fn seed_audit(open: &OpenArgs, project: &str, branch: &[u8]) {
+    let db = rusqlite::Connection::open(open.store_path().unwrap()).unwrap();
+    for n in [0x51u8, 0x52] {
+        db.execute("INSERT INTO gc_intent(op_id,kind,scope_kind,scope_id,project,branch,state,uncertain,evidence,updated_ms)
+          VALUES (?1,'mount','branch',?2,?3,'main','done',0,'action=release;operator=alice',?4)",
+          rusqlite::params![[n;16].as_slice(),branch,project,n]).unwrap();
+    }
+}
+
+#[test]
+fn a_lost_drop_reply_names_the_branch_and_exact_op() {
+    let placed = worker_store::placed_seeded("lost-drop", seed, |listener, _| {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            route::read_frame_within(&mut stream, route::MAX_HELLO)
+                .unwrap()
+                .unwrap();
+            let ready = route::Hello {
+                protocol: Some(route::PROTOCOL),
+                bundle: None,
+            };
+            route::write_frame(&mut stream, &ready.to_frame()).unwrap();
+            let frame = route::read_frame(&mut stream).unwrap().unwrap();
+            assert_eq!(frame.get_text("op"), Some("store.repair"));
+            // The worker read the mutation. Lose the answer.
+        });
+    });
+    let drop = request("drop", Some(0x21), false);
+    let error = layerfs_store::admin::with_users::repair(&placed.home, &drop).unwrap_err();
+    assert_eq!(error.code, "Unknown", "{error:?}");
+    assert_eq!(error.detail.get_text("op"), drop.op.as_deref());
+    let entity = error.detail.get("entity").unwrap();
+    assert_eq!(entity.get_text("kind"), Some("branch"));
+    assert_eq!(entity.get_text("name"), Some("main"));
     placed.remove();
 }

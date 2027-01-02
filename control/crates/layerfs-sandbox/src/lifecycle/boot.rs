@@ -59,10 +59,52 @@ fn deployed(
             "deploy.localDir is not configured; a native Sandbox needs it (the machine's run root)",
         )
     })?;
-    let runtime = native_runtime(root, backend)
-        .map_err(|error| refused("InvalidInput", format!("deploy.localDir {root}: {error}")))?;
+    let runtime = native_runtime(root, backend).map_err(|error| {
+        refused(
+            runtime_error_code(&error, "InvalidInput", false),
+            format!("deploy.localDir {root}: {error}"),
+        )
+    })?;
     let executable = PathBuf::from(required(deploy.daemon.as_deref(), "daemon")?);
     Ok((runtime, backend, executable))
+}
+
+/// Maps a runtime error to its refusal code: `Unsupported` stays
+/// `Unsupported`, `Unavailable` stays `Unavailable` when
+/// `preserve_unavailable` is true, and every other error takes `fallback`.
+#[doc(hidden)]
+pub fn runtime_error_code(
+    error: &crate::RuntimeError,
+    fallback: &'static str,
+    preserve_unavailable: bool,
+) -> &'static str {
+    match error {
+        crate::RuntimeError::Unsupported(_) => "Unsupported",
+        crate::RuntimeError::Unavailable(_) if preserve_unavailable => "Unavailable",
+        _ => fallback,
+    }
+}
+
+/// Turns a launch failure into a refusal after abandoning any started
+/// instance, preserving `Unsupported` and `Unavailable` without overwriting
+/// an `Unknown` cleanup outcome.
+#[doc(hidden)]
+pub fn finish_launch_failure(id: &str, failure: crate::LaunchFailure) -> SdkRefusal {
+    let crate::LaunchFailure {
+        phase,
+        instance,
+        cause,
+    } = failure;
+    let code = runtime_error_code(&cause, "Failed", true);
+    let mut refusal = abandon_environment(
+        id,
+        format!("Sandbox {id} did not start: it stopped at {phase:?}: {cause}"),
+        instance,
+    );
+    if refusal.code == "Failed" {
+        refusal.code = code.to_owned();
+    }
+    refusal
 }
 
 /// The command identity of a Sandbox on `backend`: macOS uses the caller;
@@ -92,23 +134,7 @@ pub fn start(
     let (runtime, identity, request, binds) = launch_of(host, directory, &sandbox_name)?;
     let started = runtime
         .launch_with_binds(request, binds)
-        .map_err(|failure| {
-            let crate::LaunchFailure {
-                phase,
-                instance,
-                cause,
-            } = *failure;
-            let unavailable = matches!(cause, crate::RuntimeError::Unavailable(_));
-            let mut refusal = abandon_environment(
-                id,
-                format!("Sandbox {id} did not start: it stopped at {phase:?}: {cause}"),
-                instance,
-            );
-            if unavailable && refusal.code == "Failed" {
-                refusal.code = "Unavailable".to_owned();
-            }
-            refusal
-        })?;
+        .map_err(|failure| finish_launch_failure(id, *failure))?;
     let recorded = (|| {
         let own = self::directory(host.deploy(), id, &sandbox_name, None)?;
         mark_owner(&own, directory)?;

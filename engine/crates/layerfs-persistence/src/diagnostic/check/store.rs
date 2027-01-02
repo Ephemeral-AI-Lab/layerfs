@@ -1,19 +1,21 @@
 //! Bounded keyset scans, including retained rows outside current branch heads.
 use super::super::{
     emit,
-    pipeline::{Pipeline, Prepared, Ticket},
+    pipeline::{PeerState, Pipeline, Window},
     reader::{Locations, Reader},
     view::View,
     Observation, Options, Outcome, Phase, Update,
 };
+use super::batch;
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
-use layerfs_content::{
-    filesystem::{FilesystemRoot, InodeScope},
-    FinalizedObject, ObjectId, ObjectRole,
+use layerfs_content::{object::hex::hex, ObjectRole};
+use layerfs_storage::{
+    location::{LocatedObject, ObjectLocation},
+    port::PersistenceError,
+    StorageError,
 };
-use layerfs_storage::{pack::layout, StorageError, StorageResult};
-use layerfs_telemetry::timer::Timing;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) fn run(
     view: &dyn View,
@@ -23,12 +25,13 @@ pub(crate) fn run(
 ) -> Result<(), BackendError> {
     super::catalog::run(view, options, observer)?;
     super::acquisition::run(view, options, observer)?;
-    self::blocks(view, options, observer)?;
+    let shared = (!options.quick).then(super::super::shared::SharedContext::default);
+    blocks(view, shared.as_ref(), options, observer)?;
     let history = super::history::run(view, None, options, observer)?;
     Observation::update(observer, Update::End(Phase::Structural), None);
     Observation::update(observer, Update::Start(Phase::Content), None);
     if options.quick {
-        super::auxiliary::run(view, None, options, observer)?;
+        super::auxiliary::run(view, None, None, options, observer)?;
         for (id, message) in [
             (
                 "store.packs",
@@ -48,25 +51,32 @@ pub(crate) fn run(
         return Ok(());
     }
     chains(view, options, observer)?;
-    let policy = view
-        .policy()
-        .map_err(|_| BackendError::Integrity)?
-        .construction();
-    let reader = Reader::new(view, ceiling, options).map_err(|_| BackendError::Integrity)?;
-    view.pipeline(ceiling, options, &mut |pipeline| {
-        content(view, pipeline, &reader, policy, options, observer)
+    let policy_full = view.policy().map_err(|_| BackendError::Integrity)?;
+    let policy = policy_full.construction();
+    let shared = shared.unwrap_or_default();
+    let reader = Reader::with_shared(
+        view.content(),
+        policy_full,
+        ceiling,
+        options,
+        Some(shared.clone()),
+    )
+    .map_err(|_| BackendError::Integrity)?;
+    let mut history = Some(history);
+    view.pipeline(ceiling, options, Some(shared), &mut |pipeline| {
+        content(view, pipeline, policy, options, observer)?;
+        super::auxiliary::run(view, Some(&reader), Some(pipeline), options, observer)?;
+        if let Some(scratch) = history.take() {
+            super::history::qualify(view, scratch, pipeline, options, observer)?;
+        }
+        Ok(())
     })?;
-    super::auxiliary::run(view, Some(&reader), options, observer)?;
-    super::history::qualify(history, &reader, options, observer)?;
     Ok(())
 }
 
 /// PostgreSQL ancestor lists (#758), full mode only: every entry must name a
-/// stored pack and a group below its group count, and each list must be the
-/// first entry's row's list behind that entry, exactly what a strict reader
-/// verifies (`chain_hint_stale`); a stale or unresolvable list costs a reader
-/// speed, never correctness, but no 2.0 publication or compaction makes one.
-/// Linear in the entries checked.
+/// stored pack and a group below its group count, and each list must match its
+/// base row's list. Linear in the entries checked.
 fn chains(
     view: &dyn View,
     options: Options,
@@ -79,19 +89,30 @@ fn chains(
     super::catalog::check(view,options,observer,"store.catalog.chain_hints","SELECT count(*) FROM object_location o CROSS JOIN LATERAL ancestor_entries(o.pack_id,o.ancestors) e WHERE e.n=1 AND e.pack_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM object_location b WHERE b.pack_id=e.pack_id AND b.group_number=e.group_number AND b.record_number=e.record_number AND b.canonical_length=e.canonical_length AND b.ancestors=substring(o.ancestors FROM e.next))","ancestor lists whose first entry names no stored row or whose rest is not that row's list (stale chain hints a strict read refuses)")
 }
 
-fn content(
-    view: &dyn View,
-    pipeline: &mut Pipeline<'_>,
-    reader: &Reader<'_>,
-    policy: layerfs_content::ConstructionPolicy,
-    options: Options<'_>,
-    observer: &mut dyn FnMut(Observation),
-) -> Result<(), BackendError> {
-    let mut inventory = super::inventory::Inventory::new(view, options)?;
-    let mut pending = std::collections::VecDeque::new();
-    let mut packs = Summary::default();
-    let mut objects = Summary::default();
-    while let Some((window, candidates)) = inventory.next(options)? {
+struct ProgressState {
+    packs: Summary,
+    objects: Summary,
+    bytes_done: u64,
+    totals: (u64, u64, u64),
+}
+
+impl ProgressState {
+    fn emit(&self, observer: &mut dyn FnMut(Observation)) {
+        let (objects_total, packs_total, bytes_total) = self.totals;
+        Observation::update(
+            observer,
+            Update::ContentProgress {
+                objects: self.objects.checked,
+                objects_total,
+                packs: self.packs.checked,
+                packs_total,
+                bytes: self.bytes_done,
+                bytes_total,
+            },
+            None,
+        );
+    }
+    fn retire(&mut self, res: WindowResult, observer: &mut dyn FnMut(Observation)) {
         emit(
             observer,
             "store.packs.progress",
@@ -104,49 +125,43 @@ fn content(
             Outcome::Pass,
             "processing next bounded inventory window",
         );
-        options.check()?;
-        pending.push_back(pipeline.submit(window, move |reader, input, options| {
-            inspect(reader, input, &candidates, policy, options)
-        })?);
-        if pending.len() == pipeline.width() {
-            let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
-            // Retire in inventory order so that progress and the capped
-            // findings do not depend on which reader ran first.
-            retire(pipeline, ticket, reader, &mut packs, &mut objects, observer)?;
-        }
+        self.packs
+            .record(res.pack_count, res.pack_problems, observer);
+        self.objects
+            .record(res.object_count, res.object_problems, observer);
+        self.bytes_done = self.bytes_done.saturating_add(res.pack_bytes);
+        self.emit(observer);
     }
-    for ticket in pending {
-        retire(pipeline, ticket, reader, &mut packs, &mut objects, observer)?;
+}
+
+fn content(
+    view: &dyn View,
+    pipeline: &mut Pipeline<'_>,
+    policy: layerfs_content::ConstructionPolicy,
+    options: Options<'_>,
+    observer: &mut dyn FnMut(Observation),
+) -> Result<(), BackendError> {
+    let mut inventory = super::inventory::Inventory::new(view, options)?;
+    let mut progress = ProgressState {
+        packs: Summary::default(),
+        objects: Summary::default(),
+        bytes_done: 0,
+        totals: inventory.totals(),
+    };
+    progress.emit(observer);
+    let mut queue = pipeline.ordered(|res| progress.retire(res, observer));
+    while let Some((window, candidates)) = inventory.next(options)? {
+        queue.push(window, move |state, window, options| {
+            inspect(state, window, &candidates, policy, options)
+        })?;
     }
-    packs.emit(
+    queue.finish()?;
+    progress.packs.emit(
         observer,
         "store.packs.summary",
         "packs acquired and length/digest/directory checked",
     );
-    objects.emit(observer, "store.objects.summary",
-        "winning stored objects authenticated, locally decoded and reference-checked, including retained unreachable rows");
-    Ok(())
-}
-
-fn retire(
-    pipeline: &Pipeline<'_>,
-    ticket: Ticket<WindowResult>,
-    reader: &Reader<'_>,
-    packs: &mut Summary,
-    objects: &mut Summary,
-    observer: &mut dyn FnMut(Observation),
-) -> Result<(), BackendError> {
-    let WindowResult {
-        pack_count,
-        object_count,
-        pack_problems,
-        object_problems,
-        locations,
-    } = pipeline.receive(ticket)?;
-    reader.retain_locations(locations);
-    packs.record(pack_count, pack_problems, observer);
-    objects.record(object_count, object_problems, observer);
-    Observation::update(observer, Update::Objects(objects.checked), None);
+    progress.objects.emit(observer, "store.objects.summary", "winning stored objects authenticated, locally decoded and reference-checked, including retained unreachable rows");
     Ok(())
 }
 
@@ -195,48 +210,113 @@ impl Summary {
 #[derive(Default)]
 struct WindowResult {
     pack_count: u64,
+    pack_bytes: u64,
     object_count: u64,
-    locations: Locations,
     pack_problems: Vec<Observation>,
     object_problems: Vec<Observation>,
 }
 
 fn inspect(
-    reader: &Reader<'_>,
-    input: Prepared,
+    state: &mut PeerState<'_>,
+    window: Window,
     candidates: &[super::inventory::Candidate],
     policy: layerfs_content::ConstructionPolicy,
     options: Options<'_>,
 ) -> Result<WindowResult, BackendError> {
     let mut result = WindowResult::default();
-    // Prefetch for locator-only windows can include a previously visited
-    // (or dangling) pack. Only explicit inventory sentinels audit its body.
-    for (&id, pack) in &input.packs {
-        options.check()?;
-        if !input.audit_packs {
-            break;
+    let audit_packs = !window.packs.is_empty();
+    let packs = state.packs(window, options)?;
+    if audit_packs {
+        for err in packs.values().filter_map(|r| r.as_ref().err()) {
+            match err {
+                PersistenceError::Uncertain => return Err(BackendError::Unknown),
+                PersistenceError::BackendUnavailable => return Err(BackendError::Closed),
+                _ => {}
+            }
         }
-        result.pack_count += 1;
-        let checked = match pack {
-            Ok(pack) => check_pack(pack, options),
-            Err(error) => Err(error.clone().into()),
-        };
-        options.check()?;
-        if let Err(error) = checked {
-            result.pack_problems.push(Observation::new(
-                "store.packs",
-                classify(&error),
-                format!("pack {id}: {error}"),
-            ));
+        let mut needed_groups: HashMap<i64, HashSet<usize>> = HashMap::new();
+        for c in candidates {
+            if !c.duplicate {
+                if let Ok(grp) = usize::try_from(c.group) {
+                    needed_groups.entry(c.pack).or_default().insert(grp);
+                }
+            }
+        }
+        let empty = HashSet::new();
+        for (&id, pack) in &packs {
+            options.check()?;
+            result.pack_count += 1;
+            let checked = match pack {
+                Ok(pack) => {
+                    result.pack_bytes = result.pack_bytes.saturating_add(pack.info().length as u64);
+                    state.reader.audit_pack_into_cache(
+                        pack,
+                        needed_groups.get(&id).unwrap_or(&empty),
+                        options,
+                    )
+                }
+                Err(error) => Err(error.clone().into()),
+            };
+            options.check()?;
+            if let Err(error) = checked {
+                result.pack_problems.push(Observation::new(
+                    "store.packs",
+                    classify(&error),
+                    format!("pack {id}: {error}"),
+                ));
+            }
         }
     }
-    input.install(reader);
-    for candidate in candidates {
-        options.check()?;
-        let checked = check_object(reader, candidate, policy);
-        options.check()?;
+    // Seed Locations in RAM from inventory candidates and fetched PackInfo so
+    // the Store primary sweep sends zero locate_rows round trips to PostgreSQL.
+    let mut seeded = Locations::default();
+    let mut shared_locs = Vec::new();
+    let mut ids = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        ids.push(c.id);
+        let row = (|| {
+            let pack = packs
+                .get(&c.pack)
+                .ok_or(PersistenceError::Malformed)?
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let index = |v| usize::try_from(v).map_err(|_| PersistenceError::Malformed);
+            let role = u8::try_from(c.role)
+                .ok()
+                .and_then(|r| ObjectRole::from_code(r).ok())
+                .ok_or(PersistenceError::Malformed)?;
+            let location = ObjectLocation {
+                object_id: c.id,
+                role,
+                canonical_length: index(c.length)?,
+                pack_id: c.pack,
+                group_number: index(c.group)?,
+                record_number: index(c.record)?,
+                base: None,
+            };
+            Ok(super::super::reader::LocatorMatch {
+                first: Some(LocatedObject {
+                    location,
+                    pack: pack.info(),
+                }),
+                duplicate: c.duplicate,
+            })
+        })();
+        if let Ok(m) = &row {
+            if !m.duplicate {
+                shared_locs.push((c.id, m.clone()));
+            }
+        }
+        seeded.insert(c.id, row);
+    }
+    if let Some(shared) = state.reader.shared_locations() {
+        shared.insert_batch(shared_locs, |m| m.is_metadata());
+    }
+    state.reader.stage(seeded, packs);
+    let checked = batch::check_items(state.reader, &ids, policy, options, false)?;
+    for (candidate, status) in candidates.iter().zip(checked) {
         result.object_count += 1;
-        if let Err(error) = checked {
+        if let Err(error) = status {
             let id = candidate.id;
             result.object_problems.push(
                 Observation::new(
@@ -248,68 +328,17 @@ fn inspect(
             );
         }
     }
-    result.locations = reader.take_locations();
     Ok(result)
-}
-
-fn check_pack(
-    pack: &layerfs_storage::port::PersistedPack,
-    options: Options<'_>,
-) -> StorageResult<()> {
-    let info = pack.info();
-    let header = layout::parse_header(pack.body())?;
-    if info.domain != layerfs_storage::location::PackDomain::for_lane(header.lane) {
-        return Err(StorageError::Integrity("pack domain"));
-    }
-    for number in 0..header.group_count {
-        layout::group_view(pack.body(), header, number)?;
-    }
-    layerfs_storage::pack::audit::validate_records(pack.body(), &mut || options.check().is_ok())
-        .map(drop)
-}
-
-fn check_object(
-    reader: &Reader<'_>,
-    candidate: &super::inventory::Candidate,
-    policy: layerfs_content::ConstructionPolicy,
-) -> StorageResult<()> {
-    let id = candidate.id;
-    let role = ObjectRole::from_code(
-        u8::try_from(candidate.role).map_err(|_| StorageError::Integrity("object role"))?,
-    )?;
-    let canonical = reader.read(id)?;
-    if usize::try_from(candidate.length).ok() != Some(canonical.len()) {
-        return Err(StorageError::Integrity("canonical length"));
-    }
-    let scope = if role == ObjectRole::FilesystemRoot {
-        FilesystemRoot::decode(&canonical)?.scope()
-    } else {
-        InodeScope::from_object(ObjectId::for_bytes(b"diagnostic-local-grammar"))
-    };
-    Timing::disabled("diagnostic.admit", |timing| -> Result<(), StorageError> {
-        let object =
-            FinalizedObject::admit(id, role, canonical, policy, scope, timing.child("admit"))?;
-        reader.locations(object.references());
-        for child in object.references() {
-            if !reader.has_one_location(*child)? {
-                return Err(StorageError::MissingDependency {
-                    object: id,
-                    reference: *child,
-                });
-            }
-        }
-        object.validate_stored_children(reader, policy, timing.child("context"))?;
-        Ok(())
-    })
-    .0
 }
 
 fn blocks(
     view: &dyn View,
+    shared: Option<&super::super::shared::SharedContext>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
-    let (mut after, mut checked, mut failed) = (0i64, 0u64, 0u64);
+    let (mut after, mut end, mut seed_values, mut checked, mut failed) =
+        (0i64, 0u32, true, 0u64, 0u64);
     loop {
         options.check()?;
         let rows=view.query("SELECT first_ordinal,last_ordinal,CASE WHEN blob_length(body) BETWEEN 0 AND 4000 THEN body ELSE NULL END FROM inode_value_block WHERE first_ordinal>?1 ORDER BY first_ordinal LIMIT 64",vec![Param::I64(after)])?;
@@ -322,14 +351,32 @@ fn blocks(
             let result = (|| -> Result<(), BackendError> {
                 let last = row.get::<i64>(1)?;
                 let body = row.get::<Vec<u8>>(2)?;
-                crate::storage::blocks::values::decode(
-                    u32::try_from(after).map_err(|_| BackendError::Integrity)?,
-                    u32::try_from(last).map_err(|_| BackendError::Integrity)?,
-                    &body,
-                )?;
+                let first_u32 = u32::try_from(after).map_err(|_| BackendError::Integrity)?;
+                let last_u32 = u32::try_from(last).map_err(|_| BackendError::Integrity)?;
+                if first_u32 <= end && seed_values {
+                    if let Some(shared) = shared {
+                        shared.values.clear();
+                    }
+                    seed_values = false;
+                }
+                end = end.max(last_u32);
+                let decoded = crate::storage::blocks::values::decode(first_u32, last_u32, &body)?;
+                if seed_values {
+                    if let Some(shared) = shared {
+                        shared
+                            .values
+                            .insert_all((first_u32..=last_u32).zip(decoded));
+                    }
+                }
                 Ok(())
             })();
             if result.is_err() {
+                if seed_values {
+                    if let Some(shared) = shared {
+                        shared.values.clear();
+                    }
+                    seed_values = false;
+                }
                 failed += 1;
                 emit(observer,"store.ordinal_blocks",Outcome::Fail,format!("inode value block beginning at ordinal {after}: invalid framing/checksum/range"));
             }
@@ -347,7 +394,6 @@ fn blocks(
     );
     Ok(())
 }
-use layerfs_content::object::hex::hex;
 
 fn classify(error: &StorageError) -> Outcome {
     super::super::observation::storage_outcome(error)

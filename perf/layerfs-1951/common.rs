@@ -1,5 +1,5 @@
 //! Shared fixture, open and verification helpers for the `file.cp` private
-//! hard-link map benchmark (`perf/layerfs-1951/run_bench.py`). The timed span
+//! hard-link map benchmark (`perf/layerfs-1951/copy_hardlinks.py`). The timed span
 //! covers only `file.cp` through its committed reply; fixture creation,
 //! `Opened::work` SQL counter reads and result verification run outside it.
 

@@ -299,6 +299,8 @@ impl ExportFrame {
 /// own entry for the call that finishes the delete.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeleteFrame {
+    /// The registration returned by the worker for this marker.
+    pub generation: Option<i64>,
     /// The Store.
     pub store: StoreName,
     /// The project, as sent; the worker names its own entry with it.
@@ -325,6 +327,8 @@ pub struct DeleteFrame {
 /// `{store, stack_id, op_id, project?, store_record?}`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeleteAdmitFrame {
+    /// This caller echoes the registration on its marker.
+    pub fenced: bool,
     /// The Store.
     pub store: StoreName,
     /// The LayerStack the caller recorded.
@@ -345,6 +349,8 @@ pub struct DeleteAdmitFrame {
 /// `{store, op_id, store_record?}`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeleteReleaseFrame {
+    /// The registration to release. A legacy caller omits it.
+    pub generation: Option<i64>,
     /// The Store.
     pub store: StoreName,
     /// The admission operation identity.
@@ -391,6 +397,7 @@ impl DeleteFrame {
         fields.extend(self.deleted_ms.map(|ms| ("deleted_ms", SdkValue::Int(ms))));
         fields.extend(project_field(self.project.as_deref()));
         fields.extend(self.op_id.map(|op| ("op_id", SdkValue::text(hex(&op)))));
+        fields.extend(self.generation.map(|g| ("generation", SdkValue::Int(g))));
         fields.extend(
             self.pending_retry
                 .map(|retry| ("pending_retry", SdkValue::Bool(retry))),
@@ -413,6 +420,7 @@ impl DeleteFrame {
             stack: entry.stack,
             deleted_ms: frame.get_int("deleted_ms"),
             op_id: frame.get_text("op_id").map(op_id).transpose()?,
+            generation: frame.get_int("generation"),
             can_defer_cleanup: frame.get_bool("can_defer_cleanup"),
             pending_retry: frame.get("pending_retry").and_then(|value| match value {
                 SdkValue::Bool(retry) => Some(*retry),
@@ -429,6 +437,9 @@ impl DeleteAdmitFrame {
     pub fn encode(&self) -> SdkValue {
         let mut fields = delete_fields(&self.store, self.stack);
         fields.push(("op_id", SdkValue::text(hex(&self.op))));
+        if self.fenced {
+            fields.push(("fenced", SdkValue::Bool(true)));
+        }
         fields.extend(project_field(self.project.as_deref()));
         fields.extend(self.store_record.clone().map(|r| ("store_record", r)));
         map_of(fields)
@@ -443,6 +454,7 @@ impl DeleteAdmitFrame {
             store: entry.store,
             stack: entry.stack,
             op: op_id(text(frame, "op_id")?)?,
+            fenced: frame.get_bool("fenced"),
             project: entry.project,
             store_record: frame.get("store_record").cloned(),
         })
@@ -456,6 +468,7 @@ impl DeleteReleaseFrame {
             ("store", SdkValue::text(self.store.as_str())),
             ("op_id", SdkValue::text(hex(&self.op))),
         ];
+        fields.extend(self.generation.map(|g| ("generation", SdkValue::Int(g))));
         fields.extend(self.store_record.clone().map(|r| ("store_record", r)));
         map_of(fields)
     }
@@ -468,6 +481,7 @@ impl DeleteReleaseFrame {
         Ok(Self {
             store,
             op,
+            generation: frame.get_int("generation"),
             store_record: frame.get("store_record").cloned(),
         })
     }

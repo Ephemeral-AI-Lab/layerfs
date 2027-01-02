@@ -1,8 +1,4 @@
-//! The operator repair on a PostgreSQL Store: preview, settle, release and
-//! `settle_legacy` go through the Store catalog, so the same call that a
-//! Windows worker or a host reaches answers exactly as on SQLite. The lean
-//! schema keeps no Store-side audit table; release retains the done row and
-//! the bounded audit read reports it, beside the call log.
+//! Checked PostgreSQL operator repair with no new audit rows.
 //!
 //! Needs a writable PostgreSQL server: set `LAYERFS_TEST_POSTGRES_URL` to a
 //! libpq connection string or URL. The test creates and drops its own
@@ -215,7 +211,7 @@ fn operator_repair_round_trips_on_postgresql() {
                 action: action.to_owned(),
                 op: op.map(|op| [op; 16]),
                 force,
-                operator: "alice".to_owned(),
+                expect_dead: action == "drop" && !force,
                 limit: 100,
                 ..Repair::default()
             },
@@ -236,49 +232,36 @@ fn operator_repair_round_trips_on_postgresql() {
     assert_eq!(row.get_text("sandbox_generation"), Some("generation:1"));
     assert_eq!(row.get("legacy"), Some(&SdkValue::Bool(false)));
 
-    let refused = repair("release", Some(0x21), false).unwrap_err();
-    assert_eq!(refused.code, "Conflict", "{refused:?}");
-    let refused = repair("settle", Some(0x21), false).unwrap_err();
-    assert_eq!(refused.code, "InUse", "a live-looking holder: {refused:?}");
-    repair("settle", Some(0x21), true).expect("a forced settle");
-    repair("release", Some(0x21), false).expect("release");
-    // a second release answers NotFound, as on SQLite (#783 gap 5)
-    let again = repair("release", Some(0x21), false).unwrap_err();
-    assert_eq!(again.code, "NotFound", "{again:?}");
-    let settled = repair("settle_legacy", None, false).expect("settle_legacy");
-    assert_eq!(settled.get_int("settled"), Some(1));
-    repair("release", Some(0x31), false).expect("release the legacy holder");
-    let preview = repair("preview", None, false).expect("preview");
-    assert!(holders(&preview).is_empty());
-    // The two releases retained their rows as the PostgreSQL Store's durable
-    // operator audit; the audit read does not resolve a Branch first.
-    let audit = repair("audit", None, false).expect("audit");
-    let Some(SdkValue::List(items)) = audit.get("items") else {
-        panic!("audit items: {audit:?}");
-    };
-    let releases: Vec<_> = items
-        .iter()
-        .filter(|item| {
-            item.get_text("evidence")
-                .is_some_and(|evidence| evidence.contains("action=release;operator=alice;op="))
-        })
-        .collect();
-    assert_eq!(releases.len(), 2, "{audit:?}");
-    assert_eq!(items.len(), 2, "no preview wrote a row: {audit:?}");
-    for item in releases {
-        assert_eq!(item.get_text("project"), Some("app"));
-        assert_eq!(item.get_text("branch"), Some("main"));
-        assert_eq!(item.get_text("operation").map(str::len), Some(32));
+    for action in ["settle", "release", "settle_legacy"] {
+        assert_eq!(
+            repair(action, Some(0x21), false).unwrap_err().code,
+            "InvalidInput"
+        );
     }
-
+    // Close the admitting session. A keyless label still requires operator proof.
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+    assert_eq!(
+        repair("drop", Some(0x21), false).unwrap_err().code,
+        "Conflict"
+    );
+    assert_eq!(repair("drop", Some(0x31), true).unwrap_err().code, "Busy");
+    assert_eq!(
+        repair("drop", Some(0x21), true).unwrap().get_text("status"),
+        Some("released")
+    );
+    assert_eq!(
+        repair("drop", Some(0x21), true).unwrap_err().code,
+        "NotFound"
+    );
+    assert_eq!(holders(&repair("preview", None, false).unwrap()).len(), 1);
+    assert!(holders(&repair("audit", None, false).unwrap()).is_empty());
     let _ = std::fs::remove_dir_all(&home);
 }
 
 /// #776 G1: a merge's project-scope intent left by an owner this process
 /// cannot judge (another PID namespace or host; a shared Store never proves
 /// it gone) holds removals and compactions of the project; a mount no longer
-/// conflicts with it (#776 G3). The repair lists it with its kind, settles
-/// it only when forced, and releases it, and the project can be mounted.
+/// conflicts with it. Only an explicit operator drop can clear it.
 #[test]
 fn an_orphaned_operation_row_is_repaired_on_postgresql() {
     let Some(source) = url() else {
@@ -308,7 +291,7 @@ fn an_orphaned_operation_row_is_repaired_on_postgresql() {
                 action: action.to_owned(),
                 op: op.map(|op| [op; 16]),
                 force,
-                operator: "alice".to_owned(),
+                expect_dead: action == "drop" && !force,
                 limit: 100,
                 ..Repair::default()
             },
@@ -324,13 +307,12 @@ fn an_orphaned_operation_row_is_repaired_on_postgresql() {
     assert_eq!(rows[0].get_text("kind"), Some("merge"));
     assert_eq!(rows[0].get_text("liveness"), Some("live"));
     assert_eq!(rows[0].get("legacy"), Some(&SdkValue::Bool(false)));
-    // `settle_legacy` never marks an operation row
-    let settled = repair("settle_legacy", None, false).expect("settle_legacy");
-    assert_eq!(settled.get_int("settled"), Some(0));
-    let refused = repair("settle", Some(0x41), false).unwrap_err();
-    assert_eq!(refused.code, "InUse", "{refused:?}");
-    repair("settle", Some(0x41), true).expect("a forced settle");
-    repair("release", Some(0x41), false).expect("release");
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+    assert_eq!(
+        repair("drop", Some(0x41), false).unwrap_err().code,
+        "Conflict"
+    );
+    repair("drop", Some(0x41), true).expect("abandoned merge");
     assert!(holders(&repair("preview", None, false).unwrap()).is_empty());
 
     let mounted = mount(branch.as_slice(), stack.as_slice(), 0x43);

@@ -736,12 +736,9 @@ fn settle(
 /// `scratch` is the op's recorded artifact; a resumed run drops it the same
 /// way, and a scratch already dropped is no error.
 ///
-/// §8: Phase C never touches Init's three working tables. An Init can be
-/// live while it runs: emptying the tables wholesale here would roll this
-/// transaction back on the FK (`23503`) after the swap committed, or silently
-/// delete an empty `init_operation` whose next write then fails. Acquisition
-/// owns that cleanup: its release empties the tables under the lane,
-/// `ACCESS EXCLUSIVE`, the emptiness check and a savepoint.
+/// §8: Phase C never touches the three import tables. The admission emptied
+/// them (`discard_dead_work`), so rows there now came later, from an import
+/// of an older version, and are not this run's to delete.
 pub(crate) fn cleanup(
     session: &Arc<Session>,
     schema: &str,

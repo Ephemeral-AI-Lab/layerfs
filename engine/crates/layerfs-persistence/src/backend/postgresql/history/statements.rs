@@ -7,6 +7,14 @@
 //! both files or to neither.
 //! Array forms bind whole columns, so many rows cost one round trip.
 use crate::backend::error::BackendError;
+use std::sync::LazyLock;
+
+/// The shared insert of a label with one answer more, so it costs no message.
+static INSERT_IMPORT: LazyLock<String> = LazyLock::new(|| {
+    let insert = include_str!("../../../../sql/sqlite/gc/intent/insert.sql").trim_end();
+    let insert = insert.trim_end_matches(';');
+    format!("{insert}, set_config('idle_session_timeout','0',false);")
+});
 
 pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
     match key {
@@ -36,11 +44,15 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
             "../../../../sql/postgresql/gc/epoch_share.sql"
         )),
         "gc_epoch_lock" => Ok(include_str!("../../../../sql/postgresql/gc/epoch_lock.sql")),
+        "gc_intent_insert_import" => Ok(&INSERT_IMPORT),
         "gc_lock_xact_shared" => Ok(include_str!(
             "../../../../sql/postgresql/gc/lock_xact_shared.sql"
         )),
         "gc_lock_xact_exclusive" => Ok(include_str!(
             "../../../../sql/postgresql/gc/lock_xact_exclusive.sql"
+        )),
+        "gc_lock_repair" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/lock_repair.sql"
         )),
         "gc_mount_preview" => Ok(include_str!(
             "../../../../sql/postgresql/gc/intent/mount_preview.sql"
@@ -149,36 +161,6 @@ pub(crate) fn qualified(key: &str) -> Option<&'static str> {
         // First-parent Commits in windows (#818 H4); PostgreSQL only.
         "lineage_chain_window" => Some(include_str!(
             "../../../../sql/postgresql/history/node/lineage_chain_window.sql"
-        )),
-        // Init's acquisition reads (#818 I3a): each window joined to the
-        // live owner row; the owner row alone serves `work` and every
-        // ordinary write unit's owner check.
-        "acquisition_owner" => Some(include_str!(
-            "../../../../sql/postgresql/acquisition/owner.sql"
-        )),
-        "acquisition_unplaced" => Some(include_str!(
-            "../../../../sql/postgresql/acquisition/unplaced.sql"
-        )),
-        "acquisition_directories" => Some(include_str!(
-            "../../../../sql/postgresql/acquisition/directories.sql"
-        )),
-        "acquisition_directory_path" => Some(include_str!(
-            "../../../../sql/postgresql/acquisition/directory_path.sql"
-        )),
-        "acquisition_jobs" => Some(include_str!(
-            "../../../../sql/postgresql/acquisition/jobs.sql"
-        )),
-        "acquisition_job" => Some(include_str!(
-            "../../../../sql/postgresql/acquisition/job.sql"
-        )),
-        "acquisition_file_roots" => Some(include_str!(
-            "../../../../sql/postgresql/acquisition/file_roots.sql"
-        )),
-        "acquisition_entries" => Some(include_str!(
-            "../../../../sql/postgresql/acquisition/entries.sql"
-        )),
-        "acquisition_bindings" => Some(include_str!(
-            "../../../../sql/postgresql/acquisition/bindings.sql"
         )),
         _ => None,
     }

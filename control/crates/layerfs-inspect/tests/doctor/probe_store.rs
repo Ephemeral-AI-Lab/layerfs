@@ -272,9 +272,9 @@ fn a_backup_that_is_behind_is_a_notice_naming_its_bucket() {
 
 /// Ephemeral-AI-Lab/layerfs#748: a holder of a Sandbox this home retired
 /// (its tombstone names the holder's generation) is dead; the error names
-/// it and carries the proven remedy, `settle` then `release` of its op.
+/// it and carries a checked drop for its op.
 #[test]
-fn a_holder_of_a_retired_sandbox_is_an_error_with_its_settle_and_release() {
+fn a_holder_of_a_retired_sandbox_has_a_checked_drop() {
     let home = Home::new("orphan");
     if !native_store(&home.root, "s") {
         return;
@@ -315,7 +315,7 @@ fn a_holder_of_a_retired_sandbox_is_an_error_with_its_settle_and_release() {
             step.args.get_text("action").unwrap().to_owned()
         })
         .collect();
-    assert_eq!(actions, ["settle", "release"]);
+    assert_eq!(actions, ["drop"]);
     assert!(remedy.impact.contains("Sandbox sb"), "{remedy:?}");
     assert!(verdict.no_fix_reason.is_none());
 }

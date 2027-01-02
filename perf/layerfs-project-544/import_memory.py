@@ -169,7 +169,7 @@ def main(words):
     commits = words[2:] or version
     path = HERE / "result.json"
     others = json.loads(path.read_text())["cases"] if path.exists() else {}
-    report = {"main": commits[0], "change": commits[1], "cases": others | {CASE: {"none": {
+    report = {"main": commits[0], "change": commits[1], "cases": others | {CASE: {"main": commits[0], "change": commits[1], "none": {
         "goal": GOAL, "env": {"os": platform.platform(terse=True), "cpu": f"{platform.machine()}, {os.cpu_count()} cores",
                               "store": "postgresql 17 in Docker; opposite: sqlite",
                               "warnings": ["the machine was busy"] if busy else []}, **result}}}}

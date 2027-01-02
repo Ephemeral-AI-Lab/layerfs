@@ -38,7 +38,10 @@ pub fn value(refusal: &SdkRefusal, detail: bool) -> SdkValue {
         fields.push((FIX.to_owned(), fix));
     }
     if let Some(SdkValue::Map(next)) = refusal.detail.get(NEXT) {
-        let taken = |name: &str| fields.iter().any(|(held, _)| held == name) || name == "detail";
+        let taken = |name: &str| {
+            // a fix is read from its own key alone
+            fields.iter().any(|(held, _)| held == name) || name == FIX || name == "detail"
+        };
         let next: Vec<_> = next.iter().filter(|(name, _)| !taken(name)).collect();
         fields.extend(next.into_iter().cloned());
     }

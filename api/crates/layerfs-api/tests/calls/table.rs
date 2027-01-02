@@ -1143,7 +1143,7 @@ fn a_remedy_step_s_argv_is_the_call_table_s() {
             &[
                 ("project", t("lab/app")),
                 ("branch", t("work")),
-                ("action", t("settle")),
+                ("action", t("drop")),
                 ("op", t("00112233445566778899aabbccddeeff")),
                 ("force", SdkValue::Bool(true)),
             ],
@@ -1156,7 +1156,7 @@ fn a_remedy_step_s_argv_is_the_call_table_s() {
                 "repair-mount-holders",
                 "lab/app",
                 "work",
-                "settle",
+                "drop",
                 "--op",
                 "00112233445566778899aabbccddeeff",
                 "--force"
@@ -1168,7 +1168,7 @@ fn a_remedy_step_s_argv_is_the_call_table_s() {
         &[
             ("project", t("lab/app")),
             ("branch", t("--force")),
-            ("action", t("settle")),
+            ("action", t("drop")),
             ("op", t("00112233445566778899aabbccddeeff")),
             ("expect_dead", SdkValue::Bool(true)),
         ],
@@ -1185,7 +1185,7 @@ fn a_remedy_step_s_argv_is_the_call_table_s() {
             "--",
             "lab/app",
             "--force",
-            "settle",
+            "drop",
         ],
     );
     // a false flag and a null value are left out; a number is its digits

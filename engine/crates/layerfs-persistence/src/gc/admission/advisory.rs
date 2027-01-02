@@ -218,31 +218,6 @@ pub(super) fn session_unlock(
     }
 }
 
-/// Takes `op` from the ops this session holds and gives back its keys, in
-/// one writer turn: a reopen takes the keys of every held op again, so
-/// taking the op and unlocking its keys never straddle one. A turn refused
-/// on a quarantined session takes the op too: its keys went with the
-/// connection and must not be taken again.
-pub(super) fn session_unlock_op(session: &Arc<Session>, op: &[u8; 16]) -> HistoryResult<()> {
-    session.run_turn(
-        Mode::Bare,
-        None,
-        |tx| match session.take_op(op) {
-            Some(keys) if !keys.is_empty() => unlock_rows(session, tx, &keys),
-            _ => Ok(()),
-        },
-        |state, result| {
-            if matches!(result, Err(BackendError::TransactionPooled)) {
-                state.quarantine();
-            }
-            if result.is_err() && state.quarantined {
-                let _ = session.take_op(op);
-            }
-        },
-    )?;
-    Ok(())
-}
-
 /// The unlock statement for `keys` on this turn: every key must have run on
 /// this session's own backend, else [`BackendError::TransactionPooled`]
 /// (#813; the statement's guard then gave nothing back). On the session's own

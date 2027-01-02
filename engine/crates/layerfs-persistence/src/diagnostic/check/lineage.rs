@@ -11,27 +11,9 @@ pub(super) fn run(
     options: Options,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
-    let db = &scratch.0;
+    let db = &mut scratch.0;
     db.execute_batch("CREATE TABLE saved_commit(id BLOB PRIMARY KEY,run BLOB NOT NULL,depth INTEGER NOT NULL,newest INTEGER NOT NULL,merged BLOB) WITHOUT ROWID; CREATE TABLE saved_layer(id BLOB PRIMARY KEY,stack BLOB NOT NULL,height INTEGER NOT NULL,overwrote INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE saved_absorbed(run BLOB NOT NULL,depth INTEGER NOT NULL,height INTEGER NOT NULL,PRIMARY KEY(run,depth)) WITHOUT ROWID; CREATE TABLE saved_reach(k BLOB NOT NULL,x INTEGER NOT NULL,height INTEGER NOT NULL,PRIMARY KEY(k,x)) WITHOUT ROWID; CREATE TABLE absorption(id BLOB PRIMARY KEY,height INTEGER NOT NULL) WITHOUT ROWID; CREATE TABLE expected_reach(k BLOB NOT NULL,x INTEGER NOT NULL,height INTEGER NOT NULL,PRIMARY KEY(k,x)) WITHOUT ROWID; CREATE TABLE local_edges(child BLOB NOT NULL,parent BLOB NOT NULL,PRIMARY KEY(child,parent)) WITHOUT ROWID; INSERT INTO local_edges SELECT id,parent FROM nodes WHERE kind=1 AND parent IS NOT NULL; INSERT OR IGNORE INTO local_edges SELECT c.id,c.second FROM nodes c JOIN nodes p ON p.id=c.second WHERE c.kind=1 AND p.kind=1;").map_err(sql)?;
     copy(view, db, stack, options)?;
-    // Compute immutable facts in indexed batches. A run partition is not used
-    // in these equations: depth and newest come only from actual graph edges.
-    loop {
-        options.check()?;
-        let ids = {
-            let mut stmt=db.prepare("SELECT n.id FROM nodes n WHERE height IS NULL AND depth IS NULL AND ((kind=2 AND (parent IS NULL OR EXISTS(SELECT 1 FROM nodes p WHERE p.id=n.parent AND p.height IS NOT NULL))) OR (kind=1 AND (CASE WHEN parent IS NULL THEN EXISTS(SELECT 1 FROM nodes b WHERE b.id=n.base AND b.height IS NOT NULL) ELSE EXISTS(SELECT 1 FROM nodes p WHERE p.id=n.parent AND p.depth IS NOT NULL) END) AND (second IS NULL OR EXISTS(SELECT 1 FROM nodes s WHERE s.id=n.second AND (s.depth IS NOT NULL OR s.height IS NOT NULL))))) ORDER BY id LIMIT 64").map_err(sql)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, Vec<u8>>(0))
-                .map_err(sql)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
-        };
-        if ids.is_empty() {
-            break;
-        }
-        for id in ids {
-            db.execute("UPDATE nodes SET height=CASE WHEN kind=2 THEN COALESCE((SELECT p.height+1 FROM nodes p WHERE p.id=nodes.parent),0) END,depth=CASE WHEN kind=1 THEN COALESCE((SELECT p.depth+1 FROM nodes p WHERE p.id=nodes.parent),1) END,newest=CASE WHEN kind=1 THEN max(CASE WHEN parent IS NULL THEN (SELECT b.height FROM nodes b WHERE b.id=nodes.base) ELSE (SELECT p.newest FROM nodes p WHERE p.id=nodes.parent) END,COALESCE((SELECT COALESCE(s.newest,s.height) FROM nodes s WHERE s.id=nodes.second),0)) END WHERE id=?1",[id]).map_err(sql)?;
-        }
-    }
     let mut failures = 0u64;
     for(query,message)in[
         ("SELECT n.id FROM nodes n LEFT JOIN saved_layer s ON s.id=n.id WHERE n.kind=2 AND (s.id IS NULL OR s.stack!=n.stack OR n.height IS NULL OR s.height!=n.height OR s.overwrote<0 OR s.overwrote>n.height)","Layer height/stack/overwrite bounds disagree with authoritative graph"),

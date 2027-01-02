@@ -1,6 +1,6 @@
 //! Untimed PostgreSQL equivalence check: exact committed tree id and Store
 //! SQL round trips after `file.cp` must match between main and change.
-//! Built by perf/layerfs-1951/run_pg_verify.py against clean exported arms.
+//! Built by perf/layerfs-1951/pg_equivalence.py against clean exported arms.
 #[path = "../tests/support/verify/round_trips.rs"]
 mod rt;
 use layerfs_protocol::sdk::SdkValue;

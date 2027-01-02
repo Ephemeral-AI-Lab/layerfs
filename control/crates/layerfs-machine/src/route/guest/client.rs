@@ -1,8 +1,8 @@
 //! The caller's side: one request per connection, sent once.
-use super::frame::{frame_bytes, receive, write_frame, MAX_FRAME, MAX_HELLO};
+use super::frame::{frame_bytes, read_frame, receive, write_frame, MAX_FRAME, MAX_HELLO};
 use super::hello::Hello;
 use super::observation::{ReadCause, ReadFailure};
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{refused, Outcome, FIX, NEXT, NEXT_FIELDS};
 use layerfs_home::reply::values::take_field;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{Read, Write};
@@ -316,7 +316,7 @@ fn greet(
             Ok((stream, hello))
         }
         Ok(Some(frame)) => Err(Greeting::Refused(match frame.get("refused") {
-            Some(refusal) => refusal_of(refusal),
+            Some(refusal) => worker_refusal(refusal, &[]),
             None => refused(
                 "Failed",
                 "the worker answered its secret with no known frame",
@@ -408,7 +408,8 @@ fn answer(
         if let Some(value) = take_field(&mut frame, "value") {
             return Ok(value);
         } else if let Some(refusal) = frame.get("refused") {
-            return Err(ReadCause::Refused.failure(refusal_of(refusal)));
+            let refusal = worker_refusal(refusal, &[request.0, request.1]);
+            return Err(ReadCause::Refused.failure(refusal));
         } else {
             return Err(ReadCause::Lost.failure(refused(
                 "Failed",
@@ -424,6 +425,70 @@ pub(crate) fn refusal_of(refusal: &SdkValue) -> SdkRefusal {
         message: refusal.get_text("message").unwrap_or("").to_owned(),
         detail: refusal.get("detail").cloned().unwrap_or_default(),
     }
+}
+
+/// [`refusal_of`] for a machine's worker. People and agents run a `fix` as
+/// LayerFS's own, so one that came over the connection is kept only when it
+/// is a line a worker gives for the framed `request`, on the Store or
+/// Sandbox that names. Of the fields for the next call, those LayerFS gives
+/// are kept.
+pub(crate) fn worker_refusal(refusal: &SdkValue, request: &[&[u8]]) -> SdkRefusal {
+    let mut refusal = refusal_of(refusal);
+    let code = &refusal.code;
+    if let SdkValue::Map(fields) = &mut refusal.detail {
+        fields.retain_mut(|(key, value)| match (key.as_str(), value) {
+            (FIX, SdkValue::Text(fix)) => given(fix, code, request).is_some(),
+            (FIX, _) => false,
+            (NEXT, SdkValue::Map(next)) => {
+                next.retain(|(name, _)| NEXT_FIELDS.contains(&name.as_str()));
+                true
+            }
+            (NEXT, _) => false,
+            _ => true,
+        });
+    }
+    refusal
+}
+
+/// `Some` when a worker that refuses `request` with `code` gives `fix`.
+fn given(fix: &str, code: &str, request: &[&[u8]]) -> Option<()> {
+    let words: Vec<&str> = fix.split(' ').collect();
+    let (key, name) = match words[..] {
+        ["layerfs", "home", "doctor"] => return Some(()),
+        ["layerfs", "store", "get", name, "--with", "live"] => ("store", name),
+        ["layerfs", "store", "upgrade" | "disconnect", name] if code == "OldStore" => {
+            ("store", name)
+        }
+        ["layerfs", "store", "compact", name] => ("store", name),
+        ["layerfs", "sandbox", "remove", name]
+        | ["layerfs", "workspace", "list", "--sandbox", name] => ("sandbox", name),
+        ["layerfs", "workspace", "unmount", handle] => {
+            let (sandbox, name) = handle.split_once(':')?;
+            plain(name).then_some(("sandbox", sandbox))?
+        }
+        _ => return None,
+    };
+    let sent = read_frame(&mut request.concat().as_slice()).ok()??;
+    if words[2] == "compact" && sent.get_text("op") != Some("store.compact") {
+        return None;
+    }
+    // a Store call has its arguments, and a Sandbox call its own, one below
+    let args = sent.get("args")?;
+    let mut places: Vec<&SdkValue> = vec![args];
+    places.extend(args.get("args").into_iter().chain(args.get("more")));
+    // a call on a Workspace may have the Store of its Sandbox there alone
+    if let Some(SdkValue::List(others)) = args.get("others") {
+        places.extend(others);
+    }
+    let named = places.iter().any(|at| at.get_text(key) == Some(name));
+    (plain(name) && named).then_some(())
+}
+
+/// Whether a shell and a command line take `name` as it is.
+fn plain(name: &str) -> bool {
+    !name.starts_with('-')
+        && !name.is_empty()
+        && (name.chars()).all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 fn lost(op: &str, why: &str) -> SdkRefusal {

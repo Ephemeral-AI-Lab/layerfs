@@ -84,7 +84,7 @@ A mount holder is "owned by this home" when its row names a Sandbox this
 home records or recorded; only those can be orphan, and whether one is
 orphan is the repair call's own `liveness`, not a second rule in the
 doctor, so a healthy docker Workspace's holder is never reported. An orphan holder raises an error on the Store while project checks continue.
-The doctor offers settle and release only when the preview proves the holder
+The doctor offers `drop --expect-dead` only when the preview proves the holder
 is dead. An uncertain holder may still protect a live mount.
 
 ## Invariant catalogue

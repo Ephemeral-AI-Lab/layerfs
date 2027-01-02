@@ -16,7 +16,7 @@ WITH attempt AS MATERIALIZED (
 ), /* compaction finalizer */ released AS (
     DELETE FROM {s}.gc_intent
      WHERE (SELECT ok FROM attempt) /* completed round */
-       AND op_id = $1 AND state <> 'done'
+       AND op_id = $1 AND state <> 'done' /* registration */
        AND ($2::bigint = 0
             OR (SELECT catalog_incarnation FROM {s}.history_meta WHERE id = 1) = $2::bigint)
     RETURNING op_id
@@ -26,7 +26,7 @@ SELECT h.catalog_incarnation::bigint AS generation,
        set_config('layerfs.released',
                   CASE WHEN (SELECT ok FROM attempt) /* completed round */
                             AND ($2::bigint = 0 OR h.catalog_incarnation = $2::bigint)
-                       THEN $3::text ELSE '' END,
+                       /* registered release */ THEN $3::text ELSE '' END,
                   false) AS token,
        (SELECT ok FROM attempt) /* finalization attempted */ AS attempted
   FROM {s}.history_meta h

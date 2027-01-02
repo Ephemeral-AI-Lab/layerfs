@@ -18,7 +18,7 @@ Commands (run sequentially on an ext4 filesystem; never overlap heavy work):
   python3 pg_equivalence.py              # PostgreSQL tree-id/round-trip equivalence (per-case timeout --kill-after=5 115)
   python3 copy_hardlinks.py result        # write result.json from the JSON files above and pins.json
 
-LayerFS calls run as caller `u472` under LAYERFS_LOGS_TAG=gh:layerfs:1951.
+LayerFS calls use LAYERFS_CALLER under LAYERFS_LOGS_TAG=gh:layerfs:1951.
 """
 import hashlib, json, os, pathlib, platform, resource, shutil, statistics, subprocess, sys, time
 
@@ -43,7 +43,7 @@ AGENT_HOME = os.environ.get("CP_BENCH_AGENT_HOME", "/home/agent")
 AGENT_ENV = {
     "HOME": AGENT_HOME, "LAYERFS_ROOT": os.environ.get("CP_BENCH_LAYERFS_ROOT", f"{AGENT_HOME}/.layerfs/home"),
     "PATH": str(pathlib.Path(L_CLI).resolve().parent) + ":/usr/local/bin:/usr/bin:/bin",
-    "LAYERFS_CALLER": "u472", "LAYERFS_LOGS_TAG": "gh:layerfs:1951",
+    "LAYERFS_CALLER": os.environ.get("LAYERFS_CALLER", ""), "LAYERFS_LOGS_TAG": "gh:layerfs:1951",
     "LANG": "C.UTF-8", "TMPDIR": os.environ.get("CP_BENCH_AGENT_TMP", f"{AGENT_HOME}/tmp"),
 }
 
@@ -55,7 +55,7 @@ def lfs(args, timeout=600):
         gid = os.environ.get("CP_BENCH_GID", uid)
         prefix = ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups"]
     p = subprocess.run(
-        [*prefix, L_CLI, *args, "--caller", "u472", "--json"],
+        [*prefix, L_CLI, *args, "--caller", os.environ["LAYERFS_CALLER"], "--json"],
         env=AGENT_ENV, capture_output=True, text=True, timeout=timeout,
     )
     if p.returncode != 0:
@@ -128,7 +128,7 @@ def build_example(src_dir: pathlib.Path, target_dir: pathlib.Path, commit_id: st
     with log.open("w") as lf:
         p = subprocess.run(
             [cargo_bin(), "build", "--release", "--locked", "--offline",
-             "-p", "layerfs-store-service", "--example", example, "--jobs=28"],
+             "-p", "layerfs-store-service", "--example", example, "--jobs=" + os.environ.get("CARGO_BUILD_JOBS", "28")],
             cwd=str(src_dir), env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=1800,
         )
     wall = round(time.monotonic() - t0, 2)
@@ -147,7 +147,7 @@ def build_example(src_dir: pathlib.Path, target_dir: pathlib.Path, commit_id: st
 def apply_diag_patch(src_dir: pathlib.Path):
     """Patch ONLY layerfs-store-service sources for the untimed diag binary."""
     ss = src_dir / "engine/crates/layerfs-store-service/src"
-    cp_diag = """//! Diagnostic counters injected by run_bench.py for untimed diagnostic builds only.
+    cp_diag = """//! Diagnostic counters injected by copy_hardlinks.py for untimed diagnostic builds only.
 use std::sync::atomic::{AtomicU64, Ordering};
 pub static OP_GET: AtomicU64 = AtomicU64::new(0);
 pub static OP_GET_MANY: AtomicU64 = AtomicU64::new(0);
@@ -317,6 +317,7 @@ def build_all():
         "rustc_version": subprocess.run(["/usr/bin/rustc", "--version"], capture_output=True, text=True, check=True).stdout.strip(),
         "profile": "release (--release --locked --offline, opt-level=3 default workspace release profile)",
         "cpus_pin": CPUS,
+        "os": f"{platform.system()} {platform.machine()}",
         "command_timeout_s": CMD_TIMEOUT,
     }
     (OUT / "src_ids.json").write_text(json.dumps(builds_meta, indent=2))
@@ -760,7 +761,7 @@ def cmd_collect():
     builds = json.loads((OUT / "builds_meta.json").read_text())
     build_src_hashes = {
         name: hashlib.sha256((PKG_DIR / name).read_bytes()).hexdigest()
-        for name in ("run_bench.py", "common.rs", "time_example.rs", "diag_example.rs", "freeze_rt.c")
+        for name in ("copy_hardlinks.py", "common.rs", "time_example.rs", "diag_example.rs", "freeze_rt.c")
         if (PKG_DIR / name).exists()
     }
     load = lambda name: json.loads((OUT / name).read_text()) if (OUT / name).exists() else None
@@ -950,8 +951,8 @@ def run_measure_keep_dir(kind, arm, case, size, at, repeats=1, timeout=DISK_RSS_
     rdir does not exist after subprocess exit. A watcher thread opens each target file
     O_RDONLY (taking no fcntl/flock lock and leaving st_nlink unchanged at 1 — overlay's
     allocation-file identity check requires nlink == 1) as soon as its inode exists
-    during fixture copy / Store+overlay open, before the first timed copy, then sleeps
-    without polling while copies run. After child exit, unlinking run_root leaves each
+    during setup or the untimed disk run. The numbered Workspace database
+    can disappear between polls. Report that as missing, never as zero. After child exit, unlinking run_root leaves each
     inode and its pages alive via our open descriptor, so os.fstat(fd).st_size is the
     exact final size of each file after close. Fds are closed before returning. No
     benchmark binary, source or command is modified.
@@ -965,7 +966,7 @@ def run_measure_keep_dir(kind, arm, case, size, at, repeats=1, timeout=DISK_RSS_
     targets = {
         "store": rdir / "store.sqlite",
         "wal": rdir / "store.sqlite-wal",
-        "overlay": rdir / "overlay" / "overlay.sqlite",
+        "overlay": rdir / "overlay" / "overlay.sqlite",  # template only
     }
     fds = {}
     nlinks = {}
@@ -974,6 +975,12 @@ def run_measure_keep_dir(kind, arm, case, size, at, repeats=1, timeout=DISK_RSS_
     def watch():
         t_start = time.monotonic()
         while not done.is_set():
+            # The single-copy disk run creates a numbered database from the template.
+            if "workspace" not in fds and (rdir / "overlay").is_dir():
+                for path in (rdir / "overlay").glob("*.sqlite"):
+                    if path.stem.isdecimal():
+                        targets["workspace"] = path
+                        break
             for key, src in targets.items():
                 if key in fds:
                     continue
@@ -983,7 +990,7 @@ def run_measure_keep_dir(kind, arm, case, size, at, repeats=1, timeout=DISK_RSS_
                     continue
                 fds[key] = fd
                 nlinks[key] = os.fstat(fd).st_nlink
-            if ("store" in fds and "overlay" in fds and "wal" in fds) or time.monotonic() - t_start > 15.0:
+            if {"store", "overlay", "wal", "workspace"} <= fds.keys() or time.monotonic() - t_start > 15.0:
                 return
             time.sleep(0.003)
 
@@ -1011,6 +1018,7 @@ def run_measure_keep_dir(kind, arm, case, size, at, repeats=1, timeout=DISK_RSS_
         overlay_after_bytes = os.fstat(fds["overlay"]).st_size if "overlay" in fds else 0
         store_nlink_at_open = nlinks["store"]
         ovl_nlink_at_open = nlinks.get("overlay")
+        workspace_bytes = os.fstat(fds["workspace"]).st_size if "workspace" in fds else None
         wal_captured = "wal" in fds
     finally:
         for fd in fds.values():
@@ -1022,6 +1030,7 @@ def run_measure_keep_dir(kind, arm, case, size, at, repeats=1, timeout=DISK_RSS_
         "overlay_after_bytes": overlay_after_bytes,
         "store_nlink_at_open": store_nlink_at_open,
         "overlay_nlink_at_open": ovl_nlink_at_open,
+        "workspace_after_bytes": workspace_bytes,
         "wal_fd_captured": wal_captured,
         "store_delta_kb": round((after_store_bytes - before_store_bytes) / 1024.0, 3),
         "store_plus_wal_delta_kb": round((after_store_bytes + after_wal_bytes - before_store_bytes) / 1024.0, 3),
@@ -1256,8 +1265,11 @@ def cmd_result():
     pins_p = OUT / "pins.json"
     pins = json.loads(pins_p.read_text()) if pins_p.exists() else {}
     ids = json.loads((OUT / "src_ids.json").read_text())
-    main_c = pins.get("main_commit", ids["layerfs_store_main_commit"])
-    change_c = pins.get("task_final_commit", ids["layerfs_store_task_commit"])
+    main_c, change_c = ids["layerfs_store_main_commit"], ids["layerfs_store_task_commit"]
+    for key, actual in (("main_commit", main_c), ("task_measured_commit", change_c),
+                        ("task_final_commit", change_c)):
+        if pins.setdefault(key, actual) != actual:
+            raise ValueError(f"{key} differs from src_ids.json")
     quick = {(r["case"], r["size"], r["mode"]): r for r in json.loads((OUT / "quick_results.json").read_text())}
     small_p = OUT / "scale_small_results.json"
     small = {(r["case"], r["size"], r["mode"]): r for r in (json.loads(small_p.read_text()) if small_p.exists() else [])}
@@ -1332,7 +1344,7 @@ def cmd_result():
             "cpu_ms": [_ms(a["cpu_s"]), _ms(b["cpu_s"])],
             "peak_memory_mb": [_mb_from_kib(a["rss_peak_kib"]), _mb_from_kib(b["rss_peak_kib"])],
             "idle_memory_mb": [_mb_from_kib(a["rss_idle_kib"]), _mb_from_kib(b["rss_idle_kib"])],
-            "sample_note": "one measured cold-cache sample per arm on pinned CPUs; median-of-pairs not applicable",
+            "sample_note": "one measured sample per arm on pinned CPUs after a cache reset before fixture copy",
             "cpu_delta_pct": round(e["cpu_delta_pct"], 2),
             "wall_speedup_pct": round(e["wall_speedup_pct"], 2),
             "frozen_clock_root_id_equal": e["root_equal"],
@@ -1345,7 +1357,7 @@ def cmd_result():
             entry["disk_kb"] = disk_entry["disk_kb"]
             entry["disk_pairs_kb"] = disk_entry["disk_pairs_kb"]
             entry["disk_detail"] = disk_entry["disk_detail"]
-            entry["sample_note"] = entry["sample_note"] + "; disk_kb is that same single cold sample per arm"
+            entry["sample_note"] = entry["sample_note"] + "; disk_kb comes from a separate frozen-clock run per arm"
         else:
             entry["disk_kb"] = None
             entry["disk_note"] = "disk_kb measured at 20,000 and 100,000 only; null here"
@@ -1387,13 +1399,10 @@ def cmd_result():
         block = {
             "goal": "cpu_ms",
             "env": {
-                "os": "Linux x86_64",
-                "cpu": "30-vCPU host VM, benchmark processes pinned to CPUs 4-11 via taskset",
+                "os": ids.get("os", "unrecorded"),
+                "cpu": f"taskset CPUs {ids['cpus_pin']}",
                 "store": "sqlite",
                 "profile": "Normal (WAL, synchronous=NORMAL)",
-                "warnings": [
-                    "Shared host VM also runs an unrelated long-lived KVM guest process; per-case main-vs-main noise pairs are recorded verbatim"
-                ],
             },
             "large": large_ws,
             "small": small_ws,
@@ -1409,6 +1418,9 @@ def cmd_result():
         diag_pub.append({
             "case": d["case"], "mode": d["mode"],
             "map_peak_len_change": c["map_peak_len"], "map_peak_cap_change": c["map_peak_cap"],
+            **{key: [m[key], c[key]] for key in
+               ("commit_record_rows", "commit_record_by_kind", "cleanup_task_rows")
+               if key in m and key in c},
             "op_record_get": [m["op_record_get"], c["op_record_get"]],
             "op_record_apply": [m["op_record_apply"], c["op_record_apply"]],
             "overlay_operation_acquire": [m["op_acquire"], c["op_acquire"]],
@@ -1436,27 +1448,10 @@ def cmd_result():
 
     sha_main_bin = sha256_file(OUT / "bin" / "time_main")
     sha_change_bin = sha256_file(OUT / "bin" / "time_change")
-    assert sha_main_bin.startswith("68b996d25f65bc40"), sha_main_bin
-    assert sha_change_bin.startswith("761a59e41ce0ac50"), sha_change_bin
-    mi_prov = json.loads((PKG_DIR / "machine_code_identity.json").read_text())["provenance"]
-    proof = (
-        "Timed quick (20,000) and large (100,000) wall/CPU values, per-cell RSS values (peak_memory_mb and "
-        "idle_memory_mb are medians of the 3 AB/BA/AB runs for quick/scale_small and the single sample for 100,000), "
-        "untimed diagnostics, rss_6_copies_20k, disk_storage (disk_kb) and rss_idle_noise_control runs were measured "
-        f"with binaries time_main (sha256 {sha_main_bin}) built from pins.main_commit (Store main {pins['main_commit']}; "
-        f"git {pins['main_git_commit']}) and time_change (sha256 {sha_change_bin}) built from pins.task_measured_commit "
-        f"(<task> {pins['task_measured_commit']}). The 4 product source files in each arm hash to pins.product_sha256_main "
-        "and pins.product_sha256_change (copy_at.rs, mutation.rs, recursive.rs, run.rs), identical to the delivered PR head. "
-        "EXCEPTION — scale_small: the 16 rows at sizes 1, 1,000 and 10,000 in cases.*.none.by_size_ws_and_at were measured "
-        f"earlier on time_change built from Store <task> commit {mi_prov['scale_small_task_commit']} and time_main built "
-        f"from Store main {mi_prov['scale_small_main_commit']} (main git ceff54e62e3f6f1a2cbea6174e2b4e9559f53604). "
-        "machine_code_identity.json and README.md prove each earlier scale binary is instruction-identical to its OWN "
-        "arm's final pinned binary (time_change to time_change, time_main to time_main — not main to change); per "
-        "AGENTS.md one-sample rule those 16 measurements were not re-rolled. pg_equivalence rows re-run on this revision "
-        "on main and change with pg_equivalence.py executing each of the 10 cases in its own `timeout --kill-after=5 115` "
-        "process. New disk_kb and rss_idle_noise_control runs were predeclared for the missing storage and RSS-control "
-        "metrics and are published in full with all raw samples; no existing timing sample was re-run to improve a number."
-    )
+    builds = json.loads((OUT / "timing_builds.json").read_text())
+    if (sha_main_bin, sha_change_bin) != (builds["main"]["sha256"], builds["change"]["sha256"]):
+        raise ValueError("timing binaries differ from this run's build manifest")
+    proof = f"Local timing builds: main {main_c} ({sha_main_bin}), change {change_c} ({sha_change_bin})."
     pins_out = dict(pins)
     pins_out["source_identity_proof"] = proof
     disk_summary_pub = []
@@ -1501,8 +1496,8 @@ def cmd_result():
         "diagnostics_20k_untimed": diag_pub,
         "rss_6_copies_20k": rss_pub,
         "disk_storage": {
-            "definition": "disk_kb is [main, change] growth in KiB of the SQLite Store file store.sqlite from fixture size before file.cp to size after opened.stop() / process exit (mini-bench.md: disk is the Store file). Each cell also carries store_before_bytes, store_after_bytes_median and raw store_after_bytes_raw, wal_after_bytes_median, overlay_after_bytes_median, disk_kb_relative_pct (growth relative to store_before_bytes) and raw_samples with every per-run byte count (plus main_vs_main_disk_deltas_kb inside disk_detail); store.sqlite-wal and overlay.sqlite sizes are separate from Store disk_kb.",
-            "protocol": "20,000 names: 6 main-vs-main runs (3 noise pairs) then 3 predeclared AB/BA/AB pairs, cold fixture copy per sample, median of 3 pairs reported and all raw pairs kept; 100,000 names: one cold sample per arm matching cmd_large. Each child runs under `timeout --kill-after=5 110` (SIGKILL by 115 s). Frozen CLOCK_REALTIME on all disk samples so tree ids are compared exactly. Sizes are read after child exit via O_RDONLY file descriptors opened on each inode at creation/open (no locks taken, st_nlink left at 1, no polling during copies) because common.rs unlinks BENCH_RUN_DIR after opened.stop() before exiting. Two initial harness-only attempts aborted before writing any row to disk_results.json: (1) FileNotFoundError from that unlink after the first child exited 0; (2) hard-linking overlay.sqlite raised its nlink to 2 so overlay's nlink==1 allocation-file identity check refused it during open_sdk_at in 0.057 s before any timed span. Only the Python size-reading helper run_measure_keep_dir changed (switching to unlocked O_RDONLY fds; benchmark binaries and time_main/time_change sha256 unchanged), after which cmd_disk ran to completion once, keeping every produced sample without re-running. Sizes 1/1,000/10,000 carry disk_kb: null (not measured at those sizes, never interpolated).",
+            "definition": "disk_kb is [main, change] growth in KiB of the SQLite Store file store.sqlite from fixture size before file.cp to size after opened.stop() / process exit (mini-bench.md: disk is the Store file). Each cell also carries store_before_bytes, store_after_bytes_median and raw store_after_bytes_raw, wal_after_bytes_median, overlay_after_bytes_median, disk_kb_relative_pct (growth relative to store_before_bytes) and raw_samples with every per-run byte count (plus main_vs_main_disk_deltas_kb inside disk_detail); Store WAL and overlay sizes are separate from disk_kb. overlay_after_* and overlay_nlink_at_open describe the immutable overlay.sqlite template only. Only workspace_after_bytes in raw_samples measures a numbered Workspace file at close. Missing or null means unobserved.",
+            "protocol": "Cache reset before fixture copy. Frozen clock. File sizes at close via held read-only descriptors.",
             "cells": disk_summary_pub,
         },
         "rss_idle_noise_control": {
@@ -1510,7 +1505,7 @@ def cmd_result():
             "shapes": rss_nc_rows,
         },
         "pg_equivalence": {
-            "description": "PostgreSQL Store (synchronous_commit=local default; Normal profile applies to SQLite only), 5 fixtures x {ws, at:main} = 10 cases per arm; LAYERFS_TEST_POSTGRES_URL pointed at a fresh isolated PostgreSQL 17 instance",
+            "description": "PostgreSQL equivalence checks. Missing runs have zero cases and null comparisons.",
             "unfrozen_clock": {
                 "cases": pg_unfrozen.get("cases_compared", 0),
                 "mismatch_fields": sorted({m["field"] for m in pg_unfrozen.get("mismatches", [])}),
@@ -1527,13 +1522,11 @@ def cmd_result():
         },
         "measurement_notes": [
             "Timed span is exactly one file.cp call through StoreService until its committed reply (plus commit of overlay/Store state); Store open, fixture Init and checks are outside it.",
-            "Quick (20,000) and scale_small (1, 1,000, 10,000) run 3 predeclared AB/BA/AB pairs with 3 main-vs-main noise pairs; OS page cache dropped (sync + drop_caches) before every sample; fresh copy of byte-identical fixture Store SQLite per run.",
+            "Quick (20,000) and scale_small (1, 1,000, 10,000) run 3 predeclared AB/BA/AB pairs with 3 main-vs-main noise pairs. Each fresh process starts after sync and drop_caches. Copying and opening the fixture before the timer can warm its pages.",
             "cpu_ms is CLOCK_PROCESS_CPUTIME_ID of the benchmark process (all threads); process_cpu_s (getrusage of child) is also in raw_runs_ms.",
             "Exact 64-hex committed root ids are compared under frozen CLOCK_REALTIME (LD_PRELOAD freeze_rt, CLOCK_MONOTONIC real) on untimed verification runs only; timed runs never preload freeze_rt.",
             "One sample per case/arm on 100,000; small cases use the 3 predeclared pairs and are reported once without re-running for a better number.",
             "peak_memory_mb and idle_memory_mb are medians of the 3 pairs (raw pairs and raw KiB included in each cell); counts follows mini-bench.md and is from the first pair run.",
-            "disk_kb and rss_idle_noise_control were added after review found them missing; they were predeclared and run once each (never re-run for a better number), on the exact final-pinned time_main/time_change binaries (sha256 verified in source_identity_proof).",
-            "PostgreSQL unfrozen runs differ only in `root` because wall-clock inode/commit timestamps are hashed into it; all SQL work counters, inode maps and hard-link partitions match; under frozen CLOCK_REALTIME (untimed) exact root ids match 10/10.",
             "Durable: NOT_RUN - disabled by owner until explicit reauthorization.",
         ],
     }
@@ -1541,8 +1534,9 @@ def cmd_result():
     text = json.dumps(out_doc, indent=2, sort_keys=False) + "\n"
     for forbidden in ("/root", "/layerfs", "/home/agent", "vm14", "55452"):
         assert forbidden not in text, f"private path/address leaked into result.json: {forbidden}"
-    (PKG_DIR / "result.json").write_text(text)
-    print(f"wrote {PKG_DIR / 'result.json'}", flush=True)
+    destination = OUT / "result.json"
+    destination.write_text(text)
+    print(f"wrote {destination}", flush=True)
 
 
 if __name__ == "__main__":

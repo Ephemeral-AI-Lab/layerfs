@@ -51,8 +51,21 @@ pub struct MemoryMetadata {
     pub state: Mutex<MetadataState>,
     pub calls: Mutex<Vec<(&'static str, usize)>>,
     pub acquired_pack_ids: Mutex<Vec<i64>>,
+    /// What `batched_chain_reads` answers: whether a read is a round trip.
+    pub round_trips: std::sync::atomic::AtomicBool,
+    /// What `publication_bytes` answers, when it is not 0.
+    pub takes: std::sync::atomic::AtomicU64,
 }
 impl PackPersistence for MemoryMetadata {
+    fn publication_bytes(&self) -> u64 {
+        match self.takes.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => layerfs_storage::policy::TRANSACTION_CANONICAL_BYTES_LIMIT,
+            bytes => bytes,
+        }
+    }
+    fn batched_chain_reads(&self) -> bool {
+        self.round_trips.load(std::sync::atomic::Ordering::Relaxed)
+    }
     fn policy(&self) -> Result<StoragePolicy, PersistenceError> {
         self.calls.lock().unwrap().push(("policy", 1));
         Ok(self.state.lock().unwrap().policy)

@@ -218,6 +218,40 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
                 let total = p.get_int("total");
                 let elapsed = progress_clock.elapsed(phase, std::time::Instant::now());
                 let mut status = output::progress_line(phase, done, total, elapsed);
+                if phase == "content" {
+                    if let (Some(d), Some(t)) = (done, total.filter(|&t| t > 0)) {
+                        let pct = (i128::from(d.max(0)) * 100 / i128::from(t)).min(100);
+                        status.push_str(&format!("  {pct}%"));
+                    }
+                    if elapsed > 0.5 {
+                        if let (Some(packs_s), Some(bytes_s)) =
+                            (p.get_int("packs_per_sec"), p.get_int("bytes_per_sec"))
+                        {
+                            let mib_s = bytes_s as f64 / (1024.0 * 1024.0);
+                            let done_all = matches!(
+                                (done, total),
+                                (Some(d), Some(t)) if t > 0 && d >= t
+                            ) || matches!(
+                                (p.get_int("packs"), p.get_int("packs_total")),
+                                (Some(pc), Some(pt)) if pt > 0 && pc >= pt
+                            );
+                            let show_eta = elapsed >= 1.0;
+                            let eta = match (p.get_int("bytes"), p.get_int("bytes_total")) {
+                                (Some(b), Some(bt))
+                                    if show_eta && !done_all && bytes_s > 0 && bt > b =>
+                                {
+                                    let secs =
+                                        (i128::from(bt) - i128::from(b) + i128::from(bytes_s) - 1)
+                                            / i128::from(bytes_s);
+                                    format!(", ~{secs}s left")
+                                }
+                                _ => String::new(),
+                            };
+                            status
+                                .push_str(&format!("  ({packs_s} packs/s, {mib_s:.1} MiB/s{eta})"));
+                        }
+                    }
+                }
                 if let Some(alive_ms) = p.get_int("alive_ms") {
                     status.push_str(&format!("  ({:.1}s)", alive_ms as f64 / 1000.0));
                 }
@@ -233,7 +267,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             } else if let Some(progress) = event.get("progress") {
                 // one event, one line: `{"phase","done","total"}` and what
                 // else the call sends beside them
-                let _ = writeln!(err, "{}", layerfs_home::json::print(progress));
+                let _ = writeln!(err, "{}", output::json_line(progress));
             }
         }
     };
@@ -270,7 +304,10 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             }
             return crate::signals::answered(output::refusal(&refusal, switches.detail, text));
         }
-        Ok(value) => value,
+        // a command's output and a patch are printed as they are
+        Ok(value) if !text || exits || patch => value,
+        Ok(value) if doctor || verify => output::printable(value, &[]),
+        Ok(value) => view::printable(call, value),
     };
     let printed = match (exits, text) {
         (true, true) => view::exec(&value),

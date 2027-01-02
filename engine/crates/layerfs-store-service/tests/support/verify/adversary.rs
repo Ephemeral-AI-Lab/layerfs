@@ -113,7 +113,6 @@ fn initialize(
     dir: &Path,
     storage: &Storage,
     history: &dyn HistoryCatalog,
-    acquisition: &dyn layerfs_storage::port::acquisition::Acquisition,
     seed: &[(&str, &[u8])],
 ) -> (LayerStackId, LayerId) {
     let source = dir.join("source");
@@ -148,7 +147,7 @@ fn initialize(
             history,
             InitRequest {
                 source: &source,
-                acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([97; 16]),
                 name: HistoryName::new(PROJECT).unwrap(),
                 scope_seed: [97; 32],
@@ -175,8 +174,7 @@ impl TestStore {
             SqliteHandles::create(config, StoragePolicy::frozen_default(), &catalog(&binding))
                 .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let (stack, layer) =
-            initialize(&dir, &storage, &handles.history, &handles.acquisition, seed);
+        let (stack, layer) = initialize(&dir, &storage, &handles.history, seed);
         drop(storage);
         let sealed = handles.seal().unwrap();
         let selection = StoreSelection::Sqlite(
@@ -215,8 +213,7 @@ impl TestStore {
         )
         .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let (stack, layer) =
-            initialize(&dir, &storage, &handles.history, &handles.acquisition, seed);
+        let (stack, layer) = initialize(&dir, &storage, &handles.history, seed);
         drop(storage);
         drop(handles);
         Some(Self {
@@ -306,6 +303,28 @@ impl TestStore {
             .batch_execute(&format!("SET search_path TO {schema}"))
             .unwrap();
         client
+    }
+
+    /// Load a row left by a build that still wrote both historical states.
+    pub fn legacy_holder(&self, op: &[u8; 16], state: &str) {
+        let sql = "UPDATE gc_intent SET state=$1, uncertain=($1='uncertain'),
+            owner_boot=CASE WHEN $1='done' THEN NULL ELSE owner_boot END,
+            owner_runtime=CASE WHEN $1='done' THEN NULL ELSE owner_runtime END WHERE op_id=$2";
+        if self.postgres.is_some() {
+            assert_eq!(
+                self.admin()
+                    .execute(sql, &[&state, &op.as_slice()])
+                    .unwrap(),
+                1
+            );
+        } else {
+            let db = rusqlite::Connection::open(self.dir.join("store.sqlite")).unwrap();
+            assert_eq!(
+                db.execute(sql, rusqlite::params![state, op.as_slice()])
+                    .unwrap(),
+                1
+            );
+        }
     }
 
     /// Rows per object id in `object_location` that appear more than once,

@@ -43,8 +43,8 @@ pub use backing::statements::{
 pub use compound::SourceRows;
 pub use contract::custody::{CapturedReader, OpenFile, OperationOwner};
 pub use contract::kernel::{
-    KernelApplied, KernelDecision, KernelEffect, KernelLink, KernelMount, KernelMountState,
-    KernelObservation,
+    KernelAnswers, KernelApplied, KernelDecision, KernelEffect, KernelLink, KernelLookups,
+    KernelMount, KernelMountState, KernelObservation,
 };
 pub use contract::kernel_directory::{
     KernelCookieOffer, KernelDirectory, KernelDirectoryAttribute,
@@ -62,7 +62,7 @@ pub use error::{CloseFailure, OverlayError, OverlayResult};
 pub use generation::captured::cursor::{
     CapturedGap, CapturedRunCursor, CapturedRunReply, CapturedRunStep, CapturedRunWork,
 };
-pub use generation::captured::digest::{CapturedDigest, DIGEST_FLOOR};
+pub use generation::captured::digest::{CapturedDigest, DIGEST_FLOOR, FOLLOWED_FILES};
 pub use generation::changed::{ChangedName, CHANGED_ROWS};
 pub use generation::listed::{ChangePosition, ListedChange, ListedChanges};
 pub use generation::tickets::{ReplyTickets, Settled};

@@ -11,12 +11,8 @@
 //!
 //! `list` and `preview` write nothing: one page of holders by op, each with
 //! its row `status` (`live`, `uncertain`) and the `liveness` admission would
-//! give it now (`live`, `uncertain`, `dead`). `settle` marks one op uncertain
-//! and refuses a holder that still looks `live` unless forced; `release`
-//! retains a settled row as the durable `done` audit. `--expect-dead`
-//! requires current proof of death before either step. `settle_legacy` marks
-//! only mount rows without owner or place evidence; `audit` reads one page of
-//! the Branch's retained rows. Nothing is automatic.
+//! give it now. Drop removes one rechecked label. Audit reads only
+//! historical releases. Neither operation writes an intermediate state.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::service::with_service;
 use crate::data::branch::branch_named;
@@ -25,20 +21,33 @@ use layerfs_history::{
     BranchId, GcAuditAfter, GcIntent, GcIntentKind, GcScopeKind, HistoryCatalog, Liveness,
     MountHolderView,
 };
-use layerfs_home::reply::outcome::{conflict, failed, in_use, invalid_input, not_found};
+use layerfs_home::reply::outcome::{busy, conflict, failed, invalid_input, not_found};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_protocol::sdk::{hex, unhex};
 use layerfs_store_service::history::gc_admission;
 
 /// The actions the call takes.
-pub const ACTIONS: [&str; 6] = [
-    "list",
-    "preview",
-    "settle",
-    "release",
-    "settle_legacy",
-    "audit",
-];
+pub const ACTIONS: [&str; 4] = ["list", "preview", "drop", "audit"];
+
+pub(crate) fn validate(request: &Repair) -> Result<()> {
+    if !ACTIONS.contains(&request.action.as_str()) {
+        return Err(invalid_input("use list, preview, audit or drop. Instead of settle and release, use drop --op ID --expect-dead for one proven-dead holder"));
+    }
+    if request.action == "drop" {
+        if request.expect_dead == request.force
+            || request.legacy
+            || !request.operator.is_empty()
+            || request.op.is_none()
+        {
+            return Err(invalid_input("drop needs --op and exactly one of --expect-dead or --force, without --legacy or --operator"));
+        }
+    } else if request.expect_dead || request.force {
+        return Err(invalid_input(
+            "--expect-dead and --force apply only to drop",
+        ));
+    }
+    Ok(())
+}
 
 /// One repair as the side that holds the Store runs it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,15 +58,15 @@ pub struct Repair {
     pub branch: String,
     /// One of [`ACTIONS`].
     pub action: String,
-    /// The holder `settle` and `release` act on.
+    /// Exact holder to drop.
     pub op: Option<[u8; 16]>,
-    /// `settle` only a row without owner or place evidence.
+    /// Legacy wire field, rejected on drop.
     pub legacy: bool,
-    /// `settle` a holder that still looks `live`.
+    /// The operator verified abandonment after draining old writers.
     pub force: bool,
-    /// Recheck that the holder is dead before settling or releasing it.
+    /// Recheck that the holder is dead before dropping it.
     pub expect_dead: bool,
-    /// The operator label a release records (empty: `local`).
+    /// Historical audit option, rejected on drop.
     pub operator: String,
     /// Where the page starts, from the caller's cursor: the last holder op
     /// listed (`list`, `preview`) or the last audit row's
@@ -125,26 +134,9 @@ pub fn op_of(text: Option<&str>) -> Result<Option<[u8; 16]>> {
     }
 }
 
-/// Runs `request` on the Store `open` names, with the place view of its
-/// caller's home (or the one a worker frame installed): `{ action, items,
-/// next }` for a page (`next`, the place the next page starts from, or null),
-/// `{ action, operation, status }` for an op, `{ action, settled }` for
-/// `settle_legacy`.
+/// Validate again at the executing side, including calls from an older client.
 pub fn repair_at(open: &OpenArgs, request: &Repair) -> Result<SdkValue> {
-    if !ACTIONS.contains(&request.action.as_str()) {
-        return Err(invalid_input(format!(
-            "action must be one of {}",
-            ACTIONS.join(", ")
-        )));
-    }
-    if request.expect_dead
-        && (!matches!(request.action.as_str(), "settle" | "release")
-            || request.force
-            || request.legacy)
-    {
-        return Err(invalid_input("--expect-dead applies to settle and release and cannot be combined with --force or --legacy",
-        ));
-    }
+    validate(request)?;
     if request.action == "audit" {
         return audit(open, request);
     }
@@ -242,19 +234,6 @@ fn holders(catalog: &dyn HistoryCatalog, branch: BranchId, request: &Repair) -> 
     if matches!(action, "list" | "preview") {
         return page(catalog, &mounts, action, *limit, after.as_ref());
     }
-    if action == "settle_legacy" {
-        let mut settled = 0i64;
-        for intent in mounts.iter().filter(|i| legacy(i)) {
-            // a row released since the listing is not counted
-            if catalog.gc_mark_uncertain(&intent.op_id).map_err(failed)? {
-                settled += 1;
-            }
-        }
-        return Ok(SdkValue::map([
-            ("action", SdkValue::text(action)),
-            ("settled", SdkValue::Int(settled)),
-        ]));
-    }
     let op = request
         .op
         .ok_or_else(|| invalid_input(format!("{action} needs the holder op")))?;
@@ -263,49 +242,35 @@ fn holders(catalog: &dyn HistoryCatalog, branch: BranchId, request: &Repair) -> 
         .binary_search_by_key(&op, |intent| intent.op_id)
         .map_err(|_| not_found(format!("no holder {shown} at this Branch or its project")))?;
     let found = &mounts[index];
-    let noun = found.kind.as_str();
-    let settling = action == "settle";
-    if settling && request.legacy && !legacy(found) {
-        return Err(invalid_input(
-            "this holder is not a legacy mount row; --legacy settles only those",
-        ));
-    }
-    if request.expect_dead || (settling && !request.force && !request.legacy) {
-        let judged =
-            gc_admission::liveness(catalog, std::slice::from_ref(found)).map_err(failed)?;
-        if request.expect_dead && judged.first() != Some(&Liveness::Dead) {
-            return Err(conflict(format!(
-                "{noun} holder {shown} is no longer proven dead"
-            )));
+    match catalog.gc_drop_holder(found, request.force) {
+        Ok(true) => {}
+        Ok(false) => return Err(not_found(format!("holder {shown} was already released"))),
+        Err(error) => {
+            return Err(match error.cause() {
+                layerfs_history::HistoryError::Conflict(reason) => {
+                    conflict(format!("{shown}: {reason}"))
+                }
+                layerfs_history::HistoryError::Busy => {
+                    busy(format!("holder {shown} is still protected"))
+                }
+                _ => layerfs_store_service::lookup::history_in(
+                    error,
+                    found.scope_kind,
+                    if found.scope_kind == GcScopeKind::Project {
+                        &request.project
+                    } else {
+                        &request.branch
+                    },
+                    None,
+                    Some(&op),
+                ),
+            })
         }
-        if judged.first() == Some(&Liveness::Live) {
-            return Err(in_use(format!(
-                "{noun} holder {shown} still looks live: nothing proves its owner gone; \
-                     settle it with --force once you know it is"
-            )));
-        }
-    }
-    let (state, changed) = if settling {
-        ("uncertain", catalog.gc_mark_uncertain(&op))
-    } else {
-        if !found.uncertain {
-            return Err(conflict(format!(
-                "{noun} holder {shown} is not settled: settle it before release"
-            )));
-        }
-        let operator = operator_label(&request.operator)?;
-        let evidence = format!("action=release;operator={operator};op={shown}");
-        ("done", catalog.gc_release_done(&op, &evidence))
-    };
-    if !changed.map_err(failed)? {
-        return Err(not_found(format!(
-            "{noun} holder {shown} was already released"
-        )));
     }
     Ok(SdkValue::map([
         ("action", SdkValue::text(action)),
         ("operation", SdkValue::text(shown)),
-        ("status", SdkValue::text(state)),
+        ("status", SdkValue::text("released")),
     ]))
 }
 
@@ -351,15 +316,7 @@ pub fn liveness_word(liveness: Liveness) -> &'static str {
     }
 }
 
-/// True for the rows `settle_legacy` may mark: a mount row without owner or
-/// place evidence. An operation row records no place, so it is never one.
-fn legacy(intent: &GcIntent) -> bool {
-    intent.kind == GcIntentKind::Mount && MountHolderView::of(intent).legacy()
-}
-
-/// One holder row: its `kind`, the typed view, its row `status`, the
-/// `liveness` judged now and `safe` (true unless it still looks live: settle
-/// needs no force).
+/// The safe flag means the owner is currently proven dead.
 fn holder_row(intent: &GcIntent, liveness: Liveness) -> SdkValue {
     let holder = MountHolderView::of(intent);
     let status = holder.state();
@@ -380,23 +337,7 @@ fn holder_row(intent: &GcIntent, liveness: Liveness) -> SdkValue {
         ("sandbox_generation", text(holder.sandbox_generation)),
         ("status", SdkValue::text(status)),
         ("liveness", SdkValue::text(liveness_word(liveness))),
-        ("safe", SdkValue::Bool(liveness != Liveness::Live)),
+        ("safe", SdkValue::Bool(liveness == Liveness::Dead)),
         ("legacy", SdkValue::Bool(legacy)),
     ])
-}
-
-/// The operator label a release records. An absent label is the local
-/// operator; a label is at most 128 characters without control characters.
-/// It is not an authenticated principal, only the name the caller gives.
-fn operator_label(operator: &str) -> Result<&str> {
-    let operator = operator.trim();
-    if operator.is_empty() {
-        return Ok("local");
-    }
-    if operator.len() > 128 || operator.chars().any(char::is_control) {
-        return Err(invalid_input(
-            "operator must be at most 128 characters without control characters",
-        ));
-    }
-    Ok(operator)
 }

@@ -1486,7 +1486,7 @@ fn generate_report() -> String {
     .unwrap();
     writeln!(
         out,
-        "  lifecycle guard (`unfinished_init_or_merge_rows_refuse_compaction`), which"
+        "  lifecycle guard (`unfinished_merge_rows_refuse_compaction_and_import_rows_do_not`), which"
     )
     .unwrap();
     writeln!(out, "  is not a crash arm. Those arms still kill a").unwrap();
@@ -2474,7 +2474,7 @@ fn a_live_or_uncertain_authority_keeps_the_compact_barrier() {
 
     // An uncertain owner is `Unresolved`, never adopted.
     let reopened = reopen(&path);
-    reopened.history.gc_mark_uncertain(&live.op_id).unwrap();
+    crate::legacy(&path, &live.op_id, "uncertain", "");
     assert!(matches!(
         reopen(&path).compact(&request(0x93)).unwrap_err(),
         HistoryError::Unresolved(_)

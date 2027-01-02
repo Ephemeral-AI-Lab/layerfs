@@ -6,6 +6,9 @@ mod invariants;
 mod kind;
 mod lifecycle;
 mod list_servers;
+#[path = "../../../../../engine/crates/layerfs-persistence/tests/support/old_import.rs"]
+mod old_import;
+mod old_import_rows;
 #[path = "../support/postgres_url.rs"]
 mod postgres_url;
 mod projects;

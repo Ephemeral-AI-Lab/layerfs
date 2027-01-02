@@ -1,3 +1,2 @@
--- The owner's own release deletes its live row; a retained `done` audit row
--- is never deleted here (`gc_intent_done_cap` bounds a Branch's done rows).
+-- Historical audit rows survive both owner release and operator repair.
 DELETE FROM gc_intent WHERE op_id = $1 AND state <> 'done' RETURNING op_id;

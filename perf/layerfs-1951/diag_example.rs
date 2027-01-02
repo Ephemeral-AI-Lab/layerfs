@@ -1,4 +1,4 @@
-//! Separate untimed diagnostic entry: built only by `run_bench.py` against
+//! Separate untimed diagnostic entry: built only by `copy_hardlinks.py` against
 //! its diagnostic source copy (`cp_diag` counters), never timed.
 #[path = "../tests/support/verify/round_trips.rs"]
 mod rt;

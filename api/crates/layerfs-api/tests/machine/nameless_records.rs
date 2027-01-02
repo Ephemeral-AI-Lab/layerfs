@@ -502,7 +502,7 @@ fn a_machine_whose_vm_is_gone_lets_its_holders_go_by_their_records() {
     for said in [
         "VM was found missing",
         "no retired tombstone was written",
-        "settle --op <op> --force",
+        "drop --op <op> --force",
     ] {
         assert!(left[0].contains(said), "{said}: {left:?}");
     }

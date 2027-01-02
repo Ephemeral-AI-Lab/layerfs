@@ -14,11 +14,11 @@
 -- or return the exact refusal.
 INSERT INTO gc_intent (
     op_id, kind, scope_kind, scope_id, workspace, sandbox, machine,
-    project, branch, owner_runtime, owner_boot, state, uncertain, phase,
-    generation, artifact, high_water, evidence, updated_ms
+    project, branch, owner_runtime, owner_boot, state, generation, uncertain, phase,
+    artifact, high_water, evidence, updated_ms
 )
-SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, ($13 <> 0), $14,
-       NULL, NULL, NULL, $15, $16
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, FALSE, $14,
+       NULL, NULL, $15, $16
  WHERE EXISTS (
            SELECT 1
              FROM branch

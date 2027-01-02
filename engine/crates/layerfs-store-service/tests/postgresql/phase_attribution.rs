@@ -194,7 +194,7 @@ fn initialize(dir: &Path, selection: &PostgresSelection) -> BranchId {
             &handles.history,
             InitRequest {
                 source: &source,
-                acquisition: &handles.acquisition,
+                store_folder: None,
                 stack: LayerStackId::from_authority([94; 16]),
                 name: HistoryName::new(PROJECT).unwrap(),
                 scope_seed: [94; 32],

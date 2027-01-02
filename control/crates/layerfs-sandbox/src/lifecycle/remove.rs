@@ -504,7 +504,7 @@ fn forget(
 /// on the machine was reached. The VM may come back (a provider listing can
 /// miss it, and a live read mends the record then), so its daemon is not
 /// proved stopped: no tombstone is written, and a mount intent it held stays
-/// until the operator's repair settles it.
+/// until an operator drops the holder.
 fn missing_vm(machine: &str, project: Option<&str>) -> String {
     let project = project.map_or_else(|| "<project>".to_owned(), shell_word);
     format!(
@@ -512,8 +512,8 @@ fn missing_vm(machine: &str, project: Option<&str>) -> String {
          and nothing on the machine was reached: its daemon and run folder were in that VM. A \
          provider that lists no such VM does not prove it gone, so no retired tombstone was \
          written and a mount intent the Sandbox held is not proven dead: `layerfs store \
-         repair-mount-holders {project} <branch> list` shows it, and `settle --op <op> --force` \
-         ends it once the VM is known gone"
+         repair-mount-holders {project} <branch> list` shows it, and `drop --op <op> --force` \
+         ends it only after older writers have drained and the VM is known gone"
     )
 }
 
