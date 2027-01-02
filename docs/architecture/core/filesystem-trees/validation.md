@@ -84,7 +84,7 @@ no Commit or read path does.
 | Limit | Value | Constant | Source |
 | --- | --- | --- | --- |
 | Name bytes | 1 to 255 | `MAXIMUM_NAME_BYTES` | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs) |
-| Path bytes / components | 4,096 / 256 | `MAXIMUM_PATH_BYTES`, `MAXIMUM_PATH_COMPONENTS` | same |
+| Path bytes / components | 4,096 / 256 (enforced by `NormalizedPath` in history catalog, not tree construction; merge uses both only as a cache heuristic; Store `file.*` calls enforce 4,096 bytes without a component-count cap, except cross-parent directory `file.mv`, where VFS `outside()` keeps a 256-component cap) | `MAXIMUM_PATH_BYTES`, `MAXIMUM_PATH_COMPONENTS` | same, [`path.rs`](../../../../core/crates/layerfs-history/src/catalog/path.rs), [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs), [`path.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/path.rs) |
 | Tree page | 8,192 canonical bytes | `MAXIMUM_PAGE_BYTES` | same |
 | Tree level | 31 (the file mapping's `MAX_LEVEL`) | `MAXIMUM_TREE_LEVEL` | same |
 | Inode leaf rows (non-root) | 50 to 100 | `MINIMUM_` / `MAXIMUM_INODE_LEAF_ROWS` | same |

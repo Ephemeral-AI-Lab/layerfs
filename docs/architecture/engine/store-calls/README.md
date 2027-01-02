@@ -268,9 +268,23 @@ A tie or insufficient budget omits the hint. The message adds at most
 lines. The excerpt leaves line endings out, so a match whose endings
 differ from the old text's is labelled with its own, CRLF or LF.
 
-A path is absolute, at most 4096 bytes, without NUL, trailing `/`, empty,
-`.` or `..` components; a mode is 0..=0o7777, and set-ID or sticky bits on a
-file are refused ([`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs)).
+A path is absolute, at most 4096 bytes (refused as `InvalidInput` naming the
+length when longer), without NUL, trailing `/`, empty, `.` or `..` components;
+moving or copying a folder refuses `InvalidInput` if any entry below it would
+exceed 4096 bytes ([`filesystem/path.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/path.rs),
+[`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs),
+[`change/copy_at.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/copy_at.rs)).
+For a growing folder move (`to.len() > from.len()`), `check_moved_paths` walks
+the moved subtree through the private Workspace view (the bound snapshot plus
+any earlier changes staged in the same `file.apply` call, `O(subtree)`);
+same-length or shorter moves skip the walk in `O(1)`. Because three-way merge
+merges concurrent Commits that land after the bind by inode serial without
+re-checking the 4,096-byte path limit (including when `expected` is given,
+since `expected` is checked only at bind), a concurrent Commit that adds a
+longer-named entry under the moved folder after the bind can still produce a
+path over 4,096 bytes after merge.
+A mode is 0..=0o7777, and set-ID or sticky bits on a file are refused
+([`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs)).
 Recursive walks hold one directory page per level and take the page's
 kinds in one demand (`SourceView::kinds`: the overlay's own inodes, then one
 `BaseView::values` inode lookup for the rest; no metadata or length, #818

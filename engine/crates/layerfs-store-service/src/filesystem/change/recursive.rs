@@ -1,8 +1,9 @@
 //! Recursive mutations use bounded directory pages and a private hardlink map.
 use super::mutation::{read_failure, Mutation, Result};
+use crate::filesystem::path;
 use crate::lookup as args;
 use layerfs_content::{
-    filesystem::{PathName, SymlinkTarget},
+    filesystem::{limits::MAXIMUM_PATH_BYTES, PathName, SymlinkTarget},
     object::inode_leaf::InodeKind,
 };
 use layerfs_vfs::{Operation, ViewStat};
@@ -54,6 +55,41 @@ impl Mutation<'_> {
             .map(|((name, serial), kind)| (name, serial, kind))
             .collect::<Vec<Row>>()
             .into_iter();
+        Ok(())
+    }
+    /// Refuses moving the folder `top` from `from` to `to` if any entry below
+    /// it would have a path longer than `MAXIMUM_PATH_BYTES`.
+    fn check_moved_paths(&self, top: u64, from: &str, to: &str) -> Result<()> {
+        if to.len() <= from.len() {
+            return Ok(());
+        }
+        let mut stack = vec![(to.len(), top, None::<Vec<u8>>)];
+        while let Some((dir_len, serial, after)) = stack.pop() {
+            let page = (self.view)
+                .list(self.op.overlay(), serial, after.as_deref())
+                .map_err(read_failure)?;
+            for (name, _) in &page.entries {
+                let len = dir_len + 1 + name.len();
+                if len > MAXIMUM_PATH_BYTES {
+                    return Err(path::too_long_below(to, len));
+                }
+            }
+            if let Some(continuation) = page.continuation {
+                stack.push((dir_len, serial, Some(continuation)));
+            }
+            if page.entries.is_empty() || dir_len >= MAXIMUM_PATH_BYTES - 1 {
+                continue;
+            }
+            let serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
+            let kinds = (self.view)
+                .kinds(self.op.overlay(), &serials)
+                .map_err(read_failure)?;
+            for ((name, child_serial), kind) in page.entries.into_iter().zip(kinds) {
+                if kind == InodeKind::Directory {
+                    stack.push((dir_len + 1 + name.len(), child_serial, None));
+                }
+            }
+        }
         Ok(())
     }
     /// Removes the entry at `path`; a folder that is not empty only when
@@ -113,15 +149,22 @@ impl Mutation<'_> {
     }
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         overlap(from, to, false)?;
-        self.resolve(from)?;
+        let top = self.resolve(from)?;
         if self.optional(to)?.is_some() {
             return Err(exists(to));
         }
         let (parent, name) = self.parent(from)?;
         let (new_parent, new_name) = if self.create_parents {
+            if top.kind == InodeKind::Directory {
+                self.check_moved_paths(top.serial, from, to)?;
+            }
             self.write_parent(to)?
         } else {
-            self.parent(to)?
+            let dest = self.parent(to)?;
+            if top.kind == InodeKind::Directory {
+                self.check_moved_paths(top.serial, from, to)?;
+            }
+            dest
         };
         let destination_path = Some(
             to.rsplit_once('/')
@@ -203,6 +246,9 @@ impl Mutation<'_> {
             };
             let source = join(&frame.path, &name)?;
             let target = format!("{to}{}", &source[from.len()..]);
+            if target.len() > MAXIMUM_PATH_BYTES {
+                return Err(path::too_long_below(to, target.len()));
+            }
             if kind == InodeKind::RegularFile {
                 self.provide(serial, frame.rows.as_slice())?;
             }

@@ -161,7 +161,7 @@ same page partition is not established from source.
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
 | Name component | 1–255 bytes, UTF-8, no NUL, `/` or `\`, not `.` or `..`; `InvalidPath`, `InvalidUtf8`, `PathLimitExceeded`; at most 22 bytes are held in place, without an allocation | [`path.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/path.rs), [`bytes.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/bytes.rs) |
-| Path | 4,096 bytes, 256 components | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs) |
+| Path | `NormalizedPath` (history catalog): 4,096 bytes, 256 components; tree construction, import, merge and export impose no 256-component limit (merge uses the constants only as a cache heuristic); Store `file.*` calls enforce the 4,096-byte path limit without a component-count cap, except cross-parent directory `file.mv`, whose VFS ancestry check (`outside()`) keeps a 256-component cap | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs), [`path.rs`](../../../../core/crates/layerfs-history/src/catalog/path.rs), [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs), [`path.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/path.rs) |
 | Tree page, level | 8,192 bytes, 31 | same |
 | Entries per directory, inodes per tree | no cap: they grow as pages | [Validation](validation.md) |
 | Foreign profile or scope | `UnsupportedProfile`, `ScopeMismatch` | [`root.rs`](../../../../core/crates/layerfs-content/src/filesystem/root.rs), [`checked.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/validate/checked.rs) |
