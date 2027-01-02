@@ -51,6 +51,20 @@ pub(crate) struct RevisionInfo {
     pub(crate) time: i64,
 }
 
+impl RevisionInfo {
+    /// Extract only the facts shared by a file history item and a blame
+    /// owner. Each call keeps its own checks of related records.
+    pub(crate) fn of(record: &NodeRecord) -> Option<Self> {
+        match record {
+            NodeRecord::Commit(r) => Some(Self {
+                message: r.meta.message.clone(),
+                time: r.meta.time_ms,
+            }),
+            NodeRecord::Layer(_) => None,
+        }
+    }
+}
+
 /// The links checked for saved details, in the order they are read.
 /// A publication's source is distinct from its parent on main.
 #[derive(Default)]
@@ -268,7 +282,7 @@ impl<'a> Rows<'a> {
         Ok(())
     }
 
-    /// The node's root, provenance parent and value for blame.
+    /// The node's root, provenance parent and full SDK value.
     pub fn revision(&mut self, node: NodeId) -> Result<Revision> {
         let branch = saved::origin(self.record(node)?);
         let branch = branch.map(|id| self.name(id)).transpose()?.flatten();
@@ -303,18 +317,12 @@ impl<'a> Rows<'a> {
     pub(crate) fn revision_info(&mut self, node: NodeId) -> Result<Option<RevisionInfo>> {
         let record = self.record(node)?;
         let links = Links::of(record);
-        let info = match record {
-            NodeRecord::Commit(r) => Some(RevisionInfo {
-                message: r.meta.message.clone(),
-                time: r.meta.time_ms,
-            }),
-            NodeRecord::Layer(r) => {
-                let branch = r.source_branch;
-                self.source_time(links.source)?;
-                self.check_name(branch)?;
-                None
-            }
-        };
+        let info = RevisionInfo::of(record);
+        if let NodeRecord::Layer(r) = record {
+            let branch = r.source_branch;
+            self.source_time(links.source)?;
+            self.check_name(branch)?;
+        }
         let related = [links.parent, links.second, links.base, links.source];
         for id in related.into_iter().flatten().chain([node]) {
             let branch = saved::origin(self.record(id)?);

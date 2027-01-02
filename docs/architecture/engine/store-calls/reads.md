@@ -177,9 +177,20 @@ file.blame(path, fromLine, lineCount <= 2000)
     same content root               -> step back
     both texts complete             -> one diff gives matches and exactness
     else                            -> equal byte prefix/suffix only (coarse)
-  answer: lines[{n, text, commit, message}], versions, comparisonCoarse,
-          nextLine   (within 48 KiB)
+  answer: lines[{n, text, owner, commit, message, ...}], origins, versions,
+          comparisonCoarse, nextLine   (within 48 KiB)
 ```
+
+Each tracked line holds an optional index into this page's owners. When
+a revision first claims lines, blame saves its reference, message and
+time once from the held row. Revisions that claim no lines need no owner
+and the walk builds no full SDK Commit. The number of owners cannot
+exceed the number of tracked lines, regardless of history depth.
+
+The reply repeats the owner on each admitted line. It also charges the
+first admitted line for that owner's entry in `origins`. Only owners
+represented on the page appear there, sorted by id. If the history
+budget runs out, unresolved lines keep null owner, commit and message.
 
 When both texts are complete, matched line pairs and lines still awaiting
 an owner are each in increasing order. Blame walks them together once per
