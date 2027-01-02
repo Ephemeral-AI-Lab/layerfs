@@ -45,7 +45,7 @@ impl Overlay {
         let state = self.open.borrow();
         let store = state
             .cookies
-            .get(&directory.owner)
+            .get(&directory.cookies)
             .ok_or(OverlayError::Stale)?;
         let (first, page) = store
             .offsets
@@ -84,11 +84,7 @@ impl Overlay {
             return Err(OverlayError::Invalid("kernel directory window"));
         }
         let (state, floor) = self.directory_fence(mount, serial, handle, true)?;
-        let directory = KernelDirectory {
-            mount,
-            owner: handle,
-            serial,
-        };
+        let directory = self.held_directory(handle)?;
         let cursor = self.kernel_directory_cursor(directory, offset, floor)?;
         let source = self.visit_source(state)?;
         if cursor == KernelDirectoryCursor::Rewound {

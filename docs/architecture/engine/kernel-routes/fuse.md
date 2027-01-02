@@ -85,6 +85,29 @@ whose resolved end differs from the kernel's (see
 because an invalidation waits for pages a writer keeps locked until its
 request is answered, which a receive loop must never wait for.
 
+### Cached directory listings
+
+On an ordinary Linux mount the first OPENDIR for a directory returns
+`FOPEN_KEEP_CACHE` and `FOPEN_CACHE_DIR`. The kernel can serve a listing without
+READDIR. It detects local namespace changes when a scan starts. After a
+merged install the daemon invalidates the changed names of each directory
+before its inode. The name notification waits for the directory lock. A
+reader filling the listing from the previous tree therefore finishes before
+the daemon drops its pages.
+
+A directory position records the last name the reply accepted. After a
+cache miss the kernel may present that position on a different open handle,
+even when the first has closed. The overlay keeps these positions with the
+directory's lookup reference until FORGET. A new scan from the beginning
+that reaches the daemon replaces the old positions, even when the directory
+is now empty. Overlapping opens drop cached pages and use private positions
+that they release on close. This makes a reader resuming by position see
+local edits and prevents a long-lived reader from pinning every subsequent
+listing. Writeback and NFS also keep positions on each handle.
+
+See [cookie publication](../../../../engine/crates/layerfs-overlay/src/kernel/cookie.rs)
+and [the install walk](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs).
+
 ### Late LOOKUP answers
 
 The kernel makes the inode a LOOKUP answer names only when the program that

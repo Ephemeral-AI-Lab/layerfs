@@ -139,7 +139,8 @@ impl KernelDirectoryVisit {
 
     /// The visit always answers: what memory does not hold of the base is
     /// left to the one read that follows outside the owner. The reuse lookup
-    /// is skipped only when the job itself found that no name is listed.
+    /// is skipped when the job found no name, unless a cached listing
+    /// is starting over and may have old positions to retire.
     /// An offset from before the handle's last rewind lists nothing.
     pub fn perform(&self, db: &Overlay) -> OverlayResult<KernelDirectoryWindow> {
         let mut page =
@@ -174,8 +175,9 @@ impl KernelDirectoryVisit {
         // memory left undecided take the one Store read.
         let facts = self.read.attributes;
         let listing = merged.and_then(|merged| listing(&self.resident, &page, merged, facts).ok());
+        let restart = self.read.offset == 0 && page.directory().caches_listing();
         let offer = match &listing {
-            Some(listing) if listing.entries.is_empty() => None,
+            Some(listing) if listing.entries.is_empty() && !restart => None,
             _ => Some(db.offer_kernel_cookies(&page)?),
         };
         let directory = page

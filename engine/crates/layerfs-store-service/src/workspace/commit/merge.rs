@@ -524,9 +524,8 @@ impl BoundWorkspace {
     /// that the installed root changed: every inode whose value changed or
     /// vanished, and every rebound name of a directory present in both. An
     /// inode only the installed root has is not visited; nothing could have
-    /// cached it. The walk streams: the names come after the inodes of their
-    /// window of [`DIRECTORY_WINDOW`] directories, whose listings are read
-    /// together, and no more of the changes than that window is held.
+    /// cached it. Visit every rebound name before its directory inode. Read
+    /// and hold at most [`DIRECTORY_WINDOW`] changed listings at a time.
     pub fn stale_after_install(
         &self,
         shown: ObjectId,
@@ -552,16 +551,15 @@ impl BoundWorkspace {
         let mut work = DifferenceWork::default();
         let walked = inode_changes(reader, &before, &after, &mut work, |serial, was, now| {
             let Some(was) = was else { return Ok(()) };
-            visit(match now {
-                Some(_) => Stale::Inode(serial),
-                None => Stale::Removed(serial),
-            })?;
+            let Some(now) = now else {
+                return visit(Stale::Removed(serial));
+            };
             let listing = |value: &InodeValue| {
                 (value.kind == InodeKind::Directory).then_some(value.content_root)
             };
-            match (listing(was), now.and_then(listing)) {
+            match (listing(was), listing(now)) {
                 (Some(was), Some(now)) if was != now => listings.push((serial, Some(was), now)),
-                _ => return Ok(()),
+                _ => return visit(Stale::Inode(serial)),
             }
             if listings.len() == DIRECTORY_WINDOW {
                 stale_names(reader, &mut listings, &mut visit)?;
@@ -592,7 +590,12 @@ fn stale_names(
             after,
         })
     })?;
-    listings.clear();
+    // On Linux, invalidating a name takes the parent directory lock.
+    // Wait for a listing in flight to finish filling the kernel cache
+    // before invalidating the pages it may have filled.
+    for (serial, _, _) in listings.drain(..) {
+        visit(Stale::Inode(serial))?;
+    }
     Ok(())
 }
 

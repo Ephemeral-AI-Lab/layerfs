@@ -141,9 +141,14 @@ impl Service {
                 ))
             })?;
         }
+        let cache = cfg!(target_os = "linux") && !self.serves_nfs() && !writeback;
         let mount = self
             .job(workspace.route(), |client, route| {
-                client.kernel_mount_named(route, root, writeback)
+                if cache {
+                    client.kernel_mount_cached(route, root)
+                } else {
+                    client.kernel_mount_named(route, root, writeback)
+                }
             })
             .map_err(|failure| {
                 if create {

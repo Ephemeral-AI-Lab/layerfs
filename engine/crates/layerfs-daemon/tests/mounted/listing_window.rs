@@ -51,13 +51,16 @@ fn a_listing_reads_about_the_names_its_replies_hold() {
     let mut replies = 0;
     for (n, length) in lengths.into_iter().enumerate() {
         let before = read();
-        let listed = fs::read_dir(root.join(format!("d{n}"))).unwrap();
-        let mut listed: Vec<String> = listed
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
+        // Two further opens must see the same complete list within the
+        // request and SQL budgets of the first pass.
+        for _ in 0..3 {
+            let listed = fs::read_dir(root.join(format!("d{n}"))).unwrap();
+            let listed: Vec<String> = listed
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(listed, names(length), "names of {length} bytes");
+        }
         let read = read() - before;
-        listed.sort();
-        assert_eq!(listed, names(length), "names of {length} bytes");
         let entries = names(length).into_iter().chain([".".into(), "..".into()]);
         let bytes: usize = entries
             .map(|name| (ENTRY + name.len()).next_multiple_of(8))

@@ -341,8 +341,8 @@ fn a_held_workspace_delays_mutations_until_the_hold_ends() {
 }
 
 /// An install that merged changes of more directories than one window takes
-/// names each inode and each rebound name it made stale once, an inode before
-/// the names in it; a visitor that fails ends the walk with its own error.
+/// names each inode and each rebound name it made stale once, a directory
+/// after its names. A visitor that fails ends the walk with its own error.
 #[test]
 fn an_install_over_many_directories_names_all_it_made_stale() {
     tmp();
@@ -393,7 +393,7 @@ fn an_install_over_many_directories_names_all_it_made_stale() {
                         (before.is_some(), after.is_some()),
                         (name == "old", name == "new")
                     );
-                    assert!(inodes.contains(&parent), "{name} before its directory");
+                    assert!(!inodes.contains(&parent), "{name} after its directory");
                     entries.push((parent, name.to_owned()));
                 }
             }
@@ -403,9 +403,12 @@ fn an_install_over_many_directories_names_all_it_made_stale() {
     // Every directory and every removed file; nobody can have cached the new
     // files. In each directory the old name is gone and the new one there.
     assert_eq!((inodes.len(), removed), (2 * DIRECTORIES, DIRECTORIES));
-    assert!(inodes.windows(2).all(|pair| pair[0] < pair[1]));
+    inodes.sort_unstable();
+    inodes.dedup();
+    assert_eq!(inodes.len(), 2 * DIRECTORIES);
     assert_eq!(entries.len(), 2 * DIRECTORIES);
     for pair in entries.chunks(2) {
+        assert!(inodes.contains(&pair[0].0));
         assert_eq!(pair[0].0, pair[1].0);
         assert_eq!([&pair[0].1, &pair[1].1], ["new", "old"]);
     }

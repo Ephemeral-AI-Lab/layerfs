@@ -207,3 +207,57 @@ fn two_way_merges_under_readers() {
     }
     rig.finish();
 }
+
+/// A reader can be filling the listing while the second Commit installs
+/// the first writer's rename. Every scan started after the install sees
+/// the replacement, even on a warm directory.
+#[test]
+fn a_listing_in_flight_cannot_restore_the_names_before_a_merge() {
+    let rig = Rig::built("merged-listing", |path| {
+        fs::create_dir(path.join("names")).unwrap();
+        fs::write(path.join("names/0"), b"").unwrap();
+    });
+    let writer = rig.mount(1);
+    let reader = rig.mount(2);
+    let from = root(&writer).join("names");
+    let into = root(&reader).join("names");
+    let list = || {
+        fs::read_dir(&into)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let stop = AtomicBool::new(false);
+    assert_eq!(list(), ["0"]);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                let _ = list();
+                thread::yield_now();
+            }
+        });
+        let guard = Stop(&stop);
+        for round in 1..=16 {
+            let next = round.to_string();
+            fs::rename(from.join((round - 1).to_string()), from.join(&next)).unwrap();
+            fs::write(root(&reader).join("local"), &next).unwrap();
+            rig.commit(writer.token).unwrap();
+            let result = rig.commit(reader.token).unwrap();
+            assert!(matches!(
+                result.reply,
+                Reply::Committed {
+                    merged: Some(_),
+                    ..
+                }
+            ));
+            for _ in 0..3 {
+                assert_eq!(list(), [next.as_str()]);
+            }
+        }
+        drop(guard);
+        worker.join().unwrap();
+    });
+    rig.unmount(&writer);
+    rig.unmount(&reader);
+    rig.finish();
+}

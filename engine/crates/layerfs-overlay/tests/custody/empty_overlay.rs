@@ -661,3 +661,93 @@ fn point_reads_share_the_rows_of_the_current_view() {
     db.release_base_source(source).unwrap();
     db.close().unwrap();
 }
+
+#[test]
+fn cached_cookies_follow_the_directory_lookup_across_opens() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([8; 32]).unwrap();
+    let mount = db.create_cached_kernel_mount(1).unwrap();
+    let lookup = db.observe_kernel_visit(mount, 1, None, Some(b"dir"), |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(inode(2, InodeKind::Directory)),
+            value: (),
+        })
+    });
+    assert!(lookup.result.is_ok());
+    let open = |request| {
+        db.opendir_kernel_visit(mount, request, 2, |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(inode(2, InodeKind::Directory)),
+                value: (),
+            })
+        })
+        .directory_candidate
+        .unwrap()
+        .owner_id()
+    };
+    let close = |handle| db.close_kernel_directory(mount, 2, handle).unwrap();
+    let page = |handle, offset| {
+        let read = KernelDirectoryRead {
+            offset,
+            after: None,
+            attributes: false,
+            names: PAGE_ROWS,
+        };
+        db.read_kernel_directory_visit(mount, 2, handle, &read)
+            .unwrap()
+    };
+    let pages = || db.resources().unwrap().open.cookie_pages;
+    let first = open(100);
+    let offer = db.offer_kernel_cookies(&page(first, 0)).unwrap();
+    db.publish_kernel_cookies(&offer, &[b"a", b"b"]).unwrap();
+    let position = offer.first() + 1;
+    close(first);
+    assert_eq!(pages(), 1);
+    let second = open(101);
+    assert_eq!(
+        page(second, position).cursor().after_name(),
+        Some(&b"b"[..])
+    );
+    // Even with a reader left open, a changing directory retains only the
+    // one cached page and the current private reply of an overlapping scan.
+    for round in 0..512 {
+        let third = open(102 + round);
+        let current = page(third, 0);
+        assert!(!current.directory().caches_listing());
+        let offer = db.offer_kernel_cookies(&current).unwrap();
+        db.publish_kernel_cookies(&offer, &[round.to_string()])
+            .unwrap();
+        assert_eq!(pages(), 2);
+        close(third);
+        assert_eq!(pages(), 1);
+    }
+    assert_eq!(
+        page(second, position).cursor().after_name(),
+        Some(&b"b"[..])
+    );
+    let restart = db.offer_kernel_cookies(&page(second, 0)).unwrap();
+    assert!(restart.rewinds());
+    db.publish_kernel_cookies(&restart, &[b"d"]).unwrap();
+    assert_eq!(
+        page(second, position).cursor(),
+        &KernelDirectoryCursor::Rewound
+    );
+    assert_eq!(pages(), 1);
+    let next = db
+        .offer_kernel_cookies(&page(second, restart.first()))
+        .unwrap();
+    db.publish_kernel_cookies(&next, &[b"e"]).unwrap();
+    // Replaying the rewind must not detach the rest of the new listing.
+    assert!(db.publish_kernel_cookies(&restart, &[b"d"]).is_err());
+    assert_eq!(
+        page(second, next.first()).cursor().after_name(),
+        Some(&b"e"[..])
+    );
+    assert_eq!(pages(), 2);
+    close(second);
+    db.kernel_forget_owner(mount, 2, 1, None).unwrap();
+    assert_eq!(pages(), 0);
+    db.revoke_kernel_mount(mount).unwrap();
+    db.close().unwrap();
+}

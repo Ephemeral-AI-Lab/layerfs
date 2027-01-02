@@ -53,10 +53,25 @@ impl Overlay {
     ) -> OverlayResult<KernelDirectory> {
         self.kernel_parent(mount, serial)?;
         let owner = self.mint_owner()?;
+        // Only the first reader can fill or consume the inode cache. A
+        // second descriptor must not hold positions from that cache across
+        // a rewind, or repeated edits could pin every past listing.
+        let cookies = {
+            let state = self.open.borrow();
+            if mount.cache_directories && state.references(integer(serial)?).opens == 0 {
+                state
+                    .kernel_reference(mount.owner, serial)
+                    .ok_or(OverlayError::Stale)?
+                    .owner
+            } else {
+                owner
+            }
+        };
         let directory = KernelDirectory {
             mount,
             owner,
             serial,
+            cookies,
         };
         let request = u64::from_be_bytes(*request);
         {
@@ -69,14 +84,25 @@ impl Overlay {
             state
                 .directories
                 .insert(owner, request, held, "duplicate directory request")?;
-            state.open_cookies(owner)?;
+            if !directory.caches_listing() || !state.cookies.contains_key(&cookies) {
+                state.open_cookies(cookies)?;
+            }
         }
         self.file_ref(integer(serial)?, true)?;
         Ok(directory)
     }
+    /// The caller already fenced this exact open descriptor.
+    pub(super) fn held_directory(&self, handle: u64) -> OverlayResult<KernelDirectory> {
+        self.open
+            .borrow()
+            .directories
+            .get(handle)
+            .map(|(held, _)| held.directory)
+            .ok_or(OverlayError::Stale)
+    }
     /// RELEASEDIR in one visit: the fence reads the Workspace and checks the
     /// exact descriptor in memory. The handle and its references are released,
-    /// and its published replies detached. A closed Workspace still releases
+    /// and any private replies detached. A closed Workspace still releases
     /// its descriptors.
     pub fn close_kernel_directory(
         &self,
@@ -87,15 +113,11 @@ impl Overlay {
         self.atomic_cleanup(|| {
             let held = super::visit::Held::Directory(handle);
             let (_, _) = self.kernel_fence(mount, serial, held, false)?;
-            self.close_kernel_directory_inner(KernelDirectory {
-                mount,
-                owner: handle,
-                serial,
-            })?;
+            self.close_kernel_directory_inner(self.held_directory(handle)?)?;
             Ok(())
         })
     }
-    /// The caller fenced this exact open handle. Detach its cookie store as
+    /// The caller fenced this exact open handle. Detach any private store as
     /// one ownership transfer, so the caller can destroy arbitrarily many
     /// published pages after releasing the connection turn. No row sweep or
     /// terminal maintenance item runs here.
@@ -108,7 +130,9 @@ impl Overlay {
             let mut state = self.open.borrow_mut();
             let exact = |held: &crate::open::DirectoryState| held.directory == directory;
             state.directories.remove(owner, exact)?;
-            state.close_cookies(owner)?;
+            if !directory.caches_listing() {
+                state.close_cookies(owner)?;
+            }
         }
         self.file_ref(integer(directory.serial)?, false)
     }

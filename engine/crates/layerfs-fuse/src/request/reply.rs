@@ -156,7 +156,17 @@ impl ReadReply {
                         std::io::Error::other("successful kernel open has no handle"),
                     ))));
                 };
-                reply.opened(FileHandle(handle), open_flags());
+                let flags = if value.directory.is_some_and(|dir| dir.caches_listing()) {
+                    open_flags() | FopenFlags::FOPEN_CACHE_DIR
+                } else if directory && !shared.writeback {
+                    // An overlapping reader bypasses the inode cache, so it
+                    // would skip the kernel's change check at offset zero.
+                    // Drop the old pages for a reader resuming by position.
+                    FopenFlags::empty()
+                } else {
+                    open_flags()
+                };
+                reply.opened(FileHandle(handle), flags);
             }
             reply => {
                 let attributes = match shared.identity.attributes(&value.stat) {

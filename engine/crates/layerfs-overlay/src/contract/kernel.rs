@@ -7,6 +7,7 @@ pub struct KernelMount {
     pub(crate) engine: u64,
     pub(crate) owner: u64,
     pub(crate) root: u64,
+    pub(crate) cache_directories: bool,
 }
 impl KernelMount {
     pub const fn engine(self) -> u64 {

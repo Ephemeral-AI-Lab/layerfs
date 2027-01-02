@@ -7,6 +7,8 @@ pub struct KernelDirectory {
     pub(crate) mount: KernelMount,
     pub(crate) owner: u64,
     pub(crate) serial: u64,
+    /// The lookup owner for an inode-cached listing, else the handle.
+    pub(crate) cookies: u64,
 }
 impl KernelDirectory {
     pub const fn mount(self) -> KernelMount {
@@ -14,6 +16,10 @@ impl KernelDirectory {
     }
     pub const fn owner_id(self) -> u64 {
         self.owner
+    }
+    /// The kernel can replay this listing after the descriptor closes.
+    pub const fn caches_listing(self) -> bool {
+        self.cookies != self.owner
     }
     pub const fn serial(self) -> u64 {
         self.serial

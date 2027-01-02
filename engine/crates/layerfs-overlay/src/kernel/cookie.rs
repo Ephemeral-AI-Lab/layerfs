@@ -27,7 +27,7 @@ impl Overlay {
             let state = self.open.borrow();
             let store = state
                 .cookies
-                .get(&directory.owner)
+                .get(&directory.cookies)
                 .ok_or(OverlayError::Stale)?;
             let existing = store
                 .after
@@ -65,7 +65,8 @@ impl Overlay {
     /// whole on the row's key. Never replay it.
     ///
     /// A rewinding offer first raises the handle's floor to its range, also
-    /// when its reply accepted no name. On a handle that has a floor, every
+    /// when its reply accepted no name. A cached listing is replaced as a
+    /// whole. On a private handle that has a floor, every
     /// publication deletes at most `INLINE_PAGES` replies below it; what is
     /// left goes with a later publication or with the handle. An offer made
     /// before the floor passed its range is Stale and writes nothing.
@@ -103,9 +104,19 @@ impl Overlay {
             if offer.first < floor {
                 return Err(OverlayError::Stale);
             }
+            let key = directory.cookies;
             if offer.rewinds() {
+                if directory.caches_listing() && offer.first == floor {
+                    return Err(OverlayError::Invalid("duplicate directory cookie"));
+                }
                 floor = offer.first;
                 let mut state = self.open.borrow_mut();
+                // No other handle can consume the inode cache. Replacing
+                // the whole store detaches the previous listing in one job.
+                if directory.caches_listing() {
+                    state.close_cookies(key)?;
+                    state.open_cookies(key)?;
+                }
                 let (mut held, _) = state
                     .directories
                     .get(directory.owner)
@@ -113,16 +124,16 @@ impl Overlay {
                 held.floor = floor;
                 state.directories.update(directory.owner, held)?;
             }
-            if floor != 0 {
+            if !directory.caches_listing() && floor != 0 {
                 self.open
                     .borrow_mut()
-                    .retire_cookies(directory.owner, floor, INLINE_PAGES)?;
+                    .retire_cookies(key, floor, INLINE_PAGES)?;
             }
             if blob.is_empty() {
                 return Ok(());
             }
             self.open.borrow_mut().put_cookie(
-                directory.owner,
+                key,
                 offer.first,
                 crate::open::CookiePage {
                     after: offer.after.clone(),

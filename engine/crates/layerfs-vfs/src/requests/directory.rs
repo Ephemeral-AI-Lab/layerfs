@@ -301,7 +301,15 @@ impl DirectoryStream {
                 Ok(batch) => batch,
                 Err(error) => return Err(self.services.failed_base_read(error.into())),
             };
-            if !batch.entries.is_empty() {
+            // An empty cached directory still retires the positions from
+            // its previous listing. Publish only when no later window can
+            // contribute names to this reply.
+            let empty_rewind = batch.continuation.is_none()
+                && batch
+                    .publish
+                    .as_ref()
+                    .is_some_and(|offer| offer.rewinds() && offer.directory().caches_listing());
+            if !batch.entries.is_empty() || empty_rewind {
                 return Ok(Some(batch));
             }
             match batch.continuation {

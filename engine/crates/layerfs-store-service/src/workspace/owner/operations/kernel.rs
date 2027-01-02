@@ -26,6 +26,10 @@ impl OwnerClient {
     ) -> Result<layerfs_overlay::KernelMount, OwnerError> {
         self.serving(route, move |db| db.create_kernel_mount_named(root, names))
     }
+    /// An ordinary Linux FUSE mount shares listing positions across opens.
+    pub fn kernel_mount_cached(&self, route: Route, root: u64) -> Result<KernelMount, OwnerError> {
+        self.serving(route, move |db| db.create_cached_kernel_mount(root))
+    }
     pub fn kernel_close_file(
         &self,
         route: Route,

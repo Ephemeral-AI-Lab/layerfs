@@ -138,3 +138,71 @@ fn rewinddir_retires_the_positions_telldir_gave_before_it() {
     h.stop();
     f.cleanup();
 }
+
+/// Another open file description receives positions filled by the first
+/// reader. Once a writer and another scan have replaced the cached listing,
+/// the daemon must resume an old position by name, without duplicates.
+#[test]
+fn cached_positions_survive_release_and_a_concurrent_listing() {
+    let (f, h) = harness("-cached-position");
+    let ready = h.mount(2);
+    let directory = Path::new(&ready.directory).join("listed");
+    fs::create_dir(&directory).unwrap();
+    let mut wanted: Vec<_> = (0..NAMES).map(child).collect();
+    for name in &wanted {
+        fs::write(directory.join(std::ffi::OsStr::from_bytes(name)), b"").unwrap();
+    }
+    assert_eq!(Stream::open(&directory).rest(), wanted);
+    quiet(&h, ready.token);
+    let mut stream = Stream::open(&directory);
+    for name in &wanted[..100] {
+        assert_eq!(stream.next().unwrap().as_ref(), Some(name));
+    }
+    let position = stream.tell();
+    fs::rename(directory.join("n-0001"), directory.join("a-first")).unwrap();
+    fs::remove_file(directory.join("n-0101")).unwrap();
+    fs::write(directory.join("z-last"), b"").unwrap();
+    wanted.remove(101);
+    wanted.remove(1);
+    wanted.insert(0, b"a-first".to_vec());
+    wanted.push(b"z-last".to_vec());
+    assert_eq!(Stream::open(&directory).rest(), wanted);
+    stream.seek(position);
+    assert_eq!(stream.rest(), wanted[100..]);
+    stream.rewind();
+    assert_eq!(stream.rest(), wanted);
+    drop(stream);
+    quiet(&h, ready.token);
+    assert_eq!(h.mount_work(ready.token).terminal, 0);
+    unmounted(&h, &ready);
+    h.stop();
+    f.cleanup();
+}
+
+#[test]
+fn rewinding_an_empty_directory_retires_the_last_cached_name() {
+    let (f, h) = harness("-empty-rewind");
+    let ready = h.mount(2);
+    let directory = Path::new(&ready.directory).join("listed");
+    fs::create_dir(&directory).unwrap();
+    let pages = || h.engine_resources(ready.token).open.cookie_pages;
+    let initial = pages();
+    fs::write(directory.join("only"), b"").unwrap();
+    let mut stream = Stream::open(&directory);
+    assert_eq!(stream.next().unwrap().unwrap(), b"only");
+    let position = stream.tell();
+    assert_eq!(stream.next().unwrap(), None);
+    assert_eq!(pages(), initial + 1);
+    fs::remove_file(directory.join("only")).unwrap();
+    stream.rewind();
+    assert_eq!(stream.next().unwrap(), None);
+    assert_eq!(pages(), initial);
+    stream.seek(position);
+    assert_eq!(stream.next(), Err(Errno::EINVAL));
+    drop(stream);
+    quiet(&h, ready.token);
+    assert_eq!(h.mount_work(ready.token).terminal, 0);
+    unmounted(&h, &ready);
+    h.stop();
+    f.cleanup();
+}

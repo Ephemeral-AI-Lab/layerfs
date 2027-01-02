@@ -13,6 +13,19 @@ impl Overlay {
     /// With `names` (a writeback mount) the mount also records the kernel's
     /// names of the regular files it references (`names.rs`).
     pub fn create_kernel_mount_named(&self, root: u64, names: bool) -> OverlayResult<KernelMount> {
+        self.create_mount(root, names, false)
+    }
+    /// An ordinary Linux FUSE mount can replay a directory listing on
+    /// another descriptor. Keep its positions until the last FORGET.
+    pub fn create_cached_kernel_mount(&self, root: u64) -> OverlayResult<KernelMount> {
+        self.create_mount(root, false, true)
+    }
+    fn create_mount(
+        &self,
+        root: u64,
+        names: bool,
+        cache_directories: bool,
+    ) -> OverlayResult<KernelMount> {
         if root == 0 {
             return Err(OverlayError::Invalid("zero kernel root"));
         }
@@ -33,6 +46,7 @@ impl Overlay {
                 engine: self.identity,
                 owner,
                 root,
+                cache_directories,
             };
             self.open.borrow_mut().mount = Some((mount, false));
             if names {
@@ -268,16 +282,24 @@ impl Overlay {
         let mut state = self.open.borrow_mut();
         let held = state
             .kernel
-            .change(serial, |held| Ok((None, held.is_some())))?;
+            .change(serial, |held| Ok((None, held.map(|row| row.owner))))?;
         drop(state);
-        if held {
-            self.kernel_lookup_ended(serial)?;
+        if let Some(owner) = held {
+            self.kernel_lookup_ended(serial, owner)?;
         }
         Ok(())
     }
     /// The file's lookup row is gone: what it held goes, and the rest of the
     /// file too unless something else references it.
-    fn kernel_lookup_ended(&self, serial: u64) -> OverlayResult<()> {
+    fn kernel_lookup_ended(&self, serial: u64, owner: u64) -> OverlayResult<()> {
+        // A cached directory's cookie store is keyed by its lookup owner.
+        // The same undo and deferred disposal apply as on RELEASEDIR.
+        {
+            let mut open = self.open.borrow_mut();
+            if open.cookies.contains_key(&owner) {
+                open.close_cookies(owner)?;
+            }
+        }
         self.forget_kernel_names(serial);
         let serial = integer(serial)?;
         if self.open.borrow().custody.rows.contains_key(&serial) {
@@ -325,12 +347,12 @@ impl Overlay {
                     count,
                     folder,
                 };
-                Ok(((!ended).then_some(row), ended))
+                Ok(((!ended).then_some(row), ended.then_some(owner)))
             })?;
             drop(state);
             // The release changes no lifecycle, capture or base reader.
-            if ended {
-                self.kernel_lookup_ended(serial)?;
+            if let Some(owner) = ended {
+                self.kernel_lookup_ended(serial, owner)?;
             }
             Ok(())
         })
