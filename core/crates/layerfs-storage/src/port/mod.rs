@@ -1,9 +1,18 @@
 //! Bounded physical persistence contract.
 pub mod acquisition;
+mod backend;
 pub(crate) mod object_key;
 pub(crate) mod pack_read;
 mod persistence;
 mod spill;
+pub use backend::{
+    head_publish_allowed, validate_publication, verify_split_pack_record, AttemptBinding,
+    AttemptState, CatalogBackend, CatalogFence, CatalogPackLocation, CatalogPublication,
+    ConfirmedExternalPack, DisabledRetirement, DupCheckState, ExternalPackKey,
+    ExternalPackRetirement, ExternalPackStore, ExternalPackWrite, ExternalStoreId, OperationLookup,
+    PackCatalog, PackPlacement, RetirementFence, WholePackReclamationEstimate,
+    MAX_EXTERNAL_PACK_KEY_BYTES,
+};
 pub use object_key::ObjectKey;
 pub use pack_read::persisted::PersistedPack;
 pub use persistence::{

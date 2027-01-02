@@ -87,6 +87,13 @@ impl SqliteHandles {
 
 // Explicit creation/open, binding validation and read-only authority.
 impl SqliteHandles {
+    /// Rejects any external object-store endpoint on a SQLite Store before
+    /// credential lookup, network access or file mutation (#525).
+    pub fn reject_external_endpoint(
+        external_endpoint: Option<&str>,
+    ) -> Result<(), PersistenceError> {
+        PersistenceConfig::reject_sqlite_external_endpoint(external_endpoint)
+    }
     /// Creates a fresh combined Store, refusing existing files and unsupported engines.
     pub fn create(
         config: PersistenceConfig,

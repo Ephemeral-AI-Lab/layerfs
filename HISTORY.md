@@ -17,6 +17,8 @@ first:
 - YYYY-MM-DD (<issue/PR>): <concise summary of the new feature and where it lives>
 ```
 
+- 2027-01-02 (layerfs-project#525 / #1847): Unify storage backends behind `PackCatalog`, `ExternalPackStore`, `CatalogBackend` (with S2/S3 validation, `deadline`/`expected_total_len`, `DisabledRetirement`, and split-pack/attempt-binding/reclamation primitives), add Hybrid PostgreSQL schema 9 (`hybrid_v9.sql` + `PostgresHybridCatalog`, leaving SQLite Format 5 and Inline PostgreSQL Schema 8 intact), and add the unified database plugin layer with 13 `EngineFamily` paradigms, UDS Sidecar IPC (stdio launcher planned), shared `sanitize.rs`, and 10 integrated drivers (live local transports: `PostgresExtDriver::connect_live` via `Connector`, `RedisValkeyDriver` TCP RESP2 subset, UDS IPC; wire-exchange protocol drivers: LanceDB, Apache Druid, ClickHouse, DuckDB, Qdrant, Elasticsearch/OpenSearch, MySQL/TiDB, MongoDB; live cloud/DB clusters untested locally) in `core/crates/layerfs-storage/src/port/backend/` and `engine/crates/layerfs-persistence/src/{backend/postgresql/hybrid_schema.rs,plugin/}`.
+
 ---
 
 ## Archived root AGENTS.md (commit `4fd233cf2`)

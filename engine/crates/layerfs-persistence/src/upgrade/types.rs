@@ -4,8 +4,10 @@ use std::sync::atomic::AtomicBool;
 
 /// The SQLite format this build writes.
 pub const SQLITE_LATEST: i64 = 5;
-/// The PostgreSQL format this build writes.
+/// The inline PostgreSQL format this build writes.
 pub const POSTGRESQL_LATEST: i64 = 8;
+/// The Hybrid PostgreSQL (catalog + external immutable packs) schema version (#525).
+pub const POSTGRESQL_HYBRID_SCHEMA_VERSION: i64 = 9;
 /// The PostgreSQL formats only builds before LayerFS 2.0.0 wrote.
 pub const POSTGRESQL_BEFORE_2_0: RangeInclusive<i64> = 3..=5;
 /// The words every refusal of a Store written by a newer build carries

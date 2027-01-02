@@ -31,7 +31,9 @@ pub(crate) const SCHEMA: &str = concat!(
     include_str!("../../../sql/postgresql/schema/gc.sql")
 );
 /// Init's acquisition tables, created after [`SCHEMA`] in a new schema.
-const ACQUISITION: &str = include_str!("../../../sql/postgresql/schema/acquisition.sql");
+pub(crate) const ACQUISITION_SQL_TEXT: &str =
+    include_str!("../../../sql/postgresql/schema/acquisition.sql");
+const ACQUISITION: &str = ACQUISITION_SQL_TEXT;
 /// The acquisition tables, in name order.
 const ACQUISITION_TABLES: [&str; 3] = ["init_entry", "init_host_file", "init_operation"];
 /// The engine-scoped schema version in `store_policy` and `history_meta`.
@@ -77,6 +79,8 @@ const PRE_OBJECT_ID_UNIQUE_VERSION: i64 = 6;
 /// The schema version refused by name since #1417: 2.0's layout before
 /// [`SCHEMA_VERSION`] 8 dropped the redundant `object_location_prefix` index.
 const PRE_PREFIX_DROP_VERSION: i64 = 7;
+/// Hybrid PostgreSQL Store schema version (#525), refused by name on inline opens.
+pub(crate) const HYBRID_SCHEMA_VERSION: i64 = 9;
 /// Every table of one Store schema, in name order.
 pub(crate) const TABLES: [&str; 27] = [
     "absorbed",
@@ -420,6 +424,9 @@ fn refuse_pre_2_0(row: &SimpleQueryRow, at: usize) -> Result<(), BackendError> {
         }
         (Ok(PRE_PREFIX_DROP_VERSION), _) | (_, Ok(PRE_PREFIX_DROP_VERSION)) => {
             Err(BackendError::PostgresSchema7)
+        }
+        (Ok(HYBRID_SCHEMA_VERSION), _) | (_, Ok(HYBRID_SCHEMA_VERSION)) => {
+            Err(BackendError::PostgresSchema9Hybrid)
         }
         _ => Ok(()),
     }

@@ -57,6 +57,12 @@ pub enum BackendError {
     /// kept the 8-byte-prefix index beside its unique id key: refused at
     /// open; only `store upgrade` converts it (#1417).
     PostgresSchema7,
+    /// A Hybrid PostgreSQL Store of schema version 9 (catalog + external packs):
+    /// refused by name when opened through an inline schema-8 handle (#525).
+    PostgresSchema9Hybrid,
+    /// An inline PostgreSQL Store of schema version 8: refused by name when
+    /// opened through a Hybrid schema-9 handle (#525).
+    PostgresSchema8Inline,
     /// Stored SQLite layout is not implemented; this is not a corruption verdict.
     UnsupportedSchemaVersion(i64),
     /// A transaction- or statement-pooling PostgreSQL proxy cannot hold
@@ -190,6 +196,14 @@ not opened by this release; upgrade it in place with `layerfs store upgrade <sto
 pub(crate) const POSTGRES_SCHEMA_7: &str =
     "PostgreSQL Store schema version 7 (before the redundant object_location prefix index was dropped): \
 not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+/// The refusal an inline schema-8 open returns for a Hybrid schema-9 Store (#525).
+pub(crate) const POSTGRES_SCHEMA_9_HYBRID: &str =
+    "PostgreSQL Store schema version 9 is a Hybrid external-pack Store (#525); \
+open it with Hybrid external pack configuration instead of inline schema 8";
+/// The refusal a Hybrid schema-9 open returns for an inline schema-8 Store (#525).
+pub(crate) const POSTGRES_SCHEMA_8_INLINE: &str =
+    "PostgreSQL Store schema version 8 is an inline Store; \
+open it inline (no in-place conversion to Hybrid schema 9)";
 /// The refusals of a Store of an older schema version that this release
 /// does not open: [`upgradable_store`] tells which `store upgrade` converts.
 const OUTDATED: [&str; 9] = [
@@ -269,6 +283,12 @@ impl From<BackendError> for layerfs_storage::port::PersistenceError {
             BackendError::PostgresSchema7 => Self::Refused {
                 status: POSTGRES_SCHEMA_7.to_owned(),
             },
+            BackendError::PostgresSchema9Hybrid => Self::Refused {
+                status: POSTGRES_SCHEMA_9_HYBRID.to_owned(),
+            },
+            BackendError::PostgresSchema8Inline => Self::Refused {
+                status: POSTGRES_SCHEMA_8_INLINE.to_owned(),
+            },
             BackendError::UnsupportedSchemaVersion(version) => Self::Refused {
                 status: format!("unsupported SQLite Store schema version {version}; supported versions are 96/97/98 and 102/103/104; no migration performed"),
             },
@@ -324,6 +344,8 @@ impl From<BackendError> for layerfs_history::HistoryError {
             BackendError::PostgresSchema5 => Self::Integrity(POSTGRES_SCHEMA_5),
             BackendError::PostgresSchema6 => Self::Integrity(POSTGRES_SCHEMA_6),
             BackendError::PostgresSchema7 => Self::Integrity(POSTGRES_SCHEMA_7),
+            BackendError::PostgresSchema9Hybrid => Self::Unsupported(POSTGRES_SCHEMA_9_HYBRID),
+            BackendError::PostgresSchema8Inline => Self::Unsupported(POSTGRES_SCHEMA_8_INLINE),
             BackendError::UnsupportedSchemaVersion(_) => {
                 Self::Unsupported("SQLite Store schema version")
             }
