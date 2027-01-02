@@ -1,5 +1,5 @@
-//! Literal search for `file.grep`: the standard library's substring search over
-//! a whole text part, with line numbers counted across the gaps and line
+//! Literal search for `file.grep`: a vector substring search over a whole
+//! text part, with line numbers counted across the gaps and line
 //! bounds found only around a match. A call scans each content once.
 use super::window::{self, after_last_newline, newlines, Line, Open};
 use layerfs_content::merge::{Rule, Rules};
@@ -7,7 +7,6 @@ use layerfs_content::{
     file::FileView, filesystem::tree::entries::EntryFacts, AuthenticatedObjects, ObjectId,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::collections::HashMap;
 
 /// Which paths a search reads and how it matches: each glob in the rules
 /// syntax matches a path or one of its folders (`node_modules` leaves out
@@ -222,17 +221,20 @@ pub fn matches_bounded_from(
     budget: u64,
     mut visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
 ) -> Result<window::Scan, SdkRefusal> {
-    let folded = fold.then(|| pattern.to_ascii_lowercase());
-    let pattern = folded.as_deref().unwrap_or(pattern);
-    let never = pattern.as_bytes()[..pattern.len() - 1].contains(&b'\n');
+    let needle = pattern.as_bytes();
+    let never = needle[..needle.len() - 1].contains(&b'\n');
     // The open line's last bytes, for a match that crosses into the next part.
-    let keep = pattern.len() - 1;
-    let (mut open, mut matched, mut tail, mut stopped) =
-        (Open::from_line(start_line), false, String::new(), false);
+    let keep = needle.len() - 1;
+    let finder = super::bytes_scan::AnyFinder::new(needle, fold);
+    let (mut open, mut matched, mut tail, mut seam, mut stopped) = (
+        Open::from_line(start_line),
+        false,
+        String::new(),
+        Vec::new(),
+        false,
+    );
     let mut offset = start_offset;
     let scan = window::texts_bounded_from(reader, entry, view, start_offset, budget, |text| {
-        let lowered = fold.then(|| text.to_ascii_lowercase());
-        let hay = lowered.as_deref().unwrap_or(text);
         let bytes = text.as_bytes();
         let chunk_start = offset;
         offset += bytes.len() as u64;
@@ -241,20 +243,20 @@ pub fn matches_bounded_from(
             return Ok(true);
         }
         if !matched && !tail.is_empty() {
-            let line = bytes
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |i| i + 1);
+            let line = super::bytes_scan::find_byte(b'\n', bytes).map_or(bytes.len(), |i| i + 1);
             let mut reach = line.min(keep);
             while !text.is_char_boundary(reach) {
                 reach += 1;
             }
-            matched = format!("{tail}{}", &hay[..reach]).contains(pattern);
+            seam.clear();
+            seam.extend_from_slice(tail.as_bytes());
+            seam.extend_from_slice(&bytes[..reach]);
+            matched = finder.find(&seam).is_some();
         }
         let mut at = 0;
         loop {
             if matched {
-                let Some(i) = text[at..].find('\n') else {
+                let Some(i) = super::bytes_scan::find_byte(b'\n', &bytes[at..]) else {
                     open.take(&bytes[at..], prefix);
                     return Ok(true);
                 };
@@ -268,7 +270,7 @@ pub fn matches_bounded_from(
                 tail.clear();
                 continue;
             }
-            let found = hay[at..].find(pattern).map(|i| at + i);
+            let found = finder.find(&bytes[at..]).map(|i| at + i);
             let end = found.unwrap_or(bytes.len());
             let gap = &bytes[at..end];
             let begin = match after_last_newline(gap) {
@@ -285,7 +287,7 @@ pub fn matches_bounded_from(
                 (matched, at) = (true, found);
                 continue;
             }
-            let part = &hay[begin..];
+            let part = &text[begin..];
             let mut cut = part.len().saturating_sub(keep);
             while !part.is_char_boundary(cut) {
                 cut -= 1;
@@ -323,7 +325,7 @@ const ENTRY: usize = 64;
 /// give the same lines, so the second and later are answered from the first.
 #[derive(Default)]
 pub struct Reuse {
-    found: HashMap<ObjectId, Found>,
+    found: std::collections::HashMap<ObjectId, Found>,
     spent: usize,
 }
 

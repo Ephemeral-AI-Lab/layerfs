@@ -280,8 +280,172 @@ fn a_search_of_whole_texts_answers_as_one_of_their_lines() {
             false => line.contains(*pattern),
         };
         let left = left_out(&views, &fields, &matched);
-        assert_eq!(left > 0, pattern.len() <= 256, "{fields:?}");
+        // Whole::Fixed / Whole::FixedFold lift the old 256 B regex cliff (H002/H005).
+        assert!(left > 0, "{fields:?}");
         check(&fixture, fields, &matched);
     }
+    fixture.cleanup();
+}
+
+#[test]
+fn fixed_summary_and_over_256_byte_literal_keep_exact_mode_and_matches() {
+    let long_literal = format!("LONG_FIXED_549_{}", "xYz123_".repeat(42));
+    assert!(long_literal.len() > 256);
+    let fixture = Fixture::new("sdk-grep-fixed-summary-long", |source| {
+        fs::write(
+            source.join("a.txt"),
+            format!("head\n{long_literal}\ntail\n"),
+        )
+        .unwrap();
+        fs::write(source.join("b.txt"), "foo\nFOO\nbar\n").unwrap();
+        2
+    });
+    let count = grep(
+        &fixture,
+        &[
+            ("pattern", SdkValue::text("foo")),
+            ("fixed", SdkValue::Bool(true)),
+            ("ignoreCase", SdkValue::Bool(true)),
+            ("count", SdkValue::Bool(true)),
+        ],
+    );
+    let count_rows: Vec<(String, i64)> = support::items(&count)
+        .iter()
+        .map(|item| {
+            (
+                item.get_text("path").unwrap().to_owned(),
+                item.get_int("count").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(count_rows, vec![("/b.txt".to_owned(), 2)]);
+
+    let files = grep(
+        &fixture,
+        &[
+            ("pattern", SdkValue::text("foo")),
+            ("fixed", SdkValue::Bool(true)),
+            ("filesOnly", SdkValue::Bool(true)),
+        ],
+    );
+    assert_eq!(support::paths(&files), vec!["/b.txt"]);
+
+    for fold in [false, true] {
+        let needle = if fold {
+            long_literal.to_ascii_lowercase()
+        } else {
+            long_literal.clone()
+        };
+        let reply = grep(
+            &fixture,
+            &[
+                ("pattern", SdkValue::text(&needle)),
+                ("fixed", SdkValue::Bool(true)),
+                ("ignoreCase", SdkValue::Bool(fold)),
+            ],
+        );
+        let hits: Vec<String> = support::items(&reply)
+            .iter()
+            .map(|item| item.get_text("path").unwrap().to_owned())
+            .collect();
+        assert_eq!(hits, vec!["/a.txt".to_owned()], "fold={fold}");
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn multi_chunk_seam_and_long_fixed_context_pagination_match_exact() {
+    let seam_needle = format!("{}b", "a".repeat(60_000));
+    let lead_pad = "x".repeat(262_144 - 30_000 - 1);
+    let long_literal = format!("LONG_FIXED_549_{}", "xYz123_".repeat(42));
+    let fixture = Fixture::new("sdk-grep-seam-and-context", |source| {
+        fs::write(
+            source.join("seam.txt"),
+            format!("{lead_pad}\n{seam_needle}\n{}\n", "z".repeat(16_384)),
+        )
+        .unwrap();
+        fs::write(
+            source.join("ctx.txt"),
+            format!("pre1\n{long_literal} one\nmid\npre2\n{long_literal} two\npost2\n"),
+        )
+        .unwrap();
+        2
+    });
+    // Repetitive 60 KiB literal straddling the 256 KiB chunk boundary must match in linear time.
+    let seam_reply = grep(
+        &fixture,
+        &[
+            ("pattern", SdkValue::text(&seam_needle)),
+            ("fixed", SdkValue::Bool(true)),
+        ],
+    );
+    let seam_hits: Vec<(String, i64)> = support::items(&seam_reply)
+        .iter()
+        .map(|item| {
+            (
+                item.get_text("path").unwrap().to_owned(),
+                item.get_int("line").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(seam_hits, vec![("/seam.txt".to_owned(), 2)]);
+
+    // Context lines + nextResume pagination on a >256 B fixed literal.
+    let mut lines = Vec::new();
+    let mut cursor: Option<SdkValue> = None;
+    loop {
+        let mut args = vec![
+            ("pattern", SdkValue::text(&long_literal)),
+            ("fixed", SdkValue::Bool(true)),
+            ("before", SdkValue::Int(1)),
+            ("after", SdkValue::Int(1)),
+            ("limit", SdkValue::Int(1)),
+        ];
+        if let Some(resume) = &cursor {
+            if let Some(p) = resume.get_text("path") {
+                args.push(("afterPath", SdkValue::text(p)));
+            }
+            if let Some(r) = resume.get_text("root") {
+                args.push(("afterRoot", SdkValue::text(r)));
+            }
+            if let Some(off) = resume.get_int("offset") {
+                args.push(("afterOffset", SdkValue::Int(off)));
+            }
+            if let Some(ln) = resume.get_int("line") {
+                args.push(("afterLine", SdkValue::Int(ln)));
+            }
+            if let Some(f) = resume.get_int("following") {
+                args.push(("afterFollowing", SdkValue::Int(f)));
+            }
+            if let Some(proof) = resume.get_text("proof") {
+                args.push(("afterProof", SdkValue::text(proof)));
+            }
+            if resume.get_bool("done") {
+                args.push(("afterDone", SdkValue::Bool(true)));
+            }
+            if let Some(s) = resume.get_int("skipped") {
+                args.push(("afterSkipped", SdkValue::Int(s)));
+            }
+        }
+        let page = grep(&fixture, &args);
+        for item in support::items(&page) {
+            lines.push((item.get_int("line").unwrap(), item.get_bool("context")));
+        }
+        match page.get("nextResume") {
+            Some(SdkValue::Map(_)) => cursor = page.get("nextResume").cloned(),
+            _ => break,
+        }
+    }
+    assert_eq!(
+        lines,
+        vec![
+            (1, true),
+            (2, false),
+            (3, true),
+            (4, true),
+            (5, false),
+            (6, true),
+        ]
+    );
     fixture.cleanup();
 }

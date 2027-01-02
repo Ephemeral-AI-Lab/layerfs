@@ -66,12 +66,12 @@ impl Open {
 
 /// LF bytes in `bytes`, counted over the whole slice at once.
 pub(super) fn newlines(bytes: &[u8]) -> u64 {
-    bytes.iter().filter(|&&byte| byte == b'\n').count() as u64
+    super::bytes_scan::count_byte(b'\n', bytes) as u64
 }
 
 /// The position just after the last LF in `bytes`, if any.
 pub(super) fn after_last_newline(bytes: &[u8]) -> Option<usize> {
-    bytes.iter().rposition(|&byte| byte == b'\n').map(|i| i + 1)
+    super::bytes_scan::rfind_byte(b'\n', bytes).map(|i| i + 1)
 }
 
 /// The position after the `count`th LF in `bytes`, or `None` with the LFs it
@@ -289,12 +289,7 @@ impl std::io::Write for Feed<'_> {
 fn checked(bytes: &[u8], from: u64, size: u64, last: bool) -> (&str, bool) {
     let window = |at: usize| (from + at as u64) / WINDOW;
     let start = |w: u64| (w * WINDOW).saturating_sub(from) as usize;
-    // `contains` searches a whole slice at once; most text has no NUL.
-    let mut bad = bytes
-        .contains(&0)
-        .then(|| bytes.iter().position(|&byte| byte == 0))
-        .flatten()
-        .map(window);
+    let mut bad = super::bytes_scan::find_byte(0, bytes).map(window);
     let (text, valid) = match std::str::from_utf8(bytes) {
         Ok(text) => (Some(text), bytes.len()),
         Err(error) => {
@@ -328,17 +323,16 @@ fn checked(bytes: &[u8], from: u64, size: u64, last: bool) -> (&str, bool) {
     // The text stops at a character boundary; what lies past it up to the
     // failing window holds no LF, so no reported line is lost.
     let text = match text {
+        Some(text) if end == bytes.len() => text,
         Some(text) => {
-            let mut end = end;
-            while !text.is_char_boundary(end) {
-                end -= 1;
+            let mut cut = end;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
             }
-            &text[..end]
+            &text[..cut]
         }
-        None => match std::str::from_utf8(&bytes[..end]) {
-            Ok(text) => text,
-            Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default(),
-        },
+        None => std::str::from_utf8(&bytes[..end])
+            .unwrap_or_else(|e| std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default()),
     };
     (text, bad.is_some())
 }
@@ -407,6 +401,44 @@ pub(super) fn lines_in_from(
     budget: u64,
     mut visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
 ) -> Result<Scan, SdkRefusal> {
+    lines_in_from_borrowed(
+        reader,
+        entry,
+        view,
+        start_offset,
+        start_line,
+        prefix,
+        from,
+        budget,
+        |n, text, bytes, end_offset, truncated| {
+            visit(
+                n,
+                Line {
+                    text: text.to_owned(),
+                    bytes: bytes as u64,
+                    end_offset,
+                    truncated,
+                    matched: true,
+                },
+            )
+        },
+    )
+}
+
+/// Scans lines borrowing whole-chunk lines directly from `text` and reusing
+/// `Open::head` across cross-chunk lines instead of allocating per line.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lines_in_from_borrowed(
+    reader: &dyn AuthenticatedObjects,
+    entry: &EntryFacts,
+    view: Option<FileView>,
+    start_offset: u64,
+    start_line: u64,
+    prefix: usize,
+    from: u64,
+    budget: u64,
+    mut visit: impl FnMut(u64, &str, usize, u64, bool) -> Result<bool, SdkRefusal>,
+) -> Result<Scan, SdkRefusal> {
     let (mut open, mut stopped, mut offset) = (Open::from_line(start_line), false, start_offset);
     let scan = texts_bounded_from(reader, entry, view, start_offset, budget, |text| {
         let bytes = text.as_bytes();
@@ -427,11 +459,37 @@ pub(super) fn lines_in_from(
                 }
                 continue;
             }
-            match text[at..].find('\n') {
+            match super::bytes_scan::find_byte(b'\n', &bytes[at..]) {
                 Some(i) => {
-                    open.take(&bytes[at..at + i + 1], prefix);
+                    let full_len;
+                    let keep;
                     let end_offset = chunk_start + (at + i + 1) as u64;
-                    if !visit(open.number, open.finish(true, end_offset))? {
+                    if open.length == 0 {
+                        full_len = i + 1;
+                        let mut valid = full_len.min(prefix);
+                        while !text.is_char_boundary(at + valid) {
+                            valid -= 1;
+                        }
+                        keep = visit(
+                            open.number,
+                            &text[at..at + valid],
+                            full_len,
+                            end_offset,
+                            valid < full_len,
+                        )?;
+                    } else {
+                        open.take(&bytes[at..at + i + 1], prefix);
+                        full_len = open.length;
+                        let end = match std::str::from_utf8(&open.head) {
+                            Ok(_) => open.head.len(),
+                            Err(e) => e.valid_up_to(),
+                        };
+                        let shown =
+                            std::str::from_utf8(&open.head[..end]).expect("validated prefix");
+                        keep = visit(open.number, shown, full_len, end_offset, end < full_len)?;
+                        open.clear();
+                    }
+                    if !keep {
                         stopped = true;
                         return Ok(false);
                     }
@@ -448,10 +506,20 @@ pub(super) fn lines_in_from(
     })
     .map_err(without_scan_detail)?;
     if !stopped && open.length > 0 {
-        let number = open.number;
-        let mut line = open.finish(true, offset);
-        line.truncated |= scan.exhausted;
-        visit(number, line)?;
+        let full_len = open.length;
+        let end = match std::str::from_utf8(&open.head) {
+            Ok(_) => open.head.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        let shown = std::str::from_utf8(&open.head[..end]).expect("validated prefix");
+        visit(
+            open.number,
+            shown,
+            full_len,
+            offset,
+            (end < full_len) | scan.exhausted,
+        )?;
+        open.clear();
     }
     Ok(scan)
 }

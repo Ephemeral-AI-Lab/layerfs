@@ -1,3 +1,4 @@
+mod bytes_scan;
 mod glob_patterns;
 mod grep_lines;
 mod grep_reads;
