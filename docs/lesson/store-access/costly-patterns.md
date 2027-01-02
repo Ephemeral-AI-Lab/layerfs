@@ -206,7 +206,7 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
   `engine/crates/layerfs-project/src/import/run.rs`) reads each file's root alone,
   hidden until the 4,096-entry locator cache overflows. A directory of 512+ entries
   was placed, until layerfs-project#544, by `place_children` (`postgresql/acquisition/writes.rs`
-  in `layerfs-persistence`): per child, `INSERT init_host_file`, then `UPDATE init_entry`.
+  in `layerfs-persistence`, deleted with it): per child, `INSERT init_host_file`, then `UPDATE init_entry`.
 - **Cost seen.** 1k files in one directory: 2,246 trips (229–286 in ten); 10k in
   one: 31,041, ~3 trips a file. `logical_size`: no locates at 1k files, 10,142 at
   10k (measured, [#818 counts](https://github.com/Ephemeral-AI-Lab/layerfs/issues/818#issuecomment-7203068532)).

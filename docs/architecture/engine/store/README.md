@@ -18,10 +18,10 @@ The one global Store: every project's history and immutable objects in one SQLit
 ```text
  StoreSelection --open--> Handles
                             |
-     +----------------------+----------------------+
-     v                      v                      v
- storage                 history                acquisition (Init)
- StorageProvider /       HistoryProvider        working tables
+     +----------------------+
+     v                      v
+ storage                 history
+ StorageProvider /       HistoryProvider
  PostgresStorage         (core HistoryCatalog)
  (core PackPersistence)     |
  metadata/ objects/         |
@@ -63,7 +63,7 @@ A resumed run uses the same receipt builder as a new run.
 | What one Store holds | Every project (LayerStack), its Layers, Branches and Commits, and every pack, object location, inode value block and binding hint block they reach. Nothing converts a Store from one kind to the other. | [`history.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/history.sql), [`metadata.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/metadata.sql), [`store.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/schema/store.sql) |
 | Selection | `StoreSelection` is `Sqlite(PersistenceConfig)` or `Postgres(PostgresSelection)`; both engines are always built. | [`selection.rs`](../../../../engine/crates/layerfs-persistence/src/config/selection.rs), [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs) |
 | Open | `Handles::open_writable` / `open_read_only` with a binding key and a nonzero cursor key; the open checks the table set, binding, catalog id and recorded schema. A read-only open refuses every write before `BEGIN`. | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`postgresql.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql.rs) |
-| Handles | `storage` (pack publication, reads, allocation), `history` (`HistoryProvider`) and `acquisition` (Init's working tables) share one session: one connection and one admission queue. | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
+| Handles | `storage` (pack publication, reads, allocation) and `history` (`HistoryProvider`) share one session: one connection and one admission queue. | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
 | File-only operations | `Handles::file` gives `StoreFile` for SQLite (`snapshot`, `heads_digest`, idle `checkpoint`); `None` for PostgreSQL. | [`selection.rs`](../../../../engine/crates/layerfs-persistence/src/config/selection.rs) |
 | Close | `Handles::close` closes admission; queued and later calls fail `Closed`. | [`admission.rs`](../../../../engine/crates/layerfs-persistence/src/backend/admission.rs) |
 | History catalog | `HistoryProvider` implements the core `HistoryCatalog`; each call is one transaction (`run(false, ..)` to read, `run(true, ..)` to write; the two lookup aids with no lane row on PostgreSQL) on either engine. | [`catalog.rs`](../../../../engine/crates/layerfs-persistence/src/history/catalog.rs), [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/history/statement/transaction.rs) |
@@ -276,7 +276,7 @@ Source: [`error.rs`](../../../../engine/crates/layerfs-persistence/src/backend/e
 | [`postgresql_session_keys.rs`](../../../../engine/crates/layerfs-persistence/tests/standalone/postgresql_session_keys.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_session_keys` | a PostgreSQL server; prints `NOT_RUN` without the variable | A registration on a Store that moved to a later generation is `StaleStore` and leaves no advisory key held ([PostgreSQL: Session](postgresql.md#session)) |
 | [`compact.rs`](../../../../engine/crates/layerfs-persistence/tests/sqlite_compact/compact.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test sqlite_compact a_rebuild_collects_a_deleted_project` | macOS, Linux | A rebuild takes a deleted project out whole, with its logical bytes, and leaves the other project as it was |
 | [`binding_hint_blocks.rs`](../../../../engine/crates/layerfs-persistence/tests/metadata/binding_hint_blocks.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test metadata binding_hint_blocks` | macOS, Linux | Hints merge across blocks without repeats |
-| [`acquisition.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/acquisition.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_acquisition` | a PostgreSQL server; prints `NOT_RUN` without the variable | Creating a PostgreSQL Store, refusing a second create, and Init's acquisition over it |
+| [`create.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/create.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql create` | a PostgreSQL server; prints `NOT_RUN` without the variable | Creating a PostgreSQL Store, refusing a second create, and opening it by its binding only |
 
 The commands above assume the test environment in [Testing](testing.md): `TMPDIR` and
 `CARGO_TARGET_DIR` on ext4, xfs or btrfs (apfs or hfs on macOS).
@@ -287,8 +287,8 @@ and refuses anything else before cargo starts.
 
 | Page | What it covers |
 | --- | --- |
-| [SQLite](sqlite.md) | The SQLite backend: schema, sessions, lane, profile, checkpoints, seal, snapshot, heads, acquisition and the former merge tables. |
-| [PostgreSQL](postgresql.md) | The PostgreSQL backend: schema, open checks and authority, connections, transactions, publication, acquisition, access and status. |
+| [SQLite](sqlite.md) | The SQLite backend: schema, sessions, lane, profile, checkpoints, seal, snapshot, heads, the import tables and the former merge tables. |
+| [PostgreSQL](postgresql.md) | The PostgreSQL backend: schema, open checks and authority, connections, transactions, publication, the import tables, access and status. |
 | [Diagnostics](diagnostics.md) | Read-only Store audits: observations, the SQLite and PostgreSQL audits, table coverage and the structural fallback. |
 | [Testing](testing.md) | The filesystem the Store suites need, the harness that enforces it, and the PostgreSQL test server. |
 

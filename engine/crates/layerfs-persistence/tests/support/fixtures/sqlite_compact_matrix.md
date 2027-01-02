@@ -14,7 +14,7 @@
   and T-G60 extended them to mark, copy, verify and rename, so
   `sqlite_compact_crash` now has 23 crash tests (9 real-process SIGKILL arms and the
   child placeholder), not the 13-test T12.3c snapshot; the binary also runs one
-  lifecycle guard (`unfinished_init_or_merge_rows_refuse_compaction`), which
+  lifecycle guard (`unfinished_merge_rows_refuse_compaction_and_import_rows_do_not`), which
   is not a crash arm. Those arms still kill a
   re-executed test child, so T-G65 added
   `api/crates/layerfs-cli/tests/store_process/compact_kill.rs`: 8 SIGKILL

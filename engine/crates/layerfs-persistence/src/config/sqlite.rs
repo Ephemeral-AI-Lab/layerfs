@@ -2,7 +2,7 @@
 //! creation/open with binding validation, and the consuming seal handoff.
 use crate::{
     backend::{error::BackendError, sqlite::lifecycle::identity::FileIdentity, Session},
-    AcquisitionProvider, Committer, ConnectionProfile, HistoryProvider, PersistenceConfig, SqlWork,
+    Committer, ConnectionProfile, HistoryProvider, PersistenceConfig, SqlWork,
     SqlitePersistenceProfile, StorageProvider,
 };
 use layerfs_history::{CatalogId, HistoryCatalogConfig};
@@ -10,7 +10,7 @@ use layerfs_storage::port::PersistenceError;
 use layerfs_storage::StoragePolicy;
 use std::{
     fs::OpenOptions,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
 /// Store composition with no service bootstrap or implicit authority creation.
@@ -19,26 +19,8 @@ pub struct SqliteHandles {
     pub storage: Arc<StorageProvider>,
     /// History authority validated at explicit open.
     pub history: HistoryProvider,
-    /// Initial-acquisition working state over the same session. Every unit is
-    /// refused unless the Store was created with the acquisition tables.
-    pub acquisition: AcquisitionProvider,
 }
 impl SqliteHandles {
-    /// Reclaims at most `pages` free SQLite pages in one short atomic job.
-    ///
-    /// New Stores with acquisition tables support this operation. Existing
-    /// Stores with auto-vacuum disabled are refused without migration. The
-    /// budget must be in `1..=RECLAMATION_PAGE_LIMIT`. A caller may continue
-    /// acknowledged jobs while debt remains, releasing the writer between
-    /// jobs; a refused or uncertain attempt is never replayed automatically.
-    /// This host Init maintenance is unavailable through daemon Store ports.
-    /// Final seal accounts for the WAL separately within caller timing.
-    pub fn reclaim_space(&self, pages: u32) -> Result<crate::SpaceReclamation, PersistenceError> {
-        self.storage
-            .session
-            .reclaim_space(pages)
-            .map_err(Into::into)
-    }
     /// Closes this session's admission: every call queued for, or later
     /// asking for, the connection fails `Closed` (Storage: `Refused`
     /// "Closed"; history: `OwnershipUnavailable`) without attempting SQL.
@@ -118,10 +100,8 @@ impl SqliteHandles {
             config.sqlite_acquisition,
         )?);
         session.initialize(policy, history, catalog_id)?;
-        let directory = config.path.parent().map(Path::to_path_buf);
         Ok(Self::validated(
             session,
-            directory,
             &history.binding_key,
             history.cursor_key,
         )?)
@@ -174,12 +154,7 @@ impl SqliteHandles {
         nowait: bool,
     ) -> Result<Self, PersistenceError> {
         let session = Arc::new(Session::connect_diagnostic(path, nowait)?);
-        Ok(Self::validated(
-            session,
-            path.parent().map(std::path::Path::to_path_buf),
-            binding,
-            cursor_key,
-        )?)
+        Ok(Self::validated(session, binding, cursor_key)?)
     }
     /// Whether the sqlite Store at `path` records the identity `binding`,
     /// read without validating its schema (diagnosis only).
@@ -198,7 +173,6 @@ impl SqliteHandles {
         writable: bool,
         expected: Option<FileIdentity>,
     ) -> Result<Self, BackendError> {
-        let directory = config.path.parent().map(Path::to_path_buf);
         let session = Arc::new(match expected {
             Some(identity) => Session::connect_pinned_writer(
                 &config.path,
@@ -238,7 +212,7 @@ impl SqliteHandles {
             session.add_kept_node()?;
             session.add_position_state()?;
         }
-        let handles = Self::validated(session, directory, binding, cursor_key)?;
+        let handles = Self::validated(session, binding, cursor_key)?;
         if writable {
             crate::backend::sqlite::merge_records::sweep(&handles.storage.session)?;
         }
@@ -246,7 +220,6 @@ impl SqliteHandles {
     }
     fn validated(
         session: Arc<Session>,
-        directory: Option<PathBuf>,
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, BackendError> {
@@ -260,7 +233,6 @@ impl SqliteHandles {
         });
         Ok(Self {
             storage,
-            acquisition: AcquisitionProvider::new(session.clone(), directory),
             history: HistoryProvider {
                 sqlite_writer: None,
                 engine: crate::backend::Engine::Sqlite(session),
@@ -390,13 +362,8 @@ impl SqliteHandles {
     /// allocation kept: the filesystem refuses the release before moving
     /// anything.
     pub fn seal(self) -> Result<SealedStore, PersistenceError> {
-        let Self {
-            storage,
-            history,
-            acquisition,
-        } = self;
+        let Self { storage, history } = self;
         drop(history);
-        drop(acquisition);
         let storage = Arc::try_unwrap(storage).map_err(|_| PersistenceError::Busy)?;
         let session = Arc::try_unwrap(storage.session).map_err(|_| PersistenceError::Busy)?;
         session.seal()

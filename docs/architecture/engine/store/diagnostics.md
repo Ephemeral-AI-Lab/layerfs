@@ -203,7 +203,8 @@ The first cancellation stops new windows and interrupts the owner's SQL and each
 | `layer_lineage`, `commit_lineage`, `absorbed`, `reach` | Rebuilt independently from first parents; saved run labels validated, never invented; exact overwrite counts | yes | [`lineage.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/lineage.rs) |
 | `pack`, `pack_unit`, `object_location` | Descriptors, framing of every record, canonical identity and every pooled or delta dependency through the existing readers | shape only | [`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs), [`reader.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/reader.rs) |
 | `inode_value_block`, `binding_hint_block`, `content_signature`, `file_digest` | 4,000-byte bound before extraction, CRC and framing including unused blocks; ring arithmetic; file bytes hashed through a bounded sink | yes, except file bytes | [`auxiliary.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/auxiliary.rs) |
-| `init_*`, `merge_operation`, `merge_record` | Row shapes, charges and owner relations; owners are never expired or deleted | yes | [`acquisition.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/acquisition.rs) |
+| `init_*` | All three tables or none; the rows an import of an older version left are counted, never a failure | yes | [`acquisition.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/acquisition.rs) |
+| `merge_operation`, `merge_record` | Row shapes and owner relations; owners are never expired or deleted | yes | [`acquisition.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/acquisition.rs) |
 
 Scans use actual row keys, not contiguous ids, and include retained rows
 outside current heads ([`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs)).

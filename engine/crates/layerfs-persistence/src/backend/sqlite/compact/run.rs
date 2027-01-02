@@ -2,8 +2,8 @@
 
 use super::build::{build, live_page_metrics, BuildInput};
 use super::install::{
-    abort_before_install, abort_run, install_fence, prepare_target, prepare_working_rows, settle,
-    settle_leftover, sidecar_present, sync_directory,
+    abort_before_install, abort_run, discard_older_rows, install_fence, prepare_target,
+    refuse_older_work, settle, settle_leftover, sidecar_present, sync_directory,
 };
 use super::lengths::PackLengths;
 use super::op::{now_ms, remove_op_record, scratch_paths, stop_at, InstalledReport};
@@ -11,7 +11,7 @@ use super::staged::StagedLocators;
 use super::types::{io_error, seal_error};
 use super::verify::{live_tuple, sealed_state, verify, VerifyInput};
 use crate::backend::seam::Param;
-use crate::gc::admission::dead_imports::release_dead_imports;
+use crate::gc::admission::dead_imports::{import_may_live, release_dead_imports};
 use crate::gc::compact::{
     rebuild_pays, receipt, CompactFailpoint, CompactKeptWaste, CompactPath, CompactReceipt,
     CompactRequest, CompactResidue, ReceiptFacts,
@@ -92,11 +92,7 @@ impl SqliteHandles {
                 metrics.end_phase();
                 return Err(HistoryError::Stopped);
             }
-            let SqliteHandles {
-                storage,
-                history,
-                acquisition,
-            } = self;
+            let SqliteHandles { storage, history } = self;
             let session = storage.session.clone();
             let store = session.path.clone();
             let profile = session.profile.clone();
@@ -116,8 +112,7 @@ impl SqliteHandles {
                 return Err(HistoryError::Busy);
             }
 
-            prepare_working_rows(&session, &acquisition)?;
-            drop(acquisition);
+            let older_rows = refuse_older_work(&session)?;
 
             // §7 step 1: the exclusive lane first, so the generation this run
             // records cannot move between the mark, the seal and the rename.
@@ -127,6 +122,9 @@ impl SqliteHandles {
                 .map_err(|_| HistoryError::Integrity("Store generation"))?;
             metrics.generation_before = generation;
             release_dead_imports(&history)?;
+            if older_rows && !import_may_live(&history)? {
+                discard_older_rows(&session)?;
+            }
             if let Some(installed) = settle_leftover(
                 &history,
                 &store,

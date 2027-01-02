@@ -2,10 +2,9 @@
 //!
 //! * Reference closure: a branch stored as a delta names its base by id; the
 //!   base stays readable as long as the branch is. Published packs and pack
-//!   units cannot be deleted or changed (the schema aborts the statement),
-//!   space reclamation only frees unused pages, and no product statement
-//!   deletes an `object_location` row. The test shows the aborts, runs
-//!   reclamation and reads every table back identically.
+//!   units cannot be deleted or changed (the schema aborts the statement), and
+//!   no product statement deletes an `object_location` row. The test shows
+//!   the aborts and reads every table back identically.
 //! * Chronology: a base is a branch already published before the Save that
 //!   names it. Two Saves begun together on two handles, each choosing the
 //!   same published predecessor as base, both store delta branches and both
@@ -21,7 +20,6 @@ use layerfs_content::{ContentResult, FinalizedConsumer, FinalizedObject, ObjectI
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{
     PersistenceConfig, SqliteAcquisitionSchema, SqliteHandles, SqlitePersistenceProfile,
-    RECLAMATION_PAGE_LIMIT,
 };
 use layerfs_storage::{Save, Storage, StoragePolicy, WriteOutcome};
 
@@ -191,14 +189,7 @@ fn a_branch_base_cannot_be_dropped_and_survives_reclamation() {
         refused("UPDATE pack_unit SET body=body WHERE pack_id=?1");
     }
     drop(raw);
-    // Reclamation frees unused pages only; it runs to completion and every
-    // table, including every base a delta names, still reads back.
-    loop {
-        let job = handles.reclaim_space(RECLAMATION_PAGE_LIMIT).unwrap();
-        if job.reclaimed_pages == 0 {
-            break;
-        }
-    }
+    // Every table, including every base a delta names, still reads back.
     let fresh = Storage::new(handles.storage.clone()).unwrap();
     for (root, versions) in &roots {
         assert_eq!(read_all(&fresh, *root), expected(versions));

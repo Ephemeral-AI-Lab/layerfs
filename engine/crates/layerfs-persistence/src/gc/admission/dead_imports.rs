@@ -43,3 +43,16 @@ pub(crate) fn release_dead_imports(provider: &HistoryProvider) -> HistoryResult<
     }
     provider.write(|tx| dead.iter().try_for_each(|i| release_in(tx, &i.op_id)))
 }
+
+/// Whether a label is left of an import that the registration would not prove
+/// dead either. Another boot is proof here, though not for the label above: an
+/// older import that still runs in a container with a boot id of its own fails
+/// without its rows, publishes nothing and can be run again, as it did when a
+/// compaction by its own version took them. The caller holds the lane.
+pub(crate) fn import_may_live(provider: &HistoryProvider) -> HistoryResult<bool> {
+    let owners = OwnerView::now();
+    let labels = provider.read(|tx| query(tx, ALL_STORE, params![EMPTY_OP.to_vec()]))?;
+    Ok(labels
+        .iter()
+        .any(|intent| intent.kind == GcIntentKind::Init && !owners.dead(intent, false)))
+}
