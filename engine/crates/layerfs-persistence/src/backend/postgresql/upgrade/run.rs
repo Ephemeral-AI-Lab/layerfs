@@ -8,12 +8,13 @@ use super::frozen::{self, VERSION_CHECKS};
 use super::step::{self, literal, Context, FLOOR};
 use crate::backend::error::{
     BackendError, MULTI_HOST, POSTGRES_SCHEMA_2, POSTGRES_SCHEMA_3, POSTGRES_SCHEMA_4,
-    POSTGRES_SCHEMA_5,
+    POSTGRES_SCHEMA_5, POSTGRES_SCHEMA_9_HYBRID,
 };
 use crate::backend::postgresql::session::connection::{Connector, Dial};
 use crate::upgrade::{
     run as run_chain, Format, FormatEvidence, FormatStatus, UpgradeError, UpgradeOutcome,
-    UpgradeReport, UpgradeRequest, UpgradeWork, NEWER, POSTGRESQL_LATEST,
+    UpgradeReport, UpgradeRequest, UpgradeWork, NEWER, POSTGRESQL_HYBRID_SCHEMA_VERSION,
+    POSTGRESQL_LATEST,
 };
 use crate::PostgresSelection;
 use layerfs_history::CatalogId;
@@ -82,6 +83,7 @@ fn format_of(version: i64) -> Format {
     let status = match version {
         POSTGRESQL_LATEST => FormatStatus::Current,
         FLOOR..POSTGRESQL_LATEST => FormatStatus::Outdated,
+        POSTGRESQL_HYBRID_SCHEMA_VERSION => FormatStatus::Unsupported,
         v if v > POSTGRESQL_LATEST => FormatStatus::Newer,
         _ => FormatStatus::Unsupported,
     };
@@ -142,6 +144,7 @@ fn refusal(checked: &Check) -> Option<UpgradeError> {
             "the Store's version cells disagree (history_meta {version}, store_policy {:?})",
             checked.policy_version
         ),
+        POSTGRESQL_HYBRID_SCHEMA_VERSION => POSTGRES_SCHEMA_9_HYBRID.to_owned(),
         v if v > POSTGRESQL_LATEST => format!(
             "PostgreSQL Store schema version {v} is {NEWER}, which writes \
              schema version {POSTGRESQL_LATEST}"
