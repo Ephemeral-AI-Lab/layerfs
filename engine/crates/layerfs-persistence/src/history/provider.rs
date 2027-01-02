@@ -1,6 +1,5 @@
 //! One shared C5 authority backed by the same Store session as physical packs,
 //! on either engine.
-use crate::gc::admission::authority::SqliteRelease;
 use layerfs_history::CatalogId;
 /// History operations retain separate bounded transaction acknowledgement units.
 pub struct HistoryProvider {
@@ -16,11 +15,6 @@ pub struct HistoryProvider {
     /// hash over the stack and the normalized path, never a Store-independent
     /// `BLAKE3(path)` (§4.3).
     pub(crate) trace_salt: [u8; 32],
-    /// SQLite: intents whose release was refused `Busy` before anything of it
-    /// ran. The next ordinary write deletes only rows still matching the
-    /// snapshots taken when queuing the refused release ([`Self::write`]); PostgreSQL keeps
-    /// its orphans on the session for the next reopen.
-    pub(crate) orphans: std::sync::Arc<std::sync::Mutex<Vec<SqliteRelease>>>,
     /// The budget every mark of this Store, and the compaction around it,
     /// sizes its buffers and caches from ([`super::objects::spill::Space`]).
     pub(crate) mark_budget: std::sync::atomic::AtomicU64,
@@ -56,7 +50,6 @@ impl HistoryProvider {
             cursor_key: self.cursor_key,
             digest_floor: self.digest_floor,
             trace_salt: self.trace_salt,
-            orphans: self.orphans.clone(),
             mark_budget: std::sync::atomic::AtomicU64::new(self.mark_budget()),
         }
     }

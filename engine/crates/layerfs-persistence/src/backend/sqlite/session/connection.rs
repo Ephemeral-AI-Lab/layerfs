@@ -183,6 +183,7 @@ pub(crate) struct State {
     pub(crate) writer_hold: Option<crate::backend::sqlite::lane::writer_admission::Writer>,
 }
 pub(crate) struct Session {
+    pub(crate) owners: crate::gc::admission::authority::Owners,
     pub(crate) diagnostic: bool,
     /// A writable Normal session's checkpoint thread; dropped first, so
     /// it ends before the session's own connection closes.
@@ -539,6 +540,7 @@ impl Session {
         Ok(Self {
             diagnostic,
             background,
+            owners: Default::default(),
             admission: crate::backend::admission::Admission::default(),
             path: path.to_path_buf(),
             state: Mutex::new(State {

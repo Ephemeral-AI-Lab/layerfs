@@ -609,7 +609,7 @@ impl HistoryCatalog for HistoryProvider {
 
     fn gc_release_project(&self, label: WriterLabel) -> HistoryResult<()> {
         match &self.engine {
-            crate::backend::Engine::Sqlite(_) => self.write_repair(|tx| {
+            crate::backend::Engine::Sqlite(_) => self.write(|tx| {
                 tx.execute(
                     "gc_intent_release_project",
                     crate::history::params![label.op.to_vec(), label.generation],

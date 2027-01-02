@@ -15,10 +15,10 @@
 INSERT INTO gc_intent (
     op_id, kind, scope_kind, scope_id, workspace, sandbox, machine,
     project, branch, owner_runtime, owner_boot, state, generation, uncertain, phase,
-    artifact, high_water, evidence, updated_ms
+    evidence, updated_ms, artifact, high_water
 )
 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, FALSE, $14,
-       NULL, NULL, $15, $16
+       $15, $16, $17, NULL
  WHERE EXISTS (
            SELECT 1
              FROM branch
@@ -34,7 +34,7 @@ SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, FALSE, $14,
               AND g.kind IN ('init', 'removal', 'compaction')
               AND (
                   g.scope_kind = 'store'
-                  OR (g.scope_kind = 'project' AND g.scope_id = $17)
+                  OR (g.scope_kind = 'project' AND g.scope_id = $18)
                   OR (g.scope_kind = 'branch' AND g.scope_id = $4)
               )
               AND g.op_id <> $1

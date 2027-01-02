@@ -171,6 +171,36 @@ pub(super) fn mount_peer_for(
     }
 }
 
+/// SQLite binds the session stamp after all shared fields. SQLite's named
+/// parameters are positional in order of first occurrence.
+pub(super) fn registration_values(intent: &GcIntent, stamp: Option<&str>) -> Vec<Param> {
+    params![
+        intent.op_id.to_vec(),
+        intent.kind.as_str(),
+        intent.scope_kind.as_str(),
+        intent.scope_id.clone(),
+        intent.workspace.map(|bytes| hex(&bytes)),
+        intent.sandbox.clone(),
+        intent.machine.clone(),
+        intent.project.clone(),
+        intent.branch.clone(),
+        intent.owner_runtime.clone(),
+        intent.owner_boot.clone(),
+        "live",
+        // The SQL is shared. Only raw SQLite registrations have a stamp
+        // with generation zero. PostgreSQL must bind its original bigint.
+        if stamp.is_some() && intent.generation == 0 {
+            Param::OptionalText(None)
+        } else {
+            Param::I64(intent.generation)
+        },
+        intent.phase.clone(),
+        place_evidence(intent),
+        now_ms(),
+        stamp.map(str::to_owned),
+    ]
+}
+
 /// SQLite clean-mount fast path (#862): combines the Branch check, the
 /// scope-conflict scan and the insert into one statement (3 statements / 1 tx
 /// instead of 5 / 1). The Branch check also carries #814 fix A's rule (a live
@@ -182,6 +212,7 @@ pub(super) fn mount_peer_for(
 pub(super) fn try_sqlite_mount_insert(
     tx: &Transaction<'_>,
     intent: &GcIntent,
+    stamp: Option<&str>,
 ) -> HistoryResult<bool> {
     if intent.kind != GcIntentKind::Mount
         || intent.scope_kind != GcScopeKind::Branch
@@ -192,28 +223,9 @@ pub(super) fn try_sqlite_mount_insert(
     let Some(project_id) = &intent.project_id else {
         return Ok(false);
     };
-    let written = tx.execute(
-        MOUNT_INSERT,
-        params![
-            intent.op_id.to_vec(),
-            intent.kind.as_str(),
-            intent.scope_kind.as_str(),
-            intent.scope_id.clone(),
-            intent.workspace.map(|bytes| hex(&bytes)),
-            intent.sandbox.clone(),
-            intent.machine.clone(),
-            intent.project.clone(),
-            intent.branch.clone(),
-            intent.owner_runtime.clone(),
-            intent.owner_boot.clone(),
-            "live",
-            intent.generation,
-            intent.phase.clone(),
-            place_evidence(intent),
-            now_ms(),
-            project_id.clone(),
-        ],
-    )?;
+    let mut values = registration_values(intent, stamp);
+    values.push(Param::Bytes(project_id.clone()));
+    let written = tx.execute(MOUNT_INSERT, values)?;
     Ok(written > 0)
 }
 
@@ -244,9 +256,44 @@ pub(crate) fn register_separately(
     intent: &GcIntent,
 ) -> HistoryResult<()> {
     match &provider.engine {
-        Engine::Sqlite(_) => {
+        Engine::Sqlite(session) => {
             let mut admit_ran = false;
-            let result = provider.write(|tx| register_in(tx, intent, false, &mut admit_ran));
+            use crate::backend::postgresql::session::attempt;
+            let mut held = None;
+            let mut first = None;
+            let token = match intent.generation {
+                0 if intent.kind.shared() => attempt::generation(),
+                generation => generation,
+            };
+            let result = provider.write(|tx| {
+                let owners = session.owners.admit(tx)?;
+                let stamp = intent.kind.shared().then(|| {
+                    let nonce = owners
+                        .session
+                        .as_ref()
+                        .unwrap_or_else(|| first.get_or_insert_with(attempt::nonce));
+                    if intent.generation == 0 {
+                        format!("{nonce}:r{token}")
+                    } else {
+                        format!("{nonce}:{token}")
+                    }
+                });
+                held = Some(owners);
+                register_in(tx, intent, provider, &mut admit_ran, stamp.as_deref())
+            });
+            if let Some(mut held) = held {
+                if result.is_ok() {
+                    held.dirty = false;
+                    if let Some(nonce) = first {
+                        held.session = Some(nonce);
+                    }
+                    if intent.kind.shared() {
+                        held.active.insert(intent.op_id, token);
+                    } else {
+                        held.active.remove(&intent.op_id);
+                    }
+                }
+            }
             if result.is_err() && admit_ran {
                 let (key, params) = conflict_pair(intent);
                 super::sweep::sweep(provider, intent, key, params, true);
@@ -276,7 +323,13 @@ pub(crate) fn register_separately(
                 mode,
                 Some(epoch),
                 |statements| {
-                    register_in(&Transaction::new(statements), intent, true, &mut admit_ran)
+                    register_in(
+                        &Transaction::new(statements),
+                        intent,
+                        provider,
+                        &mut admit_ran,
+                        None,
+                    )
                 },
                 |state, result| match result {
                     Ok(()) => earlier = session.hold_op(intent.op_id, keys.clone()),

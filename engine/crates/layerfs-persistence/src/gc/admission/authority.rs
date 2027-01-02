@@ -8,29 +8,62 @@
 //! newer can only come from a restore, so it stays uncertain, never dead.
 use super::intents::*;
 use crate::backend::postgresql::history::release::release as released;
-use crate::backend::seam::Record;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
 
-/// A refused owner release may be retried only for the row observed when
-/// queuing it. Compare raw placement, state and update time as well as ID.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct SqliteRelease {
-    op: [u8; 16],
-    row: Record,
+/// Only currently held shared operations. A Busy release forgets its generation
+/// immediately. No failed release, row copy or retry is stored here.
+#[derive(Default)]
+pub(crate) struct Owners {
+    held: Mutex<Held>,
 }
 
-impl SqliteRelease {
-    fn read(tx: &Transaction<'_>, op: [u8; 16]) -> HistoryResult<Option<Self>> {
-        Ok(tx
-            .query("gc_intent_adopt_locked", params![op.to_vec()])?
-            .pop()
-            .map(|row| Self { op, row }))
+#[derive(Default)]
+pub(crate) struct Held {
+    pub(super) session: Option<String>,
+    pub(super) active: BTreeMap<[u8; 16], i64>,
+    pub(super) dirty: bool,
+    next_probe: usize,
+}
+
+impl Owners {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn release_if_unchanged(&self, tx: &Transaction<'_>) -> HistoryResult<()> {
-        if Self::read(tx, self.op)?.as_ref() == Some(self) {
-            release_in(tx, &self.op)?;
+    fn forget(&self, op: &[u8; 16], generation: i64, busy: bool) {
+        let mut held = self.held();
+        if held.active.get(op) == Some(&generation) {
+            held.active.remove(op);
+            held.next_probe = held.next_probe.min(held.active.len() * 2);
+            held.dirty |= busy;
         }
-        Ok(())
+    }
+
+    /// Under BEGIN IMMEDIATE, retire only this handle's inactive writers.
+    /// Registration keeps the guard through commit, so a rollback or a Busy
+    /// close racing the commit cannot lose the need for another scan.
+    pub(crate) fn admit(&self, tx: &Transaction<'_>) -> HistoryResult<MutexGuard<'_, Held>> {
+        let mut held = self.held();
+        // A peer or dead-owner sweep can end registrations without a local
+        // close. Check at geometric growth boundaries before changing any row.
+        // Missing IDs can be forgotten even if this admission rolls back.
+        let count = held.active.len();
+        let prune = count >= held.next_probe.max(64);
+        if prune || held.dirty {
+            let ids: Vec<u8> = held.active.keys().flatten().copied().collect();
+            let args = params![ids, held.session.clone()];
+            if prune {
+                for row in tx.query("gc_intent_disowned", args.clone())? {
+                    held.active.remove(cell::<Vec<u8>>(&row, 0)?.as_slice());
+                }
+                held.next_probe = held.active.len() * 2;
+            }
+            if held.dirty {
+                tx.execute("gc_intent_release_inactive", args)?;
+            }
+        }
+        Ok(held)
     }
 }
 
@@ -52,25 +85,29 @@ impl SqliteRelease {
 /// (`backend/postgresql/history/release.rs`): the unlock gives the keys back
 /// only when no live row of the op remains at the session's generation.
 ///
-/// On SQLite a release refused `Busy` ran nothing. Its row, which its owner
-/// has given up, is deleted by the next ordinary write only if unchanged;
-/// a handle closed before one leaves the row to its owner's process end. The
-/// refusal is still the answer, and a release whose outcome is unknown is
-/// never such an orphan. A release PostgreSQL refuses keeps its row and keys.
+/// A SQLite Busy refusal ends local ownership. An unknown outcome does not.
 pub(crate) fn release(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryResult<()> {
     match &provider.engine {
-        Engine::Sqlite(_) => provider
-            .write(|tx| release_in(tx, op_id))
-            .inspect_err(|error| {
-                if matches!(error, HistoryError::Busy) {
-                    // Owner release addresses the ID. Freeze its target before
-                    // returning Busy. If the row cannot be read, leave it for
-                    // normal dead-owner recovery rather than queue a bare ID.
-                    if let Ok(Some(owner)) = provider.read(|tx| SqliteRelease::read(tx, *op_id)) {
-                        provider.orphans().push(owner);
-                    }
+        Engine::Sqlite(session) => {
+            let owners = &session.owners;
+            let generation = owners.held().active.get(op_id).copied();
+            let result = provider.write(|tx| {
+                if generation.is_none() && owners.held().active.contains_key(op_id) {
+                    // A new writer on this handle registered while close waited.
+                    return Ok(());
                 }
-            }),
+                let stamp = owners.held().session.clone();
+                tx.execute(
+                    "gc_intent_release_owner",
+                    params![op_id.to_vec(), generation.unwrap_or_default(), stamp],
+                )?;
+                Ok(())
+            });
+            if let (Some(generation), Ok(()) | Err(HistoryError::Busy)) = (generation, &result) {
+                owners.forget(op_id, generation, result.is_err());
+            }
+            result
+        }
         // The op's keys are taken, and kept or dropped, inside the
         // release's own turn (`release.rs`). Mount ops live on the dedicated
         // admission peer (#862 Option C); non-mount ops live on `session`.
@@ -86,7 +123,7 @@ pub(crate) fn release(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryRe
     }
 }
 
-/// Operator repair never runs the owner's unlock or orphan path. The SQLite
+/// Operator repair never runs the owner's unlock path. The SQLite
 /// writer and PostgreSQL publication lane serialize with publishing writes.
 /// Mount admission runs off that lane, so take the scope key and lock the
 /// current row before comparing it with the evidence the caller observed.
@@ -103,7 +140,8 @@ pub(crate) fn drop_holder(
     if expected.kind == GcIntentKind::Compaction {
         return Err(HistoryError::Busy);
     }
-    provider.write_repair(|tx| {
+    let mut held = None;
+    let dropped = provider.write(|tx| {
         if let Engine::Postgres(session) = &provider.engine {
             // A grant can precede its entry in held_ops. Check the backend's
             // actual keys in the same turn as the exclusive lock attempt.
@@ -143,8 +181,15 @@ pub(crate) fn drop_holder(
         if tx.execute(RELEASE, [current.op_id.as_slice()])? != 1 {
             return Err(HistoryError::Conflict("holder was not deleted"));
         }
+        if let Engine::Sqlite(session) = &provider.engine {
+            held = Some(session.owners.held());
+        }
         Ok(true)
-    })
+    })?;
+    if let Some(mut held) = held {
+        held.active.remove(&expected.op_id);
+    }
+    Ok(dropped)
 }
 
 /// What admission would say of each of `intents` now: the owner evidence,

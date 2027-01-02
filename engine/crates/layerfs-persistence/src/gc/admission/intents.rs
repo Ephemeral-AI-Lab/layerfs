@@ -30,8 +30,8 @@
 //! dead; a value another home minted is no evidence. The
 //! owner's namespace/boot evidence always applies as it did before place
 //! evidence existed: an owner it proves gone is dead, and place evidence only
-//! adds proofs of death. A mount registration settles only the conflicting
-//! intents its own scope scan finds, as before; the rows a restarted worker's
+//! adds proofs of death. SQLite first clears this handle's inactive writers.
+//! The scope scan settles only conflicting intents; the rows a restarted worker's
 //! predecessor left are settled by the worker-start reconcile or by a later
 //! removal's or compaction's admission.
 //!
@@ -397,10 +397,11 @@ impl OwnerView {
 pub(super) fn settle_dead(
     tx: &Transaction<'_>,
     found: Vec<GcIntent>,
-    shared_store: bool,
+    provider: &HistoryProvider,
     owners: &OwnerView,
     place: &mut PlaceView,
 ) -> HistoryResult<Vec<GcIntent>> {
+    let shared_store = postgres(provider);
     let mut live = Vec::with_capacity(found.len());
     for mut intent in found {
         if place.settleable(&intent, shared_store, owners)? {
@@ -586,11 +587,13 @@ pub(super) fn require_live(intent: &GcIntent) -> HistoryResult<()> {
 pub(crate) fn register_in(
     tx: &Transaction<'_>,
     intent: &GcIntent,
-    postgres: bool,
+    provider: &HistoryProvider,
     admit_ran: &mut bool,
+    stamp: Option<&str>,
 ) -> HistoryResult<()> {
     require_live(intent)?;
-    if !postgres && super::mount::try_sqlite_mount_insert(tx, intent)? {
+    let postgres = postgres(provider);
+    if !postgres && super::mount::try_sqlite_mount_insert(tx, intent, stamp)? {
         return Ok(());
     }
     validate_scope(tx, intent)?;
@@ -602,7 +605,7 @@ pub(crate) fn register_in(
     let found = settle_dead(
         tx,
         conflicts_for(tx, intent)?,
-        postgres,
+        provider,
         &owners,
         &mut place,
     )?;
@@ -613,27 +616,8 @@ pub(crate) fn register_in(
         true => INSERT_IMPORT,
         false => INSERT,
     };
-    let written = tx.execute(
-        insert,
-        params![
-            intent.op_id.to_vec(),
-            intent.kind.as_str(),
-            intent.scope_kind.as_str(),
-            intent.scope_id.clone(),
-            intent.workspace.map(|bytes| hex(&bytes)),
-            intent.sandbox.clone(),
-            intent.machine.clone(),
-            intent.project.clone(),
-            intent.branch.clone(),
-            intent.owner_runtime.clone(),
-            intent.owner_boot.clone(),
-            "live",
-            intent.generation,
-            intent.phase.clone(),
-            place_evidence(intent),
-            now_ms(),
-        ],
-    )?;
+    let values = super::mount::registration_values(intent, stamp);
+    let written = tx.execute(insert, values)?;
     (written > 0)
         .then_some(())
         .ok_or(HistoryError::Conflict("gc intent op is no longer live"))

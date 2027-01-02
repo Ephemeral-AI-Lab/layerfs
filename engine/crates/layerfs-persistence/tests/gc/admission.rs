@@ -1335,6 +1335,27 @@ fn sqlite_mount_register_fast_path_counts_and_fallbacks() {
         "SQLite owner release stays at 3 statements / 1 tx"
     );
 
+    // At a stable population of 64, check for peer closures only once.
+    for tag in 10..74 {
+        handles
+            .history
+            .gc_register(&mount(project_id, branch, tag))
+            .unwrap();
+    }
+    for statements in [4, 3] {
+        let before = handles.diagnostics().unwrap();
+        handles
+            .history
+            .gc_register(&mount(project_id, branch, 74))
+            .unwrap();
+        let after = handles.diagnostics().unwrap();
+        assert_eq!(after.statements - before.statements, statements);
+        handles.history.gc_release(&op(74)).unwrap();
+    }
+    for tag in 10..74 {
+        handles.history.gc_release(&op(tag)).unwrap();
+    }
+
     // Fallback 1: missing Branch returns Missing::Branch.
     let missing = BranchId::from_authority([0xEE; 16]);
     let err = handles
@@ -1718,15 +1739,30 @@ fn path_epoch_conflict() {
 }
 
 /// #1415: a release that met SQLite's write lock ran nothing. Its row holds
-/// the scope for every handle until this handle's next committed write, which
-/// deletes it; a write that rolls back leaves it for the one after.
+/// the scope for every handle until an admission on this handle
+/// deletes it. A rollback leaves it for the next admission.
 #[test]
-fn a_release_refused_busy_is_deleted_by_the_next_write() {
-    let temp = Temp::new("admission-orphan");
+fn a_conflicting_admission_retires_its_own_busy_release() {
+    let temp = Temp::new("admission-busy");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
-    history.gc_register(&mount(project_id, branch, 1)).unwrap();
+    let sibling = branch_id(2);
+    let head = history.layer_stack(project_id).unwrap().unwrap().head_layer;
+    history
+        .fork(&layerfs_history::records::ForkRequest {
+            stack: project_id,
+            branch: sibling,
+            name: name("sibling"),
+            source: layerfs_history::records::ForkSource::Layer(head),
+        })
+        .unwrap();
+    history
+        .gc_register_writer(mount(project_id, sibling, 8), None)
+        .unwrap();
+    history
+        .gc_register_writer(mount(project_id, branch, 1), None)
+        .unwrap();
     let held = || {
         history
             .gc_intents(GcScopeKind::Branch, branch.as_slice())
@@ -1760,15 +1796,134 @@ fn a_release_refused_busy_is_deleted_by_the_next_write() {
 
     history
         .gc_remove_branch(branch, 1_000, &removal(project_id, 4))
-        .expect("the next write deletes the row before it admits");
+        .expect("the conflict check retires this handle's inactive row");
     assert!(held().is_empty());
+    assert!(matches!(
+        history.gc_remove_branch(sibling, 1_000, &removal(project_id, 5)),
+        Err(HistoryError::MountsActive(_))
+    ));
+    history.gc_release(&op(8)).unwrap();
 }
 
-/// A queued owner release is not proof for operator repair. Another
-/// connection can also refresh the same ID while the queue is pending.
+/// Only a matching live writer label carries the handle's release proof.
 #[test]
-fn repair_does_not_drain_queued_owner_releases() {
-    let temp = Temp::new("repair-orphan");
+fn busy_release_does_not_retire_uncertain_or_refreshed_labels() {
+    let temp = Temp::new("busy-generation");
+    let path = temp.join("store.sqlite");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    let row = mount(project_id, branch, 1);
+    history.gc_register_writer(row.clone(), None).unwrap();
+    history.gc_register(&row).unwrap();
+    history.gc_release(&row.op_id).unwrap();
+    let list = || {
+        history
+            .gc_intents(GcScopeKind::Branch, branch.as_slice())
+            .unwrap()
+    };
+    assert!(list().is_empty());
+
+    writable(&path).gc_register(&row).unwrap();
+    let reopened = writable(&path);
+    assert!(matches!(
+        reopened.gc_register(&mount(project_id, branch_id(9), 7)),
+        Err(HistoryError::Missing(Missing::Branch))
+    ));
+    reopened.gc_release(&row.op_id).unwrap();
+    // Cross-handle closes outlive the local registration call. Cross a
+    // tracking growth boundary with a live sibling beside those stale IDs.
+    history.gc_register(&row).unwrap();
+    for tag in 10..=80 {
+        history
+            .gc_register(&mount(project_id, branch, tag))
+            .unwrap();
+        reopened.gc_release(&op(tag)).unwrap();
+    }
+    assert_eq!(list().len(), 1);
+    history.gc_release(&row.op_id).unwrap();
+    assert!(list().is_empty());
+
+    // Reuse the same workspace and boot key with a fresh operation ID.
+    // Each admission retires the inactive row and preserves both siblings.
+    let other = rusqlite::Connection::open(&path).unwrap();
+    for tag in [3, 4] {
+        history
+            .gc_register_writer(mount(project_id, branch, tag), None)
+            .unwrap();
+    }
+    let mut next = row;
+    for tag in [5, 6] {
+        if tag == 5 {
+            history.gc_register(&next).unwrap();
+        } else {
+            history.gc_register_writer(next.clone(), None).unwrap();
+        }
+        assert_eq!(list().len(), 3);
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(history.gc_release(&next.op_id), Err(HistoryError::Busy));
+        other.execute_batch("ROLLBACK").unwrap();
+        if tag == 5 {
+            // A legacy refresh can keep artifact but writes numeric zero.
+            other
+                .execute(
+                    "UPDATE gc_intent SET generation=0 WHERE owner_boot='boot-1'",
+                    [],
+                )
+                .unwrap();
+            assert!(matches!(
+                history.gc_remove_branch(branch, 1_000, &removal(project_id, 2)),
+                Err(HistoryError::MountsActive(ref blocked)) if blocked.holders.len() == 3
+            ));
+            other
+                .execute(
+                    "UPDATE gc_intent SET generation=NULL WHERE owner_boot='boot-1'",
+                    [],
+                )
+                .unwrap();
+        }
+        next.op_id = op(tag);
+    }
+    let (label, _) = history.gc_register_writer(next, None).unwrap();
+    for tag in [3, 4] {
+        assert!(list().iter().any(|r| r.op_id == op(tag)));
+        history.gc_release(&op(tag)).unwrap();
+    }
+    assert_eq!(list().len(), 1);
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(history.gc_release(&label.op), Err(HistoryError::Busy));
+    other.execute_batch("ROLLBACK").unwrap();
+    crate::legacy(&path, &label.op, "uncertain", "");
+    let remove = || history.gc_remove_branch(branch, 1_000, &removal(project_id, 2));
+    assert!(matches!(remove(), Err(HistoryError::Unresolved(_))));
+
+    // An older writer can refresh the generation without updating artifact.
+    for generation in [0, label.generation.wrapping_add(1)] {
+        assert_eq!(
+            other
+                .execute(
+                    "UPDATE gc_intent SET state='live', uncertain=0, generation=?1 WHERE op_id=?2",
+                    rusqlite::params![generation, label.op.as_slice()],
+                )
+                .unwrap(),
+            1
+        );
+        assert!(matches!(remove(), Err(HistoryError::MountsActive(_))));
+    }
+    // Re-registering through this same handle must protect the new generation.
+    let (replacement, _) = history
+        .gc_register_writer(mount(project_id, branch, 6), None)
+        .unwrap();
+    assert_ne!(replacement, label);
+    assert!(matches!(remove(), Err(HistoryError::MountsActive(_))));
+    history.gc_release(&replacement.op).unwrap();
+    remove().unwrap();
+}
+
+/// A Busy owner release is not proof for operator repair. Another
+/// connection can also refresh the same ID after the refusal.
+#[test]
+fn ordinary_writes_and_repair_leave_busy_releases_alone() {
+    let temp = Temp::new("repair-busy");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -1779,26 +1934,54 @@ fn repair_does_not_drain_queued_owner_releases() {
     };
     for tag in 1..=2 {
         history
-            .gc_register(&mount(project_id, branch, tag))
+            .gc_register_writer(mount(project_id, branch, tag), None)
             .unwrap();
     }
     let other = rusqlite::Connection::open(&path).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert_eq!(history.gc_release(&op(1)), Err(HistoryError::Busy));
     other.execute_batch("ROLLBACK").unwrap();
+    // A regular catalog write through a sibling view does no admission work.
+    let head = history.layer_stack(project_id).unwrap().unwrap().head_layer;
+    history
+        .held_by(None)
+        .fork(&layerfs_history::records::ForkRequest {
+            stack: project_id,
+            branch: branch_id(3),
+            name: name("sibling"),
+            source: layerfs_history::records::ForkSource::Layer(head),
+        })
+        .unwrap();
     let before = list();
-    let queued = before.iter().find(|row| row.op_id == op(1)).unwrap();
+    assert_eq!(
+        before.len(),
+        2,
+        "ordinary writes must leave both rows alone"
+    );
+    let observed = before.iter().find(|row| row.op_id == op(1)).unwrap();
     assert!(matches!(
-        history.gc_drop_holder(queued, false),
+        history.gc_drop_holder(observed, false),
         Err(HistoryError::Conflict(_))
     ));
     assert_eq!(list(), before);
+    // The cleanup in this admission rolls back beside the other live mount.
+    let Err(HistoryError::MountsActive(blocked)) =
+        history.gc_remove_branch(branch, 1_000, &removal(project_id, 4))
+    else {
+        panic!("the active sibling must exclude removal");
+    };
+    assert_eq!(blocked.holders.len(), 1);
+    assert_eq!(blocked.holders[0].op, hex16(&op(2)));
+    assert_eq!(list(), before);
+
     let refreshed = mount(project_id, branch, 1).owned(Some("other"), Some("new-boot"));
-    writable(&path).gc_register(&refreshed).unwrap();
+    writable(&path).gc_register_writer(refreshed, None).unwrap();
     let current = list();
     assert_ne!(current, before);
+    history.gc_release(&op(1)).unwrap();
+    assert_eq!(list(), current, "late close must preserve the new owner");
     assert!(matches!(
-        history.gc_drop_holder(queued, true),
+        history.gc_drop_holder(observed, true),
         Err(HistoryError::Conflict(_))
     ));
     assert_eq!(list(), current);
@@ -1817,14 +2000,20 @@ fn repair_does_not_drain_queued_owner_releases() {
     assert_eq!(list(), remaining);
 
     // A successful repair followed by reuse of the ID cannot transfer
-    // the pending cleanup to the replacement either.
-    // The failed removal above may have drained the first queue in its sweep.
+    // any local ownership to the replacement either.
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert_eq!(history.gc_release(&op(1)), Err(HistoryError::Busy));
     other.execute_batch("ROLLBACK").unwrap();
     assert!(history.gc_drop_holder(&remaining[0], true).unwrap());
     let replacement = mount(project_id, branch, 1).owned(Some("third"), Some("third-boot"));
     writable(&path).gc_register(&replacement).unwrap();
+    history.gc_release(&op(1)).unwrap();
+    still_held();
+    // A fresh insert by an older binary has no stamp at all.
+    other
+        .execute("UPDATE gc_intent SET artifact=NULL, generation=0", [])
+        .unwrap();
+    history.gc_release(&op(1)).unwrap();
     still_held();
     history.gc_register(&mount(project_id, branch, 3)).unwrap();
     assert!(list()

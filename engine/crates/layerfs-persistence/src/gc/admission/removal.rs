@@ -85,11 +85,14 @@ fn admit(
         }
         lock_scope(tx, catalog, exclusive.0, exclusive.1, false)?;
     }
+    if let Engine::Sqlite(session) = &provider.engine {
+        drop(session.owners.admit(tx)?);
+    }
     epoch_hold(tx, postgres, stack)?;
     let found = settle_dead(
         tx,
         query(tx, statement, scope)?,
-        postgres,
+        provider,
         owners,
         &mut place,
     )?;

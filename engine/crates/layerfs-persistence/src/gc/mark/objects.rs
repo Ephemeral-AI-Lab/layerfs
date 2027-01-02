@@ -302,7 +302,8 @@ impl HistoryProvider {
                     .sqlite_write_session(session)?
                     .run_decided(true, |backend| {
                         let tx = Transaction::new(backend);
-                        intents::register_in(&tx, intent, false, &mut admit_ran)?;
+                        drop(session.owners.admit(&tx)?);
+                        intents::register_in(&tx, intent, self, &mut admit_ran, None)?;
                         let sink =
                             crate::backend::sqlite::compact::visit::VisitSink::create(scratch)?;
                         let (mark, mut reach) = mark_recorded(&tx, false, budget)?;
