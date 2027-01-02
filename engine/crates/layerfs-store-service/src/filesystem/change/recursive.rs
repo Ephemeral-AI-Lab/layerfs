@@ -372,8 +372,9 @@ impl Mutation<'_> {
         }
     }
 }
-/// The hardlink map's key of the source file `serial`.
-fn link_key(serial: u64) -> IndexedOperationRecordKey {
+/// The hardlink map's key of the source file `serial`. The file guard
+/// reuses the same index under its own independent operation owner.
+pub(super) fn link_key(serial: u64) -> IndexedOperationRecordKey {
     let mut raw = [0; 32];
     raw[..8].copy_from_slice(&serial.to_be_bytes());
     IndexedOperationRecordKey {

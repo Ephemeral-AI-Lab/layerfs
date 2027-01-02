@@ -103,6 +103,77 @@ fn read(fixture: &Fixture, path: &str) -> String {
 }
 
 #[test]
+fn guarded_stream_and_historical_copy_find_a_moved_link_without_hints() {
+    let fixture = Fixture::new("streamed-link", |source| {
+        std::fs::create_dir(source.join("old")).unwrap();
+        std::fs::write(source.join("a"), "initial").unwrap();
+        std::fs::hard_link(source.join("a"), source.join("old/b")).unwrap();
+        std::fs::write(source.join("source"), "copy").unwrap();
+        4
+    });
+    fixture.fork("feat");
+    let base = fixture.apply("feat", vec![support::write("/base", "base")]);
+    let since = base.get_text("head").unwrap();
+    let moved = fixture.call(
+        "file.mv",
+        vec![
+            ("branch", t("feat")),
+            ("from", t("/old")),
+            ("to", t("/new")),
+        ],
+    );
+
+    // The saved tree alone must suffice, including the renamed parent.
+    let host = fixture.close();
+    let copy = installed::Fixture::cloned("streamed-no-hints", &host.config.path, host.count);
+    host.cleanup();
+    {
+        let db = rusqlite::Connection::open(&copy.config.path).unwrap();
+        assert!(db.execute("DELETE FROM binding_hint_block", []).unwrap() > 0);
+    }
+    let fixture = Fixture::open(copy);
+    let mut input = Script::new(vec![
+        Item::Piece(b"new".to_vec()),
+        Item::Piece(b"text".to_vec()),
+        Item::EndContent,
+    ]);
+    let write = streamed(
+        &fixture,
+        "file.write",
+        vec![
+            ("branch", t("feat")),
+            ("path", t("/a")),
+            ("streamed", SdkValue::Bool(true)),
+            ("unchangedSince", t(since)),
+        ],
+        &mut input,
+    );
+    let copy = fixture.try_call(
+        "file.cp",
+        vec![
+            ("branch", t("feat")),
+            ("from", t("/source")),
+            ("at", t("main")),
+            ("to", t("/a")),
+            ("overwrite", SdkValue::Bool(true)),
+            ("unchangedSince", t(since)),
+        ],
+    );
+    for result in [write, copy] {
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.code, "Conflict", "{refusal:?}");
+        assert_eq!(refusal.detail.get_text("head"), moved.get_text("head"));
+        assert_eq!(
+            refusal.detail.get("conflicts"),
+            Some(&SdkValue::List(vec![t("/new/b")]))
+        );
+    }
+    assert_eq!(read(&fixture, "/a"), "initial");
+    assert_eq!(read(&fixture, "/new/b"), "initial");
+    fixture.cleanup();
+}
+
+#[test]
 fn streamed_content_and_changes_commit_once_and_lost_input_commits_nothing() {
     let fixture = Fixture::new("streamed-writes", |source| {
         std::fs::write(source.join("old.txt"), b"0123456789").unwrap();

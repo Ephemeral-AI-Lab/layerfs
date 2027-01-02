@@ -247,6 +247,8 @@ fn guard_finishes_metadata_before_the_next_lookup() {
             head: &head.tree,
             visibility: &Visibility::for_snap(store, &head).unwrap(),
             head_root: head.root,
+            linked: &Default::default(),
+            overflow: None,
         };
         let paths = paths.iter().map(|p| ((*p).into(), false)).collect();
         let before = f.work();

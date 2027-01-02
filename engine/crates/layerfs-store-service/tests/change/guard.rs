@@ -245,6 +245,226 @@ fn unchanged_since_refuses_only_the_paths_the_call_changes() {
 }
 
 #[test]
+fn unchanged_since_finds_one_moved_name_across_link_windows() {
+    let fixture = Fixture::new("guard-wide-links", |source| {
+        fs::write(source.join("a"), "initial").unwrap();
+        // More than a window of names, with the moved one last in walk order.
+        for i in 0..300 {
+            fs::hard_link(source.join("a"), source.join(format!("link-{i}"))).unwrap();
+        }
+        301
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    let moved = fixture.apply(
+        "feat",
+        vec![SdkValue::map([
+            ("op", t("mv")),
+            ("from", t("/link-9")),
+            ("to", t("/z")),
+        ])],
+    );
+    let refusal = refused(
+        &fixture,
+        "file.write",
+        vec![
+            ("path", t("/a")),
+            ("content", t("next")),
+            ("unchangedSince", t(&since)),
+        ],
+    );
+    assert_eq!(refusal.code, "Conflict");
+    assert_eq!(conflicts(&refusal), ["/z"]);
+    assert_eq!(refusal.detail.get_text("head"), moved.get_text("head"));
+    assert_eq!(read(&fixture, "/a"), "initial");
+    assert_eq!(read(&fixture, "/z"), "initial");
+    fixture.cleanup();
+}
+
+#[test]
+fn unchanged_since_checks_a_rebound_hard_link_before_committing() {
+    let fixture = Fixture::new("guard-rebound-link", |source| {
+        fs::create_dir(source.join("src")).unwrap();
+        fs::write(source.join("src/a"), "initial").unwrap();
+        fs::hard_link(source.join("src/a"), source.join("src/b")).unwrap();
+        fs::write(source.join("other"), "one").unwrap();
+        4
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    // The named file keeps its identity, bytes, metadata and link count.
+    // Only its other name changes.
+    let moved = fixture.apply(
+        "feat",
+        vec![
+            support::operation("rm", "/other"),
+            SdkValue::map([("op", t("mv")), ("from", t("/src/b")), ("to", t("/other"))]),
+        ],
+    );
+    let refusal = refused(
+        &fixture,
+        "file.write",
+        vec![
+            ("path", t("/src/a")),
+            ("content", t("updated")),
+            ("unchangedSince", t(&since)),
+        ],
+    );
+    assert_eq!(refusal.code, "Conflict");
+    assert_eq!(conflicts(&refusal), ["/other"]);
+    assert_eq!(refusal.detail.get_text("reason"), Some("changed"));
+    assert_eq!(refusal.detail.get_text("head"), moved.get_text("head"));
+    let unchanged = write(
+        &fixture,
+        "/src/a",
+        "initial",
+        &[("unchangedSince", t(&since))],
+    );
+    assert_eq!(unchanged.get_text("kind"), Some("UpToDate"));
+    assert_eq!(unchanged.get_text("head"), moved.get_text("head"));
+    assert_eq!(read(&fixture, "/src/a"), "initial");
+    assert_eq!(read(&fixture, "/other"), "initial");
+
+    // An unrelated commit still permits an in-place write through both names.
+    write(&fixture, "/elsewhere", "other", &[]);
+    write(
+        &fixture,
+        "/src/a",
+        "ok",
+        &[("unchangedSince", t(&head(&moved)))],
+    );
+    assert_eq!(read(&fixture, "/other"), "ok");
+    // The names now match, but the shared bytes differ at both paths.
+    let changed = refused(
+        &fixture,
+        "file.write",
+        vec![
+            ("path", t("/src/a")),
+            ("content", t("next")),
+            ("unchangedSince", t(&head(&moved))),
+        ],
+    );
+    assert_eq!(conflicts(&changed), ["/other", "/src/a"]);
+    fixture.cleanup();
+}
+
+#[test]
+fn unchanged_since_follows_in_place_changes_but_not_a_recreated_file() {
+    let fixture = Fixture::new("guard-linked-changes", |source| {
+        fs::create_dir(source.join("old")).unwrap();
+        fs::write(source.join("a"), "initial").unwrap();
+        fs::hard_link(source.join("a"), source.join("old/b")).unwrap();
+        fs::hard_link(source.join("a"), source.join("old/c")).unwrap();
+        4
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    let guard = || ("unchangedSince", t(&since));
+    fixture.call(
+        "file.mv",
+        vec![
+            ("branch", t("feat")),
+            ("from", t("/old")),
+            ("to", t("/new")),
+        ],
+    );
+    let chmod = SdkValue::map([
+        ("op", t("chmod")),
+        ("path", t("/a")),
+        ("mode", SdkValue::Int(0o701)),
+    ]);
+    for (method, mut fields) in [
+        ("file.write", vec![("path", t("/a")), ("content", t(""))]),
+        (
+            "file.edit",
+            vec![
+                ("path", t("/a")),
+                ("oldText", t("initial")),
+                ("newText", t("edited")),
+            ],
+        ),
+        ("file.apply", vec![("changes", SdkValue::List(vec![chmod]))]),
+        (
+            "file.cp",
+            vec![
+                ("from", t("/base")),
+                ("to", t("/a")),
+                ("overwrite", SdkValue::Bool(true)),
+            ],
+        ),
+    ] {
+        fields.push(guard());
+        let refusal = refused(&fixture, method, fields);
+        assert_eq!(refusal.code, "Conflict", "{method}: {refusal:?}");
+        assert_eq!(conflicts(&refusal), ["/new/b", "/new/c"], "{method}");
+    }
+    let changes = SdkValue::List(vec![
+        support::operation("rm", "/a"),
+        support::write("/a", "independent"),
+    ]);
+    fixture.call(
+        "file.apply",
+        vec![("branch", t("feat")), ("changes", changes), guard()],
+    );
+    assert_eq!(read(&fixture, "/a"), "independent");
+    assert_eq!(read(&fixture, "/new/b"), "initial");
+    fixture.cleanup();
+}
+
+#[test]
+fn unchanged_since_checks_shared_patch_writes_before_committing_any_file() {
+    use layerfs_store_service::filesystem::change::patch;
+
+    let fixture = Fixture::new("guard-patch-link", |source| {
+        fs::write(source.join("a"), "old\n").unwrap();
+        fs::hard_link(source.join("a"), source.join("b")).unwrap();
+        2
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/first", "one\n", &[]));
+    let moved = fixture.call(
+        "file.mv",
+        vec![
+            ("branch", t("feat")),
+            ("from", t("/b")),
+            ("to", t("/other")),
+        ],
+    );
+    let guard = || ("unchangedSince", t(&since));
+    let changes = patch::changes(concat!(
+        "--- a/first\n+++ b/first\n@@ -1 +1 @@\n-one\n+two\n",
+        "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n",
+    ))
+    .unwrap();
+    let refusal = refused(&fixture, "file.apply", vec![("changes", changes), guard()]);
+    assert_eq!(refusal.code, "Conflict");
+    assert_eq!(conflicts(&refusal), ["/other"]);
+    assert_eq!(refusal.detail.get_text("head"), moved.get_text("head"));
+    assert_eq!(read(&fixture, "/first"), "one\n");
+    assert_eq!(read(&fixture, "/a"), "old\n");
+    assert_eq!(read(&fixture, "/other"), "old\n");
+
+    // A no-op writes no shared bytes. Replacing the name creates a separate file.
+    let apply = |diff| {
+        let changes = patch::changes(diff).unwrap();
+        fixture.call(
+            "file.apply",
+            vec![("branch", t("feat")), ("changes", changes), guard()],
+        )
+    };
+    let same = apply("--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+old\n");
+    assert_eq!(same.get_text("kind"), Some("UpToDate"));
+    assert_eq!(same.get_text("head"), moved.get_text("head"));
+    apply(concat!(
+        "--- a/a\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n",
+        "--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+separate\n",
+    ));
+    assert_eq!(read(&fixture, "/a"), "separate\n");
+    assert_eq!(read(&fixture, "/other"), "old\n");
+    fixture.cleanup();
+}
+
+#[test]
 fn unchanged_since_compares_everything_under_a_folder_it_removes_or_moves() {
     let fixture = Fixture::new("guard-since-deep", |source| {
         fs::create_dir_all(source.join("dir/deep")).unwrap();
@@ -422,5 +642,137 @@ fn a_recreated_path_is_visible_only_above_its_frontier() {
     );
     assert_eq!(conflicts(&refusal), ["/a"]);
     assert_eq!(read(&fixture, "/a"), "original");
+    fixture.cleanup();
+}
+
+#[test]
+fn unchanged_since_tracks_distinct_files_across_index_pages() {
+    // One resident set, a full spill page and a partial page. The guard
+    // asserts its resident serial and count bounds during this call.
+    let fixture = Fixture::new("guard-many-files", |source| {
+        for i in 0..130 {
+            let file = source.join(format!("a{i}"));
+            fs::write(&file, "old").unwrap();
+            fs::hard_link(file, source.join(format!("b{i}"))).unwrap();
+        }
+        260
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    let moved = fixture.apply(
+        "feat",
+        [0, 80, 129]
+            .into_iter()
+            .map(|i| {
+                SdkValue::map([
+                    ("op", t("mv")),
+                    ("from", t(&format!("/b{i}"))),
+                    ("to", t(&format!("/z{i}"))),
+                ])
+            })
+            .collect(),
+    );
+    let changes = || {
+        let mut changes: Vec<_> = (0..130)
+            .map(|i| support::write(&format!("/a{i}"), "new"))
+            .collect();
+        changes.push(support::write("/a129", "last"));
+        SdkValue::List(changes)
+    };
+    let refusal = refused(
+        &fixture,
+        "file.apply",
+        vec![("changes", changes()), ("unchangedSince", t(&since))],
+    );
+    assert_eq!(refusal.code, "Conflict");
+    assert_eq!(conflicts(&refusal), ["/z0", "/z129", "/z80"]);
+    assert_eq!(refusal.detail.get_text("head"), moved.get_text("head"));
+    assert_eq!(read(&fixture, "/a129"), "old");
+    write(&fixture, "/unrelated", "extra", &[]);
+    fixture.call(
+        "file.apply",
+        vec![
+            ("branch", t("feat")),
+            ("changes", changes()),
+            ("unchangedSince", t(&head(&moved))),
+        ],
+    );
+    assert_eq!(read(&fixture, "/z0"), "new");
+    assert_eq!(read(&fixture, "/z80"), "new");
+    assert_eq!(read(&fixture, "/z129"), "last");
+    fixture.cleanup();
+}
+
+#[test]
+fn unchanged_since_refuses_an_incomplete_reference_walk() {
+    use layerfs_store_service::filesystem::{change::guard, root, tree::visibility::Visibility};
+    let fixture = Fixture::new("guard-link-count", |source| {
+        fs::create_dir(source.join("dir")).unwrap();
+        fs::write(source.join("dir/a"), "old").unwrap();
+        fs::hard_link(source.join("dir/a"), source.join("b")).unwrap();
+        3
+    });
+    fixture.fork("feat");
+    write(&fixture, "/marker", "before", &[]);
+    let since = {
+        let (reader, snap) = root::open(
+            &fixture.service.store,
+            &layerfs_store_service::lookup::project(&fixture.service.store, "installed").unwrap(),
+            "feat",
+        )
+        .unwrap();
+        drop(reader);
+        guard::Since {
+            node: snap.node,
+            root: snap.root,
+        }
+    };
+    write(&fixture, "/marker", "after", &[]);
+    let host = fixture.close();
+    let copy =
+        crate::installed::Fixture::cloned("guard-count-no-hints", &host.config.path, host.count);
+    host.cleanup();
+    {
+        let db = rusqlite::Connection::open(&copy.config.path).unwrap();
+        assert!(db.execute("DELETE FROM binding_hint_block", []).unwrap() > 0);
+    }
+    let fixture = Fixture::open(copy);
+    {
+        let store = &fixture.service.store;
+        let stack = layerfs_store_service::lookup::project(store, "installed").unwrap();
+        let (reader, snap) = root::open(store, &stack, "feat").unwrap();
+        let serial = root::existing(reader.as_ref(), &snap, "/dir/a")
+            .unwrap()
+            .serial;
+        let mut tree = snap.tree;
+        // Give the walker only the subtree, leaving the saved inode's count
+        // at two. It will find /a but never the second binding /b.
+        tree.table.root_serial = root::existing(reader.as_ref(), &snap, "/dir")
+            .unwrap()
+            .serial;
+        let probe = |id| {
+            let sides = guard::Sides {
+                reader: &reader,
+                head: &tree,
+                visibility: &Visibility::for_snap(store, &snap).unwrap(),
+                head_root: snap.root,
+                linked: &std::collections::BTreeSet::from([id]),
+                overflow: None,
+            };
+            guard::unchanged(
+                store,
+                &sides,
+                &since,
+                "feat",
+                snap.node,
+                vec![("/absent".into(), false)],
+            )
+        };
+        let err = probe(serial).unwrap_err();
+        assert_eq!(err.code, "Failed");
+        assert!(err.message.contains("inode reference count"), "{err:?}");
+        // An inode introduced by this call has no entry at the bound head.
+        probe(u64::MAX - 1).unwrap();
+    }
     fixture.cleanup();
 }
