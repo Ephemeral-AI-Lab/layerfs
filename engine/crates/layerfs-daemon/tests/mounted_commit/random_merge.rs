@@ -261,3 +261,80 @@ fn a_listing_in_flight_cannot_restore_the_names_before_a_merge() {
     rig.unmount(&reader);
     rig.finish();
 }
+
+/// A scan primes lookups, then keeps a stream partway through a listing
+/// while its peer changes the size and mode of every file. Neither the
+/// cached prefix nor a continuation may revive the old attributes.
+#[test]
+fn a_detailed_listing_held_across_a_merge_sees_current_sizes_and_modes() {
+    use layerfs_fuse::request::Opcode;
+    use std::os::unix::fs::PermissionsExt;
+
+    const FILES: usize = 256;
+    let name = |i: usize| format!("{i:03}-{}", "x".repeat(160));
+    let rig = Rig::built("merged-details", move |path| {
+        for seed in ["one", "two"] {
+            fs::write(path.join(seed), seed).unwrap();
+        }
+        fs::create_dir(path.join("files")).unwrap();
+        for i in 0..FILES {
+            let file = path.join("files").join(name(i));
+            fs::write(&file, b"old").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    });
+    let writer = rig.mount(1);
+    let reader = rig.mount(2);
+    let from = root(&writer).join("files");
+    let into = root(&reader).join("files");
+    let count = |opcode| {
+        rig.harness
+            .service
+            .observed_kernel(reader.token)
+            .unwrap()
+            .unwrap()
+            .facts()
+            .opcodes
+            .count(opcode)
+    };
+    let changed = b"new and longer";
+    for i in 0..FILES {
+        let file = from.join(name(i));
+        fs::write(&file, changed).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(root(&reader).join("local"), b"local").unwrap();
+    rig.commit(writer.token).unwrap();
+    for seed in ["one", "two"] {
+        assert_eq!(fs::read(root(&reader).join(seed)).unwrap(), seed.as_bytes());
+    }
+    let mut listing = fs::read_dir(&into).unwrap();
+    let first = listing.next().unwrap().unwrap();
+    let before = count(Opcode::Lookup);
+    assert_eq!(fs::metadata(first.path()).unwrap().len(), 3);
+    if count(Opcode::Readdirplus) != 0 {
+        assert_eq!(count(Opcode::Lookup), before);
+    }
+    assert!(matches!(
+        rig.commit(reader.token).unwrap().reply,
+        Reply::Committed {
+            merged: Some(_),
+            ..
+        }
+    ));
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in std::iter::once(first).chain(listing.map(Result::unwrap)) {
+        assert!(seen.insert(entry.file_name()));
+        let stat = fs::metadata(entry.path()).unwrap();
+        assert_eq!(stat.len(), changed.len() as u64);
+        assert_eq!(stat.mode() & 0o777, 0o600);
+        assert_eq!(fs::read(entry.path()).unwrap(), changed);
+    }
+    assert_eq!(seen.len(), FILES);
+    for i in 0..FILES {
+        assert!(seen.contains(std::ffi::OsStr::new(&name(i))));
+    }
+    rig.unmount(&writer);
+    rig.unmount(&reader);
+    rig.finish();
+}

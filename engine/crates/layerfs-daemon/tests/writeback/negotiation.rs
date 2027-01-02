@@ -28,10 +28,12 @@ fn a_writeback_mount_selects_the_cache_and_a_default_mount_does_not() {
     assert_ne!(on.offered & WRITEBACK_CACHE, 0, "the kernel offers it");
     assert!(on.writeback(), "writeback mount: {:#x}", on.selected);
     assert!(!off.writeback(), "default mount: {:#x}", off.selected);
+    let pair = (1 << 13) | (1 << 14);
+    let plus = if off.offered & pair == pair { pair } else { 0 };
+    assert_eq!(on.selected & pair, 0, "no PLUS on a writeback mount");
     assert_eq!(
-        (on.selected & !WRITEBACK_CACHE) | NO_OPEN,
-        off.selected,
-        "the writeback bit and OPEN are the only differences"
+        (on.selected & !WRITEBACK_CACHE) | NO_OPEN | plus,
+        off.selected
     );
     assert_eq!(on.selected & NO_OPEN, 0, "a writeback mount is asked OPEN");
     assert_eq!(

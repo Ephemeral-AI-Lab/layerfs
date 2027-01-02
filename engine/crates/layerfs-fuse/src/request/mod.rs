@@ -6,6 +6,7 @@ mod directory;
 mod failure;
 mod inline;
 mod mutation;
+mod plus;
 mod reply;
 mod state;
 mod terminal;

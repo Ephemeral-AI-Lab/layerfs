@@ -624,3 +624,90 @@ fn a_local_window_shows_its_rows_without_a_store_reader() {
         .unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
+
+/// Listing an inherited file can cross a write or a merge while reading the
+/// Store. In those cases publish the same offsets without any late LOOKUP.
+#[test]
+fn speculative_lookups_are_decided_in_the_cookie_job() {
+    for change in ["none", "resize", "install", "outgoing", "held"] {
+        let b = Bench::over("plus-publish", window_fixture(3), 4 << 20);
+        let db = &b.overlay;
+        let mount = db.create_kernel_mount_named(1, false).unwrap();
+        let directory = open(&b, mount, 1, 1);
+        let listed = visit_with(&b, directory, 0, None, true)
+            .unwrap()
+            .finish_with(Some(&b.workspace.base().unwrap()), true)
+            .unwrap();
+        let entry = &listed.entries[0];
+        let serial = entry.serial;
+        let mut offer = listed.publish.unwrap();
+        offer.require_current();
+        offer.adopt([(serial, false, true, entry.name.to_vec())]);
+        match change {
+            "none" => {}
+            "resize" => {
+                let size = entry.stat.as_ref().unwrap().logical_len;
+                b.applied(harness::resize(serial, size + 1), T1);
+            }
+            "install" => {
+                // Even an identical root has a new installed generation.
+                let capture = db.capture().unwrap();
+                db.install(capture, db.state().unwrap().base_root).unwrap();
+            }
+            "outgoing" => db.set_outgoing(Arc::from([serial])),
+            "held" => {
+                let other = open(&b, mount, 2, 1);
+                let mut first = visit(&b, other, 0, None).unwrap().offer.unwrap();
+                first.adopt([(serial, false, true, entry.name.to_vec())]);
+                assert!(db
+                    .publish_kernel_cookies(&first, &[entry.name.as_slice()])
+                    .unwrap());
+                db.close_kernel_directory(mount, 1, other.owner_id())
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let granted = db
+            .publish_kernel_cookies(&offer, &[entry.name.as_slice()])
+            .unwrap();
+        assert_eq!(granted, change == "none", "{change}");
+        let known = db
+            .kernel_lookups(&[serial, listed.entries[1].serial])
+            .unwrap();
+        if granted || change == "held" {
+            assert_eq!(known.serials, [serial]);
+            assert_eq!(known.folders, [1]);
+            db.kernel_forget_owner(mount, serial, 1, None).unwrap();
+        }
+        assert!(db.kernel_lookups(&[serial]).unwrap().serials.is_empty());
+        let next = visit(&b, directory, listed.first, None).unwrap();
+        assert_eq!(next.page.cursor().after_name(), Some(entry.name.as_slice()));
+        db.close_kernel_directory(mount, 1, directory.owner_id())
+            .unwrap();
+        db.revoke_kernel_mount(mount).unwrap();
+    }
+}
+
+#[test]
+fn a_speculative_listing_skips_both_names_of_the_same_file() {
+    let b = Bench::new("plus-alias");
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
+    let directory = open(&b, mount, 1, 1);
+    let listed = visit_with(&b, directory, 0, None, true)
+        .unwrap()
+        .finish_with(Some(&b.workspace.base().unwrap()), true)
+        .unwrap();
+    let mut aliases = 0;
+    for entry in listed.entries {
+        if entry.serial == 2 {
+            assert!(entry.stat.is_some());
+            assert!(entry.speculative_stat().is_none());
+            aliases += 1;
+        }
+    }
+    assert_eq!(aliases, 2);
+    b.overlay
+        .close_kernel_directory(mount, 1, directory.owner_id())
+        .unwrap();
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+}

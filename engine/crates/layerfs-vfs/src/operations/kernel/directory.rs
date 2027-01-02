@@ -20,7 +20,7 @@ use crate::{BaseView, SourceView, ViewStat, Workspace, WorkspaceError, Workspace
 use layerfs_content::filesystem::tree::inode::{lookup_many, InodeReadWork};
 pub use layerfs_content::filesystem::NameBytes;
 use layerfs_content::filesystem::Resolved;
-use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
+use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::{ContentError, ObjectId};
 pub use layerfs_overlay::KernelDirectoryRead;
 use layerfs_overlay::{
@@ -38,6 +38,13 @@ pub struct KernelDirectoryEntry {
     /// entry's current row, an inherited one's immutable base inode. None
     /// until a reply that carries facts reads them outside the owner.
     pub stat: Option<ViewStat>,
+}
+impl KernelDirectoryEntry {
+    /// A hard link may have a writer in a different folder. Leave that
+    /// inode to an ordinary lookup, even on a fresh speculative listing.
+    pub fn speculative_stat(&self) -> Option<&ViewStat> {
+        self.stat.as_ref().filter(|stat| stat.namespace_refs == 1)
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelDirectoryListing {
@@ -145,7 +152,10 @@ impl KernelDirectoryVisit {
     pub fn perform(&self, db: &Overlay) -> OverlayResult<KernelDirectoryWindow> {
         let mut page =
             db.read_kernel_directory_visit(self.mount, self.serial, self.handle, &self.read)?;
-        if *page.cursor() == KernelDirectoryCursor::Rewound {
+        if matches!(
+            page.cursor(),
+            KernelDirectoryCursor::Rewound | KernelDirectoryCursor::End
+        ) {
             return Ok(KernelDirectoryWindow {
                 page,
                 listing: Some(KernelDirectoryListing {
@@ -567,7 +577,12 @@ fn listing(
     base.visit_values(&inherited, |index, value| {
         let entry: &mut KernelDirectoryEntry = &mut entries[positions[index]];
         entry.kind = value.kind;
-        if facts {
+        // Inline directory metadata and its zero logical length are
+        // already in hand. Never pull metadata roots or lengths for a walk.
+        let child = page.inline_directories()
+            && value.kind == InodeKind::Directory
+            && matches!(value.metadata_root, InodeMetadata::Inline(_));
+        if facts || child {
             entry.stat = base_facts(base, entry.serial, *value).ok();
         }
         found += 1;

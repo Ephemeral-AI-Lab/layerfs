@@ -37,6 +37,7 @@ pub(super) struct Shared {
     pub accounting: Arc<Accounting>,
     /// What this mount's READDIR replies hold.
     pub room: DirectoryRoom,
+    pub traversal: super::plus::Traversal,
 }
 impl Shared {
     /// One request's own services.
@@ -77,6 +78,7 @@ impl KernelFilesystem {
                 fence: queue.fence(),
                 accounting: Arc::new(Accounting::default()),
                 room: DirectoryRoom::default(),
+                traversal: super::plus::Traversal::default(),
             }),
             queue,
             directory,

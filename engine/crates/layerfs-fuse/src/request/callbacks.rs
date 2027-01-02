@@ -1,6 +1,7 @@
 //! Borrowed kernel input enters fixed receive accounting before owned copies.
 use super::{
     accounting::Opcode,
+    directory::DirectoryReply,
     failure::{failed, KernelInput},
     mutation::{Appended, MutationReply, Writeout},
     reply::ReadReply,
@@ -171,6 +172,9 @@ impl Filesystem for KernelFilesystem {
     ) {
         let _timed = self.shared.accounting.timed(Opcode::Read);
         self.shared.accounting.read_size(size);
+        if offset == 0 && size != 0 && !self.shared.writeback {
+            self.shared.traversal.read(req.pid(), inode);
+        }
         let Some((permit, reply)) =
             self.receive_request(Opcode::Read, ReadReply::Data(reply, offset, size), 0)
         else {
@@ -277,7 +281,26 @@ impl Filesystem for KernelFilesystem {
         reply: ReplyDirectory,
     ) {
         let _timed = self.shared.accounting.timed(Opcode::Readdir);
-        self.read_directory(req, inode, handle, offset, reply);
+        self.read_directory(req, inode, handle, offset, DirectoryReply::Names(reply));
+    }
+    fn readdirplus(
+        &self,
+        req: &Request,
+        inode: INodeNo,
+        handle: FileHandle,
+        offset: u64,
+        reply: ReplyDirectoryPlus,
+    ) {
+        let _timed = self.shared.accounting.timed(Opcode::Readdirplus);
+        if self.shared.writeback {
+            return self.refuse(
+                Opcode::Readdirplus,
+                reply,
+                ReplyDirectoryPlus::error,
+                absent(),
+            );
+        }
+        self.read_directory(req, inode, handle, offset, DirectoryReply::Plus(reply));
     }
     fn releasedir(
         &self,
@@ -701,22 +724,6 @@ impl Filesystem for KernelFilesystem {
     fn access(&self, _: &Request, _: INodeNo, _: AccessFlags, reply: ReplyEmpty) {
         let _timed = self.shared.accounting.timed(Opcode::Access);
         self.refuse(Opcode::Access, reply, ReplyEmpty::error, absent());
-    }
-    fn readdirplus(
-        &self,
-        _: &Request,
-        _: INodeNo,
-        _: FileHandle,
-        _: u64,
-        reply: ReplyDirectoryPlus,
-    ) {
-        let _timed = self.shared.accounting.timed(Opcode::Readdirplus);
-        self.refuse(
-            Opcode::Readdirplus,
-            reply,
-            ReplyDirectoryPlus::error,
-            absent(),
-        );
     }
     fn getlk(
         &self,

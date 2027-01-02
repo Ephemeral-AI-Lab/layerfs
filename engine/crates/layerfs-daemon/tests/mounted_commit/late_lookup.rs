@@ -303,3 +303,109 @@ fn a_lookup_still_reading_the_old_base_answers_from_the_new_one() {
     }
     rig.finish();
 }
+
+/// Stop the first PLUS page after the directory is open, before the
+/// publishing visit can take any lookups. Installation must not wait for
+/// this reader, and the old page must not install its child's attributes.
+#[test]
+fn a_plus_page_reading_the_old_base_cannot_cache_it_after_install() {
+    use layerfs_fuse::request::Opcode;
+
+    let gate = Gate::new();
+    let rig = Rig::over("held-plus", |fixture| gated(fixture, &gate));
+    let a = rig.mount(1);
+    let b = rig.mount(2);
+    let into = root(&a).to_owned();
+    let pause = gate.clone();
+    let asking = thread::spawn(move || {
+        let mut listing = fs::read_dir(into.join("docs")).unwrap();
+        // Two distinct reads predict demand for the next listing's facts.
+        for seed in ["debug.log", ".gitignore"] {
+            assert!(!fs::read(into.join(seed)).unwrap().is_empty());
+        }
+        pause.arm_first();
+        listing.any(|entry| entry.unwrap().file_name() == "guide.md")
+    });
+    until("the listing is in its Store read", || {
+        gate.observe().holding == 1
+    });
+    let change = "echo new > docs/guide.md && chmod 600 docs/guide.md";
+    passed(&bash_in(COMMAND, root(&b), change), "the change");
+    rig.commit(b.token).unwrap();
+    rig.commit(a.token).unwrap();
+    assert_eq!(gate.observe().holding, 1);
+    gate.release();
+    assert!(asking.join().unwrap());
+    assert_eq!(gate.observe().expired, 0);
+
+    let count = |op| {
+        rig.harness
+            .service
+            .observed_kernel(a.token)
+            .unwrap()
+            .unwrap()
+            .facts()
+            .opcodes
+            .count(op)
+    };
+    if a.receipt.selected & (1 << 13) != 0 {
+        assert!(count(Opcode::Readdirplus) > 0);
+    }
+    let before = count(Opcode::Lookup);
+    let guide = root(&a).join("docs/guide.md");
+    let shown = facts(&guide).unwrap();
+    assert_eq!(count(Opcode::Lookup), before + 1);
+    assert_eq!(shown.2 & 0o777, 0o600);
+    assert_eq!(shown.3, 4);
+    assert_eq!(fs::read(guide).unwrap(), b"new\n");
+    rig.unmount(&a);
+    rig.unmount(&b);
+    rig.finish();
+}
+
+/// A names-only walk crosses directories without reading file bodies. A
+/// cached listing must expose a rename and writes through the other alias.
+#[test]
+fn find_preserves_both_paths_of_a_link_across_a_merge() {
+    let rig = Rig::built("find-alias", |source| {
+        fs::create_dir_all(source.join("one/deep")).unwrap();
+        fs::create_dir(source.join("two")).unwrap();
+        fs::write(source.join("one/deep/match"), b"old").unwrap();
+        fs::hard_link(source.join("one/deep/match"), source.join("two/match")).unwrap();
+    });
+    let a = rig.mount(1);
+    let b = rig.mount(2);
+    let find = || {
+        let output = Command::new("find")
+            .current_dir(root(&a))
+            .args([".", "-name", "match*", "-print"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut paths: Vec<_> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(find(), ["./one/deep/match", "./two/match"]);
+    let path = root(&a).join("one/deep/match");
+    let link = root(&a).join("two/match");
+    assert_eq!(facts(&path), facts(&link));
+    assert_eq!(facts(&path).unwrap().1, 2);
+    fs::write(root(&a).join("local"), b"local").unwrap();
+    fs::write(root(&b).join("two/match"), b"new and longer").unwrap();
+    fs::rename(root(&b).join("two/match"), root(&b).join("two/match2")).unwrap();
+    rig.commit(b.token).unwrap();
+    rig.commit(a.token).unwrap();
+    assert_eq!(find(), ["./one/deep/match", "./two/match2"]);
+    assert!(facts(&link).is_none());
+    assert_eq!(facts(&path), facts(&root(&a).join("two/match2")));
+    assert_eq!(facts(&path).unwrap().1, 2);
+    assert_eq!(fs::read(path).unwrap(), b"new and longer");
+    rig.unmount(&a);
+    rig.unmount(&b);
+    rig.finish();
+}

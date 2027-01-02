@@ -7,6 +7,10 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(crate) struct DirectoryState {
     pub directory: KernelDirectory,
     pub floor: u64,
+    /// Last fully accepted offset, namespace revision, install and root.
+    /// Applies only to this open handle. An old cookie can still be used
+    /// to seek, but cannot assert EOF in a different view.
+    pub end: Option<(u64, i64, i64, [u8; 32])>,
 }
 pub(crate) struct CookiePage {
     pub after: Vec<u8>,

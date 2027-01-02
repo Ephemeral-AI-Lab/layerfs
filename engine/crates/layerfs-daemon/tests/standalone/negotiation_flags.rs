@@ -4,7 +4,7 @@
 //! (`core/docs/issues/307/S8-SPECIFICATION-20261008.md`, archived at af2ad92bce).
 //!
 //! This is the default profile, a mount attached without writeback. A mount
-//! that opts in to `FUSE_WRITEBACK_CACHE` differs by that one bit and is
+//! that opts in to `FUSE_WRITEBACK_CACHE` requires OPEN and plain READDIR and is
 //! checked by `tests/writeback/negotiation.rs`; the default profile still
 //! forbids it below.
 //!
@@ -15,8 +15,8 @@
 //!   three flags section 8.1 names as defaults of the pinned library "that
 //!   cannot be removed", and `FUSE_NO_OPEN_SUPPORT`, which section 8.1 forbade
 //!   and a mount without writeback has needed since it opens no file itself.
-//!   Every other flag the pinned library knows is asserted absent by name, and
-//!   the eleven other flags section 8.1 forbids are asserted absent one by
+//!   The two READDIRPLUS capabilities are selected together when offered.
+//!   All remaining flags, including the nine forbidden ones, are checked one by
 //!   one. The names and bit values below are those of
 //!   `src/ll/flags/init_flags.rs` at the pinned Ephemeral-AI-Lab/fuser revision
 //!   in layerfs-fuse/Cargo.toml; the daemon package has no direct dependency
@@ -32,8 +32,8 @@
 //! Limit of the first comparison, by source: the receipt's `selected` is a
 //! value the product computes (`layerfs-fuse` `mount/profile.rs`), not a
 //! read-back of the INIT reply. The second test therefore asks the kernel:
-//! four of the forbidden capabilities have a request signature, and the
-//! connection's own opcode counts in its drain receipt show none of them in
+//! three forbidden capabilities and READDIRPLUS have request signatures.
+//! The connection's own opcode counts in its drain receipt check their
 //! effect. The other forbidden flags have no single-request signature and
 //! stay at receipt scope.
 //!
@@ -78,7 +78,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt},
     process::Command as Process,
 };
 
@@ -135,20 +135,18 @@ const NAMED: [(&str, u32); 43] = [
 /// answered `ENOSYS`.
 const REQUIRED: [&str; 3] = ["FUSE_ASYNC_READ", "FUSE_BIG_WRITES", "FUSE_NO_OPEN_SUPPORT"];
 const WHEN_OFFERED: &str = "FUSE_MAX_PAGES";
+const PLUS: [&str; 2] = ["FUSE_DO_READDIRPLUS", "FUSE_READDIRPLUS_AUTO"];
 /// Section 8.1: "Writeback | `FUSE_WRITEBACK_CACHE` not requested" and "Not
 /// requested, absence asserted | `AUTO_INVAL_DATA`, `ATOMIC_O_TRUNC`, open-less
-/// flags, both `KILLPRIV` flags, READDIRPLUS, PARALLEL_DIROPS, CACHE_SYMLINKS,
-/// EXPLICIT_INVAL_DATA". Of the "open-less flags" the one for directories is
-/// still absent, and READDIRPLUS is its capability and its automatic mode.
-const FORBIDDEN: [&str; 11] = [
+/// flags, both `KILLPRIV` flags, PARALLEL_DIROPS, CACHE_SYMLINKS,
+/// EXPLICIT_INVAL_DATA". Only the open-less flag for files is selected.
+const FORBIDDEN: [&str; 9] = [
     "FUSE_WRITEBACK_CACHE",
     "FUSE_AUTO_INVAL_DATA",
     "FUSE_ATOMIC_O_TRUNC",
     "FUSE_NO_OPENDIR_SUPPORT",
     "FUSE_HANDLE_KILLPRIV",
     "FUSE_HANDLE_KILLPRIV_V2",
-    "FUSE_DO_READDIRPLUS",
-    "FUSE_READDIRPLUS_AUTO",
     "FUSE_PARALLEL_DIROPS",
     "FUSE_CACHE_SYMLINKS",
     "FUSE_EXPLICIT_INVAL_DATA",
@@ -293,7 +291,9 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
         "{WHEN_OFFERED} is selected exactly when the kernel offers it"
     );
     let required = REQUIRED.iter().fold(0, |flags, name| flags | bit(name));
-    let expected = required | (offered & bit(WHEN_OFFERED));
+    let pair = bit(PLUS[0]) | bit(PLUS[1]);
+    let plus = if offered & pair == pair { pair } else { 0 };
+    let expected = required | (offered & bit(WHEN_OFFERED)) | plus;
     assert_eq!(
         selected,
         expected,
@@ -324,7 +324,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     let mut absent = 0;
     for (name, shift) in NAMED {
         known |= 1u64 << shift;
-        if REQUIRED.contains(&name) || name == WHEN_OFFERED {
+        if REQUIRED.contains(&name) || name == WHEN_OFFERED || PLUS.contains(&name) {
             continue;
         }
         assert_eq!(
@@ -340,7 +340,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
         "a selected bit the pinned library does not name: {:?}",
         names(selected & !known)
     );
-    assert_eq!(absent, NAMED.len() - REQUIRED.len() - 1);
+    assert_eq!(absent, NAMED.len() - REQUIRED.len() - 1 - PLUS.len());
     println!(
         "FP-2 selected set: exactly {:?}; {absent} other named flags asserted absent; unnamed selected bits=0",
         names(selected)
@@ -464,12 +464,12 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     rig.finish();
 }
 
-/// FP-2, kernel half of four forbidden capabilities. The kernel changes what
+/// FP-2, kernel half of the profile. The kernel changes what
 /// it sends when one of them is in effect, so the connection's own opcode
 /// counts are an observation that does not rest on the receipt:
 ///
 /// - READDIRPLUS: a listing whose entries are then stat-ed is served by
-///   READDIR frames and no READDIRPLUS frame.
+///   an initial READDIRPLUS if the kernel supports AUTO, else plain READDIR.
 /// - CACHE_SYMLINKS: two `readlink` calls of one symlink are two READLINK
 ///   frames; a cached target would have made one.
 /// - ATOMIC_O_TRUNC: `open(O_TRUNC)` of a file with bytes sends one size-0
@@ -478,7 +478,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
 ///   frames, each before its call returned; a writeback cache would have
 ///   kept them for one later frame.
 #[test]
-fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capabilities() {
+fn fp2_the_kernel_sends_the_requests_of_the_selected_profile() {
     let rig = Rig::new("fp2-behaviour");
     let helper = rig.harness.mount(1).token;
     let ready = rig.mount(2);
@@ -489,6 +489,7 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
     for entry in fs::read_dir(mount.join("node_modules/pkg")).unwrap() {
         let entry = entry.unwrap();
         let metadata = fs::symlink_metadata(entry.path()).unwrap();
+        assert_eq!(entry.ino(), metadata.ino(), "entry-only PLUS keeps d_ino");
         listed.insert((entry.file_name().into_string().unwrap(), metadata.ino()));
     }
     let listing: Vec<&str> = listed.iter().map(|(name, _)| name.as_str()).collect();
@@ -530,12 +531,12 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
         names(ready.receipt.selected)
     );
     assert_eq!(count(Opcode::Open), 1, "one answer for all: {receipt}");
-    assert!(count(Opcode::Readdir) >= 1, "{receipt}");
-    assert_eq!(
-        count(Opcode::Readdirplus),
-        0,
-        "READDIRPLUS is not in effect: {receipt}"
-    );
+    if ready.receipt.selected & bit(PLUS[0]) != 0 {
+        assert!(count(Opcode::Readdirplus) >= 1, "{receipt}");
+    } else {
+        assert!(count(Opcode::Readdir) >= 1, "{receipt}");
+        assert_eq!(count(Opcode::Readdirplus), 0, "{receipt}");
+    }
     assert_eq!(
         count(Opcode::Readlink),
         2,
@@ -631,5 +632,104 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
         Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
     ));
     drop(closed);
+    rig.finish();
+}
+
+/// The name-only form preserves d_ino and asks for a lookup at stat. File
+/// reads then make the next small listing carry those lookups, once.
+#[test]
+fn auto_plus_distinguishes_walks_from_file_reads() {
+    let rig = Rig::built("auto-plus", |root| {
+        fs::create_dir_all(root.join("walk/child")).unwrap();
+        fs::write(root.join("walk/file"), b"file").unwrap();
+        fs::create_dir_all(root.join("dirty/child")).unwrap();
+        for dir in ["first", "single", "other", "second", "third"] {
+            fs::create_dir(root.join(dir)).unwrap();
+            for i in 0..8 {
+                fs::write(root.join(dir).join(i.to_string()), b"data").unwrap();
+            }
+        }
+    });
+    let ready = rig.mount(1);
+    let guard = Mounted(ready.directory.clone());
+    let mount = root(&ready);
+    let lookups = || {
+        rig.harness
+            .service
+            .observed_kernel(ready.token)
+            .unwrap()
+            .unwrap()
+            .facts()
+            .opcodes
+            .count(Opcode::Lookup)
+    };
+    let inspect = |dir: &str| {
+        let entries = fs::read_dir(mount.join(dir))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 8);
+        let before = lookups();
+        for entry in entries {
+            let stat = fs::metadata(entry.path()).unwrap();
+            assert_eq!(entry.ino(), stat.ino());
+            assert_eq!(stat.len(), 4);
+        }
+        lookups() - before
+    };
+    assert_eq!(inspect("first"), 8);
+    for _ in 0..2 {
+        assert_eq!(fs::read(mount.join("first/0")).unwrap(), b"data");
+    }
+    assert_eq!(inspect("single"), 8);
+
+    // A different FUSE caller cannot inherit demand, even on the same mount.
+    for i in 1..3 {
+        assert_eq!(fs::read(mount.join(format!("first/{i}"))).unwrap(), b"data");
+    }
+    let other = mount.join("other");
+    let listed = std::thread::spawn(move || fs::read_dir(other).unwrap().count());
+    assert_eq!(listed.join().unwrap(), 8);
+    let before = lookups();
+    for i in 0..8 {
+        assert_eq!(
+            fs::metadata(mount.join(format!("other/{i}")))
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+    assert_eq!(lookups() - before, 8);
+    for i in 3..5 {
+        assert_eq!(fs::read(mount.join(format!("first/{i}"))).unwrap(), b"data");
+    }
+    let enabled = ready.receipt.selected & bit(PLUS[0]) != 0;
+    assert_eq!(inspect("second"), if enabled { 0 } else { 8 });
+    assert_eq!(inspect("third"), 8);
+
+    // A walk can reuse the directory inode it decoded for d_type.
+    // Listing the regular file beside it must not acquire a lookup.
+    let walk = mount.join("walk");
+    assert_eq!(fs::read_dir(&walk).unwrap().count(), 2);
+    let before = lookups();
+    assert!(fs::metadata(walk.join("child")).unwrap().is_dir());
+    assert_eq!(lookups() - before, u64::from(!enabled));
+    let before = lookups();
+    assert_eq!(fs::metadata(walk.join("file")).unwrap().len(), 4);
+    assert_eq!(lookups() - before, 1);
+
+    fs::create_dir(mount.join("local")).unwrap();
+    let dirty = mount.join("dirty");
+    assert_eq!(fs::read_dir(&dirty).unwrap().count(), 1);
+    let before = lookups();
+    assert!(fs::metadata(dirty.join("child")).unwrap().is_dir());
+    assert_eq!(lookups() - before, 1);
+    let changed = mount.join("second/0");
+    fs::write(&changed, b"now longer").unwrap();
+    assert_eq!(fs::metadata(&changed).unwrap().len(), 10);
+    assert_eq!(fs::read(&changed).unwrap(), b"now longer");
+    assert_eq!(rig.harness.mount_work(ready.token).terminal, 0);
+    rig.unmount(&ready);
+    drop(guard);
     rig.finish();
 }

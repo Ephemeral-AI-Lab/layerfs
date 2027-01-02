@@ -84,13 +84,27 @@ impl Overlay {
             return Err(OverlayError::Invalid("kernel directory window"));
         }
         let (state, floor) = self.directory_fence(mount, serial, handle, true)?;
-        let directory = self.held_directory(handle)?;
-        let cursor = self.kernel_directory_cursor(directory, offset, floor)?;
+        let held = self.held_directory(handle)?;
+        let directory = held.directory;
+        // A final getdents still passes the normal live mount and handle
+        // fence. Only an exact match can skip decoding and merging names.
+        let cursor = if after.is_none()
+            && offset >= floor
+            && held.end == Some((offset, state.revision, state.installed, state.base_root))
+        {
+            KernelDirectoryCursor::End
+        } else {
+            self.kernel_directory_cursor(directory, offset, floor)?
+        };
         let source = self.visit_source(state)?;
-        if cursor == KernelDirectoryCursor::Rewound {
+        if matches!(
+            cursor,
+            KernelDirectoryCursor::Rewound | KernelDirectoryCursor::End
+        ) {
             return Ok(KernelDirectoryPage {
                 directory,
                 cursor,
+                revision: state.revision,
                 floor,
                 parent: None,
                 after: None,
@@ -105,6 +119,7 @@ impl Overlay {
                 local_inodes: Vec::new(),
                 local_kinds: Vec::new(),
                 attributes: None,
+                inline_directories: false,
             });
         }
         if let (Some(after), Some(minimum)) = (after, cursor.after_name()) {
@@ -145,6 +160,7 @@ impl Overlay {
         Ok(KernelDirectoryPage {
             directory,
             cursor,
+            revision: state.revision,
             floor,
             parent,
             after,
@@ -158,6 +174,12 @@ impl Overlay {
             },
             local_inodes,
             local_kinds,
+            inline_directories: !read.attributes
+                && offset == 0
+                && directory.caches_listing()
+                && state.uncommitted() == (0, 0)
+                && state.captured.is_none()
+                && state.consolidating.is_none(),
             // A capture resets dirty_inodes while its lower rows remain
             // visible.
             attributes: (read.attributes

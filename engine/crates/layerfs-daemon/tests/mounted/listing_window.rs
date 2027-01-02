@@ -73,7 +73,8 @@ fn a_listing_reads_about_the_names_its_replies_hold() {
         );
     }
     drop(operation);
-    let requests = opcodes(&unmounted(&h, &ready))[Opcode::Readdir as usize];
+    let counts = opcodes(&unmounted(&h, &ready));
+    let requests = counts[Opcode::Readdir as usize] + counts[Opcode::Readdirplus as usize];
     // One more request finds the end of each listing, and one more reply may
     // stay short where the length of the names changes.
     assert!(

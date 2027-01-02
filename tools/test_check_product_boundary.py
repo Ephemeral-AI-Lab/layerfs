@@ -2009,7 +2009,7 @@ class DurablePersistenceEdges(unittest.TestCase):
 
 
 class FuserSourcePin(unittest.TestCase):
-    REV = "7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4"
+    REV = "9f8c02261306f933590e57c3da291003263217bb"
     MANIFEST = "engine/crates/layerfs-fuse/Cargo.toml"
 
     def check(self, spec, root=None, lock_source=None, config=None):
@@ -2028,7 +2028,7 @@ class FuserSourcePin(unittest.TestCase):
             "=0.18.0",
             {"version": "=0.18.0"},
             {"git": FUSER_GIT, "branch": "fuser-0.18.0"},
-            {"git": FUSER_GIT, "tag": "v0.18.0-layerfs.1"},
+            {"git": FUSER_GIT, "tag": "v0.18.0-layerfs.12"},
             {"git": FUSER_GIT, "rev": self.REV[:12]},
             {"git": "https://github.com/cberner/fuser.git", "rev": self.REV},
             {"path": "../fuser", "git": FUSER_GIT, "rev": self.REV},

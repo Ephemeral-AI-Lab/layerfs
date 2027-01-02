@@ -96,7 +96,7 @@ stops: a stopped mount starts nothing new and still gives back what it holds.
 | `write` | WRITE at the kernel's offset (at most `WRITE_WINDOW`); SETATTR of mode, size, mtime; `time` converts any instant of an `i64` second and a nanosecond in `[0, 10^9)` exactly, `(i64::MIN, 0)` included (only FUSE sends times before 1970: NFSv3 seconds are unsigned) | [`write.rs`](../../../../engine/crates/layerfs-vfs/src/requests/write.rs) |
 | `link`, `remove`, `rename` | Rename flag `0` replaces, `1` (no-replace) does not, any other is `Invalid` | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/requests/rename.rs) |
 | `flush` | FLUSH, FSYNC, FSYNCDIR: `Synchronize::NotImplemented`; nothing is buffered in the daemon (on a writeback mount the kernel writes its dirty pages out before it would send them) | [`flush.rs`](../../../../engine/crates/layerfs-vfs/src/requests/flush.rs) |
-| `unsupported` | xattrs, ACCESS, READDIRPLUS, locks, BMAP, IOCTL, POLL, LSEEK, FALLOCATE, COPY_FILE_RANGE: `Absent::NotImplemented`; FIFOs, sockets, devices and foreign uid/gid: `NotPermitted` | [`unsupported.rs`](../../../../engine/crates/layerfs-vfs/src/requests/unsupported.rs) |
+| `unsupported` | xattrs, ACCESS, locks, BMAP, IOCTL, POLL, LSEEK, FALLOCATE, COPY_FILE_RANGE: `Absent::NotImplemented`; FIFOs, sockets, devices and foreign uid/gid: `NotPermitted` | [`unsupported.rs`](../../../../engine/crates/layerfs-vfs/src/requests/unsupported.rs) |
 
 `Declined` is a definite answer with no publication: `Refused(Refusal)`,
 `NoSpace`, `Contended` or `TargetTooLong`. Each failure type keeps the

@@ -49,7 +49,11 @@ impl Overlay {
         }
         Ok(KernelCookieOffer {
             directory,
-            base: self.state()?.base_root,
+            base: page.local.source.root,
+            installed: page.local.source.installed,
+            revision: page.revision,
+            require_current: false,
+            exhausted: false,
             after,
             first,
             published,
@@ -70,11 +74,14 @@ impl Overlay {
     /// publication deletes at most `INLINE_PAGES` replies below it; what is
     /// left goes with a later publication or with the handle. An offer made
     /// before the floor passed its range is Stale and writes nothing.
+    ///
+    /// Returns true exactly when the entries' lookup references were taken.
+    /// A guarded publication can grant the offsets alone.
     pub fn publish_kernel_cookies<N: AsRef<[u8]>>(
         &self,
         offer: &KernelCookieOffer,
         names: &[N],
-    ) -> OverlayResult<()> {
+    ) -> OverlayResult<bool> {
         let names = names.iter().map(N::as_ref);
         let mut blob = Vec::with_capacity(names.clone().map(|name| 1 + name.len()).sum());
         let mut last = offer.after.as_slice();
@@ -105,15 +112,15 @@ impl Overlay {
                 return Err(OverlayError::Stale);
             }
             let key = directory.cookies;
-            if offer.rewinds() {
-                if directory.caches_listing() && offer.first == floor {
-                    return Err(OverlayError::Invalid("duplicate directory cookie"));
-                }
-                floor = offer.first;
+            let end = directory.caches_listing() && offer.exhausted && !blob.is_empty();
+            if offer.rewinds() || end {
                 let mut state = self.open.borrow_mut();
                 // No other handle can consume the inode cache. Replacing
                 // the whole store detaches the previous listing in one job.
-                if directory.caches_listing() {
+                if offer.rewinds() && directory.caches_listing() {
+                    if offer.first == floor {
+                        return Err(OverlayError::Invalid("duplicate directory cookie"));
+                    }
                     state.close_cookies(key)?;
                     state.open_cookies(key)?;
                 }
@@ -121,7 +128,18 @@ impl Overlay {
                     .directories
                     .get(directory.owner)
                     .ok_or(OverlayError::Stale)?;
-                held.floor = floor;
+                if offer.rewinds() {
+                    floor = offer.first;
+                    held.floor = floor;
+                }
+                held.end = end.then(|| {
+                    (
+                        offer.first + names.len() as u64 - 1,
+                        offer.revision,
+                        offer.installed,
+                        offer.base,
+                    )
+                });
                 state.directories.update(directory.owner, held)?;
             }
             if !directory.caches_listing() && floor != 0 {
@@ -130,7 +148,7 @@ impl Overlay {
                     .retire_cookies(key, floor, INLINE_PAGES)?;
             }
             if blob.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             self.open.borrow_mut().put_cookie(
                 key,
@@ -140,6 +158,25 @@ impl Overlay {
                     names: blob,
                 },
             )?;
+            // An old page may still list names, but cannot populate a cache.
+            // This decision and recording the outstanding lookup answers are
+            // one owner job: a later install must see them before invalidating.
+            if offer.require_current
+                && (offer.base != state.base_root
+                    || offer.installed != state.installed
+                    || offer.revision != state.revision
+                    || self.outgoing(directory.serial)
+                    || offer.handled.iter().any(|entry| {
+                        self.outgoing(entry.serial)
+                            || self
+                                .open
+                                .borrow()
+                                .kernel_reference(directory.mount.owner, entry.serial)
+                                .is_some()
+                    }))
+            {
+                return Ok(false);
+            }
             // The handles this reply hands out hold one kernel lookup
             // reference each, taken here in the same job that made their
             // offsets valid: the client may present one at any time, so the
@@ -164,7 +201,7 @@ impl Overlay {
                     self.set_kernel_parent(directory.mount, entry.serial, (at, there), name)?;
                 }
             }
-            Ok(())
+            Ok(!offer.handled.is_empty())
         })
     }
 }

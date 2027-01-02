@@ -204,6 +204,7 @@ inode is still `InvalidRecord`.
 | Offset from before the handle was last listed from 0 | `rewound()`: lists nothing | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
 | Window of whiteouts only | Empty with a continuation; the request reads the next window | same |
 | READDIRPLUS reply | Names and kinds come first (batched per inode-tree level), the reply's offer truncates the window to the names it publishes, and only those names' facts are read outside the owner: a re-sent reply reads nothing for a name it does not send | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
+| Speculative READDIRPLUS lookups | Only the accepted prefix of a fresh offer can take references. The publishing job checks the original base, installed generation and revision and declines all lookups if any offered serial is outgoing. It still publishes the offsets. Replayed offsets carry names only. | [`cookie.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/cookie.rs) |
 | Names the kernel buffer accepted | Become resume cookies; nothing is held between the two visits or after the reply | same |
 
 ## Kernel mutations

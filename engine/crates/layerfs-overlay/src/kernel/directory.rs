@@ -79,6 +79,7 @@ impl Overlay {
             let held = crate::open::DirectoryState {
                 directory,
                 floor: 0,
+                end: None,
             };
             let request = (mount.owner, request);
             state
@@ -92,12 +93,12 @@ impl Overlay {
         Ok(directory)
     }
     /// The caller already fenced this exact open descriptor.
-    pub(super) fn held_directory(&self, handle: u64) -> OverlayResult<KernelDirectory> {
+    pub(super) fn held_directory(&self, handle: u64) -> OverlayResult<crate::open::DirectoryState> {
         self.open
             .borrow()
             .directories
             .get(handle)
-            .map(|(held, _)| held.directory)
+            .map(|(held, _)| held)
             .ok_or(OverlayError::Stale)
     }
     /// RELEASEDIR in one visit: the fence reads the Workspace and checks the
@@ -113,7 +114,7 @@ impl Overlay {
         self.atomic_cleanup(|| {
             let held = super::visit::Held::Directory(handle);
             let (_, _) = self.kernel_fence(mount, serial, held, false)?;
-            self.close_kernel_directory_inner(self.held_directory(handle)?)?;
+            self.close_kernel_directory_inner(self.held_directory(handle)?.directory)?;
             Ok(())
         })
     }

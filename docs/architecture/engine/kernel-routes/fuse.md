@@ -6,7 +6,7 @@ The FUSE route of [Kernel routes](README.md): one Workspace over one `/dev/fuse`
 
 | | |
 | --- | --- |
-| Source | [`layerfs-fuse/src`](../../../../engine/crates/layerfs-fuse/src) (`session/`, `dispatch/`, `request/`, `mount/`, `coherence/`), [fuser fork](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4) |
+| Source | [`layerfs-fuse/src`](../../../../engine/crates/layerfs-fuse/src) (`session/`, `dispatch/`, `request/`, `mount/`, `coherence/`), [fuser fork](https://github.com/Ephemeral-AI-Lab/fuser/blob/9f8c02261306f933590e57c3da291003263217bb) |
 
 `attributes`, `mount`, `request` and `session` are `#[cfg(target_os = "linux")]`;
 `coherence` and `dispatch` build everywhere
@@ -45,7 +45,7 @@ fuse -> workspace, never back.
 
 | Negotiated value | Value | Source |
 | --- | --- | --- |
-| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Without writeback also `FUSE_NO_OPEN_SUPPORT` (protocol 7.23), required the same way: [files open without a request](#files-open-without-a-request). Nothing else, except `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported` | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
+| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Without writeback also `FUSE_NO_OPEN_SUPPORT` (protocol 7.23), required the same way: [files open without a request](#files-open-without-a-request). When the kernel offers both READDIRPLUS flags a default mount selects them together. The writeback profile selects `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported` | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_write`, `max_readahead` | `READ_WINDOW` (128 KiB) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_background`, `congestion_threshold` | 1, 1; a writeback mount uses `WRITEBACK_BACKGROUND` (4) for both, chosen by an exploratory measurement | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Time granularity; `page_size` | 1 ns; `sysconf(PAGE_SIZE)` for the symlink-target limit | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
@@ -107,6 +107,53 @@ listing. Writeback and NFS also keep positions on each handle.
 
 See [cookie publication](../../../../engine/crates/layerfs-overlay/src/kernel/cookie.rs)
 and [the install walk](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs).
+
+For a complete reply, the open handle remembers the final offset together
+with its namespace revision, installed generation and base root. The next
+read at that offset still checks the live mount and descriptor. An exact
+match saves a second merge of the directory just to find its end. A short
+reply, a change of view or a new handle cannot supply that answer.
+The publishing job rejects a duplicate rewind before it detaches the
+cached pages, preserving all positions published since that rewind.
+
+### Adaptive READDIRPLUS
+
+A mount without writeback selects `FUSE_DO_READDIRPLUS` and
+`FUSE_READDIRPLUS_AUTO` together. Linux can send PLUS even for the first
+page of a names-only listing. [`plus.rs`](../../../../engine/crates/layerfs-fuse/src/request/plus.rs)
+keeps 16 caller slots per mount, each with three relaxed atomics. Starting reads of two distinct files
+predicts demand for attributes on the next listing. A second directory
+without intervening reads, a caller collision or a second of inactivity
+clears the prediction. Plain READDIR never asks for attributes.
+
+On successive listings of distinct directories by the same caller, PLUS
+can also supply child directory lookups from the inline metadata already
+decoded for file types. This path applies only to the first page of a
+clean inode-cached listing. It reads no additional metadata or lengths,
+skips regular files and symlinks, and uses the same publication checks.
+
+The reply budget comes from the actual PLUS buffer, capped at one read
+window and one page of rows. Both wire forms occupy the same bytes. The
+adapter converts only the prefix that fits and asks the publishing job to
+take a lookup per verified entry. The job checks that no revision or install
+passed the reading visit and that no affected inode is outgoing. It declines
+a batch with an existing lookup reference. Hard links never participate in
+the grant, so a writer cannot be active under another name. A mismatch
+publishes the offsets alone. A successful grant records the parent of each
+outstanding answer before a later install can invalidate it. Such entries
+use the ordinary LOOKUP lifetimes for name and attributes separately.
+Linux snapshots the attribute version before requesting the page
+([`readdir.c`](https://github.com/torvalds/linux/blob/v6.6/fs/fuse/readdir.c#L329)).
+For an inode the kernel already holds, [`fuse_change_attributes`](https://github.com/torvalds/linux/blob/v6.6/fs/fuse/inode.c#L266)
+ignores an older version or an unstable size. Writes advance the version
+([`file.c`](https://github.com/torvalds/linux/blob/v6.6/fs/fuse/file.c#L1030))
+and truncate marks size unstable during SETATTR
+([`dir.c`](https://github.com/torvalds/linux/blob/v6.6/fs/fuse/dir.c#L1798)).
+
+Dots, unverified names, reused cookies and replies without a grant carry the
+real inode number and type in the directory record, with zero lookup node ID.
+They populate no inode cache and need no FORGET. A subsequent open or stat
+can perform an ordinary LOOKUP.
 
 ### Late LOOKUP answers
 
@@ -437,23 +484,24 @@ route.
 ## Fuser Git dependency
 
 `layerfs-fuse` uses the organization's [fuser fork](https://github.com/Ephemeral-AI-Lab/fuser)
-at fixed revision [`7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4`](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4),
+at fixed revision [`9f8c02261306f933590e57c3da291003263217bb`](https://github.com/Ephemeral-AI-Lab/fuser/blob/9f8c02261306f933590e57c3da291003263217bb),
 package version 0.18.0. The dependency is declared directly in
 [its manifest](../../../../engine/crates/layerfs-fuse/Cargo.toml); the
 [root lockfile](../../../../Cargo.lock) records that Git source and commit.
 There is no local vendor, patch application or crates.io override. The branch
 name is not the dependency identity and no published package is required. The
-fork's tag [`v0.18.0-layerfs.1`](https://github.com/Ephemeral-AI-Lab/fuser/tree/v0.18.0-layerfs.1)
-keeps the revision reachable; fork rulesets refuse branch force-pushes and tag
-moves or deletions.
+revision is the candidate from [fuser #3](https://github.com/Ephemeral-AI-Lab/fuser/pull/3).
+Before release, verify that the fork retains the pin under a protected tag.
+Fork rulesets refuse branch force-pushes and tag moves or deletions.
 
-The fork owns three changes independently of LayerFS:
+The fork owns four changes independently of LayerFS:
 
 | Change | Behavior | Used here |
 | --- | --- | --- |
-| [Signed timestamps](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/time.rs) | Count nanoseconds forward from a negative whole second and avoid signed-minimum negation overflow. | Signed mtimes; the adapter's own [timestamp conversion](../../../../engine/crates/layerfs-fuse/src/attributes.rs) follows the same rule. |
-| [Session lifecycle](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/session/lifecycle.rs) | Additive `Session::into_runner`, `SessionRunner` and `SessionMonitor`; all-loop startup observation and retained original receiver joins and cleanup outcomes. `Session::run` remains available. | [Attach and the fence watcher](../../../../engine/crates/layerfs-fuse/src/session/attach.rs), [session facts](../../../../engine/crates/layerfs-fuse/src/session/state.rs) and [drain](../../../../engine/crates/layerfs-fuse/src/session/drain.rs). |
-| [Receive buffer](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/read_buf.rs) | Receive loops allocate `max_write + 4096` after INIT; the handshake keeps the maximum buffer. | Two loops, each negotiated to 128 KiB + 4 KiB, rather than 16 MiB + 4 KiB. |
+| [Signed timestamps](https://github.com/Ephemeral-AI-Lab/fuser/blob/9f8c02261306f933590e57c3da291003263217bb/src/time.rs) | Count nanoseconds forward from a negative whole second and avoid signed-minimum negation overflow. | Signed mtimes; the adapter's own [timestamp conversion](../../../../engine/crates/layerfs-fuse/src/attributes.rs) follows the same rule. |
+| [Session lifecycle](https://github.com/Ephemeral-AI-Lab/fuser/blob/9f8c02261306f933590e57c3da291003263217bb/src/session/lifecycle.rs) | Additive `Session::into_runner`, `SessionRunner` and `SessionMonitor`; all-loop startup observation and retained original receiver joins and cleanup outcomes. `Session::run` remains available. | [Attach and the fence watcher](../../../../engine/crates/layerfs-fuse/src/session/attach.rs), [session facts](../../../../engine/crates/layerfs-fuse/src/session/state.rs) and [drain](../../../../engine/crates/layerfs-fuse/src/session/drain.rs). |
+| [Receive buffer](https://github.com/Ephemeral-AI-Lab/fuser/blob/9f8c02261306f933590e57c3da291003263217bb/src/read_buf.rs) | Receive loops allocate `max_write + 4096` after INIT; the handshake keeps the maximum buffer. | Two loops, each negotiated to 128 KiB + 4 KiB, rather than 16 MiB + 4 KiB. |
+| [Directory replies](https://github.com/Ephemeral-AI-Lab/fuser/blob/9f8c02261306f933590e57c3da291003263217bb/src/reply.rs) | READDIRPLUS can return names without lookups, bound a reply before taking references, and set separate name and attribute lifetimes. | The adapter can decline a lookup without losing the directory inode number. |
 
 A monitor deadline returns a snapshot; it does not cancel, detach, retry or
 release the runner. Mount and connection disposition still belong to the caller.
@@ -566,7 +614,7 @@ The drain opens every linked file the
 mount holds open through a writable handle by a name the kernel itself gave
 it, checks it, `fsync`s and closes it. A writeback mount records, for each
 regular file the kernel references, every `(parent, name)` it received the
-file under (LOOKUP, CREATE, MKNOD, LINK; FUSE refuses READDIRPLUS with `ENOSYS`),
+file under (LOOKUP, CREATE, MKNOD, LINK; writeback does not negotiate READDIRPLUS),
 moves the name on a rename, removes it on an unlink or a rename over it
 (only that name of a hard-linked file) and drops them all on FORGET (overlay
 `kernel/names.rs`); directories keep their retained parents. One name uses a compact

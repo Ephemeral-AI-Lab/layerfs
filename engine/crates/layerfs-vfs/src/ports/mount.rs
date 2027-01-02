@@ -216,11 +216,12 @@ pub trait RequestServices: Send + Sync {
     /// READDIR's publishing visit, before the reply is sent: exactly the
     /// names the reply buffer accepted become valid offsets, in one
     /// transaction behind the fence on the still open descriptor.
+    /// The result says whether this visit also took the offered lookups.
     fn publish_cookies(
         &self,
         offer: KernelCookieOffer,
         names: Vec<NameBytes>,
-    ) -> ServiceFuture<'_, ServiceReply<()>>;
+    ) -> ServiceFuture<'_, ServiceReply<bool>>;
     /// RELEASEDIR as one owner job: the open descriptor is found and closed.
     fn close_directory(
         &self,

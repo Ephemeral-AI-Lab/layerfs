@@ -1802,7 +1802,7 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
         &self,
         offer: layerfs_overlay::KernelCookieOffer,
         names: Vec<layerfs_vfs::NameBytes>,
-    ) -> layerfs_vfs::ports::mount::ServiceFuture<'_, layerfs_vfs::ports::mount::ServiceReply<()>>
+    ) -> layerfs_vfs::ports::mount::ServiceFuture<'_, layerfs_vfs::ports::mount::ServiceReply<bool>>
     {
         self.inner.publish_cookies(offer, names)
     }

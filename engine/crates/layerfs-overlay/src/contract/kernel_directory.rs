@@ -47,6 +47,8 @@ pub enum KernelDirectoryCursor {
     Start,
     AfterDot,
     Names(Option<Vec<u8>>),
+    /// The last accepted name ended this handle's unchanged listing.
+    End,
     /// The offset was handed out before the handle was last listed from
     /// offset 0 over published replies. It denotes no position: the request
     /// is refused and the page lists nothing.
@@ -68,6 +70,8 @@ impl KernelDirectoryCursor {
 pub struct KernelDirectoryPage {
     pub(crate) directory: KernelDirectory,
     pub(crate) cursor: KernelDirectoryCursor,
+    /// The namespace and inode revision of this reading visit.
+    pub(crate) revision: i64,
     /// The handle's floor as the visit's fence read it.
     pub(crate) floor: u64,
     /// The parent the directory was reached through, read only for a reply
@@ -83,8 +87,15 @@ pub struct KernelDirectoryPage {
     /// For a reply that shows none, only the kind of each such row.
     pub local_kinds: Vec<(u64, InodeKind)>,
     pub(crate) attributes: Option<KernelDirectoryAttributeScope>,
+    pub(crate) inline_directories: bool,
 }
 impl KernelDirectoryPage {
+    /// A clean view can use inline child directory metadata encountered
+    /// while resolving kinds. No new Store demand is allowed for it.
+    pub const fn inline_directories(&self) -> bool {
+        self.inline_directories
+    }
+
     pub const fn directory(&self) -> KernelDirectory {
         self.directory
     }
@@ -149,6 +160,10 @@ pub struct KernelCookieOffer {
     pub(crate) directory: KernelDirectory,
     /// The base its names are read from.
     pub(crate) base: [u8; 32],
+    pub(crate) installed: i64,
+    pub(crate) revision: i64,
+    pub(crate) require_current: bool,
+    pub(crate) exhausted: bool,
     pub(crate) after: Vec<u8>,
     pub(crate) first: u64,
     pub(crate) published: Published,
@@ -185,6 +200,16 @@ impl KernelCookieOffer {
             Published::Latest(first, names) => Some((*first, names.as_slice())),
             _ => None,
         }
+    }
+    /// The provider reached the end and the reply took its entire window.
+    pub fn mark_exhausted(&mut self) {
+        self.exhausted = true;
+    }
+    /// Publish the cookies even when an install, a mutation or an announced
+    /// removal prevents handing the kernel the lookups that go with them.
+    /// The publishing visit returns whether it took those references.
+    pub fn require_current(&mut self) {
+        self.require_current = true;
     }
     /// The entries whose handles this publication hands out, in reply order:
     /// the publishing visit takes one kernel lookup reference for each of

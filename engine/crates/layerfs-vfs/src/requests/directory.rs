@@ -400,6 +400,9 @@ impl DirectoryBatch {
     /// `accepted` is the prefix the reply buffer took; only published offsets
     /// can make a handle's fence answer, so a reused reply adopts nothing.
     pub fn adopt(&mut self, accepted: usize) {
+        self.adopt_where(accepted, |entry| entry.stat.is_some());
+    }
+    fn adopt_where(&mut self, accepted: usize, eligible: impl Fn(&KernelDirectoryEntry) -> bool) {
         let Some(offer) = self.batch.publish.as_mut() else {
             return;
         };
@@ -407,7 +410,7 @@ impl DirectoryBatch {
         // retained parent name, and any other's is recorded.
         let entries: Vec<(u64, bool, bool, Vec<u8>)> = self.batch.entries[..accepted]
             .iter()
-            .filter(|entry| entry.stat.is_some())
+            .filter(|entry| eligible(entry))
             .map(|entry| {
                 let directory = entry.kind == InodeKind::Directory;
                 let regular = entry.kind == InodeKind::RegularFile;
@@ -426,6 +429,24 @@ impl DirectoryBatch {
     /// rewinding offer is published with whatever prefix it has. Consuming
     /// self prevents a second attempt after an error or lost outcome.
     pub async fn accept(self, accepted: usize) -> Result<DirectoryStream, DirectoryFailure> {
+        self.publish(accepted).await.map(|(stream, _)| stream)
+    }
+    /// Publish a prefix of a speculative READDIRPLUS reply. A reused offset
+    /// grants no new lookup. Even a fresh one must still match the reading
+    /// visit when it takes references. A false answer sends names alone.
+    pub async fn accept_plus(
+        mut self,
+        accepted: usize,
+    ) -> Result<(DirectoryStream, bool), DirectoryFailure> {
+        if accepted <= self.batch.entries.len() {
+            self.adopt_where(accepted, |entry| entry.speculative_stat().is_some());
+            if let Some(offer) = &mut self.batch.publish {
+                offer.require_current();
+            }
+        }
+        self.publish(accepted).await
+    }
+    async fn publish(self, accepted: usize) -> Result<(DirectoryStream, bool), DirectoryFailure> {
         let Self {
             mut stream,
             mut batch,
@@ -441,22 +462,22 @@ impl DirectoryBatch {
         // One published window ends this reply even when names remain; the
         // next kernel read resumes after the last accepted offset.
         stream.ended = true;
-        let Some(offer) = batch
+        let Some(mut offer) = batch
             .publish
             .take()
             .filter(|offer| accepted != 0 || offer.rewinds())
         else {
-            return Ok(stream);
+            return Ok((stream, false));
         };
+        if batch.exhausted && accepted == batch.entries.len() {
+            offer.mark_exhausted();
+        }
         let names = batch.entries[..accepted]
             .iter()
             .map(|entry| entry.name.clone())
             .collect();
         match stream.services.publish_cookies(offer, names).await {
-            Ok(reply) => {
-                drop(reply);
-                Ok(stream)
-            }
+            Ok(reply) => Ok((stream, *reply.get())),
             Err(reason) => {
                 Err(DirectoryFailure::new(reason, stream, Some(batch)).with_prefix(accepted, true))
             }

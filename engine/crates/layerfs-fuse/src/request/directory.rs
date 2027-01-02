@@ -6,7 +6,9 @@ use super::{
     terminal, KernelFilesystem,
 };
 use crate::RequestDisposition;
-use fuser::{Errno, FileHandle, FileType, INodeNo, ReplyDirectory, ReplyEmpty, Request};
+use fuser::{
+    Errno, FileHandle, FileType, INodeNo, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, Request,
+};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_overlay::{KernelDirectoryRead, PAGE_ROWS, READ_WINDOW};
 use layerfs_vfs::{
@@ -72,6 +74,26 @@ impl DirectoryRoom {
     }
 }
 
+pub(super) enum DirectoryReply {
+    Names(ReplyDirectory),
+    Plus(ReplyDirectoryPlus),
+}
+impl DirectoryReply {
+    fn ok(self) {
+        match self {
+            Self::Names(reply) => reply.ok(),
+            Self::Plus(reply) => reply.ok(),
+        }
+    }
+
+    fn error(self, error: Errno) {
+        match self {
+            Self::Names(reply) => reply.error(error),
+            Self::Plus(reply) => reply.error(error),
+        }
+    }
+}
+
 impl KernelFilesystem {
     pub(super) fn read_directory(
         &self,
@@ -79,15 +101,28 @@ impl KernelFilesystem {
         inode: INodeNo,
         handle: FileHandle,
         offset: u64,
-        reply: ReplyDirectory,
+        reply: DirectoryReply,
     ) {
-        let Some((permit, reply)) =
-            self.receive_reply(Opcode::Readdir, 0, reply, ReplyDirectory::error)
+        let opcode = match &reply {
+            DirectoryReply::Names(_) => Opcode::Readdir,
+            DirectoryReply::Plus(_) => Opcode::Readdirplus,
+        };
+        let Some((permit, reply)) = self.receive_reply(opcode, 0, reply, DirectoryReply::error)
         else {
             return;
         };
         let shared = self.shared.clone();
         let request = req.unique().0;
+        let walking = offset == 0
+            && matches!(reply, DirectoryReply::Plus(_))
+            && shared.traversal.walking(req.pid(), inode);
+        let (attributes, names) = match &reply {
+            DirectoryReply::Names(_) => (false, shared.room.names()),
+            DirectoryReply::Plus(reply) => (
+                shared.traversal.list(req.pid(), handle, offset),
+                super::plus::window(reply),
+            ),
+        };
         self.serve(
             permit,
             Box::pin(async move {
@@ -106,8 +141,8 @@ impl KernelFilesystem {
                     let read = KernelDirectoryRead {
                         offset,
                         after: None,
-                        attributes: false,
-                        names: shared.room.names(),
+                        attributes,
+                        names,
                     };
                     Ok::<_, ServiceError>(
                         DirectoryStream::prepare(services, mount, request, serial, handle.0, read)
@@ -116,7 +151,12 @@ impl KernelFilesystem {
                 }
                 .await;
                 match prepared {
-                    Ok(Ok(stream)) => enumerate(reply, stream, &shared).await,
+                    Ok(Ok(stream)) => match reply {
+                        DirectoryReply::Plus(reply) if attributes || walking => {
+                            super::plus::enumerate(reply, stream, &shared).await
+                        }
+                        names => enumerate(names, stream, &shared).await,
+                    },
                     // An offset from before the handle's last rewind: the
                     // visit recorded nothing and nothing is retained.
                     Ok(Err(failure)) if failure.rewound() => {
@@ -202,7 +242,7 @@ impl KernelFilesystem {
     }
 }
 async fn enumerate(
-    mut reply: ReplyDirectory,
+    mut reply: DirectoryReply,
     mut stream: DirectoryStream,
     shared: &Shared,
 ) -> RequestDisposition {
@@ -262,11 +302,7 @@ async fn enumerate(
                     break;
                 }
             };
-            let kind = match entry.kind {
-                InodeKind::Directory => FileType::Directory,
-                InodeKind::RegularFile => FileType::RegularFile,
-                InodeKind::Symlink => FileType::Symlink,
-            };
+            let kind = file_type(entry.kind);
             if add(
                 &mut reply,
                 &mut reply_bytes,
@@ -287,10 +323,14 @@ async fn enumerate(
             ));
         }
         sent += accepted;
-        if refused {
-            room.full(reply_bytes, sent);
-        } else if !batch.at_end(accepted) {
-            room.taken(reply_bytes, sent);
+        // Linux can request PLUS for the first page of a names-only walk.
+        // Its larger records must not train the plain READDIR estimate.
+        if matches!(reply, DirectoryReply::Names(_)) {
+            if refused {
+                room.full(reply_bytes, sent);
+            } else if !batch.at_end(accepted) {
+                room.taken(reply_bytes, sent);
+            }
         }
         stream = match batch.accept(accepted).await {
             Ok(stream) => stream,
@@ -304,23 +344,37 @@ async fn enumerate(
     }
 }
 fn add(
-    reply: &mut ReplyDirectory,
+    reply: &mut DirectoryReply,
     used: &mut usize,
     inode: INodeNo,
     cookie: u64,
     kind: FileType,
     name: &OsStr,
 ) -> bool {
-    // Pinned fuse_dirent has two u64s and two u32s; fuser pads each entry to8.
-    // This bounds our reply even if the kernel offers a larger buffer. It does
-    // not limit directory size: the last published cookie resumes the next call.
-    let size = (24 + name.as_bytes().len()).next_multiple_of(8);
+    let size = match reply {
+        DirectoryReply::Names(_) => (24 + name.as_bytes().len()).next_multiple_of(8),
+        DirectoryReply::Plus(_) => ReplyDirectoryPlus::entry_size(name),
+    };
     if size > READ_WINDOW - *used {
         return true;
     }
-    if reply.add(inode, cookie, kind, name) {
+    // Build a names-only reply directly, without staging attributes or
+    // taking lookup references. Both forms publish just the accepted names.
+    let full = match reply {
+        DirectoryReply::Names(buf) => buf.add(inode, cookie, kind, name),
+        DirectoryReply::Plus(buf) => buf.add_entry_only(inode, cookie, kind, name),
+    };
+    if full {
         return true;
     }
     *used += size;
     false
+}
+
+pub(super) fn file_type(kind: InodeKind) -> FileType {
+    match kind {
+        InodeKind::Directory => FileType::Directory,
+        InodeKind::RegularFile => FileType::RegularFile,
+        InodeKind::Symlink => FileType::Symlink,
+    }
 }

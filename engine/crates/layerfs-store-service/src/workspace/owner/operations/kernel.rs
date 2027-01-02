@@ -103,7 +103,7 @@ impl OwnerClient {
         route: Route,
         offer: KernelCookieOffer,
         names: Vec<impl AsRef<[u8]> + Send + 'static>,
-    ) -> Result<(), OwnerError> {
+    ) -> Result<bool, OwnerError> {
         self.serving(route, move |db| db.publish_kernel_cookies(&offer, &names))
     }
     pub fn kernel_directory_close(

@@ -17,6 +17,8 @@ first:
 - YYYY-MM-DD (<issue/PR>): <concise summary of the new feature and where it lives>
 ```
 
+- 2027-01-02 (layerfs-project#549) Linux FUSE can supply verified lookups with directory entries after sequential file reads.
+
 ---
 
 ## Archived root AGENTS.md (commit `4fd233cf2`)

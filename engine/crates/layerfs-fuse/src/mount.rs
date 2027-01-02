@@ -417,6 +417,11 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
     };
     config.add_capabilities(unasked).map_err(|_| absent())?;
     let mut selected = defaults | unasked | (offered & InitFlags::FUSE_MAX_PAGES);
+    let plus = InitFlags::FUSE_DO_READDIRPLUS | InitFlags::FUSE_READDIRPLUS_AUTO;
+    if !writeback && offered.contains(plus) {
+        config.add_capabilities(plus).map_err(|_| absent())?;
+        selected |= plus;
+    }
     let background = if writeback {
         config
             .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)

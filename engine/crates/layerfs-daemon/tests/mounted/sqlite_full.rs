@@ -64,7 +64,7 @@ impl RequestServices for ObserveRequest {
     forward! {
         directory_visit(mount:KernelMount,serial:u64,handle:u64,read:layerfs_overlay::KernelDirectoryRead) -> ServiceReply<Arc<KernelDirectoryWindow>>;
         directory_attributes(scope:layerfs_overlay::KernelDirectoryAttributeScope,candidates:Vec<layerfs_overlay::KernelDirectoryAttributeCandidate>) -> ServiceReply<Vec<layerfs_overlay::KernelDirectoryAttribute>>;
-        publish_cookies(offer:KernelCookieOffer,names:Vec<layerfs_vfs::NameBytes>) -> ServiceReply<()>;
+        publish_cookies(offer:KernelCookieOffer,names:Vec<layerfs_vfs::NameBytes>) -> ServiceReply<bool>;
         close_directory(mount:KernelMount,serial:u64,handle:u64) -> ServiceReply<()>;
         read_visit(mount:KernelMount,serial:u64,handle:Option<u64>,offset:u64,length:u32) -> ServiceReply<Arc<KernelWindow>>;
         close_file(mount:KernelMount,serial:u64,handle:u64) -> ServiceReply<()>;

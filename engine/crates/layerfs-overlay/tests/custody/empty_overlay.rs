@@ -699,9 +699,15 @@ fn cached_cookies_follow_the_directory_lookup_across_opens() {
     };
     let pages = || db.resources().unwrap().open.cookie_pages;
     let first = open(100);
-    let offer = db.offer_kernel_cookies(&page(first, 0)).unwrap();
+    let mut offer = db.offer_kernel_cookies(&page(first, 0)).unwrap();
+    offer.mark_exhausted();
     db.publish_kernel_cookies(&offer, &[b"a", b"b"]).unwrap();
     let position = offer.first() + 1;
+    assert_eq!(page(first, position).cursor(), &KernelDirectoryCursor::End);
+    assert_eq!(
+        page(first, position - 1).cursor().after_name(),
+        Some(&b"a"[..])
+    );
     close(first);
     assert_eq!(pages(), 1);
     let second = open(101);
@@ -745,6 +751,23 @@ fn cached_cookies_follow_the_directory_lookup_across_opens() {
         Some(&b"e"[..])
     );
     assert_eq!(pages(), 2);
+    let mut restart = db.offer_kernel_cookies(&page(second, 0)).unwrap();
+    assert!(restart.rewinds());
+    restart.mark_exhausted();
+    db.publish_kernel_cookies(&restart, &[b"1"]).unwrap();
+    assert_eq!(
+        page(second, position).cursor(),
+        &KernelDirectoryCursor::Rewound
+    );
+    assert_eq!(pages(), 1);
+    let last = restart.first();
+    assert_eq!(page(second, last).cursor(), &KernelDirectoryCursor::End);
+    let source = db.acquire_base_source(1).unwrap();
+    put(&db, source, 2, 77);
+    db.release_base_source(source).unwrap();
+    let changed = page(second, last);
+    assert_eq!(changed.cursor().after_name(), Some(&b"1"[..]));
+    assert_eq!(changed.local.active[0].name, b"77");
     close(second);
     db.kernel_forget_owner(mount, 2, 1, None).unwrap();
     assert_eq!(pages(), 0);

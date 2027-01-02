@@ -157,7 +157,7 @@ impl RequestServices for FilesystemPort {
         &self,
         offer: KernelCookieOffer,
         names: Vec<layerfs_vfs::NameBytes>,
-    ) -> ServiceFuture<'_, ServiceReply<()>> {
+    ) -> ServiceFuture<'_, ServiceReply<bool>> {
         self.call(
             move |job_client: &crate::OwnerClient, route| {
                 job_client.kernel_directory_publish(route, offer, names)
