@@ -203,7 +203,15 @@ fn disposable_create_publish_seal_and_reopen_all_layouts() {
         assert_eq!(sealed.path, path);
         assert_eq!(sealed.bytes, std::fs::metadata(&path).unwrap().len());
         assert!(sealed.bytes > 0);
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        // Seal leaves the main file and no SQLite sidecars; only its inert lock
+        // side file may also sit beside it.
+        let mut left: Vec<String> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "store.sqlite.lock")
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["store.sqlite".to_owned()]);
         let reopened = open(&path);
         assert_eq!(reopened.profile().pack_layout, layout);
         let storage = Storage::new(reopened.storage.clone()).unwrap();

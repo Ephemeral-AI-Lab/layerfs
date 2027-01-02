@@ -492,6 +492,7 @@ fn cross_ten(
 #[test]
 #[ignore = "opt-in 50 GB capacity measurement: set CAPACITY_MEASURE=1 and a large TMPDIR"]
 fn capacity_measure() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("CAPACITY_MEASURE").is_none() {
         eprintln!("NOT_RUN: set CAPACITY_MEASURE=1 to run the section 13 arm");
         return;
@@ -830,6 +831,7 @@ impl FootprintSampler {
 /// code path, sampled.
 #[test]
 fn the_peak_temp_receipt_covers_the_fresh_store_and_the_visited_scratch() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     const GROUPS: u64 = 16;
     const GROUP: u64 = 48;
     const OBJECT_BYTES: usize = 40 * 1024;

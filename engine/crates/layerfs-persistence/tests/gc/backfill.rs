@@ -193,6 +193,7 @@ fn epochs(sql: &rusqlite::Connection) -> Vec<(Vec<u8>, i64)> {
 
 #[test]
 fn an_empty_store_keeps_its_next_serial_and_gains_no_epoch() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let t = Temp::new("gc-backfill-empty");
     let path = t.join("db");
     drop(create(&path));
@@ -231,6 +232,7 @@ fn an_empty_store_keeps_its_next_serial_and_gains_no_epoch() {
 
 #[test]
 fn commits_layers_and_epochs_are_backfilled_in_deterministic_order() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let t = Temp::new("gc-backfill-graph");
     let path = t.join("db");
     let fresh;
@@ -344,6 +346,7 @@ fn commits_layers_and_epochs_are_backfilled_in_deterministic_order() {
 /// then their identity, never by identity alone.
 #[test]
 fn equal_created_ms_commits_order_by_stack_then_identity() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let t = Temp::new("gc-backfill-ties");
     let path = t.join("db");
     {
@@ -407,6 +410,7 @@ fn equal_created_ms_commits_order_by_stack_then_identity() {
 
 #[test]
 fn republishing_layers_share_their_source_commit_serial() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let t = Temp::new("gc-backfill-republish");
     let path = t.join("db");
     let (shared_commit, first_layer, second_layer);
@@ -473,6 +477,7 @@ fn republishing_layers_share_their_source_commit_serial() {
 
 #[test]
 fn existing_serials_are_kept_and_new_ones_start_above_the_maximum() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let t = Temp::new("gc-backfill-monotonic");
     let path = t.join("db");
     let (kept_commit, other_commit);

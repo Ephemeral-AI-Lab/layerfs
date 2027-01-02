@@ -643,9 +643,16 @@ fn assert_no_artifacts(store: &Path) {
         }
         let rest = file.strip_prefix(&name).unwrap_or(&file);
         assert!(
-            matches!(rest, "-wal" | "-shm" | "-journal"),
+            matches!(rest, "-wal" | "-shm" | "-journal" | ".lock"),
             "unexpected file beside the Store: {file}"
         );
+        if rest == ".lock" {
+            let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+            assert!(
+                meta.is_file() && meta.len() == 0,
+                "Store lock side file is a zero-byte regular file"
+            );
+        }
     }
 }
 
@@ -1714,6 +1721,7 @@ fn digest_vector_case() -> Json {
 
 #[test]
 fn the_sqlite_compaction_receipts_match_the_golden_transcript() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let transcript = Json::Obj(vec![
         ("digestVector", digest_vector_case()),
         ("emptyNone", empty_none_case()),

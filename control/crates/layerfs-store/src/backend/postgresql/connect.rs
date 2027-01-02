@@ -619,7 +619,12 @@ impl Update {
 /// `store.disconnect`: forgets a PostgreSQL Store, its saved password and
 /// its attachments; its data stays. Refused `InUse` while a process holds
 /// it or a Sandbox of its projects exists; a sqlite Store is
-/// `InvalidInput`, naming `store remove`.
+/// `InvalidInput`, naming `store remove`. A missing Store is `NotFound`;
+/// local residue lock/drain refusals also surface `Busy` (Store X
+/// contention), `Unsupported` and `Conflict` (`lock_refusal`) and `Failed`.
+/// A real `dir` drains via `empty_record_last` under `removal_x_guard`; a
+/// non-real `dir` (`!real_dir`) keeps `main`'s `std::fs::remove_dir_all(&dir)`
+/// fallback (unlinks a symlink unfollowed; fails `NotFound` when absent).
 pub fn disconnect(home_dir: &Path, name: &StoreName, related: Related) -> Outcome {
     // a record this build does not read: its records alone go
     if StoreRecord::read(home_dir, name)?.is_some_and(|record| record.store_ref().is_err()) {
@@ -642,12 +647,23 @@ pub fn disconnect(home_dir: &Path, name: &StoreName, related: Related) -> Outcom
     crate::admin::open::close::close(&record.postgresql_key(home_dir, name))?;
     let users = crate::admin::open::lease::exclude_locked(home_dir, name)?;
     crate::data::project::export::sweep_dead_staging(home_dir, name, record.binding());
-    std::fs::remove_dir_all(paths::store_dir(home_dir, name)).map_err(failed)?;
+    let dir = paths::store_dir(home_dir, name);
+    let real_dir =
+        std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    let _store_x = real_dir
+        .then(|| crate::backend::drain::removal_x_guard(&paths::store_file(home_dir, name)))
+        .transpose()?;
+    let record_path = paths::store_record(home_dir, name);
+    match real_dir {
+        true => crate::backend::drain::empty_record_last(&dir, &record_path),
+        false => std::fs::remove_dir_all(&dir),
+    }
+    .map_err(failed)?;
     login::forget(home_dir, name)?;
     layerfs_home::record::generation::moved(home_dir);
     // the worker's retire reads the record without a lock; it is sent once
     // this call's locks are released, so no call waits on them meanwhile
-    drop((users, store, lock));
+    drop((_store_x, users, store, lock));
     crate::admin::host_worker::postgresql::retire(home_dir, name, record.login_revision());
     Ok(disconnected(name))
 }

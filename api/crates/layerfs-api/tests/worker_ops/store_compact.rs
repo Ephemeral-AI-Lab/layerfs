@@ -61,12 +61,18 @@ fn move_store_file(from: &Path, to: &Path, store: &str) {
 }
 
 /// The names in Store `store`'s folder under `root` that start with
-/// `store.sqlite`: the file and anything a compaction left beside it.
+/// `store.sqlite`: the file and anything a compaction left beside it (inert
+/// lock side file excluded, checked above).
 fn beside(root: &Path, store: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(paths::store_dir(root, store))
+    let dir = paths::store_dir(root, store);
+    let lock = dir.join("store.sqlite.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock) {
+        assert!(meta.is_file() && meta.len() == 0, "lock side file is inert");
+    }
+    let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("store.sqlite"))
+        .filter(|name| name.starts_with("store.sqlite") && name != "store.sqlite.lock")
         .collect();
     names.sort();
     names

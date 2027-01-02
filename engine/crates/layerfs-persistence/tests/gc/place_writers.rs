@@ -108,6 +108,7 @@ fn authority(incarnation: &str) -> PlaceAuthority {
 
 #[test]
 fn an_older_recorded_incarnation_is_settled_once() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-writers-settle");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -142,6 +143,7 @@ fn an_older_recorded_incarnation_is_settled_once() {
 
 #[test]
 fn the_current_incarnation_keeps_a_live_mount() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-writers-live");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -171,6 +173,7 @@ fn the_current_incarnation_keeps_a_live_mount() {
 
 #[test]
 fn an_uncertain_owner_is_never_settled() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-writers-uncertain");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -196,6 +199,7 @@ fn an_uncertain_owner_is_never_settled() {
 
 #[test]
 fn an_older_current_incarnation_is_never_dead() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-writers-restore");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -219,6 +223,7 @@ fn an_older_current_incarnation_is_never_dead() {
 
 #[test]
 fn an_unordered_value_that_differs_is_never_dead() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-writers-unordered");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -246,6 +251,7 @@ fn an_unordered_value_that_differs_is_never_dead() {
 /// later removal's admission settles the old holder.
 #[test]
 fn a_mount_registration_settles_no_other_mount_row() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-writers-tombstone");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -277,6 +283,7 @@ fn a_mount_registration_settles_no_other_mount_row() {
 /// no evidence, so this home's mount stays held and live, never settled.
 #[test]
 fn another_homes_incarnation_never_settles_a_mount() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-writers-home");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -300,6 +307,7 @@ fn another_homes_incarnation_never_settles_a_mount() {
 
 #[test]
 fn another_machines_rows_are_not_read() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-writers-other");
     let history = catalog(&temp);
     let (_, branch) = project(&history);

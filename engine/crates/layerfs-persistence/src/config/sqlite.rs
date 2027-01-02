@@ -1,7 +1,14 @@
 //! SQLite Store handles: composition over one database session, explicit
 //! creation/open with binding validation, and the consuming seal handoff.
 use crate::{
-    backend::{error::BackendError, sqlite::lifecycle::identity::FileIdentity, Session},
+    backend::{
+        error::BackendError,
+        sqlite::{
+            lane::lifetime::Lifetime, lifecycle::identity::FileIdentity,
+            session::connection::OpenMode,
+        },
+        Session,
+    },
     AcquisitionProvider, Committer, ConnectionProfile, HistoryProvider, PersistenceConfig, SqlWork,
     SqlitePersistenceProfile, StorageProvider,
 };
@@ -102,6 +109,7 @@ impl SqliteHandles {
         history.check().map_err(|_| PersistenceError::Malformed)?;
         let catalog_id =
             CatalogId::derive(&history.binding_key).map_err(|_| PersistenceError::Malformed)?;
+        let _create_s = Lifetime::store_shared(&config.path).map_err(PersistenceError::from)?;
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -135,7 +143,15 @@ impl SqliteHandles {
         if !cfg!(any(target_os = "macos", target_os = "linux")) {
             return Err(PersistenceError::BackendUnavailable);
         }
-        Ok(Self::open(config, binding, cursor_key, true, None)?)
+        Ok(Self::open(
+            config,
+            binding,
+            cursor_key,
+            true,
+            OpenMode::Ordinary,
+            None,
+            None,
+        )?)
     }
     /// Opens one read-only session. Mutation is refused before BEGIN or SQL.
     pub fn open_read_only(
@@ -146,7 +162,15 @@ impl SqliteHandles {
         if !cfg!(any(target_os = "macos", target_os = "linux")) {
             return Err(PersistenceError::BackendUnavailable);
         }
-        Ok(Self::open(config, binding, cursor_key, false, None)?)
+        Ok(Self::open(
+            config,
+            binding,
+            cursor_key,
+            false,
+            OpenMode::Ordinary,
+            None,
+            None,
+        )?)
     }
     /// Opens for diagnosis without changing journal/checkpoint settings or
     /// migrating the source. Uses the Normal profile, read-only.
@@ -196,7 +220,9 @@ impl SqliteHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
         writable: bool,
+        mode: OpenMode,
         expected: Option<FileIdentity>,
+        borrowed: Option<Arc<Lifetime>>,
     ) -> Result<Self, BackendError> {
         let directory = config.path.parent().map(Path::to_path_buf);
         let session = Arc::new(match expected {
@@ -207,13 +233,15 @@ impl SqliteHandles {
                 config.sqlite_acquisition,
                 identity,
             )?,
-            None => Session::connect(
+            None => Session::connect_mode(
                 &config.path,
                 writable,
                 false,
                 config.sqlite_profile,
                 config.sqlite_pack_layout,
                 config.sqlite_acquisition,
+                mode,
+                borrowed,
             )?,
         });
         // An existing Store keeps the layout and acquisition schema it was
@@ -244,6 +272,24 @@ impl SqliteHandles {
         }
         Ok(handles)
     }
+    /// Opens writable, read-only or diagnostic handles borrowing a held Store lock.
+    #[doc(hidden)]
+    pub fn open_borrowed(
+        config: PersistenceConfig,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+        writable: bool,
+        diagnostic: bool,
+        lifetime: Option<Arc<Lifetime>>,
+    ) -> Result<Self, PersistenceError> {
+        let mode = match diagnostic {
+            true => OpenMode::Diagnostic,
+            false => OpenMode::Ordinary,
+        };
+        Self::open(config, binding, cursor_key, writable, mode, None, lifetime)
+            .map_err(PersistenceError::from)
+    }
+
     fn validated(
         session: Arc<Session>,
         directory: Option<PathBuf>,
@@ -271,6 +317,7 @@ impl SqliteHandles {
                 trace_salt,
                 orphans: Default::default(),
                 holder: None,
+                gc_locks: Default::default(),
                 mark_budget: std::sync::atomic::AtomicU64::new(crate::history::spill::BUDGET_BYTES),
             },
         })
@@ -351,7 +398,9 @@ impl DeferredSqliteWriter {
             &self.binding,
             self.cursor_key,
             true,
+            OpenMode::Ordinary,
             Some(self.identity),
+            None,
         )?;
         Ok(self.opened.get_or_init(|| SqliteWriter {
             committer: handles.history.committer(),

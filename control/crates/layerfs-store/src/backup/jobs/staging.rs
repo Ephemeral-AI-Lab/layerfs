@@ -328,8 +328,9 @@ fn sweep_orphan_link(home: &Path, parent: &Path, dir: &Path) -> std::result::Res
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", projects.display())),
     }
+    let _store_x = crate::backend::drain::removal_x_guard(&dest).map_err(|e| e.message)?;
     std::fs::remove_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    if let Err(error) = std::fs::remove_dir(&store_dir) {
+    if let Err(error) = crate::backend::drain::remove_locks_and_rmdir(&store_dir) {
         disk::log_swept(home, "restore_staging", &store_dir, &Err(error.to_string()));
     }
     Ok(())

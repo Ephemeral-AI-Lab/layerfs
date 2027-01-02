@@ -154,6 +154,7 @@ fn insert_done_audit(path: &Path, branch: BranchId, op: u8, evidence: &str, upda
 /// latter, so a compact never loses the audit.
 #[test]
 fn a_rebuild_keeps_the_retained_done_audit_rows() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let dead = whole_file(&handles, b"a pack the audit test collects");
     insert_done_audit(&path, support::branch_id(1), 1, "release one", 10);
@@ -194,6 +195,7 @@ fn a_rebuild_keeps_the_retained_done_audit_rows() {
 /// the installed Store.
 #[test]
 fn a_release_survives_the_rebuild_that_settles_its_run() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create_store();
     let dead = whole_file(&handles, b"a pack the release test collects");
     let audit = GcIntent::shared(

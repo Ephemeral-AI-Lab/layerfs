@@ -636,21 +636,25 @@ fn repack_round_trip(layout: SqlitePackLayout) {
 
 #[test]
 fn a_partly_dead_pack_is_written_again_and_every_kept_object_reads_back() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     repack_round_trip(SqlitePackLayout::Monolithic);
 }
 
 #[test]
 fn group_rows_packs_are_written_again_as_complete_unit_sets() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     repack_round_trip(SqlitePackLayout::GroupRows);
 }
 
 #[test]
 fn group_rows_indexed_packs_are_written_again_as_complete_unit_sets() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     repack_round_trip(SqlitePackLayout::GroupRowsIndexed);
 }
 
 #[test]
 fn a_record_kept_only_as_a_delta_base_survives_a_repack() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create(SqlitePackLayout::Monolithic);
     let mut encoder = Encoder::new();
     let payload = noise(7, 6000);
@@ -757,6 +761,7 @@ fn inode_leaf(
 /// has to state the new one, like the two parts beside it.
 #[test]
 fn a_rebuild_reports_the_kept_waste_of_the_store_it_installed() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     const FILES: usize = 40;
     let (_temp, handles, path) = create(SqlitePackLayout::Monolithic);
     let mut encoder = Encoder::new();
@@ -896,6 +901,7 @@ fn a_rebuild_reports_the_kept_waste_of_the_store_it_installed() {
 
 #[test]
 fn a_record_no_locator_names_is_dropped() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create(SqlitePackLayout::Monolithic);
     let mut encoder = Encoder::new();
     let live = whole(&noise(21, 4000));
@@ -931,6 +937,7 @@ fn a_record_no_locator_names_is_dropped() {
 
 #[test]
 fn a_run_stopped_before_the_rename_leaves_the_old_store_valid() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     for (op, failpoint) in [
         (0x31u8, CompactFailpoint::AfterBuild),
         (0x32, CompactFailpoint::DuringVerify),
@@ -991,6 +998,7 @@ fn artifact(path: &Path, suffix: &str) -> PathBuf {
 
 #[test]
 fn the_working_tables_live_in_the_visited_scratch_and_count_as_temp_bytes() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     // A run stopped after the build leaves its artifacts to look at.
     let (_stopped_temp, stopped, stopped_path) = create(SqlitePackLayout::Monolithic);
     let fixture = mixed_store(&stopped);
@@ -1086,6 +1094,7 @@ fn rewritten(staged: &rusqlite::Connection, packs: &[i64]) -> Vec<Rewritten> {
 
 #[test]
 fn verification_reads_the_staged_packs_back_and_matches_their_locators() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (temp, handles, path) = create(SqlitePackLayout::Monolithic);
     let fixture = mixed_store(&handles);
     let halted = handles.compact(&CompactRequest {
@@ -1193,6 +1202,7 @@ WHERE pack_id={pack}"
 /// counts.
 #[test]
 fn the_pass_by_pack_finds_a_locator_whose_pack_the_file_does_not_hold() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (temp, handles, path) = create(SqlitePackLayout::Monolithic);
     let fixture = mixed_store(&handles);
     let halted = handles.compact(&CompactRequest {
@@ -1327,6 +1337,7 @@ fn hex(id: ObjectId) -> String {
 /// that fails: a pack this rebuild cannot rewrite is copied whole, as before.
 #[test]
 fn a_pack_two_objects_name_one_record_in_is_copied_whole() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create(SqlitePackLayout::Monolithic);
     let fixture = mixed_store(&handles);
     drop(handles);
@@ -1390,6 +1401,7 @@ WHERE a.object_id=x'{}' AND b.object_id=x'{}'",
 
 #[test]
 fn a_pack_whose_bytes_do_not_match_its_digest_is_copied_whole() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_temp, handles, path) = create(SqlitePackLayout::Monolithic);
     let fixture = mixed_store(&handles);
     drop(handles);

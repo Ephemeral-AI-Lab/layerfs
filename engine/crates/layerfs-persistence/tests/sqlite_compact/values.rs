@@ -319,6 +319,7 @@ fn staged(store: &Path) -> PathBuf {
 
 #[test]
 fn a_rebuild_leaves_the_blocks_of_a_collected_project_behind() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
     let path = f.temp.join("store.sqlite");
     let (kept_root, kept_leaf, kept_bytes) = tree(&f, whole_file(&f, b"kept"), 1);
@@ -391,6 +392,7 @@ fn a_rebuild_leaves_the_blocks_of_a_collected_project_behind() {
 
 #[test]
 fn a_block_a_kept_and_a_dead_leaf_share_is_kept_whole() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
     let path = f.temp.join("store.sqlite");
     let [(kept_root, kept_leaf, kept_bytes), (dead_root, _, _)] = trees_sharing_a_block(
@@ -430,6 +432,7 @@ fn a_block_a_kept_and_a_dead_leaf_share_is_kept_whole() {
 
 #[test]
 fn verification_requires_a_staged_block_for_every_ordinal_the_mark_read() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
     let path = f.temp.join("store.sqlite");
     // Two kept leaves with adjacent blocks, so one run spans two blocks.
@@ -528,6 +531,7 @@ fn verification_requires_a_staged_block_for_every_ordinal_the_mark_read() {
 
 #[test]
 fn the_read_ordinals_are_exact_across_word_and_page_boundaries() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
     let path = f.temp.join("store.sqlite");
     let content = whole_file(&f, b"shared");
@@ -600,6 +604,7 @@ fn the_read_ordinals_are_exact_across_word_and_page_boundaries() {
 /// under the least budget and under a wide one.
 #[test]
 fn inode_leaves_are_rebuilt_the_same_under_the_least_and_a_wide_budget() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
     let path = f.temp.join("store.sqlite");
     let content = whole_file(&f, b"shared");

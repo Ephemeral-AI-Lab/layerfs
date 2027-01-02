@@ -18,6 +18,7 @@ const LIMIT: Duration = Duration::from_millis(750);
 
 #[test]
 fn counters_are_read_while_the_lane_is_held() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("diagnostics-during-lane");
     let mut config = PersistenceConfig::sqlite(temp.join("store"));
     config.sqlite_profile = SqlitePersistenceProfile::Normal;
@@ -63,6 +64,7 @@ fn counters_are_read_while_the_lane_is_held() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn counters_are_read_while_the_session_waits_for_another_sessions_lane() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_storage::port::{PackPersistence, Reserve};
     let temp = Temp::new("diagnostics-during-foreign-lane");
     let path = temp.join("store");
@@ -124,6 +126,7 @@ fn counters_are_read_while_the_session_waits_for_another_sessions_lane() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn reads_are_served_while_the_session_waits_for_another_sessions_lane() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_content::ObjectId;
     use layerfs_storage::port::{PackPersistence, Reserve};
     let temp = Temp::new("reads-during-foreign-lane");

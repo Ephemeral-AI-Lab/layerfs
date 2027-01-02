@@ -52,6 +52,7 @@ fn counts_up(events: &[Seen]) {
 
 #[test]
 fn phases_end_on_their_exact_counts_and_pieces_are_not_reported() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (_, events) = transfer(|| {
         bucket::begin("hash", Some(10));
         bucket::add(4);
@@ -76,6 +77,7 @@ fn phases_end_on_their_exact_counts_and_pieces_are_not_reported() {
 
 #[test]
 fn counts_are_sent_while_the_transfer_runs() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let ended = Arc::new(AtomicBool::new(false));
     let mut during = Vec::new();
     // tells the transfer that a count of one was sent
@@ -110,6 +112,7 @@ fn counts_are_sent_while_the_transfer_runs() {
 
 #[test]
 fn a_failed_transfer_ends_on_what_it_moved() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let (result, events) = transfer(|| {
         bucket::begin("upload", Some(100));
         bucket::add(40);
@@ -125,6 +128,7 @@ fn a_failed_transfer_ends_on_what_it_moved() {
 
 #[test]
 fn a_panic_in_the_transfer_returns_an_error_after_its_updates() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let mut events = Vec::new();
     let mut sink = |event: SdkValue| events.push(seen(&event));
     let mut stream = Events::new(&mut sink);
@@ -145,6 +149,7 @@ fn a_panic_in_the_transfer_returns_an_error_after_its_updates() {
 
 #[test]
 fn the_calls_own_phases_carry_no_bytes_and_are_not_repeated() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let mut events = Vec::new();
     let mut sink = |event: SdkValue| events.push(seen(&event));
     let mut stream = Events::new(&mut sink);
@@ -169,6 +174,7 @@ fn the_calls_own_phases_carry_no_bytes_and_are_not_repeated() {
 
 #[test]
 fn reports_outside_a_transfer_go_nowhere() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     // the observer is the transfer thread's only
     bucket::begin("upload", Some(1));
     let (_, events) = transfer(|| ());
@@ -177,6 +183,7 @@ fn reports_outside_a_transfer_go_nowhere() {
 
 #[test]
 fn transfer_with_runs_phase_hook_before_emitting_and_resuming() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let hook_order = Arc::clone(&order);
     let sink_order = Arc::clone(&order);
@@ -249,6 +256,7 @@ fn limited_copy(copy: &crate::thread_limit::Copy) {
 /// (layerfs-project#213): none of the work runs and nothing is sent.
 #[test]
 fn thread_limit_a_transfer_whose_thread_did_not_start_is_refused_unrun() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(copy) = crate::thread_limit::copy("backup-xfer") {
         return limited_copy(&copy);
     }

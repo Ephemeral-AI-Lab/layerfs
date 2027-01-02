@@ -8,3 +8,5 @@ mod restore_install;
 mod restored_records;
 #[path = "../../../layerfs-machine/tests/support/thread_limit.rs"]
 mod thread_limit;
+
+pub(crate) static FORK_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());

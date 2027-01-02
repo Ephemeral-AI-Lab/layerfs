@@ -92,6 +92,7 @@ fn statements(handles: &SqliteHandles) -> u64 {
 
 #[test]
 fn last_release_truncates_the_log_and_the_file_equals_its_closed_copy() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("idle-checkpoint-truncate");
     let path = temp.join("store.sqlite");
     let handles = create(&path);
@@ -128,6 +129,7 @@ fn last_release_truncates_the_log_and_the_file_equals_its_closed_copy() {
 
 #[test]
 fn a_reader_in_the_log_leaves_it_for_the_last_close() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("idle-checkpoint-reader");
     let path = temp.join("store.sqlite");
     let handles = create(&path);
@@ -164,6 +166,7 @@ fn a_reader_in_the_log_leaves_it_for_the_last_close() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn another_process_writer_lane_leaves_it_without_waiting() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use nix::fcntl::{Flock, FlockArg};
     let temp = Temp::new("idle-checkpoint-lane");
     let path = temp.join("store.sqlite");
@@ -215,6 +218,7 @@ impl PackReadPlan for HeldPlan {
 
 #[test]
 fn a_checkpoint_racing_calls_and_a_new_opener_loses_nothing() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("idle-checkpoint-race");
     let path = temp.join("store.sqlite");
     let handles = create(&path);

@@ -64,6 +64,7 @@ impl PackReadPlan for HeldPlan {
 
 #[test]
 fn shared_session_reservation_waits_for_an_ordinary_public_read_owner() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("writer-admission-local");
     let handles = create(&temp.join("store.sqlite"));
     let storage = Storage::new(handles.storage.clone()).unwrap();
@@ -314,6 +315,7 @@ impl Drop for Children {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn another_process_admission_precedes_the_single_sqlite_begin() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     // Keep the owned AF_UNIX path below Darwin's sockaddr_un capacity.
     let temp = support::Temp::new("wa");
     let path = temp.join("store.sqlite");
@@ -355,6 +357,7 @@ fn another_process_admission_precedes_the_single_sqlite_begin() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn writable_last_close_waits_for_the_lane_then_removes_the_wal() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     // A pull's verify and a restore's in-use check rely on the last close
     // folding the WAL in: a writable close waits for a held lane instead of
     // leaving the WAL behind.
@@ -387,6 +390,7 @@ fn writable_last_close_waits_for_the_lane_then_removes_the_wal() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_only_close_does_not_wait_for_a_held_writer_lane() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     // A writer kept after an uncertain write holds the directory lane until
     // its session goes; a reader's close must still return meanwhile.
     let temp = support::Temp::new("wa-ro-close");
@@ -420,6 +424,7 @@ fn read_only_close_does_not_wait_for_a_held_writer_lane() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn two_opened_handles_admit_eight_distinct_reservations_without_conflict() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("writer-admission-two-handles");
     let path = temp.join("store.sqlite");
     let first = create(&path);
@@ -519,6 +524,7 @@ fn hold_turn(
 /// Both parts sleep [`LONG_HOLD`], so they run at once.
 #[test]
 fn waiting_writers_outlive_the_old_window_and_succeed() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     std::thread::scope(|threads| {
         threads.spawn(queued_writers_outlive_the_old_window_and_all_succeed);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -589,6 +595,7 @@ fn refused(result: &Result<impl std::fmt::Debug, PersistenceError>, status: &str
 
 #[test]
 fn queued_writers_are_admitted_first_come_first_served() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("writer-admission-fifo");
     let handles = create(&temp.join("store.sqlite"));
     let (holder, release) = hold_turn(&handles);
@@ -613,6 +620,7 @@ fn queued_writers_are_admitted_first_come_first_served() {
 
 #[test]
 fn closing_the_store_fails_every_queued_writer_typed_and_lets_the_holder_finish() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_history::{HistoryCatalog, HistoryError};
     let temp = support::Temp::new("writer-admission-close");
     let handles = create(&temp.join("store.sqlite"));
@@ -647,6 +655,7 @@ fn closing_the_store_fails_every_queued_writer_typed_and_lets_the_holder_finish(
 
 #[test]
 fn writers_queue_behind_a_held_publication_lane_without_deadlock() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_history::HistoryCatalog;
     let temp = support::Temp::new("writer-admission-lane");
     let handles = create(&temp.join("store.sqlite"));
@@ -683,6 +692,7 @@ fn writers_queue_behind_a_held_publication_lane_without_deadlock() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn a_holder_process_that_exits_hands_the_lock_to_the_waiter() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("wx");
     let path = temp.join("store.sqlite");
     let original = create(&path);
@@ -704,6 +714,7 @@ fn a_holder_process_that_exits_hands_the_lock_to_the_waiter() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_signalled_kernel_waiter_is_cancelled_and_leaves_the_queue_cleanly() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     use nix::sys::{
         pthread,
         signal::{self, SaFlags, SigAction, SigHandler, SigSet, Signal},
@@ -758,6 +769,7 @@ impl PackReadPlan for ReentrantPlan {
 
 #[test]
 fn a_thread_reentering_its_own_turn_is_refused_instead_of_deadlocking() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("writer-admission-reentry");
     let handles = create(&temp.join("store.sqlite"));
     let storage = Storage::new(handles.storage.clone()).unwrap();
@@ -797,6 +809,7 @@ fn a_thread_reentering_its_own_turn_is_refused_instead_of_deadlocking() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn concurrent_open_child() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let Some(path) = std::env::var_os("LAYERFS_ADMISSION_OPEN_STORE") else {
         return;
     };
@@ -824,6 +837,7 @@ fn concurrent_open_child() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn a_refused_seal_returns_and_frees_the_lane() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("wr");
     let path = temp.join("store.sqlite");
     let (sender, receiver) = mpsc::channel();
@@ -855,6 +869,7 @@ fn a_refused_seal_returns_and_frees_the_lane() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn three_processes_open_and_reserve_concurrently() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("wo");
     let path = temp.join("store.sqlite");
     create(&path).seal().unwrap();

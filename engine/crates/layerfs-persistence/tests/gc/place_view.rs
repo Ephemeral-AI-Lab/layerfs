@@ -95,6 +95,7 @@ fn view(retired: Option<&str>, current: Option<&str>) -> PlaceView {
 
 #[test]
 fn a_supplied_tombstone_settles_a_retired_sandbox_mount() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-view-tombstone");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -118,6 +119,7 @@ fn a_supplied_tombstone_settles_a_retired_sandbox_mount() {
 
 #[test]
 fn a_recreated_sandbox_keeps_its_current_mount() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-view-reuse");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -137,6 +139,7 @@ fn a_recreated_sandbox_keeps_its_current_mount() {
 
 #[test]
 fn a_missing_place_is_conservative_live() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-view-missing");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -154,6 +157,7 @@ fn a_missing_place_is_conservative_live() {
 
 #[test]
 fn a_restored_older_place_is_uncertain_never_dead() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-view-restore");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -175,6 +179,7 @@ fn a_restored_older_place_is_uncertain_never_dead() {
 
 #[test]
 fn the_view_ends_with_its_admission() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-view-scope");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -201,6 +206,7 @@ fn the_view_ends_with_its_admission() {
 /// (no evidence), never settled.
 #[test]
 fn another_homes_place_of_the_same_name_is_never_dead() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-view-home");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -232,6 +238,7 @@ fn another_homes_place_of_the_same_name_is_never_dead() {
 /// live with no view, dead once the view's tombstone retires its generation.
 #[test]
 fn liveness_reads_the_scoped_view_and_changes_nothing() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-liveness");
     let history = catalog(&temp);
     let (_, branch) = project(&history);
@@ -270,6 +277,7 @@ fn liveness_reads_the_scoped_view_and_changes_nothing() {
 /// the holder instead of refusing.
 #[test]
 fn liveness_with_a_tombstone_only_view_matches_admission() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("gc-place-liveness-tombstone");
     let history = catalog(&temp);
     let (stack_id, branch) = project(&history);

@@ -14,14 +14,31 @@ pub const HEADS: &str = "layerfs-heads";
 /// The heads digest of the Store file at `path`, read on a connection of
 /// its own that is closed before this returns.
 pub fn heads(path: &Path) -> Result<[u8; 32], String> {
-    let lines = layerfs_persistence::read_heads(path).map_err(|error| {
-        let said = crate::words::persistence(&error);
-        format!("reading the heads of {}: {said}", path.display())
-    })?;
+    Ok(digest_of(
+        layerfs_persistence::read_heads(path).map_err(|error| said(path, &error))?,
+    ))
+}
+
+/// [`heads`] borrowing an already held Store X guard.
+pub(crate) fn heads_under(
+    path: &Path,
+    store_x: &std::sync::Arc<layerfs_persistence::Lifetime>,
+) -> Result<[u8; 32], String> {
+    Ok(digest_of(
+        layerfs_persistence::read_heads_under(path, store_x).map_err(|e| said(path, &e))?,
+    ))
+}
+
+fn said(path: &Path, error: &layerfs_storage::port::PersistenceError) -> String {
+    let said = crate::words::persistence(error);
+    format!("reading the heads of {}: {said}", path.display())
+}
+
+fn digest_of(lines: Vec<String>) -> [u8; 32] {
     let mut text = String::new();
     for line in lines {
         text.push_str(&line);
         text.push('\n');
     }
-    Ok(pieces::sha256(text.as_bytes()))
+    pieces::sha256(text.as_bytes())
 }

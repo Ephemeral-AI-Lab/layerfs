@@ -6,6 +6,7 @@ use crate::admin::record::store::{self, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::admin::stage::stage;
 use crate::admin::{host_worker::handoff, record::intent};
+use crate::backend::drain;
 use crate::backend::sqlite::family::{begin_maintenance, ended, settle, step};
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::Related;
@@ -269,8 +270,8 @@ const SWEEPS_AGAIN: &str =
 
 /// The remove's last step, after its deletes on workers: under the home
 /// and Store locks, sweep again for any restore interrupted since admission,
-/// then delete the Store's folder and its records.
-/// A refusal comes with what it leaves, for [`unfinished`].
+/// then verify the local proof and delete the Store's folder under one Store
+/// X. A refusal comes with what it leaves, for [`unfinished`].
 fn finish(
     home: &Path,
     name: &str,
@@ -292,28 +293,31 @@ fn finish(
             "Store removal ownership changed",
         )));
     }
-    let file = paths::store_file(home, name);
-    if let Some(proof) = local_proof {
-        let state = if super::copy::exists(&file).map_err(records)? {
-            "copy"
-        } else {
-            "verified"
-        };
-        if super::copy::fingerprint(&file, op.id(), state).map_err(records)? != proof {
-            return Err(records(refused(
-                "Conflict",
-                "the local Store changed during removal",
-            )));
-        }
-    } else {
-        super::copy::absent(&file).map_err(records)?;
-    }
     let left = crate::backup::jobs::staging::sweep_of(&home.join("store"), name);
     if left > 0 {
         let cause = refused("Failed", folders_left(name, left));
         return Err((cause, SWEEPS_AGAIN.to_owned()));
     }
-    remove_store_dir(home, name, steps)
+    let check = |_: Option<&EntityLock>| {
+        let file = paths::store_file(home, name);
+        if let Some(proof) = local_proof {
+            let state = if super::copy::exists(&file).map_err(records)? {
+                "copy"
+            } else {
+                "verified"
+            };
+            if super::copy::fingerprint(&file, op.id(), state).map_err(records)? != proof {
+                return Err(records(refused(
+                    "Conflict",
+                    "the local Store changed during removal",
+                )));
+            }
+        } else {
+            super::copy::absent(&file).map_err(records)?;
+        }
+        Ok(())
+    };
+    remove_store_dir(home, name, steps, |cause, stays| (cause, stays), check)
 }
 
 /// Store `name`'s step lock (`store/.<name>.steps.lock`) when a step ever
@@ -407,58 +411,48 @@ fn unfinished(name: &str, cause: SdkRefusal, deleted: &[String], stays: &str) ->
     refusal
 }
 
-/// Deletes Store `name`'s folder, its Store file first (so a folder that
-/// cannot go has deleted the file, whose machine the answer names), its
-/// record last (so the next remove still finds the Store), then its step
-/// lock; a refusal comes with what it leaves.
-fn remove_store_dir(
+/// Deletes Store `name`'s folder on a real `dir` under one removal Store X,
+/// running `check` (given borrowed `steps` lock) under that X before
+/// unlinking. Drain/lock failures map via `fail`; `check` refusal is `E`.
+fn remove_store_dir<E>(
     home: &Path,
     name: &str,
     steps: Option<(PathBuf, EntityLock)>,
-) -> Result<(), (SdkRefusal, String)> {
+    fail: impl Fn(SdkRefusal, String) -> E,
+    check: impl for<'a> FnOnce(Option<&'a EntityLock>) -> Result<(), E>,
+) -> Result<(), E> {
     let dir = paths::store_dir(home, name);
     let file = paths::store_file(home, name);
     let stays = || format!("what is left of {} stays", dir.display());
-    match std::fs::remove_file(&file) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err((failed(format!("{}: {error}", file.display())), stays()));
+    let wrap_err = |cause: SdkRefusal| fail(cause, stays());
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(wrap_err(failed(format!("{}: {error}", dir.display())))),
+    };
+    let real_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    let _store_x = real_dir
+        .then(|| drain::removal_x_guard(&file).map_err(wrap_err))
+        .transpose()?;
+    check(steps.as_ref().map(|(_, lock)| lock))?;
+    if real_dir {
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(wrap_err(failed(format!("{}: {error}", file.display()))));
+            }
+            _ => {}
         }
-        _ => {}
     }
-    empty_record_last(&dir, &paths::store_record(home, name))
-        .map_err(|error| (failed(format!("{}: {error}", dir.display())), stays()))?;
+    if meta.is_some() {
+        drain::empty_record_last(&dir, &paths::store_record(home, name))
+            .map_err(|error| wrap_err(failed(format!("{}: {error}", dir.display()))))?;
+    }
     if let Some((path, lock)) = steps {
         let stays = format!("its step lock {} stays", path.display());
-        lock.remove(&path).map_err(|refusal| (refusal, stays))?;
+        lock.remove(&path).map_err(|refusal| fail(refusal, stays))?;
     }
     layerfs_home::record::generation::moved(home);
     Ok(())
-}
-
-/// Deletes Store folder `dir`: every entry but its `record` first, then
-/// the record, then the folder. `remove_dir_all` deletes in listing order
-/// and stops at the first error, so a subfolder that cannot go could leave
-/// the folder without its record, and the next remove could not find the
-/// Store to finish.
-pub(super) fn empty_record_last(dir: &Path, record: &Path) -> std::io::Result<()> {
-    if !std::fs::symlink_metadata(dir)?.is_dir() {
-        return Err(std::io::Error::other("expected Store directory"));
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.path() == record {
-            continue;
-        }
-        match entry.file_type()?.is_dir() {
-            true => std::fs::remove_dir_all(entry.path())?,
-            false => std::fs::remove_file(entry.path())?,
-        }
-    }
-    match std::fs::remove_file(record) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    std::fs::remove_dir(dir)
 }
 
 /// What a remove answers: `left` (each sentence about what may remain)
@@ -538,20 +532,21 @@ fn forget_on_nameless(
     let mut local = copies.iter().filter(|item| {
         item.kind == crate::admin::record::settle::Kind::StoreCopy && here.contains(&item.on)
     });
-    match (local.next(), local.next(), &steps) {
-        (Some(copy), None, Some((_, lock))) if !copy.by.is_empty() => {
-            super::copy::check_delete(&file, lock, &copy.by)?;
-        }
-        _ => super::copy::absent(&file)?,
-    }
+    let by = match (local.next(), local.next()) {
+        (Some(copy), None) if !copy.by.is_empty() => Some(copy.by.clone()),
+        _ => None,
+    };
     let had = has_file(home, name);
-    remove_store_dir(home, name, steps).map_err(|(cause, stays)| {
-        let deleted = match had && !has_file(home, name) {
-            true => here.as_slice(),
-            false => &[],
-        };
+    let wrap = |cause: SdkRefusal, stays: String| {
+        let gone_here = had && !has_file(home, name);
+        let deleted = if gone_here { here.as_slice() } else { &[] };
         unfinished(name, cause, deleted, &stays)
-    })?;
+    };
+    let check = |held: Option<&EntityLock>| match (&by, held) {
+        (Some(by), Some(lock)) => super::copy::check_delete(&file, lock, by),
+        _ => super::copy::absent(&file),
+    };
+    remove_store_dir(home, name, steps, wrap, check)?;
     let on = layerfs_machine::record::machine::MachineRecord::read(home, machine)?;
     let mut left = vec![match on.is_some_and(|record| record.nameless()) {
         true => format!(

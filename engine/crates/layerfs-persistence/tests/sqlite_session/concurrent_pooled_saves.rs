@@ -35,6 +35,7 @@ fn leaf(serial: u64, value: u64) -> FinalizedObject {
 
 #[test]
 fn earlier_reserved_save_finishes_after_a_higher_block_was_published() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("concurrent-pooled-saves");
     let handles = SqliteHandles::create(
         PersistenceConfig::sqlite(temp.join("store.sqlite"))

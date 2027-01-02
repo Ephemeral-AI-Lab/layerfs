@@ -38,6 +38,7 @@ fn leaf(serial: u64) -> FinalizedObject {
 
 #[test]
 fn each_thread_counts_only_its_own_sql_work() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let temp = support::Temp::new("thread-work");
     let handles = SqliteHandles::create(
         PersistenceConfig::sqlite(temp.join("store.sqlite"))

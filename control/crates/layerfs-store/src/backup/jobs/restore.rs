@@ -161,13 +161,19 @@ pub fn restore(
                         format!("Store {store} changed meanwhile"),
                     ));
                 }
-                replaceable(&home, store, bucket, &current, related).map_err(|refusal| {
-                    match refusal.code == "Conflict" {
-                        true => {
-                            restore_lost::under_a_new_name(&home, store, bucket, &file, refusal)
-                        }
-                        false => refusal,
+                let pre = || -> Result<()> {
+                    replace_precheck(&home, store, &current, related)?;
+                    let dest = paths::store_file(&home, store);
+                    let linked = current.link(bucket).and_then(|link| link.heads());
+                    let now = remote::heads(&dest).ok().map(|h| hex(&h));
+                    if linked.is_none() || now != linked {
+                        return Err(refused("Conflict", format!("Store {store} changed since its last backup or restore through {bucket}; restore the file under a new name")));
                     }
+                    remote::guard::refuse_open(&dest).map_err(|why| refused("InUse", why))
+                };
+                pre().map_err(|refusal| match refusal.code == "Conflict" {
+                    true => restore_lost::under_a_new_name(&home, store, bucket, &file, refusal),
+                    false => refusal,
                 })?;
                 existing = Some(current);
             }
@@ -559,6 +565,7 @@ fn install_stoppable(
         (None, None) if !remote::guard::exists(&destination).map_err(failed)? => {
             require_empty_index(home, store)?;
             disk::private_dir(&paths::store_dir(home, store))?;
+            let _store_x = crate::backend::drain::store_x_guard(&destination)?;
             // a link never replaces a Store that appeared meanwhile
             verify()?;
             std::fs::hard_link(staged, &destination).map_err(failed)?;
@@ -580,6 +587,15 @@ fn install_stoppable(
                     Err(failure) => intent::beside(refusal, intent::Beside::Cleanup, &failure),
                 });
             }
+            // Unlink the staging link under Store X once the record is written so the
+            // installed Store is single-link (`nlink == 1`) before X is released.
+            crate::backend::drain::remove_one(staged).map_err(|error| {
+                let why = format!(
+                    "Store {store} is installed and its record is written, but staging file {} remains: {error}",
+                    staged.display()
+                );
+                refused("Failed", why)
+            })?;
         }
         (None, _) => {
             return Err(refused(
@@ -603,15 +619,22 @@ fn install_stoppable(
                     format!("Store {store} was replaced while this restore downloaded"),
                 ));
             }
-            replaceable(home, store, bucket, &now, related)?;
+            replace_precheck(home, store, &now, related)?;
+            let _store_x = crate::backend::drain::store_x_guard(&destination)?;
+            let linked = now.link(bucket).and_then(|link| link.heads());
+            let heads = remote::heads::heads_under(&destination, &_store_x)
+                .ok()
+                .map(|h| hex(&h));
+            if linked.is_none() || heads != linked {
+                return Err(refused("Conflict", format!("Store {store} changed since its last backup or restore through {bucket}; restore the file under a new name")));
+            }
             // Two unrelated databases can have identical heads, including
             // the empty catalog. Verify the local file's binding as well.
             let binding = now
                 .binding()
                 .ok_or_else(|| refused("Conflict", "missing Store binding"))?;
-            if !layerfs_persistence::diagnostic::sqlite_copy_identity(&destination, binding)
-                .map_err(failed)?
-            {
+            use layerfs_persistence::diagnostic::sqlite_copy_identity_under;
+            if !sqlite_copy_identity_under(&destination, binding, &_store_x).map_err(failed)? {
                 return Err(refused("Conflict", "the destination Store was replaced"));
             }
             remote::guard::refuse_open(&destination).map_err(|why| refused("InUse", why))?;
@@ -676,14 +699,13 @@ fn here() -> Result<&'static str> {
     layerfs_machine::in_process().ok_or_else(|| layerfs_machine::none_in_process("backup.restore"))
 }
 
-/// Refuses replacing Store `store` unless it is an idle sqlite Store on
-/// the machine whose calls run in this process ([`here`]), unchanged since
-/// its last backup or restore through `bucket`. Under the home lock and
-/// the Store's lock.
-fn replaceable(
+/// Refuses replacing Store `store` unless it is an idle sqlite Store on the
+/// machine whose calls run in this process ([`here`]); closes this process's
+/// open copy and checks `related.store_idle`. Final heads and `refuse_open`
+/// run after this, under caller-held Store X at replace install.
+fn replace_precheck(
     home: &Path,
     store: &str,
-    bucket: &str,
     record: &StoreRecord,
     related: Related,
 ) -> Result<()> {
@@ -698,18 +720,7 @@ fn replaceable(
     let destination = paths::store_file(home, store);
     // this process's own open copy closes first
     crate::admin::open::close::close(&destination)?;
-    (related.store_idle)(home, store)?;
-    // The existing Store can have committed heads in its own WAL. Let SQLite
-    // close that view before requiring a clean destination for replacement.
-    let linked = record.link(bucket).and_then(|link| link.heads());
-    let now = remote::heads(&destination).ok().map(|h| hex(&h));
-    if linked.is_none() || now != linked {
-        return Err(refused(
-            "Conflict",
-            format!("Store {store} changed since its last backup or restore through {bucket}; restore the file under a new name"),
-        ));
-    }
-    remote::guard::refuse_open(&destination).map_err(|why| refused("InUse", why))
+    (related.store_idle)(home, store)
 }
 
 fn file_identity(meta: std::fs::Metadata) -> Result<(u64, u64)> {

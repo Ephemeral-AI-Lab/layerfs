@@ -91,6 +91,8 @@ impl SqliteHandles {
                 metrics.end_phase();
                 return Err(HistoryError::Stopped);
             }
+            use crate::backend::sqlite::lane::lifetime::Lifetime;
+            use crate::backend::sqlite::session::connection::{OpenMode, Session};
             let SqliteHandles {
                 storage,
                 history,
@@ -103,14 +105,14 @@ impl SqliteHandles {
             let acquisition_schema = session.acquisition;
             let synchronous = profile.synchronous;
 
-            // §5.1/§7 admission: a client that holds the Store keeps its
-            // sidecars, and the seal cannot remove one its owner keeps: it
-            // would fail `Conflict` only after the whole mark. Another
-            // process's open descriptions name that client, so the run
-            // refuses `Busy` here, before the lane, the intent and the mark,
-            // and leaves no artifact or op record. A crash remnant has no
-            // description and is not refused; the next clean seal removes it
-            // as before.
+            // Store S on `session.lifetime` stays held through admission,
+            // working-row checks, lane acquisition, the mark, `none` and
+            // `Arc::try_unwrap`; `close_for_handoff` below is its sole drop point
+            // on the unique consuming handoff. `held_by_other_process` and
+            // legacy `gc_intent` rows and SQLite locks govern admission as before.
+
+            // §5.1/§7 admission against other processes' open descriptions
+            // (also catches raw `rusqlite` openers that hold no `flock`).
             if crate::backend::sqlite::lane::exclusion::held_by_other_process(&store) {
                 return Err(HistoryError::Busy);
             }
@@ -278,13 +280,30 @@ impl SqliteHandles {
                 return Err(HistoryError::Stopped);
             }
 
-            // §7 step 2 onward: seal and rebuild. Only the session remains.
-            // §5.1/§9: the admission intent is *not* released here. It is
-            // copied into the run's fresh `.lfs-rebuild-*.db`, lives through the build and the
-            // install, and the cleanup settle clears it on the installed Store;
-            // a definite failure before the rename releases it with a raw
-            // delete (the run no longer holds a session), and a crash leaves the
-            // op record for the next run to adopt.
+            // §7 step 2 onward (rebuild path only): consuming S -> close -> X
+            // handoff. Non-destructive `none` and legacy admission verdicts
+            // (`BusyWorkingRows`, `MountsActive`, `BusyOp`, `Unresolved`) above
+            // ran on the original session under S and the directory lane, and
+            // Store S stayed held on this session through all of them. Here
+            // close our sole Session (`close_for_handoff`, Store S's sole drop
+            // point on unique handoff) under the held directory Writer lane,
+            // then make ONE fresh nonblocking Store X attempt. A retained
+            // Session (a paused publisher after object save, a retained handle)
+            // still holds Store S and refuses Store X with `Busy` before seal;
+            // once X is ours, no new Session can open until we release X and
+            // the lane after rename and dir sync.
+            let binding: Vec<u8> = session
+                .run::<_, crate::backend::error::BackendError>(false, |tx| {
+                    let rows =
+                        tx.query("SELECT binding_key FROM history_meta WHERE id=1", vec![])?;
+                    let row = rows
+                        .first()
+                        .ok_or(crate::backend::error::BackendError::Integrity)?;
+                    row.get(0)
+                })
+                .map_err(HistoryError::from)
+                .inspect_err(|_| abort())?;
+            let catalog_id = history.catalog_id;
             drop(history);
             drop(storage);
             let writer = lane.into_writer();
@@ -314,13 +333,68 @@ impl SqliteHandles {
                     return Err(HistoryError::Busy);
                 }
             };
-            let (facts, writer) = match session.seal_holding(writer) {
+            let writer = session.close_for_handoff(writer);
+            // Outer Store X covers seal, build, verify, install fence and
+            // rename + directory sync. `build.rs`'s `ATTACH ... immutable=1`
+            // source read bypasses every SQLite lock and is protected by this
+            // Store X and the held directory writer lane. It is released with
+            // the lane before `before_settle_hook`/`settle` so marker probes
+            // meet PR-6a's `.compact-op` lock and `RunOp` verdicts unchanged.
+            // Every failure path closes Store X before releasing the lane.
+            let store_x = match Lifetime::store_exclusive(&store) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    let mapped = HistoryError::from(error);
+                    abort_sealed(&mapped, false);
+                    let _ = writer.release();
+                    return Err(mapped);
+                }
+            };
+            let pre_seal = (|| -> HistoryResult<Session> {
+                let _ = Lifetime::reclaim_scoped(&store).map_err(HistoryError::from)?;
+                let seal_session = Session::connect_mode(
+                    &store,
+                    true,
+                    false,
+                    profile.persistence,
+                    layout,
+                    acquisition_schema,
+                    OpenMode::Seal,
+                    Some(store_x.clone()),
+                )
+                .map_err(HistoryError::from)?;
+                let id_ok = seal_session
+                    .identity_matches(catalog_id, &binding)
+                    .map_err(HistoryError::from)?;
+                if !id_ok
+                    || seal_session.layout != layout
+                    || seal_session.acquisition != acquisition_schema
+                    || seal_session.profile.persistence != profile.persistence
+                {
+                    return Err(HistoryError::Conflict(
+                        "the Store changed before compaction",
+                    ));
+                }
+                Ok(seal_session)
+            })();
+            let seal_session = match pre_seal {
+                Ok(seal_session) => seal_session,
+                Err(error) => {
+                    // Closure's borrowed seal connection already dropped here;
+                    // close Store X before releasing the writer lane.
+                    abort_sealed(&error, false);
+                    drop(store_x);
+                    let _ = writer.release();
+                    return Err(error);
+                }
+            };
+            let (facts, writer) = match seal_session.seal_holding(writer) {
                 Ok(sealed) => sealed,
                 Err(failure) => {
-                    // The returned writer still guards the abort transaction.
-                    let _writer = failure.writer;
                     let mapped = seal_error(failure.error);
                     abort_sealed(&mapped, false);
+                    drop(store_x);
+                    drop(failure.writer);
                     return Err(mapped);
                 }
             };
@@ -468,14 +542,18 @@ impl SqliteHandles {
                 stop_at(request, CompactFailpoint::AfterInstall)?;
                 Ok(report)
             };
-            let report = install().inspect_err(|error| {
+            let result = install();
+            if let Err(error) = &result {
                 let owned = reserved
                     .as_ref()
                     .is_some_and(|file| super::install::still_reserved(file, &target));
                 abort_sealed(error, owned);
-            })?;
+            }
             drop(reserved);
-            writer.release().map_err(|_| HistoryError::UnknownOutcome)?;
+            drop(store_x);
+            let released = writer.release();
+            let report = result?;
+            released.map_err(|_| HistoryError::UnknownOutcome)?;
             // The marker stays locked across the gap between writer holds.
             if let Some(hook) = request.before_settle_hook {
                 hook(&store);

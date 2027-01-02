@@ -16,6 +16,7 @@ fn t(text: &str) -> String {
 
 #[test]
 fn absent_options_are_not_sent_and_names_keep_their_order() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let fork = BranchFork {
         name: t("b"),
         from: Some(t("main")),
@@ -76,6 +77,7 @@ fn absent_options_are_not_sent_and_names_keep_their_order() {
 
 #[test]
 fn a_diff_sends_its_sides_and_a_later_page_its_pins() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let first = DiffPage {
         reference: Some(t("agent")),
         path: Some(t("/src")),
@@ -100,6 +102,7 @@ fn a_diff_sends_its_sides_and_a_later_page_its_pins() {
 
 #[test]
 fn history_pages_are_forwarded_without_resolving_heads() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let history = CommitPage {
         branch: t("main"),
         at: Some(t("saved")),
@@ -128,6 +131,7 @@ fn history_pages_are_forwarded_without_resolving_heads() {
 
 #[test]
 fn a_publish_sends_its_commit_expected_head_and_force() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     // The API layer's snake_case options reach the Store as the names its
     // method reads; an absent expectation is not sent.
     let publish = BranchPublish {

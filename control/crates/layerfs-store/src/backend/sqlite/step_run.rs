@@ -11,8 +11,9 @@ use super::copy::{self, fingerprint, require};
 use super::step_request::{StepFrame, StoreStep};
 use crate::admin::open::lease::{self, Access};
 use crate::admin::status::get::hex_text;
+use crate::backend::drain;
 use crate::backup::bucket::pieces;
-use crate::backup::copy::heads::heads;
+use crate::backup::copy::heads::{heads, heads_under};
 use layerfs_home::disk::paths;
 use layerfs_home::lock::entity::{self, EntityLock};
 use layerfs_home::reply::outcome::{failed, refused, stopped, Outcome};
@@ -21,6 +22,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The largest piece one `read` returns.
@@ -112,6 +114,7 @@ fn digest(
     phase: &str,
     stop: Option<&AtomicBool>,
     progress: Option<&mut dyn FnMut(u64, u64)>,
+    store_x: Option<&Arc<layerfs_persistence::Lifetime>>,
 ) -> Outcome {
     let (bytes, sha256) = match progress {
         Some(emit) => pieces::sha256_file_observed_stoppable(file, stop, emit),
@@ -127,7 +130,8 @@ fn digest(
     if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
         return Err(stopped(Some(phase), false, None));
     }
-    let heads = heads(file).map_err(|why| refused("Failed", why))?;
+    let res = store_x.map_or_else(|| heads(file), |x| heads_under(file, x));
+    let heads = res.map_err(|why| refused("Failed", why))?;
     Ok(SdkValue::map([
         ("bytes", SdkValue::Int(bytes as i64)),
         ("sha256", hex_text(&sha256)),
@@ -142,7 +146,11 @@ fn digest(
 /// snapshot until one opener folds them in. Nothing runs while no live
 /// process holds the Store (the caller holds the exclusive intent and
 /// lease), so this opens it once here and seals it.
-fn checkpoint_leftover_wal(file: &Path, frame: &StepFrame) -> Result<(), SdkRefusal> {
+fn checkpoint_leftover_wal(
+    file: &Path,
+    frame: &StepFrame,
+    store_x: Option<&Arc<layerfs_persistence::Lifetime>>,
+) -> Result<(), SdkRefusal> {
     if length(&with_suffix(file, "-wal"))? == 0 {
         return Ok(());
     }
@@ -150,11 +158,15 @@ fn checkpoint_leftover_wal(file: &Path, frame: &StepFrame) -> Result<(), SdkRefu
         return Ok(());
     };
     let identity = crate::admin::record::identity::identity_of(record)?;
-    if let Ok(handles) = layerfs_persistence::SqliteHandles::open_writable(
-        layerfs_persistence::PersistenceConfig::sqlite(file)
-            .with_sqlite_profile(layerfs_persistence::SqlitePersistenceProfile::Normal),
+    let config = layerfs_persistence::PersistenceConfig::sqlite(file)
+        .with_sqlite_profile(layerfs_persistence::SqlitePersistenceProfile::Normal);
+    if let Ok(handles) = layerfs_persistence::SqliteHandles::open_borrowed(
+        config,
         &identity.binding,
         identity.cursor_key,
+        true,
+        false,
+        store_x.cloned(),
     ) {
         // a failure leaves the log for the caller's own message: no retry
         let _ = handles.seal();
@@ -224,6 +236,23 @@ pub fn run_observed_stoppable(
     } else {
         None
     };
+    // Store X after cache close and users gate, held through the last proof
+    // and effect (Remove takes its removal X in its arm). Retire and
+    // PrepareRemove legitimately find their directory already gone on a
+    // retry, where no lock side file is created. Close-only drop touches
+    // no path after `rmdir`. Declared after `_users` so it drops first.
+    let dir = paths::store_dir(root, store);
+    let real_dir =
+        std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    let needs_x = match frame.step {
+        StoreStep::Snapshot | StoreStep::Install | StoreStep::Read { staged: false, .. } => true,
+        StoreStep::Retire | StoreStep::PrepareRemove => real_dir,
+        _ => false,
+    };
+    let _store_x = needs_x.then(|| drain::store_x_guard(&file)).transpose()?;
+    if matches!(frame.step, StoreStep::Install) {
+        layerfs_persistence::Lifetime::reclaim_scoped(&file).map_err(drain::lock_refusal)?;
+    }
     let locked = || &_step_lock.as_ref().expect("copy step lock").1;
     match &frame.step {
         // whether the file is here, its size with its write-ahead log and
@@ -309,7 +338,7 @@ pub fn run_observed_stoppable(
             if copy::exists(&incoming)? {
                 return Err(refused("Conflict", "staging beside the source Store"));
             }
-            checkpoint_leftover_wal(&file, frame)?;
+            checkpoint_leftover_wal(&file, frame, _store_x.as_ref())?;
             if length(&with_suffix(&file, "-wal"))? > 0 {
                 return Err(refused(
                     "Failed",
@@ -319,9 +348,9 @@ pub fn run_observed_stoppable(
                     ),
                 ));
             }
-            copy::binding(&file, frame)?;
+            copy::binding(&file, frame, _store_x.as_ref())?;
             let proof = fingerprint(&file, owner, "snapshot")?;
-            let result = digest(&file, "snapshot", stop, Some(progress))?;
+            let result = digest(&file, "snapshot", stop, Some(progress), _store_x.as_ref())?;
             // Reading heads can update shared memory. Require the same
             // database and an empty WAL, then bind the final sidecars.
             if proof != fingerprint(&file, owner, "snapshot")?
@@ -365,7 +394,7 @@ pub fn run_observed_stoppable(
                         )
                     })
             })?;
-            let digest = digest(&staged, "snapshot", stop, None)?;
+            let digest = digest(&staged, "snapshot", stop, None, None)?;
             Ok(layerfs_home::disk::with_field(
                 digest,
                 "sqlite",
@@ -483,7 +512,7 @@ pub fn run_observed_stoppable(
             let proof = fingerprint(&file, owner, "incoming")?;
             require(locked(), &proof)?;
             let verified = fingerprint(&file, owner, "verified")?;
-            let got = digest(&incoming, "verify", stop, Some(progress))?;
+            let got = digest(&incoming, "verify", stop, Some(progress), None)?;
             let text = |t: &Option<String>| t.as_deref().map(SdkValue::text);
             let expected = [
                 ("bytes", bytes.map(SdkValue::Int)),
@@ -553,7 +582,7 @@ pub fn run_observed_stoppable(
                 if copy::exists(&incoming)? {
                     return Err(refused("Conflict", "unexpected staged copy"));
                 }
-                copy::binding(&file, frame)?;
+                copy::binding(&file, frame, _store_x.as_ref())?;
                 locked().remember(&fingerprint(&file, owner, "copy")?)?;
             }
             Ok(SdkValue::Null)
@@ -569,21 +598,26 @@ pub fn run_observed_stoppable(
             Ok(SdkValue::map([("retired", SdkValue::Bool(true))]))
         }
         // remove: the Store's whole directory on this machine (a worker's
-        // root: `store.remove`, and the retire of a push's or pull's
-        // source there). A symlink in it, or the directory itself if it is
-        // one, is removed, never followed.
+        // root: `store.remove`, and the retire of a push's or pull's source
+        // there). A recordless real directory loses only `.incoming` and
+        // `.lock` side files before a strict `rmdir` (`ENOTEMPTY` on foreign
+        // entries). Symlinks are never followed.
         StoreStep::Remove => {
-            let dir = paths::store_dir(root, store);
             let existed = copy::exists(&dir)?;
+            let _remove_x = real_dir
+                .then(|| drain::removal_x_guard(&file))
+                .transpose()?;
             copy::check_delete(&file, locked(), frame.owner()?)?;
-            if copy::exists(&file)? {
+            if real_dir && copy::exists(&file)? {
                 copy::remove_sidecars(&file, locked(), frame.owner()?)?;
-                super::remove::empty_record_last(&dir, &file).map_err(failed)?;
+                drain::empty_record_last(&dir, &file).map_err(failed)?;
             } else if existed {
-                if copy::exists(&incoming)? {
-                    std::fs::remove_file(&incoming).map_err(failed)?;
+                if real_dir {
+                    drain::remove_one(&incoming).map_err(failed)?;
+                    drain::remove_locks_and_rmdir(&dir).map_err(failed)?;
+                } else {
+                    std::fs::remove_dir(&dir).map_err(failed)?;
                 }
-                std::fs::remove_dir(&dir).map_err(failed)?;
             }
             if let Some((path, lock)) = _step_lock {
                 lock.remove(&path)?;

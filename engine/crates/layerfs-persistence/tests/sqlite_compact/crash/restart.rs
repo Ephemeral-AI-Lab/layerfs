@@ -20,6 +20,7 @@ const CHILD_OP: [u8; 16] = [0x44u8; 16];
 /// Returns immediately in an ordinary run of the suite.
 #[test]
 fn restart_child() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let Some(store) = std::env::var_os(GATE_CHILD_STORE) else {
         return;
     };
@@ -243,6 +244,7 @@ fn snapshot_marker(store: &Path) {
 
 #[test]
 fn marker_has_invariant_phase_two_writes_and_null_intent_phase() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let seed = seed_fixture();
     MARK_SNAPSHOTS.lock().unwrap().clear();
     let receipt = seed
@@ -348,6 +350,7 @@ fn marker_has_invariant_phase_two_writes_and_null_intent_phase() {
 
 #[test]
 fn lost_reply_after_durable_install_before_settle_replays_exact_report() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     // Control receipt from an uninterrupted twin fixture.
     let control = seed_fixture();
     let expected = control.handles.unwrap().compact(&request(0x41)).unwrap();
@@ -432,6 +435,7 @@ fn lost_reply_after_durable_install_before_settle_replays_exact_report() {
 
 #[test]
 fn lost_reply_after_complete_settle_and_unlink_recomputes_cleanly() {
+    let _gate = crate::FORK_GATE.write().unwrap_or_else(|e| e.into_inner());
     let seed = seed_fixture();
     drop(seed.handles.unwrap());
     let (mut child, _stream, gate, _pid) = spawn_child("done", &seed.path, "done", "-", b'D');
@@ -487,6 +491,7 @@ fn lost_reply_after_complete_settle_and_unlink_recomputes_cleanly() {
 
 #[test]
 fn repeated_crash_restart_cycles_share_op_id_with_disjoint_nonces() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let control = seed_fixture();
     let expected = control.handles.unwrap().compact(&request(0x60)).unwrap();
 
@@ -635,6 +640,7 @@ fn never_live(_: Option<u32>, _: Option<u64>, _: Option<u128>, _: Option<u64>) -
 
 #[test]
 fn a_foreign_catalog_or_truncated_receipt_never_authorizes_cleanup() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let seed = seed_fixture();
     let error = seed
         .handles
@@ -666,6 +672,7 @@ fn a_foreign_catalog_or_truncated_receipt_never_authorizes_cleanup() {
 
 #[test]
 fn legacy_v1_markers_keep_six_phases_and_missing_optional_fields() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let phases = ["admission", "mark", "build", "verify", "install", "cleanup"];
     for (index, phase) in phases.iter().enumerate() {
         let seed = seed_fixture();
@@ -785,6 +792,7 @@ fn legacy_v1_markers_keep_six_phases_and_missing_optional_fields() {
 
 #[test]
 fn legacy_markers_at_g_and_g_plus_one_replay_only_at_successor() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     // Part A: Store still at `G`, even with an `installed` report on disk -> never replay at `G`.
     let seed = seed_fixture();
     let base = artifacts::legacy_op_text(

@@ -214,6 +214,10 @@ impl HistoryProvider {
                 if written.is_err() {
                     // Only a refused or unknown COMMIT has any to put back.
                     self.orphans().append(&mut deleted);
+                } else {
+                    for op in &deleted {
+                        crate::gc::admission::sqlite::release_orphan(self, op);
+                    }
                 }
                 written
             }

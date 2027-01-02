@@ -12,6 +12,7 @@ use layerfs_persistence::{CompactKeptWaste, CompactPath, CompactResidue};
 /// report's `Capacity` refusal, never a corruption verdict.
 #[test]
 fn bounded_filesystem_errors_are_capacity() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     for code in [28, 122, 27, 69] {
         let error = io_error(std::io::Error::from_raw_os_error(code));
         assert!(
@@ -24,6 +25,7 @@ fn bounded_filesystem_errors_are_capacity() {
 /// Every other I/O failure keeps the integrity classification.
 #[test]
 fn another_io_error_is_integrity() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let error = io_error(std::io::Error::from_raw_os_error(5));
     assert!(matches!(error, HistoryError::Integrity(_)), "{error:?}");
 }
@@ -34,6 +36,7 @@ fn another_io_error_is_integrity() {
 /// `staged + journal + target + visited` bound no longer describes it.
 #[test]
 fn peak_temp_is_the_fresh_store_plus_the_visited_scratch() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let target_bytes = 45_763_203_072;
     let visited_bytes = 20_365_312;
     assert_eq!(
@@ -51,6 +54,7 @@ fn peak_temp_is_the_fresh_store_plus_the_visited_scratch() {
 /// bytes and the retained set are unaffected.
 #[test]
 fn delta_base_references_are_capped_and_the_cap_is_reported() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_content::ObjectId;
     use layerfs_persistence::internals::{cap_delta_references, DELTA_BASE_REFERENCES_CAP};
 
@@ -73,6 +77,7 @@ fn delta_base_references_are_capped_and_the_cap_is_reported() {
 /// does not claim there was no waste (there were 100 dead bytes).
 #[test]
 fn a_rebuild_without_free_pages_explains_no_free_pages() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let receipt = receipt(ReceiptFacts {
         path: CompactPath::Rebuild,
         generation_before: 1,
@@ -104,6 +109,7 @@ fn a_rebuild_without_free_pages_explains_no_free_pages() {
 /// is `no-shrink`, never the misleading `no-waste`.
 #[test]
 fn a_rebuild_with_waste_but_no_shrink_explains_no_shrink() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let receipt = receipt(ReceiptFacts {
         path: CompactPath::Rebuild,
         generation_before: 1,
@@ -142,6 +148,7 @@ fn a_rebuild_with_waste_but_no_shrink_explains_no_shrink() {
 /// the session default is none, so the pragma must visibly apply.
 #[test]
 fn the_attached_source_gets_a_large_mmap_window() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::internals::{source_mmap, SRC_MMAP_BYTES};
     use rusqlite::{params, Connection, OpenFlags};
 
@@ -198,6 +205,7 @@ fn the_attached_source_gets_a_large_mmap_window() {
 /// was sized for installs no page past the database's own end.
 #[test]
 fn a_sized_fresh_file_loads_and_is_cut_back_to_its_page_count() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::internals::{reserve, trim};
     use rusqlite::{params, Connection};
 
@@ -329,6 +337,7 @@ fn cut_windows(
 /// payload.
 #[test]
 fn the_pack_copy_is_cut_into_windows_in_pack_order() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::internals::{Window, GAP_BYTES, WINDOW_BYTES};
     use std::collections::BTreeMap;
 
@@ -458,6 +467,7 @@ fn the_pack_copy_is_cut_into_windows_in_pack_order() {
 /// cut from them) is what a list held whole gives.
 #[test]
 fn the_pack_lengths_of_a_large_store_are_read_back_from_a_file() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::internals::{windows, PackLengths, Space};
     use std::collections::BTreeMap;
 
@@ -531,6 +541,7 @@ fn the_pack_lengths_of_a_large_store_are_read_back_from_a_file() {
 /// leaves its locators as the foreign-key failure.
 #[test]
 fn the_staged_locators_of_a_large_store_are_sorted_through_a_file() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_persistence::internals::StagedLocators;
 
     const PACKS: i64 = 3_000;

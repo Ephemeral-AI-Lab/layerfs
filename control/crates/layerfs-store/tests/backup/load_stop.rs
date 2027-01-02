@@ -35,6 +35,7 @@ impl Progress for StopAt {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_download_target_reports_local_enospc_before_integrity_failure() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_store::backup::bucket::RemoteError;
     let root = std::env::temp_dir().join(format!("download-full-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -82,6 +83,7 @@ fn load_stopped(driver: &LocalFolder, root: &Path, on_bytes: bool) -> PullFailur
 
 #[test]
 fn a_load_failure_after_a_stop_keeps_its_own_cause() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("load-stop-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);

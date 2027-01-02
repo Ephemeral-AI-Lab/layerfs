@@ -747,6 +747,7 @@ fn phases(
             }
             if let Some(lock) = &installed {
                 let file = disk::paths::store_file(&home, name);
+                let _store_x = crate::backend::drain::store_x_guard(&file)?;
                 super::copy::require(lock, &super::copy::fingerprint(&file, op.id(), "copy")?)?;
             }
             let record = record.with("machine", SdkValue::text(to));

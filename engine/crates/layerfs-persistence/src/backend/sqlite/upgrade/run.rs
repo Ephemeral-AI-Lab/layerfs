@@ -6,6 +6,7 @@
 use super::format::{classify, read_header, refusal, with_suffix, Header};
 use super::step::{error, Chain, Context, Shipped};
 use super::verify;
+use crate::backend::sqlite::lane::lifetime::{Lifetime, LifetimeError};
 use crate::backend::sqlite::lane::writer_admission::Writer;
 use crate::backend::sqlite::lifecycle::identity::FileIdentity;
 use crate::upgrade::{
@@ -16,7 +17,7 @@ use crate::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // POSIX releases a process's fcntl locks on *any* close of that inode.
@@ -77,6 +78,11 @@ pub(crate) fn evidence_through<C: Chain>(path: &Path) -> Result<FormatEvidence, 
 /// read-only connection, which sees the WAL. Evidence only: an unreadable
 /// Store is no variant.
 fn recorded_variant<C: Chain>(path: &Path, schema: i64, user_version: i64) -> Option<String> {
+    // Store S on a fresh description: contention returns `None` (`variant: null`
+    // in the doctor's evidence, not an `Err`/`{error}` map or `unknown` format).
+    let Ok(_store_s) = Lifetime::existing_store_shared(path) else {
+        return None;
+    };
     let recognize = (C::steps().iter().find(|step| step.from == schema))?.recognize;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
     let connection = match super::format::wal_committed(path).ok()? {
@@ -154,6 +160,17 @@ pub(crate) fn upgrade_through<C: Chain>(
         phase("check");
         return Err(UpgradeError::Stopped);
     }
+    // Store X first, before `Access`, sidecar inspection or any SQLite open.
+    // Held to the end of this function; confirmation opens borrow it.
+    let store_x = Lifetime::store_exclusive(path).map_err(|error| match error {
+        LifetimeError::Busy => {
+            UpgradeError::InUse("another connection has the Store file open".into())
+        }
+        LifetimeError::Unsupported(why) => UpgradeError::Unsupported(why.to_owned()),
+        LifetimeError::Conflict(why) => UpgradeError::Busy(why.to_owned()),
+        LifetimeError::Io(error) => UpgradeError::Failed(format!("the Store lock: {error}")),
+    })?;
+    Lifetime::reclaim_scoped(path).map_err(|error| UpgradeError::Failed(format!("{error}")))?;
     let _access = Access::enter(path, true)?;
     // The exclusive connection keeps its WAL index in heap memory and never
     // opens a `-shm`; one already here (a read-only session cannot remove
@@ -301,7 +318,7 @@ pub(crate) fn upgrade_through<C: Chain>(
                     warnings.push(format!("a {suffix} file is left beside the Store"));
                 }
             }
-            confirm(path, &binding, &mut warnings);
+            confirm(path, &binding, &mut warnings, &store_x);
             Ok(report(
                 UpgradeOutcome::Upgraded,
                 before,
@@ -447,14 +464,25 @@ const CONFIRM_CURSOR_KEY: [u8; 32] = [0x5a; 32];
 
 /// After COMMIT: the current build's read-only and diagnostic opens
 /// accept the Store; a refusal is a warning (§6).
-fn confirm(path: &Path, binding: &[u8], warnings: &mut Vec<String>) {
+fn confirm(path: &Path, binding: &[u8], warnings: &mut Vec<String>, store_x: &Arc<Lifetime>) {
     let config = PersistenceConfig::sqlite(path.to_path_buf())
         .with_sqlite_profile(SqlitePersistenceProfile::Normal);
-    if let Err(e) = SqliteHandles::open_read_only(config, binding, CONFIRM_CURSOR_KEY) {
-        warnings.push(format!("the read-only open after COMMIT failed: {e:?}"));
-    }
-    if let Err(e) = SqliteHandles::open_diagnostic(path, binding, CONFIRM_CURSOR_KEY) {
-        warnings.push(format!("the diagnostic open after COMMIT failed: {e:?}"));
+    for diagnostic in [false, true] {
+        if let Err(e) = SqliteHandles::open_borrowed(
+            config.clone(),
+            binding,
+            CONFIRM_CURSOR_KEY,
+            false,
+            diagnostic,
+            Some(store_x.clone()),
+        ) {
+            let kind = if diagnostic {
+                "diagnostic"
+            } else {
+                "read-only"
+            };
+            warnings.push(format!("the {kind} open after COMMIT failed: {e:?}"));
+        }
     }
 }
 

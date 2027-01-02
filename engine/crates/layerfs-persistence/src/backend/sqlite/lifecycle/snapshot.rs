@@ -52,6 +52,8 @@ impl Session {
         destination: &Path,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<SealedStore, PersistenceError> {
+        // Held until after both `source` and `copy` connections are closed.
+        let _source_lifetime = self.lifetime.clone();
         // VACUUM INTO itself refuses an existing output file; this names it first
         if std::fs::symlink_metadata(destination).is_ok() {
             return Err(refused("the snapshot destination exists"));

@@ -24,6 +24,7 @@ fn refusal(value: &SdkValue) -> String {
 
 #[test]
 fn each_placement_step_requires_a_copy_aware_worker_after_reconnect() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     for step in [
         StoreStep::Snapshot,
         StoreStep::Read {
@@ -61,6 +62,7 @@ fn each_placement_step_requires_a_copy_aware_worker_after_reconnect() {
 
 #[test]
 fn owned_write_step_keeps_the_same_chunk_through_encoding_and_decoding() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let bytes = vec![1, 2, 3];
     let address = bytes.as_ptr();
     let frame = StepFrame::on("s", StoreStep::Write { offset: 4, bytes });
@@ -78,6 +80,7 @@ fn owned_write_step_keeps_the_same_chunk_through_encoding_and_decoding() {
 
 #[test]
 fn a_step_encodes_the_frame_its_callers_built() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let on = |step| StepFrame::on("s", step).encode();
     assert_eq!(on(StoreStep::Stat), frame("stat", vec![("store", t("s"))]));
     let read = StoreStep::Read {
@@ -161,6 +164,7 @@ fn a_step_encodes_the_frame_its_callers_built() {
 
 #[test]
 fn the_worker_refuses_a_frame_in_its_old_order() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let none = SdkValue::map([("args", SdkValue::Null)]);
     assert_eq!(refusal(&none), "Store step name");
     assert_eq!(
@@ -226,6 +230,7 @@ live_heads_digest={}\nreturned={}\n",
 
 #[test]
 fn appends_refuse_a_same_length_replacement() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_store::backend::sqlite::step_run;
     let root = std::env::temp_dir().join(format!("layerfs-append-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -253,6 +258,7 @@ fn appends_refuse_a_same_length_replacement() {
 /// run's record no longer holds them.
 #[test]
 fn a_live_compaction_on_the_machine_refuses_the_steps_that_copy_or_delete_the_file() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_store::backend::sqlite::step_run;
     let root = std::env::temp_dir().join(format!("layerfs-steps-busy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

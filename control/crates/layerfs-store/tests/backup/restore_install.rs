@@ -77,6 +77,7 @@ fn set_mode(path: &Path, mode: u32) {
 /// private again the same install goes through.
 #[test]
 fn a_folder_made_unprivate_during_the_download_is_refused_before_the_install() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = scratch("window");
     let store = "shop";
     let directory = paths::store_dir(&home, store);
@@ -151,6 +152,7 @@ fn a_folder_made_unprivate_during_the_download_is_refused_before_the_install() {
 /// is not installed over the Store either.
 #[test]
 fn a_replaced_stores_folder_is_checked_again_before_the_install() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = scratch("replacing");
     let store = "shop";
     let directory = paths::store_dir(&home, store);
@@ -198,6 +200,7 @@ fn a_replaced_stores_folder_is_checked_again_before_the_install() {
 /// written, and the folder is one every opener accepts.
 #[test]
 fn an_absent_folder_is_made_private_by_the_install() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = scratch("absent");
     let store = "shop";
     let staged = staged(&home);
@@ -222,6 +225,7 @@ fn an_absent_folder_is_made_private_by_the_install() {
 
 #[test]
 fn a_symlink_cannot_publish_another_file_as_the_download() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let home = scratch("swapped");
     let staged = staged(&home);
     let other = home.join("other");
@@ -244,6 +248,7 @@ fn a_symlink_cannot_publish_another_file_as_the_download() {
 
 #[test]
 fn a_retry_cannot_replace_a_store_whose_link_changed() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_store::backup::copy::link::StoreLink;
 
     let home = scratch("changed");
@@ -285,6 +290,7 @@ fn a_retry_cannot_replace_a_store_whose_link_changed() {
 
 #[test]
 fn upload_requires_a_live_backup_before_recording_sending() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_home::record::intent::Op;
     use layerfs_protocol::sdk::SdkValue;
     use layerfs_store::backup::jobs::ended::sending;

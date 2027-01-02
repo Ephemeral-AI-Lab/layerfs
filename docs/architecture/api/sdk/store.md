@@ -473,6 +473,14 @@ Refusals: `InvalidInput` (a sqlite Store: `store remove` deletes one);
 lease, or a call in this process is running on it;
 [`cache.rs`](../../../../control/crates/layerfs-store/src/admin/open/cache.rs);
 a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md))).
+Also `NotFound` (no Store of that name), and when local `store/<store>/` residue is drained (a real directory under
+local removal X via `empty_record_last`; a non-real `dir` via `main`'s `std::fs::remove_dir_all` fallback):
+`Busy` (another holder on local Store X), `Unsupported` and `Conflict` from `drain::lock_refusal`, and `Failed`
+from `lock_refusal` I/O or the non-real `dir` fallback (all pre-drain refusals leaving records intact), or a late drain
+`Failed` error after `empty_record_last` has already unlinked the Store `record.json` (which may leave partial
+cleanup with earlier non-record entries already removed and only later entries/locks left), per
+[`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs) and
+[`drain.rs`](../../../../control/crates/layerfs-store/src/backend/drain.rs).
 
 ### store.attach
 

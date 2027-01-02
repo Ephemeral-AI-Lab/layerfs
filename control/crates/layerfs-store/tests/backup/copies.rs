@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 #[test]
 fn sending_recognizes_only_its_target_with_or_without_legacy_fields() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     use layerfs_protocol::sdk::SdkValue;
     use layerfs_store::backup::copy::link::StoreLink;
 
@@ -30,6 +31,7 @@ fn sending_recognizes_only_its_target_with_or_without_legacy_fields() {
 
 #[test]
 fn list_store_copies() {
+    let _gate = crate::FORK_GATE.read().unwrap_or_else(|e| e.into_inner());
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("remote-copies-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
