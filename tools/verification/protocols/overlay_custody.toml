@@ -1,6 +1,3 @@
-# Overlay custody, open handles, backing pins, crash/restart and orphan
-# reclaim spec. Matches ProtocolProofs/OverlayCustody.lean
-# (custody/file.rs, custody/orphan.rs, reclaim/sweep.rs).
 [protocol]
 name = "overlay-custody"
 
@@ -19,71 +16,74 @@ crashed = { type = "bool", initial = false }
 event = "acquire_s0"
 guard = "not crashed and not s0_reclaimed"
 update = { s0_handle = "true", s0_pin = "true" }
-
-[[transition]]
-event = "acquire_s1"
-guard = "not crashed and not s1_reclaimed"
-update = { s1_handle = "true", s1_pin = "true" }
-
 [[transition]]
 event = "pin_s0"
 guard = "not crashed and not s0_reclaimed"
 update = { s0_pin = "true" }
-
-[[transition]]
-event = "pin_s1"
-guard = "not crashed and not s1_reclaimed"
-update = { s1_pin = "true" }
-
 [[transition]]
 event = "close_s0"
 update = { s0_handle = "false", s0_pin = "false" }
-
-[[transition]]
-event = "close_s1"
-update = { s1_handle = "false", s1_pin = "false" }
-
 [[transition]]
 event = "detach_s0"
 guard = "not s0_orphan and not s0_reclaimed"
 update = { s0_orphan = "true" }
-
+[[transition]]
+event = "reclaim_s0"
+guard = "s0_orphan and not s0_handle and not s0_pin"
+update = { s0_orphan = "false", s0_reclaimed = "true" }
+[[transition]]
+event = "restart_reclaim_s0"
+guard = "crashed and s0_orphan and not s0_handle and not s0_pin"
+update = { s0_orphan = "false", s0_reclaimed = "true" }
+[[transition]]
+event = "reclaim_open_s0"
+fault_only = true
+guard = "s0_orphan and s0_handle"
+update = { s0_orphan = "false", s0_reclaimed = "true" }
+[[transition]]
+event = "reclaim_pinned_s0"
+fault_only = true
+guard = "s0_orphan and s0_pin"
+update = { s0_orphan = "false", s0_reclaimed = "true" }
+[[transition]]
+event = "acquire_s1"
+guard = "not crashed and not s1_reclaimed"
+update = { s1_handle = "true", s1_pin = "true" }
+[[transition]]
+event = "pin_s1"
+guard = "not crashed and not s1_reclaimed"
+update = { s1_pin = "true" }
+[[transition]]
+event = "close_s1"
+update = { s1_handle = "false", s1_pin = "false" }
 [[transition]]
 event = "detach_s1"
 guard = "not s1_orphan and not s1_reclaimed"
 update = { s1_orphan = "true" }
-
-# Orphan reclaim: an orphan is removed only when no open handle or pin holds.
-[[transition]]
-event = "reclaim_s0"
-guard = "s0_orphan"
-update = { s0_orphan = "false", s0_reclaimed = "true" }
-
 [[transition]]
 event = "reclaim_s1"
-guard = "s1_orphan"
+guard = "s1_orphan and not s1_handle and not s1_pin"
 update = { s1_orphan = "false", s1_reclaimed = "true" }
-
-# A crash drops every open descriptor and custody pin; orphan rows stay.
+[[transition]]
+event = "restart_reclaim_s1"
+guard = "crashed and s1_orphan and not s1_handle and not s1_pin"
+update = { s1_orphan = "false", s1_reclaimed = "true" }
+[[transition]]
+event = "reclaim_open_s1"
+fault_only = true
+guard = "s1_orphan and s1_handle"
+update = { s1_orphan = "false", s1_reclaimed = "true" }
+[[transition]]
+event = "reclaim_pinned_s1"
+fault_only = true
+guard = "s1_orphan and s1_pin"
+update = { s1_orphan = "false", s1_reclaimed = "true" }
 [[transition]]
 event = "crash"
 update = { s0_handle = "false", s0_pin = "false", s1_handle = "false", s1_pin = "false", crashed = "true" }
-
 [[transition]]
 event = "recover"
 update = { crashed = "false" }
-
-# Post-crash restart reclaims a leftover orphan with no live handle or pin.
-[[transition]]
-event = "restart_reclaim_s0"
-guard = "crashed and s0_orphan"
-update = { s0_orphan = "false", s0_reclaimed = "true" }
-
-[[transition]]
-event = "restart_reclaim_s1"
-guard = "crashed and s1_orphan"
-update = { s1_orphan = "false", s1_reclaimed = "true" }
-
 [[invariant]]
 name = "no_open_backing_reclaimed"
 expr = "(not s0_handle or not s0_reclaimed) and (not s1_handle or not s1_reclaimed)"
@@ -99,3 +99,24 @@ expr = "(not s0_reclaimed or not s0_orphan) and (not s1_reclaimed or not s1_orph
 [[invariant]]
 name = "crash_clears_handles"
 expr = "not crashed or ((not s0_handle and not s1_handle) and (not s0_pin and not s1_pin))"
+
+[[negative_trace]]
+name = "reject_reclaim_open"
+expect_invariant = "no_open_backing_reclaimed"
+events = [{ event = "acquire_s0" }, { event = "detach_s0" }, { event = "reclaim_open_s0" }]
+
+[[negative_trace]]
+name = "reject_reclaim_pinned"
+expect_invariant = "pinned_backing_not_reclaimed"
+events = [{ event = "pin_s1" }, { event = "detach_s1" }, { event = "reclaim_pinned_s1" }]
+
+[[negative_trace]]
+name = "reject_reclaim_open_safe_guard"
+expect_guard_failure = true
+events = [{ event = "acquire_s0" }, { event = "detach_s0" }, { event = "reclaim_s0" }]
+
+[[negative_trace]]
+name = "reject_reclaim_pinned_safe_guard"
+expect_guard_failure = true
+events = [{ event = "pin_s1" }, { event = "detach_s1" }, { event = "reclaim_s1" }]
+

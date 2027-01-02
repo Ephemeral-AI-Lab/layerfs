@@ -10,6 +10,7 @@ mod error_identity;
 mod forgotten;
 mod orphan_wake;
 mod orphans;
+mod protocol_trace;
 mod page_cache;
 mod recent_rows;
 mod reclaim_ready;

@@ -1,7 +1,3 @@
-# Store GC protocol spec: live Branch heads, unsettled intents, active
-# MountHolders, the project_epoch mark/fence, and physical pack removal.
-# Matches ProtocolProofs/StoreGc.lean (gc/fence.rs, gc/admission/*.rs,
-# control/crates/layerfs-store/src/admin/route/place_view.rs).
 [protocol]
 name = "store-gc"
 
@@ -25,123 +21,113 @@ mark = { type = "int", initial = 0 }
 event = "live_p0"
 guard = "p0_present"
 update = { p0_live = "true" }
-
-[[transition]]
-event = "live_p1"
-guard = "p1_present"
-update = { p1_live = "true" }
-
-[[transition]]
-event = "live_p2"
-guard = "p2_present"
-update = { p2_live = "true" }
-
 [[transition]]
 event = "intent_p0"
 guard = "p0_present"
 update = { p0_intent = "true" }
-
-[[transition]]
-event = "intent_p1"
-guard = "p1_present"
-update = { p1_intent = "true" }
-
-[[transition]]
-event = "intent_p2"
-guard = "p2_present"
-update = { p2_intent = "true" }
-
 [[transition]]
 event = "settle_intent_p0"
 update = { p0_intent = "false" }
-
-[[transition]]
-event = "settle_intent_p1"
-update = { p1_intent = "false" }
-
-[[transition]]
-event = "settle_intent_p2"
-update = { p2_intent = "false" }
-
 [[transition]]
 event = "mount_enter_p0"
 guard = "p0_present"
 update = { p0_mount = "true" }
-
+[[transition]]
+event = "mount_exit_p0"
+update = { p0_mount = "false" }
+[[transition]]
+event = "live_p1"
+guard = "p1_present"
+update = { p1_live = "true" }
+[[transition]]
+event = "intent_p1"
+guard = "p1_present"
+update = { p1_intent = "true" }
+[[transition]]
+event = "settle_intent_p1"
+update = { p1_intent = "false" }
 [[transition]]
 event = "mount_enter_p1"
 guard = "p1_present"
 update = { p1_mount = "true" }
-
+[[transition]]
+event = "mount_exit_p1"
+update = { p1_mount = "false" }
+[[transition]]
+event = "live_p2"
+guard = "p2_present"
+update = { p2_live = "true" }
+[[transition]]
+event = "intent_p2"
+guard = "p2_present"
+update = { p2_intent = "true" }
+[[transition]]
+event = "settle_intent_p2"
+update = { p2_intent = "false" }
 [[transition]]
 event = "mount_enter_p2"
 guard = "p2_present"
 update = { p2_mount = "true" }
-
-[[transition]]
-event = "mount_exit_p0"
-update = { p0_mount = "false" }
-
-[[transition]]
-event = "mount_exit_p1"
-update = { p1_mount = "false" }
-
 [[transition]]
 event = "mount_exit_p2"
 update = { p2_mount = "false" }
-
-# A compaction mark records the fence epoch it observed; the removal marker
-# is enabled only at the current epoch (gc/fence.rs Fence::confirm).
 [[transition]]
 event = "mark"
 guard = "mark <= epoch"
 update = { mark = "epoch" }
-
 [[transition]]
 event = "epoch_bump"
 update = { epoch = "epoch + 1" }
-
 [[transition]]
 event = "remove_p0"
-guard = "p0_present and mark == epoch"
+guard = "p0_present and not p0_live and not p0_intent and not p0_mount and mark == epoch"
 update = { p0_present = "false" }
-
-[[transition]]
-event = "remove_p1"
-guard = "p1_present and mark == epoch"
-update = { p1_present = "false" }
-
-[[transition]]
-event = "remove_p2"
-guard = "p2_present and mark == epoch"
-update = { p2_present = "false" }
-
-# A crash drops the owner's mount holder; packs stay.
 [[transition]]
 event = "crash_p0"
 update = { p0_mount = "false" }
-
-[[transition]]
-event = "crash_p1"
-update = { p1_mount = "false" }
-
-[[transition]]
-event = "crash_p2"
-update = { p2_mount = "false" }
-
-# Worker-start reconcile settles a dead owner's intent (gc/admission/authority.rs).
 [[transition]]
 event = "reconcile_p0"
 update = { p0_intent = "false" }
-
+[[transition]]
+event = "remove_p1"
+guard = "p1_present and not p1_live and not p1_intent and not p1_mount and mark == epoch"
+update = { p1_present = "false" }
+[[transition]]
+event = "crash_p1"
+update = { p1_mount = "false" }
 [[transition]]
 event = "reconcile_p1"
 update = { p1_intent = "false" }
-
+[[transition]]
+event = "remove_p2"
+guard = "p2_present and not p2_live and not p2_intent and not p2_mount and mark == epoch"
+update = { p2_present = "false" }
+[[transition]]
+event = "crash_p2"
+update = { p2_mount = "false" }
 [[transition]]
 event = "reconcile_p2"
 update = { p2_intent = "false" }
-
+[[transition]]
+event = "remove_live_p1"
+fault_only = true
+guard = "p1_present and p1_live and mark == epoch"
+update = { p1_present = "false" }
+[[transition]]
+event = "remove_live_p2"
+fault_only = true
+guard = "p2_present and p2_live and mark == epoch"
+update = { p2_present = "false" }
+[[transition]]
+event = "remove_intent_p1"
+fault_only = true
+guard = "p1_present and p1_intent and mark == epoch"
+update = { p1_present = "false" }
+[[transition]]
+event = "remove_mounted_p1"
+fault_only = true
+guard = "p1_present and p1_mount and mark == epoch"
+update = { p1_present = "false" }
 [[invariant]]
 name = "no_live_pack_deleted"
 expr = "(not p0_live or p0_present) and (not p1_live or p1_present) and (not p2_live or p2_present)"
@@ -157,3 +143,29 @@ expr = "(not p0_mount or p0_present) and (not p1_mount or p1_present) and (not p
 [[invariant]]
 name = "mark_within_epoch"
 expr = "mark <= epoch"
+
+[[negative_trace]]
+name = "reject_remove_live"
+expect_invariant = "no_live_pack_deleted"
+events = [{ event = "live_p1" }, { event = "mark" }, { event = "remove_live_p1" }]
+
+[[negative_trace]]
+name = "reject_remove_intent"
+expect_invariant = "intent_pack_held"
+events = [{ event = "intent_p1" }, { event = "mark" }, { event = "remove_intent_p1" }]
+
+[[negative_trace]]
+name = "reject_remove_mounted"
+expect_invariant = "mount_pack_held"
+events = [{ event = "mount_enter_p1" }, { event = "mark" }, { event = "remove_mounted_p1" }]
+
+[[negative_trace]]
+name = "reject_stale_epoch_remove"
+expect_guard_failure = true
+events = [{ event = "mark" }, { event = "epoch_bump" }, { event = "remove_p1" }]
+
+[[negative_trace]]
+name = "reject_remove_live_safe_guard"
+expect_guard_failure = true
+events = [{ event = "live_p1" }, { event = "mark" }, { event = "remove_p1" }]
+
