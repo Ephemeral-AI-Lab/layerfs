@@ -41,11 +41,34 @@ def _find_charon() -> str:
     )
 
 
-def _run(cmd: list[str], timeout: int = 115) -> subprocess.CompletedProcess[str]:
+def _run(cmd: list[str], timeout: int = 240) -> subprocess.CompletedProcess[str]:
+    # Default bound covers the overlay's full-crate Charon extraction
+    # (warm ~3m on this toolchain); a hit is a hang, not a pass.
     return subprocess.run(
         cmd, cwd=str(REPO_ROOT), env=_env(), text=True,
         capture_output=True, timeout=timeout,
     )
+
+
+def _strip_bind(config: str, extra: tuple[str, ...]) -> Path:
+    """Copy of ``config`` without the ``[bind]`` table, for --ir runs.
+
+    The mutated IR is only a subset of the live extraction, so the
+    default-on bind gate would reject it before the rules run.
+    """
+    src = REPO_ROOT / "tools" / "verification" / config
+    text = src.read_text(encoding="utf-8")
+    kept: list[str] = []
+    in_bind = False
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_bind = stripped == "[bind]"
+        if not in_bind:
+            kept.append(line)
+    dst = Path(extra[extra.index("--ir") + 1]).parent / f"{config}.nobind"
+    dst.write_text("".join(kept), encoding="utf-8")
+    return dst
 
 
 def _check(config: str, *extra: str) -> subprocess.CompletedProcess[str]:
@@ -55,6 +78,12 @@ def _check(config: str, *extra: str) -> subprocess.CompletedProcess[str]:
     ]
     if FLOWLEAN_PKG:
         cmd += ["--flowlean-pkg", FLOWLEAN_PKG]
+    # A supplied --ir is a (possibly mutated) subset of the live
+    # extraction, so bind-check over it would fail before the rules
+    # are even evaluated. Negative regressions check the rules only:
+    # run a copy of the config with the [bind] table stripped.
+    if "--ir" in extra:
+        cmd[cmd.index(f"tools/verification/{config}")] = str(_strip_bind(config, extra))
     cmd.extend(extra)
     return _run(cmd)
 
@@ -76,26 +105,22 @@ class NegativeRegressions(unittest.TestCase):
         self,
         td: str,
         crate: str,
-        start_froms: list[str],
+        charon_args: list[str],
         target_symbol: str,
         guard_event: str,
     ) -> Path:
-        """Extract real ULLBC, drop the guard event from the target graph,
-        and return a mutated Graph IR path."""
+        """Extract real ULLBC with the config's charon_args, drop the
+        guard event from the target graph, and return a mutated Graph IR
+        path."""
         if FLOWLEAN_PKG and FLOWLEAN_PKG not in sys.path:
             sys.path.insert(0, FLOWLEAN_PKG)
         from flowlean.ir import write_graph_ir
         from flowlean.ullbc import parse_ullbc
 
         ullbc = Path(td) / "real.ullbc"
-        args = [
-            _find_charon(), "cargo", "--ullbc", "--monomorphize",
-            "--sysroot", "default",
-        ]
-        for start_from in start_froms:
-            args += ["--start-from", start_from]
+        args = [_find_charon(), "cargo", "--ullbc", "--sysroot", "default", *charon_args]
         args += ["--dest-file", str(ullbc), "--", "--locked", "-p", crate, "--lib"]
-        r = _run(args, timeout=115)
+        r = _run(args, timeout=240)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         graphs = parse_ullbc(ullbc)
         hit = False
@@ -139,12 +164,17 @@ class NegativeRegressions(unittest.TestCase):
                 td,
                 "layerfs-persistence",
                 [
-                    "layerfs_persistence::gc::admission::removal::admit",
-                    "layerfs_persistence::gc::admission::intents::register_in",
-                    "layerfs_persistence::gc::admission::authority::liveness",
-                    "layerfs_persistence::gc::fence::open",
-                    "layerfs_persistence::gc::admission::intents::advisory_key",
-                    "layerfs_persistence::gc::compact::receipt",
+                    "--opaque", "layerfs_persistence::backend::postgresql::session",
+                    "--opaque", "tokio_postgres",
+                    "--start-from", "layerfs_persistence::gc::admission::removal",
+                    "--start-from", "layerfs_persistence::gc::admission::intents",
+                    "--start-from", "layerfs_persistence::gc::admission::authority",
+                    "--start-from", "layerfs_persistence::gc::admission::place",
+                    "--start-from", "layerfs_persistence::gc::admission::mount",
+                    "--start-from", "layerfs_persistence::gc::admission::sweep",
+                    "--start-from", "layerfs_persistence::gc::admission::advisory",
+                    "--start-from", "layerfs_persistence::gc::fence",
+                    "--start-from", "layerfs_persistence::gc::compact",
                 ],
                 "layerfs_persistence::gc::admission::removal::admit",
                 "layerfs_persistence::gc::admission::intents::epoch_hold",
@@ -156,12 +186,7 @@ class NegativeRegressions(unittest.TestCase):
             ir = self._mutated_ir(
                 td,
                 "layerfs-overlay",
-                [
-                    "layerfs_overlay::generation::install",
-                    "layerfs_overlay::reclaim::ready",
-                    "layerfs_overlay::custody::file",
-                    "layerfs_overlay::generation::tickets",
-                ],
+                [],
                 "layerfs_overlay::generation::install::install_ready",
                 "layerfs_overlay::generation::capture::checked_capture",
             )

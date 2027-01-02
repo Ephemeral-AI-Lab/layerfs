@@ -1,16 +1,34 @@
 # Overlay generation/custody/reclaim contracts. Real Charon extraction only.
-# Extraction uses --monomorphize with module-level --start-from (impl
-# methods are not addressable by receiver type, and the bare method path
-# does not resolve). This extracts cleanly (has_errors=false).
+# Full-crate extraction (no --start-from, no --monomorphize) was measured
+# on FlowLean v0.5.0: Charon finishes in ~2m 8s with has_errors=false
+# (1971 graphs, 3205 fun_decls) and every rule function is present, so
+# bind-check covers the whole crate.
 [flowlean]
 project_root = "../.."
 cargo_args = ["--locked", "-p", "layerfs-overlay", "--lib"]
-charon_args = [
-  "--monomorphize",
-  "--start-from", "layerfs_overlay::generation::install",
-  "--start-from", "layerfs_overlay::reclaim::ready",
-  "--start-from", "layerfs_overlay::custody::file",
-  "--start-from", "layerfs_overlay::generation::tickets",
+
+# 100% code binding: every production function in the crate must be
+# covered by the freshly extracted ULLBC (default-on in `flowlean check`).
+# Charon records sources relative to the repository root, so the root is
+# the `engine/` parent that reproduces that spelling exactly; sibling
+# crates, integration tests, benches and examples (separate targets, not
+# in the --lib extraction) are excluded.
+[bind]
+target_os = "linux"
+target_arch = "x86_64"
+roots = ["../../engine"]
+exclude_paths = [
+  "engine/crates/layerfs-daemon/**",
+  "engine/crates/layerfs-fuse/**",
+  "engine/crates/layerfs-nfs/**",
+  "engine/crates/layerfs-os/**",
+  "engine/crates/layerfs-persistence/**",
+  "engine/crates/layerfs-project/**",
+  "engine/crates/layerfs-protocol/**",
+  "engine/crates/layerfs-store-service/**",
+  "engine/crates/layerfs-vfs/**",
+  "engine/crates/layerfs-overlay/tests/**",
+  "engine/crates/layerfs-overlay/examples/**",
 ]
 
 # install_ready validates the capture before reading workspace state

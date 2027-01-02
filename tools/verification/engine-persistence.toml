@@ -1,21 +1,75 @@
 # Persistence GC admission contracts. Real Charon extraction only.
-# Full-crate non-monomorphized extraction currently hits untranslated
-# generic/postgres/async paths in Charon (has_errors=true).
-# --monomorphize with module-level --start-from on the admission, fence,
-# authority and compact entry points extracts cleanly (has_errors=false).
-# Entry-point paths are module paths (impl methods are not addressable by
-# their receiver type in --start-from).
+# Full-crate extraction was measured on FlowLean v0.5.0 and cannot be
+# used: `charon cargo --ullbc -- --locked -p layerfs-persistence --lib`
+# finishes (~2m 9s, 573 warnings) but reports has_errors=true -- Charon
+# cannot translate coroutines/async blocks in
+# `backend/postgresql/session/{driver,first,tls}.rs` and the
+# `tokio_postgres::client::{query,prepare,batch_execute,simple_query}`
+# / `tokio::task::yield_now` calls they drive (e.g. driver.rs:358,369,423,
+# 430,538). Every wider start set reproduces the failure: `--start-from
+# layerfs_persistence::gc`, each `gc::admission::*` module, and
+# `--start-from ...::admission::authority::release` / `::reconcile_machine`
+# / `::release_done` all report has_errors=true with the same notes.
+# Making the untranslatable async backend opaque restores a clean
+# extraction over the whole `gc::admission` subtree plus `gc::fence` and
+# `gc::compact` (has_errors=false, 1539 graphs, no --monomorphize), so
+# extraction starts from those nine modules and marks
+# `backend::postgresql::session` and `tokio_postgres` opaque instead of
+# pretending the crate extracts whole. Bind-check is scoped to those
+# nine modules (see below) -- this is not 100% crate coverage.
 [flowlean]
 project_root = "../.."
 cargo_args = ["--locked", "-p", "layerfs-persistence", "--lib"]
 charon_args = [
-  "--monomorphize",
-  "--start-from", "layerfs_persistence::gc::admission::removal::admit",
-  "--start-from", "layerfs_persistence::gc::admission::intents::register_in",
-  "--start-from", "layerfs_persistence::gc::admission::authority::liveness",
-  "--start-from", "layerfs_persistence::gc::fence::open",
-  "--start-from", "layerfs_persistence::gc::admission::intents::advisory_key",
-  "--start-from", "layerfs_persistence::gc::compact::receipt",
+  "--opaque", "layerfs_persistence::backend::postgresql::session",
+  "--opaque", "tokio_postgres",
+  "--start-from", "layerfs_persistence::gc::admission::removal",
+  "--start-from", "layerfs_persistence::gc::admission::intents",
+  "--start-from", "layerfs_persistence::gc::admission::authority",
+  "--start-from", "layerfs_persistence::gc::admission::place",
+  "--start-from", "layerfs_persistence::gc::admission::mount",
+  "--start-from", "layerfs_persistence::gc::admission::sweep",
+  "--start-from", "layerfs_persistence::gc::admission::advisory",
+  "--start-from", "layerfs_persistence::gc::fence",
+  "--start-from", "layerfs_persistence::gc::compact",
+]
+
+# Code binding is scoped to the nine modules extracted above: every
+# production function in those files must be covered by the freshly
+# extracted ULLBC (default-on in `flowlean check`). The rest of the
+# crate (`gc::mark`, `gc::spill`, `backend`, `history`, `storage`, ...)
+# is intentionally outside this config's bind scope, because Charon
+# cannot translate the PostgreSQL async session it depends on.
+# Charon records sources relative to the repository root, so the root
+# is the `engine/` parent that reproduces that spelling exactly.
+[bind]
+target_os = "linux"
+target_arch = "x86_64"
+roots = ["../../engine"]
+exclude_paths = [
+  "engine/crates/layerfs-daemon/**",
+  "engine/crates/layerfs-fuse/**",
+  "engine/crates/layerfs-nfs/**",
+  "engine/crates/layerfs-os/**",
+  "engine/crates/layerfs-overlay/**",
+  "engine/crates/layerfs-project/**",
+  "engine/crates/layerfs-protocol/**",
+  "engine/crates/layerfs-store-service/**",
+  "engine/crates/layerfs-vfs/**",
+  "engine/crates/layerfs-persistence/src/acquisition/**",
+  "engine/crates/layerfs-persistence/src/backend/**",
+  "engine/crates/layerfs-persistence/src/config/**",
+  "engine/crates/layerfs-persistence/src/diagnostic/**",
+  "engine/crates/layerfs-persistence/src/gc/mark/**",
+  "engine/crates/layerfs-persistence/src/gc/spill/**",
+  "engine/crates/layerfs-persistence/src/gc/metrics.rs",
+  "engine/crates/layerfs-persistence/src/history/**",
+  "engine/crates/layerfs-persistence/src/storage/**",
+  "engine/crates/layerfs-persistence/src/upgrade/**",
+  "engine/crates/layerfs-persistence/src/lib.rs",
+  "engine/crates/layerfs-persistence/src/internals.rs",
+  "engine/crates/layerfs-persistence/tests/**",
+  "engine/crates/layerfs-persistence/examples/**",
 ]
 
 # admit(): physical marker writes (remove_branch/delete_stack/remove_path
