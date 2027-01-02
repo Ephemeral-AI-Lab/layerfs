@@ -1,0 +1,67 @@
+# Overlay generation/custody/reclaim contracts. Real Charon extraction only.
+# Extraction uses --monomorphize with module-level --start-from (impl
+# methods are not addressable by receiver type, and the bare method path
+# does not resolve). This extracts cleanly (has_errors=false).
+[flowlean]
+project_root = "../.."
+cargo_args = ["--locked", "-p", "layerfs-overlay", "--lib"]
+charon_args = [
+  "--monomorphize",
+  "--start-from", "layerfs_overlay::generation::install",
+  "--start-from", "layerfs_overlay::reclaim::ready",
+  "--start-from", "layerfs_overlay::custody::file",
+  "--start-from", "layerfs_overlay::generation::tickets",
+]
+
+# install_ready validates the capture before reading workspace state
+# (base_readers), so an unvalidated capture is never installed-ready.
+[[rule]]
+name = "install_ready_capture_before_state"
+kind = "requires"
+fn = "layerfs_overlay::generation::install::install_ready"
+before = "layerfs_overlay::generation::capture::checked_capture"
+target = "layerfs_overlay::backing::workspace::state"
+
+# maintain checks availability before consulting custody/held state and
+# before any atomic cleanup step.
+[[rule]]
+name = "maintain_available_before_maintenance_held"
+kind = "requires"
+fn = "layerfs_overlay::reclaim::ready::maintain"
+before = "layerfs_overlay::backing::connection::available"
+target = "layerfs_overlay::reclaim::ready::maintenance_held"
+
+[[rule]]
+name = "maintain_available_before_atomic_cleanup"
+kind = "requires"
+fn = "layerfs_overlay::reclaim::ready::maintain"
+before = "layerfs_overlay::backing::connection::available"
+target = "layerfs_overlay::backing::connection::atomic_cleanup"
+
+# check_file is exactly the custody validation: it delegates to
+# checked_file before any return.
+[[rule]]
+name = "check_file_validates_custody"
+kind = "requires"
+fn = "layerfs_overlay::custody::file::check_file"
+before = "layerfs_overlay::custody::file::checked_file"
+target = "Return"
+
+# Ticket settlement looks up the held ticket before removing it: an
+# unheld ticket errors out instead of being consumed.
+[[rule]]
+name = "ticket_attempted_lookup_before_remove"
+kind = "requires"
+fn = "layerfs_overlay::generation::tickets::attempted"
+before = "alloc::collections::btree::map::get"
+target = "alloc::collections::btree::map::remove"
+
+# RAII: once the ticket map is locked, the MutexGuard is dropped on
+# every Return/UnwindResume exit.
+[[rule]]
+name = "ticket_attempted_guard_dropped_on_all_exits"
+kind = "must_release"
+fn = "layerfs_overlay::generation::tickets::attempted"
+from = "alloc::collections::btree::map::get"
+release = "Drop(std::sync::poison::mutex::MutexGuard::DropGlue)"
+exits = ["Return", "UnwindResume"]
