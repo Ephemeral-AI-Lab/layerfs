@@ -1,7 +1,7 @@
 //! Bounded metadata/payload publication, with one transaction per attempted job.
 use crate::custody::orphan::{Left, DOMAIN};
 use crate::layers::Layer;
-use crate::namespace::recent::LocalRow;
+use crate::namespace::recent::{LocalName, LocalRow};
 use crate::{
     db::{integer, unsigned, InodeRow},
     sql, Cell, DirectoryEntry, Generation, Inode, InodeKind, NameLayers, Overlay, OverlayError,
@@ -345,19 +345,30 @@ impl Overlay {
         parent: i64,
         name: &[u8],
     ) -> OverlayResult<NameLayers> {
+        let rows = self.local_name(state, parent, name, true)?;
+        Ok(NameLayers {
+            active: rows.active.map(|row| row.0),
+            active_inherited: rows.active.map(|row| row.1),
+            lower: rows.lower.map(|row| row.0),
+        })
+    }
+
+    fn local_name(
+        &self,
+        state: &WorkspaceState,
+        parent: i64,
+        name: &[u8],
+        with_inode: bool,
+    ) -> OverlayResult<LocalName> {
         self.available()?;
         if !self.touched.borrow().name(parent, name) {
-            return Ok(NameLayers {
-                active: None,
-                active_inherited: None,
-                lower: None,
-            });
+            return Ok(LocalName::default());
         }
         let (top, floor) = (state.active.0, state.installed);
         if let Some(layers) = self.recent_name(parent, name, (top, floor)) {
             return Ok(layers);
         }
-        if top == floor + 1 {
+        if with_inode && top == floor + 1 {
             return self.name_and_inode(parent, name, (top, floor));
         }
         let mut rows = self
@@ -379,10 +390,9 @@ impl Overlay {
             Some(row) if row.0 == top => (Some(row), rows.next()),
             row => (None, row),
         };
-        let layers = NameLayers {
-            active: active.map(|row| row.1),
-            active_inherited: active.map(|row| row.2),
-            lower: lower.map(|row| row.1),
+        let layers = LocalName {
+            active: active.map(|row| (row.1, row.2)),
+            lower: lower.map(|row| (row.1, row.2)),
         };
         self.keep_name(parent, name, (top, floor), layers);
         Ok(layers)
@@ -395,7 +405,7 @@ impl Overlay {
         parent: i64,
         name: &[u8],
         view: (i64, i64),
-    ) -> OverlayResult<NameLayers> {
+    ) -> OverlayResult<LocalName> {
         let row = self
             .query(
                 StatementKind::DirectoryEntry,
@@ -412,14 +422,9 @@ impl Overlay {
                 },
             )?
             .pop();
-        let mut layers = NameLayers {
-            active: None,
-            active_inherited: None,
-            lower: None,
-        };
+        let mut layers = LocalName::default();
         if let Some((inherited, target, inode)) = row {
-            layers.active = Some(target.map(|serial| serial as u64));
-            layers.active_inherited = Some(inherited);
+            layers.active = Some((target.map(|serial| serial as u64), inherited));
             if let Some(serial) = target {
                 self.keep_row(serial, view, inode);
             }
@@ -438,13 +443,13 @@ impl Overlay {
         name: &[u8],
         base: i64,
     ) -> OverlayResult<(bool, i64)> {
-        let layers = self.name_layers(state, parent, name)?;
+        let layers = self.local_name(state, parent, name, true)?;
         // The write that follows renews this entry, also of a new name.
         self.keep_name(parent, name, (state.active.0, state.installed), layers);
-        Ok(match layers.active_inherited {
-            Some(inherited) => (false, i64::from(inherited)),
+        Ok(match layers.active {
+            Some((_, inherited)) => (false, i64::from(inherited)),
             None => match layers.lower {
-                Some(serial) => (true, serial.map_or(Ok(0), integer)?),
+                Some((serial, _)) => (true, serial.map_or(Ok(0), integer)?),
                 None => (true, base),
             },
         })
@@ -579,25 +584,23 @@ impl Overlay {
         name: &[u8],
     ) -> OverlayResult<Option<DirectoryEntry>> {
         let state = self.live()?;
-        let parent = integer(parent)?;
-        if !self.touched.borrow().name(parent, name) {
-            return Ok(None);
-        }
-        Ok(self
-            .query(
-                StatementKind::DirectoryEntry,
-                sql::DIRECTORY_ENTRY_LOOKUP,
-                &[&parent, &name, &state.active.0, &state.installed],
-                24 + name.len() as u64,
-                |r| {
-                    Ok(DirectoryEntry {
-                        inherited: r.get(1)?,
-                        parent: parent as u64,
-                        name: name.to_vec(),
-                        serial: optional_serial(r.get(0)?, 0)?,
-                    })
-                },
-            )?
-            .pop())
+        self.latest_name(&state, parent, name)
+    }
+    pub(super) fn latest_name(
+        &self,
+        state: &WorkspaceState,
+        parent: u64,
+        name: &[u8],
+    ) -> OverlayResult<Option<DirectoryEntry>> {
+        let rows = self.local_name(state, integer(parent)?, name, false)?;
+        Ok(rows
+            .active
+            .or(rows.lower)
+            .map(|(serial, inherited)| DirectoryEntry {
+                parent,
+                name: name.to_vec(),
+                serial,
+                inherited,
+            }))
     }
 }

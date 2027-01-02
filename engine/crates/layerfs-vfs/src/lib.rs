@@ -34,18 +34,12 @@ pub use base::{BaseContent, BaseRead, BaseStat, BaseView};
 pub use binding::{Workspace, WorkspaceError, WorkspaceResult};
 pub use cache::{CanonicalCache, ConstructedObjects};
 pub use client::{CanonicalClient, ClientWork, SiblingReads};
+pub use construction::CommitNotes;
 pub use construction::{
     CapturedFileAttempt, CapturedFileCustody, CapturedFileEdits, CapturedFileWork,
 };
 pub use construction::{
     CapturedNamespace, CapturedNamespaceAttempt, CapturedNamespaceCustody, CapturedNamespaceWork,
-};
-pub use construction::{
-    CommitNotes, EditBackingCustody, EditBackingWork, EditInputRefusal, IndexedEditRecords,
-};
-pub use construction::{
-    EditBackingCustody as ConstructionBackingCustody, EditBackingWork as ConstructionBackingWork,
-    EditInputRefusal as ConstructionInputRefusal, IndexedEditRecords as IndexedConstructionRecords,
 };
 pub use facts::{BaseFacts, Need, VisitFacts};
 pub use install::PreparedBase;
@@ -73,10 +67,6 @@ pub use operations::kernel::visit::{
 pub use port::OverlayCapturedNamespace;
 pub use port::{FileDigestRow, FileDigests, FILE_DIGEST_WINDOW};
 pub use port::{FileLengths, OverlayCapturedRuns, OverlayFileRead, OverlayJobs, OverlayRead};
-pub use port::{
-    OperationRecordApply, OperationRecordCopies, OperationRecordInputRefusal,
-    OperationRecordRefusal, OperationRecordReply, OperationRecordWindow, OverlayOperationRecords,
-};
 pub use serials::{InodeSerials, SERIAL_REFILL};
 pub use view::{SourceView, ViewStat};
 

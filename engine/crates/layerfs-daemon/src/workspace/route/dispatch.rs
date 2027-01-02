@@ -315,7 +315,7 @@ impl Service {
         };
         #[cfg(feature = "daemon-fault")]
         crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::CommitAfterRun);
-        // A Commit whose reader or operation owner could not be released
+        // A Commit whose reader could not be released
         // keeps that custody, published or settled: nothing later is admitted
         // past it.
         let unreleased = match &result {

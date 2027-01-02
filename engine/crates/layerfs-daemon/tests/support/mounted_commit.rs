@@ -23,7 +23,7 @@ use super::{
 use layerfs_content::ObjectId;
 use layerfs_daemon::{
     bootstrap::open_store,
-    store::{CapturedConstruction, ReleasedOwner, Store},
+    store::{CapturedConstruction, Store},
     workspace::{Failure, Success},
 };
 use layerfs_history::{
@@ -314,8 +314,8 @@ impl Rig {
 pub fn root(ready: &ReadyMount) -> &Path {
     Path::new(&ready.directory)
 }
-/// The product constructor's receipt of a successful Commit: both owners
-/// released by two original completions, nothing retained. Prints the
+/// The product constructor's receipt of a successful Commit: the reader
+/// released and nothing retained. Prints the
 /// producer's counted work as evidence.
 pub fn receipt<'a>(done: &'a Success, what: &str) -> &'a CapturedConstruction {
     let commit = done
@@ -327,11 +327,7 @@ pub fn receipt<'a>(done: &'a Success, what: &str) -> &'a CapturedConstruction {
         .as_ref()
         .unwrap_or_else(|| panic!("{what}: the product constructor did not run"));
     assert!(!namespace.retained(), "{what}: {namespace:?}");
-    assert_eq!(
-        namespace.released,
-        [ReleasedOwner::Reader, ReleasedOwner::Operation],
-        "{what}: reader, then owner"
-    );
+    assert!(namespace.reader_released, "{what}: reader released");
     assert!(
         namespace.release_error.is_none() && namespace.custody.is_none(),
         "{what}: {namespace:?}"
@@ -343,7 +339,7 @@ pub fn receipt<'a>(done: &'a Success, what: &str) -> &'a CapturedConstruction {
     };
     println!(
         "MOUNTED_COMMIT {what}: outcome={outcome} released={} retained=false work={:?} counters={:?}",
-        namespace.released.len(),
+        u8::from(namespace.reader_released),
         namespace.work,
         namespace.counters
     );

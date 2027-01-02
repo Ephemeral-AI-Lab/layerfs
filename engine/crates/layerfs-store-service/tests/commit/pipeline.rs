@@ -146,6 +146,21 @@ fn options() -> CommitOptions {
     }
 }
 
+#[derive(Default)]
+struct PrivateNotes([Option<layerfs_persistence::MergeRecords>; 2]);
+impl layerfs_vfs::CommitNotes for PrivateNotes {
+    fn records(&mut self, serial: u64) -> &mut dyn layerfs_content::IndexedEditBacking {
+        self.0[usize::from(serial != 0)].get_or_insert_with(|| {
+            layerfs_persistence::MergeRecords::memory(layerfs_persistence::RESIDENT_BYTES)
+        })
+    }
+    fn finish_file(&mut self) {
+        assert!(self.0[1]
+            .take()
+            .is_none_or(|records| records.failure().is_none()));
+    }
+}
+
 /// The same captured constructor on the calling thread, writing straight
 /// into the Save, through the caller-constructor driver.
 fn single_thread(fixture: &support::Fixture, workspace: &BoundWorkspace) -> CommitSuccess {
@@ -160,16 +175,13 @@ fn single_thread(fixture: &support::Fixture, workspace: &BoundWorkspace) -> Comm
                 .overlay()
                 .acquire_captured_reader(route, capture, request)
                 .map_err(CommitError::Owner)?;
-            let owner = operation
-                .overlay()
-                .acquire_operation(route, request)
-                .map_err(CommitError::Owner)?;
-            owners.set(Some((reader, owner)));
+            owners.set(Some(reader));
+            let notes = std::cell::RefCell::new(PrivateNotes::default());
             let policy = store.policy().construction();
             let digests = StoreDigests(store.history());
             let mut sink = save.sink();
             let attempt =
-                CapturedNamespace::new(operation.workspace(), operation.overlay(), reader, owner)
+                CapturedNamespace::new(operation.workspace(), operation.overlay(), reader, &notes)
                     .with_digests(&digests)
                     .construct_untimed(
                         policy,
@@ -180,12 +192,11 @@ fn single_thread(fixture: &support::Fixture, workspace: &BoundWorkspace) -> Comm
             Ok(attempt.result.expect("single-thread construction").root)
         })
         .unwrap_or_else(|failure| panic!("single-thread Commit: {failure:?}"));
-    let (reader, owner) = owners.take().expect("owners acquired");
+    let reader = owners.take().expect("reader acquired");
     operation
         .overlay()
         .release_captured_reader(route, reader)
         .unwrap();
-    operation.overlay().release_operation(route, owner).unwrap();
     committed
 }
 

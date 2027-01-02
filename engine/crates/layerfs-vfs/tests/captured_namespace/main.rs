@@ -9,6 +9,8 @@ mod holds;
 mod inline;
 mod metadata;
 mod namespace;
+#[path = "../support/notes.rs"]
+mod notes;
 #[path = "../support/oracle.rs"]
 mod oracle;
 mod order;

@@ -145,7 +145,7 @@ fn committed_of(fixture: &support::Fixture, id: u8, writes: usize) -> (BoundWork
         Some(CommitOutcome::Committed { .. })
     ));
     let held = committed.namespace.as_ref().expect("captured construction");
-    assert!(!held.retained(), "reader and operation owner released");
+    assert!(!held.retained(), "reader released");
     (workspace, bytes)
 }
 
@@ -414,16 +414,13 @@ fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest(
     let drained = pin.maintenance();
     let route = queued.route();
     let client = fixture.owner.client();
-    let owner = client.acquire_operation(route, 911).unwrap();
     let source = client.acquire_base_source(route, 912).unwrap();
     queued.revoke_publication();
     pin.release();
-    assert!(client.acquire_operation(route, 913).is_err());
     assert!(client.acquire_base_source(route, 914).is_err());
     let mutation = client.call(route, ServiceClass::Mutation, None, |_| Ok(()));
     assert!(matches!(mutation, Err(OwnerError::Unattempted { .. })));
     client.release_base_source(route, source).unwrap();
-    client.release_operation(route, owner).unwrap();
     queued.reclaim().unwrap();
     queued.close().unwrap();
     let expected = (left.0 + drained.0, left.1 + drained.1);

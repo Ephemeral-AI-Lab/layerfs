@@ -25,7 +25,7 @@ pub use super::workspace::bind::request::{
 };
 pub use super::workspace::commit::outcome::{
     CapturedConstruction, CommitError, CommitFailure, CommitHandoff, CommitOptions, CommitPhase,
-    CommitSuccess, MergeReport, ReleasedOwner,
+    CommitSuccess, MergeReport,
 };
 pub use handle::{MergeCounters, ReuseWork, SaveCounters, Store, StoreWork};
 pub use ports::{PortError, StorePorts};

@@ -60,7 +60,7 @@ enforces it.
 | [Engine](engine/README.md) | [Store](engine/store/README.md) | `layerfs-persistence` | The one global Store: SQLite and PostgreSQL backends, one writer, short holds and the publish lane. |
 |  | [Store calls](engine/store-calls/README.md) | `layerfs-store-service` | Typed reads, file changes and Branch history over the Store, run in the caller's process. |
 |  | [Project Init](engine/project-init/README.md) | `layerfs-project` | Turning a native directory into a project's first Commit: import, construction, seal and install. |
-|  | [Overlay](engine/overlay/README.md) | `layerfs-overlay` | Each Workspace's own disposable SQLite file: metadata, payload, operation records, roster and reclamation. |
+|  | [Overlay](engine/overlay/README.md) | `layerfs-overlay` | Each Workspace's own disposable SQLite file: metadata, payload, roster and reclamation. |
 |  | [Workspace](engine/workspace/README.md) | `layerfs-vfs` | Filesystem semantics of a mounted Workspace: the committed base, overlay changes and the effective view. |
 |  | [Commit](engine/commit/README.md) | `layerfs-vfs`, `layerfs-store-service` | Capturing a Workspace's frontier, constructing and publishing a Commit, then installing the new base. |
 |  | [Kernel routes](engine/kernel-routes/README.md) | `layerfs-vfs` (mount ports), `layerfs-fuse`, `layerfs-nfs` | How the kernel reaches a Workspace: route-neutral mount ports, FUSE and loopback NFSv3. |

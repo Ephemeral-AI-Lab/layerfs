@@ -5,14 +5,14 @@ use captured_support::*;
 use common::{file, Store};
 use layerfs_content::{
     construct_runs, ConstructionPolicy, ContentError, ContentResult, Edit, FileRun, FileRuns,
-    FinalizedConsumer, FinalizedObject, ObjectRole,
+    FinalizedConsumer, FinalizedObject, IndexedEditBacking, ObjectRole,
 };
-use layerfs_overlay::{CapturedReader, IndexedOperationRecordScope};
+use layerfs_overlay::CapturedReader;
 use layerfs_store_service::OwnerClient;
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
-    CapturedFileAttempt, CapturedFileEdits, Operation, OverlayCapturedRuns,
-    OverlayOperationRecords, WorkspaceError, WorkspaceResult,
+    CapturedFileAttempt, CapturedFileEdits, Operation, OverlayCapturedRuns, WorkspaceError,
+    WorkspaceResult,
 };
 
 #[test]
@@ -33,7 +33,8 @@ fn overlapping_writes_shrink_regrow_and_cross_cell_spans_match_final_bytes() {
     expected.resize(177777, 0);
     case.write(8, 8190, &[0x64; 11]);
     expected[8190..8201].fill(0x64);
-    let (reader, scope) = case.captured(81);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let attempt = case.construct(reader, scope, 8);
     let result = attempt.result.as_ref().unwrap();
     let model = Model {
@@ -82,7 +83,8 @@ fn length_growth_and_true_new_file_do_not_use_a_fabricated_base() {
     case.write(serial, 4095, b"new");
     let mut fresh = vec![0; 10011];
     fresh[4095..4098].copy_from_slice(b"new");
-    let (reader, scope) = case.captured(82);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let attempt = case.construct(reader, scope, 2);
     case.oracle(attempt.result.as_ref().unwrap().root, &expected, None);
     assert_eq!(
@@ -90,13 +92,9 @@ fn length_growth_and_true_new_file_do_not_use_a_fabricated_base() {
         "one trailing extension"
     );
     // Both final files already belong to this one captured frontier. Distinct
-    // file scopes share the actual operation/reader until both constructions
+    // file scopes share the captured reader until both constructions
     // finish; releasing a reader does not install or resolve its Capture.
-    let fresh_scope = IndexedOperationRecordScope {
-        file_scope: 83,
-        ..scope
-    };
-    let fresh_attempt = case.construct(reader, fresh_scope, serial);
+    let fresh_attempt = case.construct(reader, &Scope::default(), serial);
     case.oracle(fresh_attempt.result.as_ref().unwrap().root, &fresh, None);
     assert!(fresh_attempt.custody.file.is_none());
     assert_eq!(fresh_attempt.custody.work.classifications, 0);
@@ -107,14 +105,14 @@ fn length_growth_and_true_new_file_do_not_use_a_fabricated_base() {
             job_client.release_captured_reader(job_route, reader)
         },
     );
-    release_operation(&case, scope.owner);
 }
 
 #[test]
 fn same_byte_overwrite_retains_original_root_with_one_classification() {
     let case = Case::new();
     case.write(8, 4101, &case.bytes[4101..4173]);
-    let (reader, scope) = case.captured(84);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let attempt = case.construct(reader, scope, 8);
     let original = attempt.custody.file.as_ref().unwrap().root();
     assert_eq!(attempt.result.as_ref().unwrap().root, original);
@@ -136,7 +134,8 @@ fn many_edits_use_numbered_records_after_install_and_reads_survive_close() {
         case.write(8, at, &[0x77]);
         expected[at as usize] = 0x77;
     }
-    let (reader, scope) = case.captured(85);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let prepared =
         CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope).unwrap();
     case.job(
@@ -178,7 +177,7 @@ fn many_edits_use_numbered_records_after_install_and_reads_survive_close() {
         Some(&model),
     );
     assert_eq!(attempt.custody.work.normalized_edits, 129);
-    assert_eq!(plan(&case.client, scope), model.edits);
+    assert_eq!(plan(scope), model.edits);
     case.job(
         |job_client: &layerfs_store_service::OwnerClient, job_route| job_client.close(job_route),
     );
@@ -217,7 +216,8 @@ fn new_hole_above_four_gib_uses_bounded_original_run_work() {
         .serial;
     let length = (1_u64 << 32) + 17;
     case.size(serial, length);
-    let (reader, scope) = case.captured(86);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let attempt = case.construct(reader, scope, serial);
     let result = attempt.result.as_ref().unwrap();
     let policy = ConstructionPolicy::frozen_default();
@@ -260,7 +260,8 @@ fn first_provider_absence_denial_identity_and_length_mismatch_never_prove_newnes
             .value
             .content_root;
         *case.objects.refusal.lock().unwrap() = Some((root, cause.clone()));
-        let (reader, scope) = case.captured(87);
+        let reader = case.captured();
+        let scope = &Scope::default();
         let custody =
             match CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope) {
                 Ok(_) => panic!("no alternate new-file source"),
@@ -269,7 +270,7 @@ fn first_provider_absence_denial_identity_and_length_mismatch_never_prove_newnes
         assert!(
             matches!(&custody.failure,Some(WorkspaceError::Content(original)) if *original==cause)
         );
-        assert_eq!(custody.records.work.calls, 0);
+        assert_eq!(scope.borrow().calls, 0);
         assert_eq!(custody.work.normalization_steps, 0);
         case.release(custody, false);
     }
@@ -283,7 +284,8 @@ fn first_provider_absence_denial_identity_and_length_mismatch_never_prove_newnes
         .value
         .content_root;
     case.store.lengths.lock().unwrap().insert(root, 3);
-    let (reader, scope) = case.captured(88);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let custody = match CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope)
     {
         Ok(_) => panic!("cheap length cannot replace classification"),
@@ -296,7 +298,7 @@ fn first_provider_absence_denial_identity_and_length_mismatch_never_prove_newnes
             actual: 400000
         }))
     ));
-    assert_eq!(custody.records.work.calls, 0);
+    assert_eq!(scope.borrow().calls, 0);
     case.release(custody, false);
 }
 
@@ -317,7 +319,8 @@ impl FinalizedConsumer for RejectFinal {
 fn accepted_children_remain_with_consumer_when_final_file_root_is_refused() {
     let case = Case::new();
     case.write(8, 101, &[0xee; 8193]);
-    let (reader, scope) = case.captured(90);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let prepared =
         CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope).unwrap();
     let policy = ConstructionPolicy::frozen_default();
@@ -341,17 +344,13 @@ fn accepted_children_remain_with_consumer_when_final_file_root_is_refused() {
         &attempt.custody.failure,
         Some(WorkspaceError::Content(ContentError::OutputRejected))
     ));
-    let context = case
-        .client
-        .operation_record_get(
-            scope,
-            layerfs_overlay::IndexedOperationRecordKey {
-                kind: CONTEXT,
-                key: [0; 32],
-            },
-        )
+    let context = scope
+        .borrow_mut()
+        .get(layerfs_content::EditRecordKey {
+            kind: CONTEXT,
+            key: [0; 32],
+        })
         .unwrap()
-        .value
         .unwrap();
     assert_eq!(
         &context[..2],
@@ -365,7 +364,6 @@ struct InheritedPort<'a> {
     client: &'a OwnerClient,
     window: bool,
     oversized: Option<bool>,
-    record_oversized: bool,
     continuation: Option<bool>,
 }
 impl OverlayCapturedRuns for InheritedPort<'_> {
@@ -450,47 +448,13 @@ impl OverlayCapturedRuns for InheritedPort<'_> {
         Ok(vec![original])
     }
 }
-impl OverlayOperationRecords for InheritedPort<'_> {
-    fn operation_record_get(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: layerfs_overlay::IndexedOperationRecordKey,
-    ) -> WorkspaceResult<layerfs_vfs::OperationRecordReply<Option<Vec<u8>>>> {
-        let mut original = self.client.operation_record_get(scope, key)?;
-        if self.record_oversized {
-            if let Some(value) = original.value.take() {
-                let mut oversized = Vec::with_capacity(layerfs_overlay::OPERATION_RECORD_BYTES + 1);
-                oversized.extend_from_slice(&value);
-                original.copies.bytes += value.len() as u64;
-                original.copies.allocations += 1;
-                original.copies.retained_bytes = oversized.capacity();
-                original.value = Some(oversized);
-            }
-        }
-        Ok(original)
-    }
-    fn operation_record_apply(
-        &self,
-        scope: IndexedOperationRecordScope,
-        changes: Vec<layerfs_overlay::IndexedOperationRecordChange>,
-    ) -> WorkspaceResult<layerfs_vfs::OperationRecordReply<layerfs_vfs::OperationRecordApply>> {
-        self.client.operation_record_apply(scope, changes)
-    }
-    fn operation_record_keys_after(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        after: Option<[u8; 32]>,
-    ) -> WorkspaceResult<layerfs_vfs::OperationRecordReply<Vec<[u8; 32]>>> {
-        self.client.operation_record_keys_after(scope, kind, after)
-    }
-}
 #[test]
 fn inherited_gap_and_window_crossing_authenticated_eof_are_zero_without_base_fallback() {
     for window in [false, true] {
         let case = Case::new();
         case.size(2, 13);
-        let (reader, scope) = case.captured(91);
+        let reader = case.captured();
+        let scope = &Scope::default();
         // The external public adapter preserves the actual Owner's binding and
         // metadata unit, while presenting inherited bytes across immutable EOF.
         // Nonzero window bytes behind inherited mask bits must never be consumed.
@@ -498,7 +462,6 @@ fn inherited_gap_and_window_crossing_authenticated_eof_are_zero_without_base_fal
             client: &case.client,
             window,
             oversized: None,
-            record_oversized: false,
             continuation: None,
         };
         let prepared =
@@ -527,36 +490,27 @@ fn changed_context_or_missing_edit_is_terminal_before_consumer_acceptance() {
     for context_changed in [true, false] {
         let case = Case::new();
         case.write(8, 17, b"changed");
-        let (reader, scope) = case.captured(93);
+        let reader = case.captured();
+        let scope = &Scope::default();
         let prepared =
             CapturedFileEdits::prepare(&case.workspace, &case.client, reader, 8, scope).unwrap();
-        let key = layerfs_overlay::IndexedOperationRecordKey {
+        let key = layerfs_content::EditRecordKey {
             kind: if context_changed { CONTEXT } else { EDITS },
             key: [0; 32],
         };
-        let expected = case
-            .client
-            .operation_record_get(scope, key)
-            .unwrap()
-            .value
-            .unwrap();
+        let expected = scope.borrow_mut().get(key).unwrap().unwrap();
         let mut changed = expected.clone();
         changed[2] ^= 1;
         assert!(matches!(
-            case.client
-                .operation_record_apply(
-                    scope,
-                    vec![layerfs_overlay::IndexedOperationRecordChange {
-                        key,
-                        expected: layerfs_overlay::OperationRecordExpectedValue::ExactBytes(
-                            expected
-                        ),
-                        value: context_changed.then_some(changed),
-                    }]
-                )
-                .unwrap()
-                .value,
-            layerfs_vfs::OperationRecordApply::Applied
+            scope
+                .borrow_mut()
+                .apply(vec![layerfs_content::EditRecordChange {
+                    key,
+                    expected: layerfs_content::EditRecordExpected::ExactBytes(expected),
+                    value: context_changed.then_some(changed),
+                }])
+                .unwrap(),
+            layerfs_content::EditRecordApply::Applied
         ));
         let policy = ConstructionPolicy::frozen_default();
         let mut consumer = RejectFinal {
@@ -594,7 +548,8 @@ fn prepare_after_actual_binding_install_rebinds_only_the_retained_original_root(
     case.write(8, 17, b"original capture");
     let mut expected = case.bytes.clone();
     expected[17..33].copy_from_slice(b"original capture");
-    let (reader, scope) = case.captured(94);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let original = case.workspace.base().unwrap();
     let mut value = original.inode(8).unwrap().value;
     value.content_root = file(&case.store, b"later installed content");
@@ -651,12 +606,12 @@ fn small_window_with_oversized_retained_capacity_refuses_before_pending_or_outpu
     for mask in [false, true] {
         let case = Case::new();
         case.size(2, 13);
-        let (reader, scope) = case.captured(95);
+        let reader = case.captured();
+        let scope = &Scope::default();
         let provider = InheritedPort {
             client: &case.client,
             window: true,
             oversized: Some(mask),
-            record_oversized: false,
             continuation: None,
         };
         let admitted = case.client.diagnostics().unwrap().jobs.iter().sum::<u64>();
@@ -676,13 +631,14 @@ fn small_window_with_oversized_retained_capacity_refuses_before_pending_or_outpu
         assert_eq!(custody.work.source_steps, 0);
         assert_eq!(custody.work.normalized_edits, 0);
         assert_eq!(
-            custody.records.work.calls, 1,
+            scope.borrow().calls,
+            1,
             "only the initial Missing context; no edit or sealing jobs"
         );
         assert_eq!(
             case.client.diagnostics().unwrap().jobs.iter().sum::<u64>(),
-            admitted + 3,
-            "one exact inode point, initial context and original window; no later job"
+            admitted + 2,
+            "one exact inode point and original window; no later job"
         );
         assert_eq!(
             case.store.objects.lock().unwrap().len(),
@@ -693,12 +649,13 @@ fn small_window_with_oversized_retained_capacity_refuses_before_pending_or_outpu
     }
     let case = Case::new();
     case.size(2, 13);
-    let (reader, scope) = case.captured(96);
+    let reader = case.captured();
+    let scope = &Scope::default();
+    scope.borrow_mut().oversized = true;
     let provider = InheritedPort {
         client: &case.client,
         window: false,
         oversized: None,
-        record_oversized: true,
         continuation: None,
     };
     let prepared =
@@ -728,8 +685,8 @@ fn small_window_with_oversized_retained_capacity_refuses_before_pending_or_outpu
     assert_eq!(attempt.custody.work.source_steps, 0);
     assert_eq!(
         case.client.diagnostics().unwrap().jobs.iter().sum::<u64>(),
-        admitted + 1,
-        "original context point only; no later source/backing job"
+        admitted,
+        "private context lookup needs no overlay job"
     );
     case.release(attempt.custody, false);
 }
@@ -739,12 +696,12 @@ fn unchanged_or_restarted_continuation_refuses_without_spinning_or_output() {
     for restart in [false, true] {
         let case = Case::new();
         case.write(8, 17, b"local");
-        let (reader, scope) = case.captured(97);
+        let reader = case.captured();
+        let scope = &Scope::default();
         let provider = InheritedPort {
             client: &case.client,
             window: false,
             oversized: None,
-            record_oversized: false,
             continuation: Some(restart),
         };
         let admitted = case.client.diagnostics().unwrap().jobs.iter().sum::<u64>();
@@ -762,10 +719,10 @@ fn unchanged_or_restarted_continuation_refuses_without_spinning_or_output() {
         ));
         assert_eq!(custody.work.normalization_steps, 1);
         assert_eq!(custody.work.normalized_edits, 0);
-        assert_eq!(custody.records.work.calls, 1);
+        assert_eq!(scope.borrow().calls, 1);
         assert_eq!(
             case.client.diagnostics().unwrap().jobs.iter().sum::<u64>(),
-            admitted + 3,
+            admitted + 2,
             "one original metadata unit and no later call"
         );
         assert_eq!(case.store.objects.lock().unwrap().len(), objects);

@@ -1,13 +1,8 @@
 //! Whether a capture left a base file's bytes as the base holds them (#810 F5).
 use super::owner::{CapturedFileCustody, CapturedFileWork};
-use crate::{
-    BaseView, IndexedConstructionRecords, OverlayCapturedRuns, OverlayOperationRecords,
-    WorkspaceError, WorkspaceResult,
-};
+use crate::{BaseView, OverlayCapturedRuns, WorkspaceError, WorkspaceResult};
 use layerfs_content::ContentError;
-use layerfs_overlay::{
-    CapturedGap, CapturedReader, CapturedRunCursor, CapturedRunStep, IndexedOperationRecordScope,
-};
+use layerfs_overlay::{CapturedGap, CapturedReader, CapturedRunCursor, CapturedRunStep};
 
 /// True only when every byte of the captured file `serial`, `size` bytes
 /// long, is the lower view's byte at the same offset: no retained layer
@@ -63,12 +58,10 @@ pub(crate) fn inherited<P: OverlayCapturedRuns + ?Sized>(
 
 /// The custody of file `serial` whose [`inherited`] question failed: what a
 /// failed preparation of that file keeps, with its original cause, its
-/// reader and its (untouched) record scope. Nothing of it was written.
-pub(crate) fn refused<P: OverlayOperationRecords + ?Sized>(
-    provider: &P,
+/// reader. Nothing of it was written.
+pub(crate) fn refused(
     reader: CapturedReader,
     serial: u64,
-    records_scope: IndexedOperationRecordScope,
     base: &BaseView,
     failure: WorkspaceError,
 ) -> CapturedFileCustody {
@@ -77,7 +70,6 @@ pub(crate) fn refused<P: OverlayOperationRecords + ?Sized>(
         serial,
         base: Some(base.clone()),
         file: None,
-        records: IndexedConstructionRecords::new(provider, records_scope).into_custody(),
         failure: Some(failure),
         work: CapturedFileWork::default(),
     }

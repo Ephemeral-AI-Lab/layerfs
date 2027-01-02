@@ -161,8 +161,9 @@ pub(super) fn emit<W: Write>(
                     r.counts.payload_cells,
                     r.counts.payload_bytes,
                     r.counts.shrink_rows,
-                    r.counts.operation_record_rows,
-                    r.counts.operation_record_bytes,
+                    // Preserve the two retired counters in the observation protocol.
+                    0,
+                    0,
                     r.counts.owner_rows,
                     r.counts.source_rows,
                     r.counts.owner_details,

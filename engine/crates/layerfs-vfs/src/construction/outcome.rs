@@ -1,7 +1,7 @@
 //! One namespace attempt's result, original custody and counted adapter work.
-use crate::{CapturedFileCustody, ConstructionBackingCustody, WorkspaceError};
+use crate::{CapturedFileCustody, WorkspaceError};
 use layerfs_content::{ContentResult, FilesystemResult};
-use layerfs_overlay::{CapturedReader, OperationOwner};
+use layerfs_overlay::CapturedReader;
 use std::time::Instant;
 
 /// Nanoseconds since `started`, saturating: an observation, never a limit.
@@ -145,17 +145,10 @@ pub struct CapturedNamespaceWork {
     /// inside `file_ns`. Raw wall, an observation only.
     pub file_chunk_ns: u64,
 }
-/// Exact retained reader, operation owner and first-original failure for the
-/// caller's fences. Exactly one of `file`, `failure` and `records.failure`
-/// holds the first failure. This value and its Drop perform no reader or
-/// operation release and no retry: the caller drops it, then releases the
-/// reader, then the operation owner.
+/// The caller keeps the reader until it has handled the first failure.
 #[derive(Debug)]
 pub struct CapturedNamespaceCustody {
     pub reader: CapturedReader,
-    pub operation: OperationOwner,
-    /// The namespace's own record scope; record failures remain in its failure.
-    pub records: ConstructionBackingCustody,
     /// The failing file's whole original custody, when a file failed first.
     pub file: Option<Box<CapturedFileCustody>>,
     /// First captured-reader, namespace or content cause.
@@ -167,7 +160,7 @@ pub struct CapturedNamespaceCustody {
 #[derive(Debug)]
 pub struct CapturedNamespaceAttempt {
     pub result: ContentResult<FilesystemResult>,
-    /// Optional post-Save accounting input, valid with the same operation owner.
+    /// Optional post-Save accounting input, valid with the same private notes.
     pub logical_changes:
         Option<layerfs_content::filesystem::construction::statistics::LogicalChanges>,
     pub custody: CapturedNamespaceCustody,

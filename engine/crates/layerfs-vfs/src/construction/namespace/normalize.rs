@@ -11,7 +11,7 @@ use super::{
 use crate::construction::outcome::nanos;
 use crate::{
     base::Replaced, construction::file::Predecessor, BaseView, FileDigestRow,
-    OverlayCapturedNamespace, OverlayOperationRecords, WorkspaceResult, FILE_DIGEST_WINDOW,
+    OverlayCapturedNamespace, WorkspaceResult, FILE_DIGEST_WINDOW,
 };
 use layerfs_content::{
     filesystem::{FilesystemRead, PathName, Resolved},
@@ -35,20 +35,13 @@ impl Writer {
         self.headers.len() + self.values.len()
     }
     /// One inode row adds at most a header and a value.
-    fn reserve<P: OverlayOperationRecords + ?Sized>(
-        &mut self,
-        shared: &Shared<'_, P>,
-        rows: usize,
-    ) -> ContentResult<()> {
+    fn reserve(&mut self, shared: &Shared<'_>, rows: usize) -> ContentResult<()> {
         if self.len() + rows > RECORD_ROWS {
             self.flush(shared)?;
         }
         Ok(())
     }
-    fn flush<P: OverlayOperationRecords + ?Sized>(
-        &mut self,
-        shared: &Shared<'_, P>,
-    ) -> ContentResult<()> {
+    fn flush(&mut self, shared: &Shared<'_>) -> ContentResult<()> {
         if self.len() == 0 {
             return Ok(());
         }
@@ -60,10 +53,7 @@ impl Writer {
 }
 /// The unsealed context, guarded on absence: a second attempt in this scope
 /// is refused by its original deciding record rather than merged.
-pub(crate) fn begin<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
-    facts: Facts,
-) -> ContentResult<Vec<u8>> {
+pub(crate) fn begin(shared: &Shared<'_>, facts: Facts) -> ContentResult<Vec<u8>> {
     let initial = context(facts, Totals::default(), false);
     shared
         .borrow_mut()
@@ -71,8 +61,8 @@ pub(crate) fn begin<P: OverlayOperationRecords + ?Sized>(
     Ok(initial)
 }
 /// Replaces exactly the unsealed context with the declared totals.
-pub(crate) fn seal<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
+pub(crate) fn seal(
+    shared: &Shared<'_>,
     facts: Facts,
     totals: Totals,
     initial: Vec<u8>,
@@ -108,8 +98,8 @@ impl SamePath {
 /// held. A name the base does not bind, under a parent it does not hold as a
 /// directory, or bound to another kind or to `serial` itself offers nothing;
 /// any other base failure is the attempt's own.
-fn same_path<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
+fn same_path(
+    shared: &Shared<'_>,
     base: &BaseView,
     parent: u64,
     name: &PathName,
@@ -129,8 +119,8 @@ fn replaced(found: &Resolved, serial: u64) -> Option<u64> {
 /// [`same_path`] for one page's names, `(parent, name)` and the serial each
 /// is bound to: looked up together when `batched`, else one at a time. The
 /// answers join `hints` in name order, up to [`SAME_PATH_HINTS`] of them.
-fn same_paths<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
+fn same_paths(
+    shared: &Shared<'_>,
     base: &BaseView,
     (names, serials): (Vec<(u64, PathName)>, Vec<u64>),
     batched: bool,
@@ -164,10 +154,7 @@ fn same_paths<P: OverlayOperationRecords + ?Sized>(
     Ok(())
 }
 /// One original captured page: its failure is retained, its window is checked.
-fn page<P: OverlayOperationRecords + ?Sized, T>(
-    shared: &Shared<'_, P>,
-    original: WorkspaceResult<Vec<T>>,
-) -> ContentResult<Vec<T>> {
+fn page<T>(shared: &Shared<'_>, original: WorkspaceResult<Vec<T>>) -> ContentResult<Vec<T>> {
     let page = original.map_err(|original| shared.borrow_mut().original(original))?;
     let mut owner = shared.borrow_mut();
     if page.len() > PAGE_ROWS {
@@ -181,9 +168,9 @@ fn page<P: OverlayOperationRecords + ?Sized, T>(
 /// capture away again: it meets the parent's row.
 /// A name bound over one the lower view held also asks the base which file
 /// held it, for the values pass to offer as a delta base (`SamePath`).
-pub(crate) fn names<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+pub(crate) fn names<P: OverlayCapturedNamespace + ?Sized>(
     provider: &P,
-    shared: &Shared<'_, P>,
+    shared: &Shared<'_>,
     facts: Facts,
     base: &BaseView,
     batched: bool,
@@ -256,8 +243,8 @@ pub(crate) fn names<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Siz
     hints.dedup_by_key(|(serial, _)| *serial);
     Ok((headers, SamePath(hints)))
 }
-fn header<P: OverlayOperationRecords + ?Sized>(
-    shared: &Shared<'_, P>,
+fn header(
+    shared: &Shared<'_>,
     writer: &mut Writer,
     parent: u64,
     changes: u64,
@@ -272,11 +259,7 @@ fn header<P: OverlayOperationRecords + ?Sized>(
 struct Headers(Option<Window<u64>>);
 impl Headers {
     /// How many names of `directory` changed, if any did.
-    fn of<P: OverlayOperationRecords + ?Sized>(
-        &mut self,
-        shared: &Shared<'_, P>,
-        directory: u64,
-    ) -> ContentResult<Option<u64>> {
+    fn of(&mut self, shared: &Shared<'_>, directory: u64) -> ContentResult<Option<u64>> {
         add(&mut shared.borrow_mut().work.parent_points, 1);
         let answer = |window: &Window<u64>| window.answer(directory);
         if let Some(changes) = self.0.as_ref().and_then(answer) {
@@ -294,7 +277,7 @@ fn stored(facts: Facts, inode: &Inode) -> bool {
         || (inode.nlink != 0 && !facts.reader.created_above(inode.born))
 }
 /// Records the pending fresh files' digests in the Store, one window.
-fn record_digests<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+fn record_digests<P: OverlayCapturedNamespace + ?Sized>(
     builder: &Builder<'_, '_, P>,
     pending: &mut Vec<FileDigestRow>,
 ) -> ContentResult<()> {
@@ -314,7 +297,7 @@ fn record_digests<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized
 /// are one grouped demand; one file is under construction at a time. A fresh
 /// file is offered the predecessor a rename recorded, else the file the base
 /// held at its path (`same`).
-pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+pub(crate) fn values<P: OverlayCapturedNamespace + ?Sized>(
     builder: &Builder<'_, '_, P>,
     consumer: &mut dyn FinalizedConsumer,
     timing: &TimingScope<'_, Active>,
@@ -330,7 +313,7 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
     };
     let mut writer = Writer::default();
     let mut named = Headers(None);
-    let mut pending = Vec::with_capacity(FILE_DIGEST_WINDOW);
+    let mut pending = Vec::new();
     let mut after = 0_u64;
     loop {
         shared.borrow().ready()?;
@@ -422,37 +405,34 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
                 saved.extend(roots);
             }
         }
-        // A file whose bytes a saved root already holds is not constructed.
-        let mut roots = saved.iter();
-        let reused: Vec<u64> = followed
-            .iter()
-            .zip(&digests)
-            .filter(|(_, captured)| captured.is_some())
-            .filter_map(|(serial, _)| roots.next()?.map(|_| *serial))
-            .collect();
-        let mut sizes = rows.iter();
-        let replaced: Vec<Replaced> = replacing
-            .iter()
-            .zip(&predecessors)
-            .filter_map(|(serial, recorded)| {
-                let size = sizes.find(|inode| inode.serial == *serial)?.size;
-                let earlier = recorded.or_else(|| same.of(*serial))?;
-                let serial = *serial;
-                reused.binary_search(&serial).err().map(|_| Replaced {
-                    serial,
-                    size,
-                    earlier,
-                })
-            })
-            .collect();
-        let mut predecessors = replacing.into_iter().zip(predecessors).peekable();
-        let mut saved = saved.into_iter();
-        let mut digests = followed.into_iter().zip(digests).peekable();
         add(&mut shared.borrow_mut().work.inode_page_ns, nanos(started));
         // The files the page's fresh ones replace, resolved together. First:
         // their bytes are done with once read, the base files' are not.
         let mut earlier = match builder.batched {
             true => {
+                // A file whose bytes a saved root already holds is not constructed.
+                let mut roots = saved.iter();
+                let reused: Vec<u64> = followed
+                    .iter()
+                    .zip(&digests)
+                    .filter(|(_, captured)| captured.is_some())
+                    .filter_map(|(serial, _)| roots.next()?.map(|_| *serial))
+                    .collect();
+                let mut sizes = rows.iter();
+                let replaced: Vec<Replaced> = replacing
+                    .iter()
+                    .zip(&predecessors)
+                    .filter_map(|(serial, recorded)| {
+                        let size = sizes.find(|inode| inode.serial == *serial)?.size;
+                        let earlier = recorded.or_else(|| same.of(*serial))?;
+                        let serial = *serial;
+                        reused.binary_search(&serial).err().map(|_| Replaced {
+                            serial,
+                            size,
+                            earlier,
+                        })
+                    })
+                    .collect();
                 let threshold = builder.policy.small_file_threshold_bytes();
                 let whole = builder.capacities.whole_file_raw_limit;
                 let resolved = builder.base.earlier(&replaced, threshold, whole);
@@ -460,6 +440,9 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
             }
             false => None,
         };
+        let mut predecessors = replacing.into_iter().zip(predecessors).peekable();
+        let mut saved = saved.into_iter();
+        let mut digests = followed.into_iter().zip(digests).peekable();
         // The page's base files: kept, or opened from one length demand and
         // fetched ahead together (#810 F5).
         let paired: Vec<_> = demanded
@@ -557,7 +540,10 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
                     record_digests(builder, &mut pending)?;
                 }
             }
-            writer.reserve(shared, 2)?;
+            writer.reserve(
+                shared,
+                1 + usize::from(fresh && directory && changes.is_none()),
+            )?;
             let mut rank = None;
             if fresh {
                 // A fresh directory nobody named still needs its empty page.

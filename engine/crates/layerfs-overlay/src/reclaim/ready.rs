@@ -3,8 +3,7 @@ use crate::{Overlay, OverlayError, OverlayResult, ReclaimStep, StatementKind};
 
 pub(crate) const FOLD: i64 = 1;
 pub(crate) const RETIRE: i64 = 2;
-pub(crate) const OPERATION_RECORD: i64 = 3;
-pub(crate) const SWEEP: i64 = 4;
+pub(crate) const SWEEP: i64 = 3;
 /// The next ready item after the one served last, or the first of all when
 /// none follows it. The second part runs only when the first gave no row.
 const READY: &str = "SELECT * FROM (SELECT kind,resource,target,phase,cursor,aux,bound,name
@@ -205,7 +204,6 @@ impl Overlay {
             let (rows, bytes, done) = match item.kind {
                 FOLD => self.fold_namespace(&item)?,
                 RETIRE => self.retire_generation(&item)?,
-                OPERATION_RECORD => self.clean_operation_record(&item)?,
                 SWEEP => self.maintain_sweep(&item, PAGE)?,
                 _ => return Err(OverlayError::Invalid("maintenance kind")),
             };

@@ -188,37 +188,6 @@ fn captured_reader_preserves_sealed_bytes_across_install_and_blocks_failed_fold(
 }
 
 #[test]
-fn operation_custody_never_reuses_an_exposed_owner() {
-    let temp = Temp::new();
-    let db = temp.db();
-    db.open_workspace([122; 32]).unwrap();
-    let first = db.acquire_operation(1).unwrap();
-    assert!(db.acquire_operation(1).is_err());
-    db.release_operation(first).unwrap();
-    let second = db.acquire_operation(1).unwrap();
-    assert_ne!(first, second);
-    assert!(db.release_operation(first).is_err());
-    maintain(&db);
-    db.close().unwrap();
-    let state = db.state().unwrap();
-    assert!(state.closed);
-    assert!(db.resources().unwrap().counts.owner_rows > 0);
-    db.release_operation(second).unwrap();
-    maintain(&db);
-    let state = db.state().unwrap();
-    let resources = db.resources().unwrap();
-    assert!(state.closed);
-    assert!(state.captured.is_none());
-    assert_eq!(state.base_readers, 0);
-    assert_eq!(
-        (resources.counts.owner_rows, resources.counts.reply_tickets),
-        (0, 0)
-    );
-    assert!(db.retained_kernel_mount().unwrap().is_none());
-    db.close_database().unwrap();
-}
-
-#[test]
 fn unowned_unlinked_payload_is_reclaimed_live_but_its_namespace_tombstone_remains() {
     let temp = Temp::new();
     let db = temp.db();
@@ -263,7 +232,7 @@ fn custody_and_orphan_jobs_keep_point_work_beside_unrelated_owners() {
         db.open_workspace([132; 32]).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         for owner in 0..scale {
-            db.acquire_operation(owner + 10000).unwrap();
+            db.acquire_base_source(owner + 10000).unwrap();
         }
         let serial = 17;
         let mut f = File::new(&db, source, serial, Vec::new());

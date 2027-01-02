@@ -330,13 +330,6 @@ const GENERATION: [Table; 5] = [
 ];
 /// The phase of [`GENERATION`] that ends the inode rows.
 const INODES: i64 = 3;
-/// The records of the operations of Commits and other calls.
-const RECORDS: Table = Table {
-    pages: PAGES,
-    others: "SELECT EXISTS(SELECT 1 FROM commit_record WHERE operation>?1)
-        OR EXISTS(SELECT 1 FROM commit_record WHERE operation<?1)",
-    delete: "DELETE FROM commit_record",
-};
 
 /// Where the cleanup of one table stands before its first row. An item keeps
 /// it as the cursor of the next step; every row lies behind all three.
@@ -367,11 +360,6 @@ impl Overlay {
             }
         }
         Ok(rows)
-    }
-    /// Deletes all records if only the ended `operation` has any and the file
-    /// is small. Returns how many went.
-    pub(crate) fn drop_records(&self, operation: i64) -> OverlayResult<Option<u64>> {
-        self.empty_table(&RECORDS, operation)
     }
     fn empty_table(&self, table: &Table, owner: i64) -> OverlayResult<Option<u64>> {
         let kind = StatementKind::Reclaim;

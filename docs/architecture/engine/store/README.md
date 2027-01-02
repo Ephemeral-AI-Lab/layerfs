@@ -169,7 +169,9 @@ the first differing position and leaves the index unchanged.
 [`MemoryRows`](../../../../engine/crates/layerfs-persistence/src/storage/spill/memory_rows.rs)
 packs live values in sorted rows of at most 64 keys per kind. Serial
 keys store only their eight-byte suffix. A row that needs nonzero prefixes
-stores them alongside its slots, preserving full key order. Seeks start
+stores them alongside its slots, preserving full key order. An ordered append
+checks the last row first. A full window of new serials beyond it can be
+packed directly after checking all guards. Other keys use a binary search. Pages start
 strictly after the cursor. Each key/value page contains at most 64 keys and
 64 KiB of values. The end flag accounts for the next row even at exact
 boundaries. Unused kinds can be released after their last pass.

@@ -585,7 +585,7 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
     let commit = done.commit.as_ref().expect("original Commit receipt");
     let namespace = commit.namespace.as_ref().expect("product constructor ran");
     assert!(!namespace.retained(), "{namespace:?}");
-    assert_eq!(namespace.released.len(), 2, "reader, then operation owner");
+    assert!(namespace.reader_released);
     assert!(namespace.release_error.is_none() && namespace.custody.is_none());
     let work = namespace.work.expect("producer work");
     assert!(
@@ -594,7 +594,7 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
     );
     assert!(namespace.counters.is_some());
     println!(
-        "PRODUCT_COMMIT inode_rows={} entry_rows={} files={} record_jobs={} released=2",
+        "PRODUCT_COMMIT inode_rows={} entry_rows={} files={} record_jobs={} released=1",
         work.inode_rows, work.entry_rows, work.files_constructed, work.record_jobs
     );
     drop(done);

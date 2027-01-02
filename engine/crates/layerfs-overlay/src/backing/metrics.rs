@@ -20,11 +20,13 @@ pub enum StatementKind {
     Payload,
     Frontier,
     Capture,
-    OperationRecord,
-    Explain,
+    // Observation family 9 belonged to the retired notes table. Keep its
+    // counters zero so existing decoders still identify the following rows.
+    Explain = 10,
     Reclaim,
 }
 impl StatementKind {
+    /// Observation slots, including the retired family.
     pub const COUNT: usize = Self::Reclaim as usize + 1;
 }
 /// Inclusive statement/check-out/binding/step/mapping observations.

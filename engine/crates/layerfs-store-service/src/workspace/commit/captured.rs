@@ -1,10 +1,10 @@
 //! The product Commit constructor: one captured namespace attempt inside the
-//! unchanged driver. Its reader and operation owner are released only after
+//! unchanged driver. Its reader is released only after
 //! the driver's outcome is known; unresolved custody stays with the failure.
 use super::pipeline::{Piped, QUEUE_SLOTS_PG, QUEUE_SLOTS_SQLITE};
 use crate::store::{
     BoundWorkspace, CapturedConstruction, CommitError, CommitFailure, CommitOptions, CommitSuccess,
-    ReleasedOwner, StoreOperation,
+    StoreOperation,
 };
 use crate::OwnerError;
 use layerfs_content::{
@@ -217,8 +217,8 @@ impl BoundWorkspace {
             }
         }
     }
-    /// The closure body. Acquired owners go to `held` before any later step
-    /// can fail, and nothing here releases them.
+    /// The closure body. The reader goes to `held` before any later step
+    /// can fail and is released by the caller.
     fn construct_captured(
         &self,
         save: &Save<'_>,
@@ -235,8 +235,8 @@ impl BoundWorkspace {
         let operation = self
             .captured_operation(locators.clone())
             .map_err(CommitError::Workspace)?;
-        // Only Commit acquires these owners, one capture at a time, so the
-        // capture's own generation is unique among their live requests.
+        // Only Commit acquires this reader, one capture at a time, so the
+        // capture's own generation is unique among its live requests.
         let request = u64::try_from(capture.generation.number())
             .ok()
             .filter(|number| *number != 0)
@@ -247,12 +247,6 @@ impl BoundWorkspace {
             })
             .map_err(CommitError::Owner)?;
         held.reader = Some(reader);
-        let owner = self
-            .job(|job_client: &crate::OwnerClient, job_route| {
-                job_client.acquire_operation(job_route, request)
-            })
-            .map_err(CommitError::Owner)?;
-        held.operation = Some(owner);
         let policy = self.store.policy().construction();
         let capacities = policy.capacities();
         let mut sink = Staging {
@@ -276,9 +270,8 @@ impl BoundWorkspace {
                     operation.workspace(),
                     operation.overlay(),
                     reader,
-                    owner,
+                    &notes,
                 )
-                .with_notes(&notes)
                 .with_digests(&digests)
                 .with_inode_read_ahead(planned_reads);
                 if !recording {
@@ -363,19 +356,10 @@ impl BoundWorkspace {
             held.custody = Some(Box::new(custody));
             return Err(CommitError::Storage(error.clone().into()));
         }
-        // Exactly one slot holds the first original cause: the namespace's or
-        // reader's, else the failing file's own or its record scope's, else
-        // the namespace record scope's.
         let original = custody
             .failure
             .take()
-            .or_else(|| {
-                custody
-                    .file
-                    .as_mut()
-                    .and_then(|file| file.failure.take().or_else(|| file.records.failure.take()))
-            })
-            .or_else(|| custody.records.failure.take());
+            .or_else(|| custody.file.as_mut().and_then(|file| file.failure.take()));
         match classify(result, original, &operation) {
             Ok(built) => {
                 held.counters = Some(built.counters);
@@ -394,8 +378,8 @@ impl BoundWorkspace {
             }
         }
     }
-    /// Hands to the overlay's reclaim thread what a Commit's releases left
-    /// queued: the captured generation's retired rows and operation owner.
+    /// Hands to the overlay's reclaim thread what a Commit's reader release left
+    /// queued: the captured generation's retired rows.
     /// It returns without running a step. The daemon calls
     /// it after it answered the Commit. Without it the next job of this
     /// Workspace hands them over, and terminal close deletes them with the
@@ -405,47 +389,18 @@ impl BoundWorkspace {
         self.job(|job_client: &crate::OwnerClient, route| job_client.reclaim(route))
     }
     /// The attempt's custody is dropped first, then the reader is released,
-    /// then the operation owner. A release that is refused or fails stops the
-    /// sequence; what it did not release stays named in the receipt. A done
-    /// release's receipt is dropped at once. Neither release hands over the
-    /// reclamation it readies: that follows the answer (`reclaim`).
+    /// keeping its identity on failure. Reclamation follows the answer (`reclaim`).
     pub(super) fn release_captured(&self, held: &mut CapturedConstruction) {
         held.custody = None;
         if let Some(reader) = held.reader {
-            if !self.released(
-                |job_client: &crate::OwnerClient, route| {
-                    job_client.release_captured_reader(route, reader)
-                },
-                held,
-            ) {
-                return;
-            }
-            held.reader = None;
-            held.released.push(ReleasedOwner::Reader);
-        }
-        if let Some(owner) = held.operation {
-            if self.released(
-                |job_client: &crate::OwnerClient, job_route| {
-                    job_client.release_operation_deferred(job_route, owner)
-                },
-                held,
-            ) {
-                held.operation = None;
-                held.released.push(ReleasedOwner::Operation);
-            }
-        }
-    }
-    fn released(
-        &self,
-        command: impl FnOnce(&crate::OwnerClient, layerfs_vfs::Route) -> Result<(), crate::OwnerError>
-            + Send,
-        held: &mut CapturedConstruction,
-    ) -> bool {
-        match self.job(command) {
-            Ok(()) => true,
-            Err(error) => {
-                held.release_error = Some(error);
-                false
+            match self.job(|client: &crate::OwnerClient, route| {
+                client.release_captured_reader(route, reader)
+            }) {
+                Ok(()) => {
+                    held.reader = None;
+                    held.reader_released = true;
+                }
+                Err(error) => held.release_error = Some(error),
             }
         }
     }

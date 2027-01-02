@@ -3,7 +3,7 @@ use super::directories::{CookieStore, CookieUndo, DirectoryState, OpenDisposals}
 use super::files::FileReferences;
 use super::journal::{JournalMap, OwnerTable};
 use crate::custody::orphan::{Left, Orphan, MAX_DEFERRED_ORPHANS};
-use crate::{BaseSource, CapturedReader, Inode, KernelMount, OpenFile, OperationOwner};
+use crate::{BaseSource, CapturedReader, Inode, KernelMount, OpenFile};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -134,7 +134,6 @@ pub(crate) struct OpenState {
     pub mount: Option<(KernelMount, bool)>,
     /// Directory handles by owner; requests are (kernel mount owner, request).
     pub directories: OwnerTable<(u64, u64), DirectoryState>,
-    pub operations: OwnerTable<i64, OperationOwner>,
     pub captured: OwnerTable<i64, CapturedReader>,
     pub sources: JournalMap<(u64, i64), BaseSource>,
     pub cookies: BTreeMap<u64, CookieStore>,
@@ -155,7 +154,6 @@ impl OpenState {
         self.forgotten.commit();
         self.digests.commit();
         self.directories.commit();
-        self.operations.commit();
         self.captured.commit();
         self.sources.commit();
         self.commit_cookies();
@@ -173,7 +171,6 @@ impl OpenState {
         self.forgotten.rollback();
         self.digests.rollback();
         self.directories.rollback();
-        self.operations.rollback();
         self.captured.rollback();
         self.sources.rollback();
         self.rollback_cookies();

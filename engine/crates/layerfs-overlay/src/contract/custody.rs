@@ -57,16 +57,3 @@ impl CapturedReader {
         born > self.installed as u64
     }
 }
-
-/// One nonrecycled operation owner, independent of command/process lifetime.
-/// Its backed operation_record remains in cleanup custody after exact release.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OperationOwner {
-    pub(crate) engine: u64,
-    pub(crate) owner: u64,
-}
-impl OperationOwner {
-    pub const fn engine(self) -> u64 {
-        self.engine
-    }
-}

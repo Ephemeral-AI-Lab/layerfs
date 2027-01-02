@@ -3,7 +3,7 @@ use super::records::{
     add, decode_value, key, read_number, serial, verify, Sealed, Shared, Totals, HEADER, VALUE,
 };
 use crate::construction::outcome::{nanos, CapturedNamespaceWork};
-use crate::{OverlayCapturedNamespace, OverlayOperationRecords};
+use crate::OverlayCapturedNamespace;
 use layerfs_content::{
     filesystem::{
         DirectoryChangeLookup, DirectoryChangeSource, DirectoryHeader, DirectoryHeaderSource,
@@ -42,8 +42,8 @@ impl<T: Copy> Window<T> {
     /// The window of `kind` after `after` (None: from the first serial), as
     /// one job: the rows must be ordered past `after` and decodable, and a
     /// window that does not end the kind must hold a row.
-    pub(super) fn load<P: OverlayOperationRecords + ?Sized>(
-        shared: &Shared<'_, P>,
+    pub(super) fn load(
+        shared: &Shared<'_>,
         kind: u32,
         after: Option<u64>,
         decode: fn(&[u8]) -> ContentResult<T>,
@@ -188,9 +188,9 @@ pub(super) fn header_rows(raw: &[u8]) -> ContentResult<u64> {
 /// answers the points of its rows, and every pass goes over the same parents in
 /// the same order, so a change within that is read once. A pass that comes to
 /// the next directory reads on over the ones after it, NAMES_ACROSS at a time.
-pub(crate) struct Cursor<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+pub(crate) struct Cursor<'s, 'a, P: OverlayCapturedNamespace + ?Sized> {
     provider: &'a P,
-    shared: &'s Shared<'a, P>,
+    shared: &'s Shared<'a>,
     reader: CapturedReader,
     context: &'s [u8],
     headers: usize,
@@ -204,10 +204,10 @@ pub(crate) struct Cursor<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationR
     /// The directory whose names were asked for last.
     turn: Cell<Option<u64>>,
 }
-impl<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Cursor<'s, 'a, P> {
+impl<'s, 'a, P: OverlayCapturedNamespace + ?Sized> Cursor<'s, 'a, P> {
     pub fn new(
         provider: &'a P,
-        shared: &'s Shared<'a, P>,
+        shared: &'s Shared<'a>,
         reader: CapturedReader,
         context: &'s [u8],
         totals: Totals,
@@ -363,7 +363,7 @@ impl<T: Copy> Pass<T> {
             ended: false,
         }
     }
-    fn next<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>(
+    fn next<P: OverlayCapturedNamespace + ?Sized>(
         &mut self,
         cursor: &Cursor<'_, '_, P>,
         windows: &Windows<T>,
@@ -392,13 +392,11 @@ impl<T: Copy> Pass<T> {
         }
     }
 }
-struct Headers<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+struct Headers<'c, 's, 'a, P: OverlayCapturedNamespace + ?Sized> {
     cursor: &'c Cursor<'s, 'a, P>,
     pass: Pass<u64>,
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> DirectoryHeaderSource
-    for Headers<'_, '_, '_, P>
-{
+impl<P: OverlayCapturedNamespace + ?Sized> DirectoryHeaderSource for Headers<'_, '_, '_, P> {
     fn next_row(&mut self) -> ContentResult<Option<DirectoryHeader>> {
         // The pass's window is held, so the points that follow this row
         // answer from the same sealed rows.
@@ -412,7 +410,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> DirectoryHe
         }))
     }
 }
-struct Changes<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+struct Changes<'c, 's, 'a, P: OverlayCapturedNamespace + ?Sized> {
     cursor: &'c Cursor<'s, 'a, P>,
     /// Where the page after this one begins: the last name of it, "" before
     /// the first one.
@@ -422,9 +420,7 @@ struct Changes<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords
     page: Option<Rc<Names>>,
     next: usize,
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> DirectoryChangeSource
-    for Changes<'_, '_, '_, P>
-{
+impl<P: OverlayCapturedNamespace + ?Sized> DirectoryChangeSource for Changes<'_, '_, '_, P> {
     fn next_row(&mut self) -> ContentResult<Option<(PathName, Option<u64>)>> {
         let spent = |page: &Rc<Names>| self.next == page.rows.len() && page.ended.is_none();
         if self.page.as_ref().is_none_or(spent) {
@@ -447,13 +443,11 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> DirectoryCh
         Ok(Some((name, serial)))
     }
 }
-struct Values<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+struct Values<'c, 's, 'a, P: OverlayCapturedNamespace + ?Sized> {
     cursor: &'c Cursor<'s, 'a, P>,
     pass: Pass<Sealed>,
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> InodeRowSource
-    for Values<'_, '_, '_, P>
-{
+impl<P: OverlayCapturedNamespace + ?Sized> InodeRowSource for Values<'_, '_, '_, P> {
     fn next_row(&mut self) -> ContentResult<Option<InodeUpdate>> {
         let Some((serial, (_, value))) = self.pass.next(self.cursor, &self.cursor.value)? else {
             return Ok(None);
@@ -463,15 +457,13 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> InodeRowSou
     }
 }
 /// The fresh rows among the values, from the first of them on.
-struct Fresh<'c, 's, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
+struct Fresh<'c, 's, 'a, P: OverlayCapturedNamespace + ?Sized> {
     cursor: &'c Cursor<'s, 'a, P>,
     pass: Pass<Sealed>,
     /// The dense rank the next fresh serial must carry.
     next: u64,
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> SerialRowSource
-    for Fresh<'_, '_, '_, P>
-{
+impl<P: OverlayCapturedNamespace + ?Sized> SerialRowSource for Fresh<'_, '_, '_, P> {
     fn next_row(&mut self) -> ContentResult<Option<u64>> {
         let (serial, rank) = loop {
             match self.pass.next(self.cursor, &self.cursor.value)? {
@@ -490,9 +482,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> SerialRowSo
         Ok(Some(serial))
     }
 }
-impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> StreamedRowSource
-    for Cursor<'_, '_, P>
-{
+impl<P: OverlayCapturedNamespace + ?Sized> StreamedRowSource for Cursor<'_, '_, P> {
     fn directory_rows(&self) -> usize {
         self.headers
     }
@@ -574,13 +564,12 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> StreamedRow
     fn retire_inodes_through(&self, serial: u64) -> ContentResult<()> {
         let mut owner = self.shared.borrow_mut();
         owner.ready()?;
-        if let Some(notes) = owner.records.notes {
-            notes
-                .borrow_mut()
-                .records(0)
-                .release_prefix(key(VALUE, serial))
-                .map_err(|error| owner.content(error))?;
-        }
+        let notes = owner.notes;
+        notes
+            .borrow_mut()
+            .records(0)
+            .release_prefix(key(VALUE, serial))
+            .map_err(|error| owner.content(error))?;
         Ok(())
     }
     fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>> {

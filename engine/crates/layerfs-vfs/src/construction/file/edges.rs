@@ -7,7 +7,7 @@ use super::{
     scan::{Scan, Supply},
     state::Shared,
 };
-use crate::{BaseView, OverlayCapturedRuns, OverlayOperationRecords};
+use crate::{BaseView, OverlayCapturedRuns};
 use layerfs_content::{ContentError, ContentResult, Edit, FileRun, FileView};
 use layerfs_telemetry::timer::Timing;
 
@@ -15,9 +15,9 @@ use layerfs_telemetry::timer::Timing;
 /// a work window, never a bound on file size, replacement size or edit count.
 const WINDOW: usize = 2 * layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
 
-pub(super) struct Edges<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> {
+pub(super) struct Edges<'s, 'a, P: OverlayCapturedRuns + ?Sized> {
     provider: &'a P,
-    shared: &'s Shared<'a, P>,
+    shared: &'s Shared<'a>,
     facts: Facts,
     base: Option<&'s BaseView>,
     file: Option<&'s FileView>,
@@ -26,10 +26,10 @@ pub(super) struct Edges<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords
     original: Vec<u8>,
     captured: Vec<u8>,
 }
-impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Edges<'s, 'a, P> {
+impl<'s, 'a, P: OverlayCapturedRuns + ?Sized> Edges<'s, 'a, P> {
     pub fn new(
         provider: &'a P,
-        shared: &'s Shared<'a, P>,
+        shared: &'s Shared<'a>,
         facts: Facts,
         base: Option<&'s BaseView>,
         file: Option<&'s FileView>,

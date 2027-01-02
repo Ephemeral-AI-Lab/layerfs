@@ -8,11 +8,9 @@ use common::Store;
 use layerfs_content::{
     ConstructionPolicy, ContentError, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId,
 };
-use layerfs_overlay::{ClaimedRange, IndexedOperationRecordScope, WriteClaims};
+use layerfs_overlay::{ClaimedRange, WriteClaims};
 use layerfs_telemetry::timer::Timing;
-use layerfs_vfs::{
-    CapturedFileAttempt, CapturedFileEdits, Operation, OverlayOperationRecords, Position, WriteData,
-};
+use layerfs_vfs::{CapturedFileAttempt, CapturedFileEdits, Operation, Position, WriteData};
 use std::time::Duration;
 
 /// The base file the fixture commits, and its bytes.
@@ -33,7 +31,7 @@ impl FinalizedConsumer for Emitted {
 fn direct(
     case: &Case,
     reader: layerfs_overlay::CapturedReader,
-    scope: IndexedOperationRecordScope,
+    scope: &Scope,
     serial: u64,
     emitted: &mut dyn FinalizedConsumer,
 ) -> CapturedFileAttempt {
@@ -59,7 +57,7 @@ fn direct(
 fn recorded(
     case: &Case,
     reader: layerfs_overlay::CapturedReader,
-    scope: IndexedOperationRecordScope,
+    scope: &Scope,
     serial: u64,
     emitted: &mut Emitted,
 ) -> CapturedFileAttempt {
@@ -187,13 +185,9 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
     }
     files.push((copy, bytes));
 
-    let (reader, scope) = case.captured(500);
-    let other = IndexedOperationRecordScope {
-        owner: scope.owner,
-        file_scope: 0,
-    };
-    for (index, (serial, expected)) in files.iter().enumerate() {
-        let file_scope = 600 + 2 * index as u64;
+    let reader = case.captured();
+    let scope = &Scope::default();
+    for (serial, expected) in &files {
         let mut old = Emitted {
             ids: Vec::new(),
             store: case.store.clone(),
@@ -202,20 +196,8 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
             ids: Vec::new(),
             store: case.store.clone(),
         };
-        let by_records = recorded(
-            &case,
-            reader,
-            IndexedOperationRecordScope {
-                file_scope,
-                ..scope
-            },
-            *serial,
-            &mut old,
-        );
-        let direct_scope = IndexedOperationRecordScope {
-            file_scope: file_scope + 1,
-            ..scope
-        };
+        let by_records = recorded(&case, reader, &Scope::default(), *serial, &mut old);
+        let direct_scope = &Scope::default();
         let by_direct = direct(&case, reader, direct_scope, *serial, &mut new);
         let (a, b) = (
             by_records.result.as_ref().unwrap(),
@@ -234,12 +216,7 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
         }
         case.oracle(b.root, expected, None);
         // The direct route wrote, read and left no record in its scope.
-        let left = case
-            .client
-            .operation_record_keys_after(direct_scope, 0x4346_0000, None)
-            .unwrap()
-            .value;
-        assert!(left.is_empty(), "serial {serial}: records left");
+        assert_eq!(direct_scope.borrow().calls, 0);
         assert_eq!(by_direct.custody.work.normalized_edits, 0);
         assert!(by_direct.custody.failure.is_none());
         drop(by_records.custody);
@@ -250,7 +227,7 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
         ids: Vec::new(),
         store: case.store.clone(),
     };
-    let refused = direct(&case, reader, other, BASE_FILE, &mut ignored);
+    let refused = direct(&case, reader, scope, BASE_FILE, &mut ignored);
     assert!(refused.result.is_err());
     assert!(refused.custody.failure.is_some());
     assert!(ignored.ids.is_empty());
@@ -263,7 +240,8 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
 fn a_consumer_that_refuses_inside_a_file_leaves_its_wall_counted() {
     let case = Case::new();
     let (serial, _) = dense(&case, "refused");
-    let (reader, scope) = case.captured(500);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let pause = Duration::from_millis(20);
     let refused = direct(&case, reader, scope, serial, &mut Refusing(pause));
     assert!(matches!(refused.result, Err(ContentError::OutputRejected)));
@@ -280,7 +258,8 @@ fn a_small_files_consumer_wall_is_counted_after_its_last_run() {
     let case = Case::new();
     let serial = create(&case, "small");
     case.write(serial, 0, &[7; 60_000]);
-    let (reader, scope) = case.captured(501);
+    let reader = case.captured();
+    let scope = &Scope::default();
     let pause = Duration::from_millis(20);
     let refused = direct(&case, reader, scope, serial, &mut Refusing(pause));
     assert!(matches!(refused.result, Err(ContentError::OutputRejected)));

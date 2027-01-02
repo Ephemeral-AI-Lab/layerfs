@@ -608,3 +608,56 @@ fn a_listing_shows_its_local_names_alone_and_beside_other_generations() {
     db.revoke_kernel_mount(mount).unwrap();
     db.close().unwrap();
 }
+
+/// Both point readers see the nearest row, including its inheritance, even
+/// when a capture puts the row below the active generation.
+#[test]
+fn point_reads_share_the_rows_of_the_current_view() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([8; 32]).unwrap();
+    let check = |source, name: &[u8], expected| {
+        let entry = db.directory_entry(1, name).unwrap();
+        assert_eq!(
+            entry.as_ref().map(|row| (row.serial, row.inherited)),
+            expected
+        );
+        let before = db.diagnostics();
+        assert_eq!(db.source_directory_entry(source, 1, name).unwrap(), entry);
+        assert_eq!(db.directory_entry(1, name).unwrap(), entry);
+        assert_eq!(path_statements(&db, &before)[1], 0);
+    };
+    let remove = |source, name: &[u8]| {
+        let changes = Changes {
+            directory_entries: vec![DirectoryEntryChange {
+                parent: 1,
+                name: name.to_vec(),
+                binding: Binding::Removed { inherited: true },
+            }],
+            ..Changes::default()
+        };
+        db.reply_attempted(db.apply(source, &changes).unwrap())
+            .unwrap();
+    };
+    let source = db.acquire_base_source(1).unwrap();
+    put(&db, source, 1, 70);
+    remove(source, b"base");
+    db.release_base_source(source).unwrap();
+    let capture = db.capture().unwrap();
+    let source = db.acquire_base_source(2).unwrap();
+    check(source, b"70", Some((Some(70), false)));
+    check(source, b"base", Some((None, true)));
+    remove(source, b"70");
+    check(source, b"70", Some((None, true)));
+    db.release_base_source(source).unwrap();
+    fail(&db, capture);
+    let source = db.acquire_base_source(3).unwrap();
+    check(source, b"base", Some((None, true)));
+    db.release_base_source(source).unwrap();
+    let capture = db.capture().unwrap();
+    db.install(capture, [9; 32]).unwrap();
+    let source = db.acquire_base_source(4).unwrap();
+    check(source, b"base", None);
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}

@@ -99,7 +99,7 @@ CREATE INDEX fs_truncate_generation ON fs_truncate(generation,inode,depth);
 PRAGMA application_id=1279676210;
 
 CREATE TABLE cleanup_task (
-    kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
+    kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 3),
     resource INTEGER NOT NULL CHECK(resource>=0),
     target INTEGER NOT NULL,
     phase INTEGER NOT NULL DEFAULT 0 CHECK(phase>=0),
@@ -110,14 +110,4 @@ CREATE TABLE cleanup_task (
     PRIMARY KEY(kind,resource,target)
 ) STRICT, WITHOUT ROWID;
 
-
-CREATE TABLE commit_record (
-    operation INTEGER NOT NULL CHECK(operation>0),
-    file_scope BLOB NOT NULL CHECK(length(file_scope)=8),
-    kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 4294967295),
-    key BLOB NOT NULL CHECK(length(key)=32),
-    value BLOB NOT NULL CHECK(length(value)<=65536),
-    PRIMARY KEY(operation,file_scope,kind,key)
-) STRICT, WITHOUT ROWID;
-
-PRAGMA user_version=43;
+PRAGMA user_version=44;

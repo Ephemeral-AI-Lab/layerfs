@@ -1,21 +1,9 @@
 //! Direct connection operations, each one counted short job on the calling thread.
 use crate::workspace::owner::jobs::Readiness;
 use crate::{OwnerClient, OwnerError, ServiceClass};
-use layerfs_overlay::{BaseSource, Capture, CapturedReader, OperationOwner, OverlayError};
+use layerfs_overlay::{BaseSource, Capture, CapturedReader, OverlayError};
 use layerfs_vfs::Route;
 impl OwnerClient {
-    pub fn acquire_operation(
-        &self,
-        route: Route,
-        request: u64,
-    ) -> Result<layerfs_overlay::OperationOwner, OwnerError> {
-        self.serving(route, move |db| db.acquire_operation(request))
-    }
-    pub fn release_operation(&self, route: Route, owner: OperationOwner) -> Result<(), OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.release_operation(owner)
-        })
-    }
     pub fn acquire_captured_reader(
         &self,
         route: Route,
@@ -35,15 +23,6 @@ impl OwnerClient {
         reader: CapturedReader,
     ) -> Result<(), OwnerError> {
         self.call_deferred(route, move |db| db.release_captured_reader(reader))
-    }
-    /// `release_operation` for a Commit: its records' cleanup is deferred as
-    /// the captured reader's is.
-    pub fn release_operation_deferred(
-        &self,
-        route: Route,
-        owner: OperationOwner,
-    ) -> Result<(), OwnerError> {
-        self.call_deferred(route, move |db| db.release_operation(owner))
     }
     pub fn state(&self, route: Route) -> Result<layerfs_overlay::WorkspaceState, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| db.state())

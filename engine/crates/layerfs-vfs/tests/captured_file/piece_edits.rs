@@ -144,17 +144,14 @@ impl Run {
     /// The same, with the record calls of the attempt.
     fn commit_counted(self, label: &str, edits: &[Edit]) -> (CapturedFileWork, u64, u64) {
         assert!(self.live() == self.expected, "{label}: live view");
-        let (reader, scope) = self.case.captured(70);
+        let reader = self.case.captured();
+        let scope = &Scope::default();
         assert!(self.sealed(reader) == self.expected, "{label}: sealed view");
         self.case.objects.calls.lock().unwrap().clear();
         let attempt = self.case.construct(reader, scope, FILE);
         let result = attempt.result.as_ref().unwrap();
         let reads: u64 = self.case.objects.calls.lock().unwrap().values().sum();
-        assert_eq!(
-            plan(&self.case.client, scope),
-            edits,
-            "{label}: sealed edits"
-        );
+        assert_eq!(plan(scope), edits, "{label}: sealed edits");
         // Wall times are observations, not counted work.
         let work = CapturedFileWork {
             bind_ns: 0,
@@ -175,7 +172,7 @@ impl Run {
             edits: edits.to_vec(),
         };
         self.case.oracle(result.root, &self.expected, Some(&model));
-        let records = attempt.custody.records.work.calls;
+        let records = scope.borrow().calls;
         println!(
             "PIECE_COMMIT {label} edits={} reads={reads} records={records} {work:?}",
             edits.len()

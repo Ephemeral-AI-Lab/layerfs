@@ -5,10 +5,7 @@ use super::{
     state::{Shared, State},
 };
 use crate::construction::outcome::nanos;
-use crate::{
-    BaseView, ConstructionBackingCustody, IndexedConstructionRecords, OverlayCapturedRuns,
-    OverlayOperationRecords, Workspace, WorkspaceError,
-};
+use crate::{BaseView, OverlayCapturedRuns, Workspace, WorkspaceError};
 use layerfs_content::{
     apply_indexed_edits_view, construct_next_whole, construct_runs,
     construct_runs_with_predecessor,
@@ -16,9 +13,7 @@ use layerfs_content::{
     ConstructedFile, ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult,
     FileContent, FileView, FinalizedConsumer, IndexedEditRequest, ObjectId, PredecessorBase,
 };
-use layerfs_overlay::{
-    CapturedReader, IndexedOperationRecordScope, Inode, InodeKind, OverlayError,
-};
+use layerfs_overlay::{CapturedReader, Inode, InodeKind, OverlayError};
 use layerfs_telemetry::timer::TimingScope;
 use std::{fmt, time::Instant};
 
@@ -62,16 +57,15 @@ pub struct CapturedFileWork {
     /// indexed edits reads no whole-file runs and reports zero.
     pub chunk_ns: u64,
 }
-/// Exact retained reader, record scope and first-original errors for caller fences.
-/// This value and its Drop perform no reader/operation release or retry.
+/// Exact retained reader and first-original errors for caller fences.
+/// This value and its Drop perform no reader release or retry.
 pub struct CapturedFileCustody {
     pub reader: CapturedReader,
     pub serial: u64,
     /// Retains the operation's authorized client, including original port failures.
     pub base: Option<BaseView>,
     pub file: Option<FileView>,
-    pub records: ConstructionBackingCustody,
-    /// First adapter/content cause; record failures remain in records.failure.
+    /// First adapter/content cause.
     pub failure: Option<WorkspaceError>,
     pub work: CapturedFileWork,
 }
@@ -87,7 +81,6 @@ impl fmt::Debug for CapturedFileCustody {
             .field("serial", &self.serial)
             .field("base", &self.base.as_ref().map(BaseView::identity))
             .field("file", &self.file.as_ref().map(FileView::root))
-            .field("records", &self.records)
             .field("failure", &self.failure)
             .field("work", &self.work)
             .finish()
@@ -134,7 +127,6 @@ pub(crate) struct Paged<'p> {
 #[derive(Clone, Copy)]
 pub(super) struct Facts {
     pub reader: CapturedReader,
-    pub records_scope: IndexedOperationRecordScope,
     pub serial: u64,
     pub scope: InodeScope,
     pub profile: ObjectId,
@@ -144,9 +136,9 @@ pub(super) struct Facts {
 }
 /// One sealed final-state plan over exact captured input and indexed records.
 /// Consuming construct prevents recovery of a failed attempt as another plan.
-pub struct CapturedFileEdits<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> {
+pub struct CapturedFileEdits<'a, P: OverlayCapturedRuns + ?Sized> {
     provider: &'a P,
-    shared: Shared<'a, P>,
+    shared: Shared<'a>,
     base: Option<BaseView>,
     file: Option<FileView>,
     reader: CapturedReader,
@@ -157,10 +149,10 @@ pub struct CapturedFileEdits<'a, P: OverlayCapturedRuns + OverlayOperationRecord
     /// Whether the file is built from its complete runs, with no edit plan.
     whole: bool,
 }
-impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFileEdits<'a, P> {
+impl<'a, P: OverlayCapturedRuns + ?Sized> CapturedFileEdits<'a, P> {
     /// Derives every root/kind/length from this Workspace's operation provider,
     /// exact retained reader and captured point; callers select only the serial
-    /// and actual record owner/scope. Failed preparation returns original custody.
+    /// and private notes. Failed preparation returns original custody.
     // Keep already-owned failure/input custody inline: reporting admission
     // failure must not first allocate a second error envelope.
     #[allow(clippy::result_large_err)]
@@ -169,18 +161,10 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         provider: &'a P,
         reader: CapturedReader,
         serial: u64,
-        records_scope: IndexedOperationRecordScope,
+        notes: &'a std::cell::RefCell<dyn crate::CommitNotes + 'a>,
     ) -> Result<Self, CapturedFileCustody> {
         let paged = Paged::default();
-        Self::prepare_in(
-            workspace,
-            provider,
-            reader,
-            serial,
-            records_scope,
-            paged,
-            None,
-        )
+        Self::prepare_in(workspace, provider, reader, serial, paged, notes)
     }
     /// [`Self::prepare`] with what the page of the file has of it.
     ///
@@ -195,16 +179,14 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         provider: &'a P,
         reader: CapturedReader,
         serial: u64,
-        records_scope: IndexedOperationRecordScope,
         paged: Paged<'_>,
-        notes: Option<&'a std::cell::RefCell<dyn crate::CommitNotes + 'a>>,
+        notes: &'a std::cell::RefCell<dyn crate::CommitNotes + 'a>,
     ) -> Result<Self, CapturedFileCustody> {
-        let mut records = IndexedConstructionRecords::new(provider, records_scope);
-        records.notes = notes;
         let mut owner = Self {
             provider,
             shared: Shared::new(State {
-                records,
+                notes,
+                serial,
                 failure: None,
                 work: CapturedFileWork::default(),
                 window: Default::default(),
@@ -218,25 +200,23 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             context: Vec::new(),
             whole: false,
         };
-        let result = owner
-            .bind(workspace, records_scope, paged)
-            .and_then(|facts| {
-                owner.facts = Some(facts);
-                let stored = owner.file.as_ref().map(FileView::content);
-                owner.whole = (1..paged.whole_below).contains(&facts.final_size)
-                    && matches!(stored, Some(FileContent::WholeFile { .. }));
-                if owner.whole {
-                    return Ok((0, Vec::new()));
-                }
-                normalize::prepare(
-                    provider,
-                    &owner.shared,
-                    facts,
-                    owner.base.as_ref(),
-                    owner.file.as_ref(),
-                )
-                .map_err(WorkspaceError::Content)
-            });
+        let result = owner.bind(workspace, paged).and_then(|facts| {
+            owner.facts = Some(facts);
+            let stored = owner.file.as_ref().map(FileView::content);
+            owner.whole = (1..paged.whole_below).contains(&facts.final_size)
+                && matches!(stored, Some(FileContent::WholeFile { .. }));
+            if owner.whole {
+                return Ok((0, Vec::new()));
+            }
+            normalize::prepare(
+                provider,
+                &owner.shared,
+                facts,
+                owner.base.as_ref(),
+                owner.file.as_ref(),
+            )
+            .map_err(WorkspaceError::Content)
+        });
         match result {
             Ok((count, context)) => {
                 owner.count = count;
@@ -269,7 +249,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         provider: &'a P,
         reader: CapturedReader,
         serial: u64,
-        records_scope: IndexedOperationRecordScope,
+        notes: &'a std::cell::RefCell<dyn crate::CommitNotes + 'a>,
         predecessor: Option<u64>,
         policy: ConstructionPolicy,
         capacities: &ConstructionCapacities,
@@ -281,7 +261,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             provider,
             reader,
             serial,
-            records_scope,
+            notes,
             None,
             Predecessor::Serial(predecessor),
             policy,
@@ -299,7 +279,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         provider: &'a P,
         reader: CapturedReader,
         serial: u64,
-        records_scope: IndexedOperationRecordScope,
+        notes: &'a std::cell::RefCell<dyn crate::CommitNotes + 'a>,
         inode: Option<&Inode>,
         predecessor: Predecessor,
         policy: ConstructionPolicy,
@@ -310,7 +290,8 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         let mut owner = Self {
             provider,
             shared: Shared::new(State {
-                records: IndexedConstructionRecords::new(provider, records_scope),
+                notes,
+                serial,
                 failure: None,
                 work: CapturedFileWork::default(),
                 window: Default::default(),
@@ -327,7 +308,6 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         let bound = owner
             .bind(
                 workspace,
-                records_scope,
                 Paged {
                     inode,
                     ..Paged::default()
@@ -407,26 +387,14 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         }
         result.map(|result| result.file)
     }
-    fn bind(
-        &mut self,
-        workspace: &Workspace,
-        records_scope: IndexedOperationRecordScope,
-        paged: Paged<'_>,
-    ) -> Result<Facts, WorkspaceError> {
+    fn bind(&mut self, workspace: &Workspace, paged: Paged<'_>) -> Result<Facts, WorkspaceError> {
         let started = Instant::now();
-        let facts = self.bound(workspace, records_scope, paged);
+        let facts = self.bound(workspace, paged);
         self.shared.borrow_mut().work.bind_ns = nanos(started);
         facts
     }
-    fn bound(
-        &mut self,
-        workspace: &Workspace,
-        records_scope: IndexedOperationRecordScope,
-        paged: Paged<'_>,
-    ) -> Result<Facts, WorkspaceError> {
-        if workspace.route().engine() != self.reader.capture().engine()
-            || records_scope.owner.engine() != workspace.route().engine()
-        {
+    fn bound(&mut self, workspace: &Workspace, paged: Paged<'_>) -> Result<Facts, WorkspaceError> {
+        if workspace.route().engine() != self.reader.capture().engine() {
             return Err(OverlayError::Stale.into());
         }
         let mut base = workspace.base()?;
@@ -468,7 +436,6 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         };
         Ok(Facts {
             reader: self.reader,
-            records_scope,
             serial: self.serial,
             scope: base.root().scope(),
             profile: base.root().profile(),
@@ -579,7 +546,6 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             serial: self.serial,
             base: self.base,
             file: self.file,
-            records: state.records.into_custody(),
             failure: state.failure,
             work: state.work,
         }

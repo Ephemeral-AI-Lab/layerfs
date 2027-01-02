@@ -3,7 +3,7 @@
 //! Charge all vector capacities before growth and return slack on shrink.
 
 use super::merge_records::WINDOW;
-use layerfs_content::EditRecordKey;
+use layerfs_content::{EditRecordChange, EditRecordExpected, EditRecordKey};
 use std::mem::size_of;
 
 #[derive(Default)]
@@ -118,9 +118,71 @@ pub(crate) struct MemoryRows {
 
 impl MemoryRows {
     fn seek(&self, kind: u32, key: &[u8; 32]) -> usize {
-        self.rows.partition_point(|row| {
-            row.kind < kind || (row.kind == kind && row.key(row.slots.len() - 1) < *key)
-        })
+        // Captured values arrive in serial order. An append and its
+        // absence guard need only the upper bound of the last row.
+        let before = |row: &Row| {
+            if row.kind != kind {
+                return row.kind < kind;
+            }
+            let last = row.slots.len() - 1;
+            if row.prefixes.is_empty() {
+                key[..24] != [0; 24] || row.slots[last].0[..] < key[24..]
+            } else {
+                row.key(last) < *key
+            }
+        };
+        if self.rows.last().is_some_and(before) {
+            self.rows.len()
+        } else {
+            self.rows.partition_point(before)
+        }
+    }
+
+    /// A sorted batch of new serials beyond the last key proves every
+    /// absence guard at once. Pack one full row without growing its vectors
+    /// for each slot. None is a capacity refusal, false uses ordinary edits.
+    pub(crate) fn append_window(
+        &mut self,
+        changes: &[EditRecordChange],
+        bytes: usize,
+        left: &mut usize,
+    ) -> Option<bool> {
+        if changes.len() != WINDOW {
+            return Some(false);
+        }
+        let first = changes[0].key;
+        let last = changes[WINDOW - 1].key;
+        // With sorted keys, the final zero prefix proves every prefix is zero.
+        if first.kind != last.kind
+            || last.key[..24] != [0; 24]
+            || self.seek(first.kind, &first.key) != self.rows.len()
+            || self
+                .rows
+                .last()
+                .is_some_and(|row| row.kind == first.kind && row.slots.len() < WINDOW)
+            || changes
+                .iter()
+                .any(|c| !matches!(c.expected, EditRecordExpected::Missing) || c.value.is_none())
+        {
+            return Some(false);
+        }
+        reserve(&mut self.rows, 1, left)?;
+        let mut row = Row {
+            kind: first.kind,
+            ..Default::default()
+        };
+        reserve(&mut row.slots, WINDOW, left)?;
+        reserve(&mut row.values, bytes, left)?;
+        for change in changes {
+            row.values
+                .extend_from_slice(change.value.as_deref().unwrap());
+            row.slots.push((
+                change.key.key[24..].try_into().unwrap(),
+                row.values.len() as u32,
+            ));
+        }
+        self.rows.push(row);
+        Some(true)
     }
 
     pub(crate) fn get(&self, key: &EditRecordKey) -> Option<&[u8]> {

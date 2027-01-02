@@ -7,7 +7,7 @@ use super::{
     script::Script,
     state::{change, encode, key, Shared, CONTEXT, EDITS, RECORD_EDITS},
 };
-use crate::{BaseView, OverlayCapturedRuns, OverlayOperationRecords};
+use crate::{BaseView, OverlayCapturedRuns};
 use layerfs_content::{
     ContentError, ContentResult, Edit, EditRecordChange, EditRecordExpected, FileView,
 };
@@ -32,12 +32,7 @@ impl Writer {
     }
     /// Seals the opened context in the job of the last edits: the context
     /// key sorts before every edit key.
-    fn seal<P: OverlayOperationRecords + ?Sized>(
-        mut self,
-        shared: &Shared<'_, P>,
-        initial: Vec<u8>,
-        sealed: Vec<u8>,
-    ) -> ContentResult<()> {
+    fn seal(mut self, shared: &Shared<'_>, initial: Vec<u8>, sealed: Vec<u8>) -> ContentResult<()> {
         let mut changes = vec![EditRecordChange {
             key: key(CONTEXT, 0),
             expected: EditRecordExpected::ExactBytes(initial),
@@ -48,11 +43,7 @@ impl Writer {
         }
         shared.borrow_mut().apply(changes)
     }
-    fn push<P: OverlayOperationRecords + ?Sized>(
-        &mut self,
-        shared: &Shared<'_, P>,
-        edit: Edit,
-    ) -> ContentResult<()> {
+    fn push(&mut self, shared: &Shared<'_>, edit: Edit) -> ContentResult<()> {
         self.edits.push(edit);
         self.count = self
             .count
@@ -65,9 +56,9 @@ impl Writer {
         Ok(())
     }
 }
-pub(super) fn prepare<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized>(
+pub(super) fn prepare<'a, P: OverlayCapturedRuns + ?Sized>(
     provider: &'a P,
-    shared: &Shared<'a, P>,
+    shared: &Shared<'a>,
     facts: Facts,
     base: Option<&BaseView>,
     file: Option<&FileView>,

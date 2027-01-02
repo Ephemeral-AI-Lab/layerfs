@@ -10,11 +10,8 @@ use crate::oracle;
 use crate::producer;
 use harness::Bench;
 use layerfs_content::{ContentError, ObjectRole};
-use layerfs_overlay::{IndexedOperationRecordKey, IndexedOperationRecordScope, OverlayError};
-use layerfs_vfs::{
-    CapturedNamespaceAttempt, OperationRecordRefusal, OverlayCapturedNamespace,
-    OverlayOperationRecords, WorkspaceError,
-};
+use layerfs_overlay::OverlayError;
+use layerfs_vfs::{CapturedNamespaceAttempt, OverlayCapturedNamespace, WorkspaceError};
 use oracle::value;
 use producer::{
     build_taken, construct, evidence, injected, record, release, retained, slots, take, Call,
@@ -82,11 +79,11 @@ fn the_scenario_succeeds_and_uses_every_provider_call() {
 enum Kept {
     /// `custody.failure`: a reader call or a point of the namespace itself.
     Namespace,
-    /// `custody.records.failure`: a record job of the namespace's own scope.
+    /// `custody.failure`: a record job of the namespace's own scope.
     NamespaceRecords,
     /// `custody.file`, in the file custody's own `failure`.
     File,
-    /// `custody.file`, in the file custody's `records.failure`.
+    /// `custody.file`, in the file custody's `failure`.
     FileRecords,
 }
 /// The expected slot of each call kind, stated before any failure is run. Files
@@ -112,6 +109,14 @@ fn expected(call: Call) -> Kept {
         Call::FileApply | Call::FileRead => Kept::FileRecords,
     }
 }
+fn is_note_error(slot: &Option<WorkspaceError>) -> bool {
+    matches!(
+        slot,
+        Some(WorkspaceError::Content(ContentError::ProviderFailure {
+            what: BACKING
+        }))
+    )
+}
 /// The slot that really holds the injected failure, with exactly one held.
 fn kept(attempt: &CapturedNamespaceAttempt, call: Call, taken: &Taken, what: &str) -> Kept {
     let custody = &attempt.custody;
@@ -119,31 +124,20 @@ fn kept(attempt: &CapturedNamespaceAttempt, call: Call, taken: &Taken, what: &st
     assert_eq!(held.len(), 1, "{what}: {held:?} in {custody:#?}");
     match held[0] {
         Slot::Failure => {
+            if is_note_error(&custody.failure) {
+                return Kept::NamespaceRecords;
+            }
             assert_eq!(injected(&custody.failure), Some(call), "{what}");
             Kept::Namespace
         }
-        Slot::Records => {
-            assert_eq!(injected(&custody.records.failure), Some(call), "{what}");
-            assert_eq!(custody.records.scope.file_scope, 0, "{what}");
-            Kept::NamespaceRecords
-        }
         Slot::File => {
             let file = custody.file.as_ref().unwrap();
-            assert_eq!(file.records.scope.file_scope, file.serial, "{what}");
-            assert_eq!(file.records.scope.owner, taken.operation, "{what}");
-            match (injected(&file.failure), injected(&file.records.failure)) {
-                (Some(found), None) => {
-                    assert_eq!(found, call, "{what}");
-                    assert!(file.records.failure.is_none(), "{what}: {file:#?}");
-                    Kept::File
-                }
-                (None, Some(found)) => {
-                    assert_eq!(found, call, "{what}");
-                    assert!(file.failure.is_none(), "{what}: {file:#?}");
-                    Kept::FileRecords
-                }
-                other => panic!("{what}: {other:?} inside the file custody: {file:#?}"),
+            assert_eq!(file.reader, taken.reader);
+            if is_note_error(&file.failure) {
+                return Kept::FileRecords;
             }
+            assert_eq!(injected(&file.failure), Some(call), "{what}");
+            Kept::File
         }
     }
 }
@@ -194,10 +188,7 @@ fn the_first_middle_and_last_failure_of_each_call_kind_lands_in_its_expected_slo
                 "{what}: a request followed the failure"
             );
             let custody = &attempt.custody;
-            assert_eq!(
-                (custody.reader, custody.operation),
-                (taken.reader, taken.operation)
-            );
+            assert_eq!(custody.reader, taken.reader);
             let wanted = expected(call);
             let found = kept(&attempt, call, &taken, &what);
             assert_eq!(found, wanted, "{what}: kept in the wrong slot");
@@ -309,21 +300,11 @@ fn a_failed_symlink_target_read_is_the_namespace_failure() {
 }
 
 #[test]
-fn a_failed_record_job_stays_in_the_record_custody() {
+fn a_failed_record_job_stays_in_namespace_custody() {
     // The second guarded job of the namespace's own scope: its first batch.
     let (b, taken, attempt) = failed("cu-records", Call::NamespaceApply, 1);
     assert_eq!(label(&attempt, "record job"), BACKING);
-    assert_eq!(slots(&attempt.custody), vec![Slot::Records]);
-    let records = &attempt.custody.records;
-    assert_eq!(injected(&records.failure), Some(Call::NamespaceApply));
-    assert_eq!(
-        (records.scope.owner, records.scope.file_scope),
-        (taken.operation, 0)
-    );
-    assert_eq!(
-        records.work.terminal_calls, 0,
-        "nothing was asked afterwards"
-    );
+    assert_eq!(slots(&attempt.custody), vec![Slot::Failure]);
     assert_eq!(sealed(&b, &taken), Some(false));
     retained(&b, &taken);
     release(&b, taken, attempt.custody);
@@ -338,14 +319,9 @@ fn a_failed_captured_run_is_kept_as_the_whole_file_custody() {
     let custody = &attempt.custody;
     let file = custody.file.as_ref().unwrap();
     assert_eq!(injected(&file.failure), Some(Call::RunStep));
-    assert!(file.records.failure.is_none());
     assert_eq!(file.reader, taken.reader);
-    assert_eq!(
-        (file.records.scope.owner, file.records.scope.file_scope),
-        (taken.operation, file.serial)
-    );
     // The namespace's own slots are untouched and nothing was sealed.
-    assert!(custody.failure.is_none() && custody.records.failure.is_none());
+    assert!(custody.failure.is_none());
     assert_eq!(sealed(&b, &taken), Some(false));
     retained(&b, &taken);
     release(&b, taken, attempt.custody);
@@ -358,9 +334,8 @@ fn a_failed_file_record_job_is_kept_inside_the_file_custody() {
     assert!(FILE_LABELS.contains(&refusal), "{refusal}");
     assert_eq!(slots(&attempt.custody), vec![Slot::File]);
     let file = attempt.custody.file.as_ref().unwrap();
-    assert_eq!(injected(&file.records.failure), Some(Call::FileApply));
-    assert_eq!(file.records.scope.file_scope, file.serial);
-    assert!(attempt.custody.records.failure.is_none());
+    assert!(is_note_error(&file.failure));
+    assert!(attempt.custody.failure.is_none());
     retained(&b, &taken);
     release(&b, taken, attempt.custody);
 }
@@ -390,25 +365,12 @@ fn a_released_reader_is_the_original_stale_refusal_of_the_engine() {
         "{original:?}"
     );
     assert_eq!(format!("{original:?}"), format!("{direct:?}"));
-    // Exactly one reader call was made, and the operation is still owned.
+    // Exactly one reader call was made, and the reader is stale.
     let log = recording.log.borrow();
     assert_eq!(log.count(Call::NamePage), 1);
     assert_eq!(log.count(Call::InodePage) + log.count(Call::InodePoint), 0);
-    OverlayOperationRecords::operation_record_get(
-        &b.overlay,
-        IndexedOperationRecordScope {
-            owner: taken.operation,
-            file_scope: 0,
-        },
-        IndexedOperationRecordKey {
-            kind: 0,
-            key: [0; 32],
-        },
-    )
-    .unwrap();
     drop(log);
     drop(attempt);
-    b.overlay.release_operation(taken.operation).unwrap();
 }
 
 #[test]
@@ -419,13 +381,9 @@ fn a_reader_of_another_operation_route_is_refused_before_any_request() {
     scenario(&mut d);
     let taken = take(&b);
     let foreign = take(&other);
-    // This Workspace, its reader, and an operation owned by another engine.
-    let crossed = Taken {
-        operation: foreign.operation,
-        ..taken
-    };
+    // A reader captured by a different engine.
     let recording = Recording::new(&b.overlay);
-    let attempt = construct(&b, &recording, &crossed, &mut b.fixture.store.clone());
+    let attempt = construct(&b, &recording, &foreign, &mut b.fixture.store.clone());
     assert_eq!(label(&attempt, "crossed route"), ORIGINAL);
     assert_eq!(slots(&attempt.custody), vec![Slot::Failure]);
     assert!(matches!(
@@ -446,23 +404,18 @@ fn a_second_attempt_in_the_same_scope_is_refused_by_its_deciding_record() {
     let taken = take(&b);
     let first = build_taken(&b, &b.overlay, taken, &d.model, "first");
     let recording = Recording::new(&b.overlay);
-    let again = construct(&b, &recording, &taken, &mut b.fixture.store.clone());
+    let taken = &first.taken;
+    let again = construct(&b, &recording, taken, &mut b.fixture.store.clone());
     assert_eq!(
         label(&again, "second attempt"),
         "captured namespace deciding record refusal"
     );
-    assert_eq!(slots(&again.custody), vec![Slot::Records]);
-    match &again.custody.records.failure {
-        Some(WorkspaceError::Service(original)) => {
-            assert!(original.downcast_ref::<OperationRecordRefusal>().is_some());
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(slots(&again.custody), vec![Slot::Failure]);
     // One guarded job, refused; the first attempt's sealed records remain.
     let log = recording.log.borrow();
     assert_eq!(log.total(), 1);
     assert_eq!(log.count(Call::NamespaceApply), 1);
-    assert_eq!(sealed(&b, &taken), Some(true));
+    assert_eq!(sealed(&b, taken), Some(true));
     drop(log);
     drop(again);
     first.release(&b);
@@ -496,7 +449,6 @@ fn a_consumer_that_rejects_a_file_root_leaves_the_file_custody() {
         file.failure,
         Some(WorkspaceError::Content(ContentError::OutputRejected))
     ));
-    assert!(file.records.failure.is_none());
     assert_eq!((file.serial, file.reader), (8, taken.reader));
     assert_eq!(
         recording.log.borrow().after_failure,

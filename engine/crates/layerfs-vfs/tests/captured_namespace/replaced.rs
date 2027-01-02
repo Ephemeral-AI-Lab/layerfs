@@ -188,9 +188,9 @@ fn constructed(b: &Bench, batched: bool) -> Attempt {
     let policy = ConstructionPolicy::frozen_default();
     let before = counts();
     let attempt = Timing::disabled("replaced", |timing| {
-        let producer =
-            CapturedNamespace::new(&b.workspace, &b.overlay, taken.reader, taken.operation)
-                .with_inode_read_ahead(batched);
+        let notes = std::cell::RefCell::new(crate::notes::Notes::default());
+        let producer = CapturedNamespace::new(&b.workspace, &b.overlay, taken.reader, &notes)
+            .with_inode_read_ahead(batched);
         Ok::<_, ContentError>(producer.construct(
             policy,
             &policy.capacities(),
