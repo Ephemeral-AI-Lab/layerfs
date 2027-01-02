@@ -23,6 +23,9 @@ pub struct BoundWorkspace {
     pub(crate) gc_op: Option<[u8; 16]>,
     /// Remains true until terminal close starts to release admission.
     pub(crate) admitted: Option<Arc<AtomicBool>>,
+    /// This call's hold on the service's Workspace-call capacity, given back
+    /// when the Workspace drops (#1659).
+    pub(crate) admission: Option<crate::service::Admission>,
     pub(crate) committing: AtomicBool,
     /// Only the intent delete remains after a definite Busy refusal. Commit
     /// admission stays closed, including while a retry owns the delete.
