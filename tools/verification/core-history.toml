@@ -5,6 +5,20 @@ cargo_args = ["--locked", "-p", "layerfs-history", "--lib"]
 project_root = "../.."
 work_dir = ".flowlean"
 
+# 100% code binding: every production function in the crate must be
+# covered by the freshly extracted ULLBC (default-on in `flowlean check`).
+[bind]
+target_os = "linux"
+target_arch = "x86_64"
+roots = ["../../core"]
+exclude_paths = [
+  "core/crates/layerfs-content/**",
+  "core/crates/layerfs-storage/**",
+  "core/crates/layerfs-telemetry/**",
+  # Integration tests are separate targets, not part of the --lib extraction.
+  "core/crates/layerfs-history/tests/**",
+]
+
 # Authority: an equality decision precedes ordered-token parsing, so a
 # recorded place is never parsed as ordered when it already matches.
 [[rule]]
