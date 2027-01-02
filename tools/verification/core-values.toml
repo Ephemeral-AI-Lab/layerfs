@@ -1,0 +1,17 @@
+[flowlean]
+project_root = "../.."
+
+[aeneas]
+cargo_args = ["--locked", "-p", "layerfs-storage", "--lib"]
+roots = [
+  "layerfs_storage::pack::layout::directory_entry_len",
+  "layerfs_storage::pack::layout::directory_capacity",
+  "layerfs_storage::pack::layout::body_area_offset",
+  "layerfs_storage::pack::layout::sized_body_offset",
+  "layerfs_storage::pack::layout::append_fits",
+  "layerfs_storage::pack::layout::PackLane::pack_limit",
+  "layerfs_storage::pack::layout::PackLane::body_limit",
+  "layerfs_storage::pack::layout::PackLane::group_count_limit",
+]
+proofs = ["core-proofs/CoreValueProofs.lean"]
+module_name = "ValuesExtracted"
