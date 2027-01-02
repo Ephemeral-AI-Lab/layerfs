@@ -73,12 +73,14 @@ execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
 | --- | --- | --- | --- | --- |
 | `Ordinary` | every tree and metadata role, pooled inode leaves, program pages | 26 | 9, 19, 24 | raw or zstd level 1 |
 | `Chunk` | chunk payload records | 25 | 10, 15, 20 | raw |
-| `WholeFile` | compact whole-file records (no lengths; raw = canonical − 23) | 23 | 11, 14, 17, 18 | raw |
+| `WholeFile` | compact whole-file records (no lengths; raw = canonical − 23) | 23 | 17, 18 | raw |
 | `Singleton` | one whole-file record too large for a 256 KiB pack | 16 | 13 | raw |
 
 Every other version is `UnsupportedPolicy { field: "pack framing version" }`,
-including 21 and 22 of the retired pooled value-group lane; older versions
-with reserved directory slots keep their own body offset
+including 11 and 14, whose groups hold one bare record rather than the framed
+records the reader expects since version 17, and 21 and 22 of the retired
+pooled value-group lane; older versions with reserved directory slots keep
+their own body offset
 ([`pack/layout.rs`](../../../../core/crates/layerfs-storage/src/pack/layout.rs)).
 A pack's key is `ObjectKey`, the SHA-256 of all its bytes, computed once by
 `PublishedPack::seal`.

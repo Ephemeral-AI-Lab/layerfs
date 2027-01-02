@@ -133,11 +133,9 @@ fn ordinary_and_chunk_versions_keep_their_own_body_offsets() {
 
 #[test]
 fn every_implemented_framing_is_recognized_by_its_own_version() {
-    // The three payload lanes each have two implemented versions: the one they
-    // write, whose record grammar carries a stored tag, and the one they no longer
-    // write but still read, which is every pack this Store wrote before the stored
-    // tag existed. A version a reader does not implement is refused by name below
-    // rather than trial-decoded, which is what makes the pair meaningful.
+    // Every version this reader implements is recognized by its number. A
+    // version it does not implement is refused by name below rather than
+    // trial-decoded.
     for (version, lane) in [
         (VERSION_ORDINARY, PackLane::Ordinary),
         (VERSION_ORDINARY_TIGHT, PackLane::Ordinary),
@@ -147,8 +145,6 @@ fn every_implemented_framing_is_recognized_by_its_own_version() {
         (VERSION_CHUNK_STORED, PackLane::Chunk),
         (VERSION_CHUNK_TIGHT, PackLane::Chunk),
         (VERSION_CHUNK_SIZED, PackLane::Chunk),
-        (VERSION_WHOLE_FILE, PackLane::WholeFile),
-        (VERSION_WHOLE_FILE_STORED, PackLane::WholeFile),
         (VERSION_WHOLE_FILE_GROUPED, PackLane::WholeFile),
         (VERSION_WHOLE_FILE_TIGHT, PackLane::WholeFile),
         (VERSION_WHOLE_FILE_SIZED, PackLane::WholeFile),
@@ -165,10 +161,23 @@ fn every_implemented_framing_is_recognized_by_its_own_version() {
 
 #[test]
 fn unimplemented_and_unknown_framings_are_rejected_without_a_trial_decode() {
-    // 12, 21 and 22 were the pooled value-group framings. Inode values are
-    // stored rows now, and a pack of those versions is refused like any other
-    // framing this reader does not implement.
-    for version in [0_u32, 3, 5, 8, 12, 21, 22, 99] {
+    // 11 and 14 are the whole-file framings whose groups hold one bare record;
+    // the reader has expected framed records since version 17, so it refuses
+    // them by number. 12, 21 and 22 were the pooled value-group framings; inode
+    // values are stored rows now. A pack of any of these versions is refused
+    // like any other framing this reader does not implement.
+    for version in [
+        0_u32,
+        3,
+        5,
+        8,
+        VERSION_WHOLE_FILE,
+        12,
+        VERSION_WHOLE_FILE_STORED,
+        21,
+        22,
+        99,
+    ] {
         let bytes = pack_of(PackLane::Ordinary, version, 1, 32);
         let error = parse_header(&bytes).unwrap_err();
         assert!(
