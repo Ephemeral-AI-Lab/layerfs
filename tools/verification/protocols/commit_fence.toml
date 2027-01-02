@@ -19,7 +19,7 @@ stale_observed = { type = "bool", initial = false }
 # A writer opens its write transaction and reads project_epoch (gen arg).
 [[transition]]
 event = "open"
-guard = "not staged"
+guard = "not staged and gen == epoch"
 update = { observed = "gen", crashed = "false" }
 
 [[transition]]

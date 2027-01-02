@@ -155,6 +155,17 @@ class TraceChecks(unittest.TestCase):
             {"event": "recover"},
         ])
 
+    def test_commit_rejects_future_generation_at_open(self) -> None:
+        self._guard_fail("commit_fence.toml", [
+            {"event": "open", "args": {"gen": 1}},
+        ])
+
+    def test_commit_rejects_stale_generation_at_open(self) -> None:
+        self._guard_fail("commit_fence.toml", [
+            {"event": "bump"},
+            {"event": "open", "args": {"gen": 0}},
+        ])
+
     def test_commit_fault_stale_generation(self) -> None:
         self._fault("commit_fence.toml", [
             {"event": "open", "args": {"gen": 0}},
