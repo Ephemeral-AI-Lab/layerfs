@@ -116,13 +116,15 @@ const SQLITE: &[Pin] = &[
     pin("grep.tree_1k.warm", NONE, [0, 0, 15, 5], NONE),
     // #1303: `project.stats` of the whole tree (not in the probe), the
     // level walk; the ordered walk took 150 cold, 103 warm (151 hidden).
-    pin("stats.tree.cold", NONE, [0, 0, 60, 12], NONE),
-    pin("stats.tree.warm", NONE, [0, 0, 37, 12], NONE),
+    // Reuse the pin for visibility, size and at, and its recorded name
+    // for at: four fewer reads (12 statements), including with markers.
+    pin("stats.tree.cold", NONE, [0, 0, 48, 8], NONE),
+    pin("stats.tree.warm", NONE, [0, 0, 25, 8], NONE),
     // Markers present (one `project.hide_path` of /src/d09/f099.txt).
     pin("hidden.stat.depth3.cold", NONE, [0, 0, 35, 5], NONE),
     pin("hidden.list.dir_100.cold", NONE, [0, 0, 34, 5], NONE),
     pin("hidden.stat.removed.cold", NONE, [0, 0, 31, 4], NONE),
-    pin("hidden.stats.tree.cold", NONE, [0, 0, 61, 12], NONE),
+    pin("hidden.stats.tree.cold", NONE, [0, 0, 49, 8], NONE),
 ];
 
 /// PostgreSQL: `[connects, round_trips, statements, transactions]` per
@@ -207,13 +209,14 @@ const POSTGRESQL: &[Pin] = &[
     // demand and their names' inodes in one more, about one chunk per
     // level here. The ordered walk, two demands per folder window, took
     // 92 trips cold (80 statements), 74 warm, 93 hidden.
-    pin("stats.tree.cold", NONE, [1, 42, 30, 0], NONE),
-    pin("stats.tree.warm", NONE, [0, 13, 13, 0], NONE),
+    // Reusing the pin and its recorded name saves four trips and statements.
+    pin("stats.tree.cold", NONE, [1, 38, 26, 0], NONE),
+    pin("stats.tree.warm", NONE, [0, 9, 9, 0], NONE),
     // Markers present.
     pin("hidden.stat.depth3.cold", NONE, [1, 22, 16, 0], NONE),
     pin("hidden.list.dir_100.cold", NONE, [1, 21, 15, 0], NONE),
     pin("hidden.stat.removed.cold", NONE, [1, 21, 15, 0], NONE),
-    pin("hidden.stats.tree.cold", NONE, [1, 43, 31, 0], NONE),
+    pin("hidden.stats.tree.cold", NONE, [1, 39, 27, 0], NONE),
 ];
 
 const fn pin(case: &'static str, writer: Counts, control: Counts, workspace: Counts) -> Pin {

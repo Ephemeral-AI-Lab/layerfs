@@ -90,14 +90,34 @@ pub fn resolve_in(
     pages: &dyn AuthenticatedObjects,
     name: &str,
 ) -> Result<Snap, SdkRefusal> {
-    let (snap, _, ()) = resolve_with(store, stack, pages, name, |node| {
-        let serial = match store.published(|history| history.node_history_serial(node)) {
-            Ok(Some(serial)) => serial,
-            _ => 0,
-        };
-        (serial, ())
+    let (snap, _, ()) = resolve_with(store, stack, pages, name, |node| position(store, node))?;
+    Ok(snap)
+}
+
+/// Open a Branch-qualified pin without formatting and resolving its id
+/// again. Keep the same project check, tree open and serial read as resolve.
+pub(crate) fn pinned(
+    store: &Arc<Store>,
+    stack: &LayerStackRecord,
+    pages: &dyn AuthenticatedObjects,
+    record: &args::NodeRecord,
+) -> Result<Snap, SdkRefusal> {
+    let node = match record {
+        args::NodeRecord::Commit(r) => NodeId::Commit(r.id),
+        args::NodeRecord::Layer(r) => NodeId::Layer(r.id),
+    };
+    let (snap, ()) = opened(stack, pages, identified(node), record, |node| {
+        position(store, node)
     })?;
     Ok(snap)
+}
+
+fn position(store: &Arc<Store>, node: NodeId) -> (u64, ()) {
+    let serial = match store.published(|history| history.node_history_serial(node)) {
+        Ok(Some(serial)) => serial,
+        _ => 0,
+    };
+    (serial, ())
 }
 
 /// [`resolve`] for a read call, which keeps what it read: the node's
@@ -200,6 +220,14 @@ fn resolve_with<T>(
     Ok((snap, record, beside))
 }
 
+fn identified(node: NodeId) -> (Kind, String, NodeId) {
+    let kind = match node {
+        NodeId::Commit(_) => Kind::Commit,
+        NodeId::Layer(_) => Kind::Layer,
+    };
+    (kind, short(node), node)
+}
+
 /// What `name` names: `main`, a full Commit or Layer identity, else a
 /// Branch, found by `branch`.
 fn named(
@@ -211,12 +239,7 @@ fn named(
         let node = NodeId::Layer(stack.head_layer);
         (Kind::Main, format!("main@{}", short(node)), node)
     } else if name.len() == NODE_TEXT && args::unhex(name).is_some() {
-        let node = args::node(name)?;
-        let kind = match node {
-            NodeId::Commit(_) => Kind::Commit,
-            NodeId::Layer(_) => Kind::Layer,
-        };
-        (kind, short(node), node)
+        identified(args::node(name)?)
     } else {
         let branch = branch(name).map_err(|refusal| {
             // A hex-shaped name of 8 or more characters (as long as a

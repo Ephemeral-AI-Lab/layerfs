@@ -68,25 +68,27 @@ impl RevisionInfo {
 /// The links checked for saved details, in the order they are read.
 /// A publication's source is distinct from its parent on main.
 #[derive(Default)]
-struct Links {
+pub(crate) struct Links {
     parent: Option<NodeId>,
     second: Option<NodeId>,
     base: Option<NodeId>,
     source: Option<NodeId>,
+    source_branch: Option<BranchId>,
 }
 
 impl Links {
-    fn of(record: &NodeRecord) -> Self {
+    pub(crate) fn of(record: &NodeRecord) -> Self {
         match record {
             NodeRecord::Commit(r) => Self {
                 parent: r.parent.map(NodeId::Commit),
                 second: r.second_parent,
                 base: Some(NodeId::Layer(r.base_layer)),
-                source: None,
+                ..Self::default()
             },
             NodeRecord::Layer(r) => Self {
                 parent: r.parent.map(NodeId::Layer),
                 source: r.source_commit.map(NodeId::Commit),
+                source_branch: r.source_branch,
                 ..Self::default()
             },
         }
@@ -316,19 +318,25 @@ impl<'a> Rows<'a> {
     /// as full details, but returns just the Commit's message and time.
     pub(crate) fn revision_info(&mut self, node: NodeId) -> Result<Option<RevisionInfo>> {
         let record = self.record(node)?;
-        let links = Links::of(record);
         let info = RevisionInfo::of(record);
-        if let NodeRecord::Layer(r) = record {
-            let branch = r.source_branch;
-            self.source_time(links.source)?;
-            self.check_name(branch)?;
-        }
+        let branch = saved::origin(record);
+        let links = Links::of(record);
+        self.check_links(links)?;
+        self.check_name(branch)?;
+        Ok(info)
+    }
+
+    /// Validate the related rows in saved-detail order. The caller checks
+    /// the current node's Branch last, or resolves it for the reply.
+    pub(crate) fn check_links(&mut self, links: Links) -> Result<()> {
+        self.source_time(links.source)?;
+        self.check_name(links.source_branch)?;
         let related = [links.parent, links.second, links.base, links.source];
-        for id in related.into_iter().flatten().chain([node]) {
+        for id in related.into_iter().flatten() {
             let branch = saved::origin(self.record(id)?);
             self.check_name(branch)?;
         }
-        Ok(info)
+        Ok(())
     }
 
     fn optional(&mut self, node: Option<NodeId>) -> Result<SdkValue> {

@@ -9,7 +9,10 @@ use super::{
     visibility::Visibility,
 };
 use crate::{
-    history::saved,
+    history::{
+        rows::{Links, Rows},
+        saved,
+    },
     lookup as args,
     store::{Store, StorePorts},
 };
@@ -45,7 +48,31 @@ pub fn count(
     project: &str,
     path: &str,
 ) -> args::Answer {
-    let seen = Visibility::for_snap(store, snap)?;
+    let record = args::node_record(store, snap.node)?;
+    count_resolved(store, reader, snap, record, project, path)
+}
+
+/// Count with the row that opened the snapshot. Keep only the fields
+/// needed after the walk, even when the Commit carries a large merge.
+pub(crate) fn count_resolved(
+    store: &Arc<Store>,
+    reader: &StorePorts,
+    snap: &Snap,
+    record: args::NodeRecord,
+    project: &str,
+    path: &str,
+) -> args::Answer {
+    let seen = Visibility::for_stack(store, record.stack(), snap.serial)?;
+    let anchor = saved::Anchor::new(snap.node, &record);
+    let whole = path == "/";
+    let total = whole.then(|| {
+        let logical = match &record {
+            args::NodeRecord::Commit(r) => r.meta.statistics.logical,
+            args::NodeRecord::Layer(r) => r.logical,
+        };
+        (logical as i64, Links::of(&record))
+    });
+    drop(record);
     if let Some(frontier) = seen.hidden(path) {
         return Err(Visibility::refusal(path, frontier));
     }
@@ -53,7 +80,6 @@ pub fn count(
     // most the budget and one more, the entry that shows the count stopped.
     let cached = Cached::new(reader)?;
     let mut walker = Level::new(&cached, snap, path, MAXIMUM_QUERY_WORK + 1)?;
-    let whole = path == "/";
     let mut roots = Vec::new();
     let mut measured = 0u64;
     let mut work = Work::default();
@@ -85,17 +111,21 @@ pub fn count(
     }
     measured += lengths(reader, &mut roots)?;
     let bytes = i64::try_from(measured).unwrap_or(i64::MAX);
-    let logical = if whole {
-        let record = saved::record(store, snap.node)?;
-        let logical = (record.get_int("logical"))
-            .ok_or_else(|| args::failed("saved tree has no logical size"))?;
-        logical.saturating_sub(bytes)
+    // Whole-tree counts used to read saved details here. Preserve the
+    // link checks after the walk, before resolving the pin's Branch.
+    let (logical, at) = if let Some((logical, links)) = total {
+        let mut rows = Rows::new(store);
+        rows.check_links(links)?;
+        (
+            logical.saturating_sub(bytes),
+            anchor.value(|id| rows.name(id))?,
+        )
     } else {
-        bytes
+        (bytes, anchor.value(|id| saved::branch_name(store, id))?)
     };
     let mut fields = vec![
         ("project", SdkValue::text(project)),
-        ("at", saved::reference(store, snap.node)?),
+        ("at", at),
         ("files", SdkValue::Int(files)),
         ("directories", SdkValue::Int(directories)),
         ("symlinks", SdkValue::Int(symlinks)),

@@ -31,7 +31,7 @@ pub fn reference_of(
 }
 
 /// A recorded name includes retired Branches. A missing row has no name.
-pub(super) fn branch_name(store: &Arc<Store>, id: BranchId) -> Result<Option<String>> {
+pub(crate) fn branch_name(store: &Arc<Store>, id: BranchId) -> Result<Option<String>> {
     Ok(store
         .published(|history| history.branch_any(id))
         .map_err(args::published)?

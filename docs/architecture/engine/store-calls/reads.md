@@ -248,6 +248,14 @@ followed). A Commit pin on a named Branch must be on the current head's
 first-parent chain. The Store checks a historical Commit through the indexed
 first-parent runs as the start of a one-record history page
 ([`project.rs`](../../../../engine/crates/layerfs-store-service/src/families/project.rs)).
+The pin's saved row supplies the ownership check, root and project for
+the visibility filter. Before the walk, the call keeps a reference anchor
+and, for a whole-tree count, the logical total and related node and Branch
+ids. It releases the row, including any merge details. After the walk it
+checks those links in saved-detail order and resolves the anchor's recorded
+Branch last. A subtree needs only the anchor. Neither path constructs SDK
+Commit details or reads the pin again to produce `at`.
+
 The tree walk is bounded by `MAXIMUM_QUERY_WORK`; when it runs out the
 answer says `complete: false` with a reason. The pin's
 [logical size](../../core/filesystem-trees/updates.md#statisticsrs)
