@@ -573,7 +573,7 @@ pub(crate) mod fault {
             fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
             merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
             is_ancestor(ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
-            held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
+            held(holder: layerfs_history::WriterLabel) -> HistoryResult<Box<dyn HistoryCatalog>>;
             commit_branch(request: &CommitRequest) -> HistoryResult<CommitOutcome>;
             add_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
             merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
@@ -624,7 +624,7 @@ pub(crate) mod fault {
             fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
             merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
             is_ancestor(ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
-            held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
+            held(holder: layerfs_history::WriterLabel) -> HistoryResult<Box<dyn HistoryCatalog>>;
             commit_branch(request: &CommitRequest) -> HistoryResult<CommitOutcome>;
             add_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
             merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;

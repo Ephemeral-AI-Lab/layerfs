@@ -219,7 +219,7 @@ process, SQLite behind a worker
 | Destination | absolute; no `.` or `..` components; absent with a real parent directory, or an existing empty real directory | [`export/destination.rs`](../../../../control/crates/layerfs-store/src/data/project/export/destination.rs) |
 | Destination refusals | `InvalidInput`, `Exists`, `NotEmpty`, `NotFound` (parent), `NotDirectory` | same |
 | Staging | hidden sibling `.layerfs-export-<id>`, tracked with `flock`, owner identity and `(dev, ino)` under `store/<store>/export-staging/<id>.json` (its file created and locked under the folder's own lock, which a sweep takes before touching a `.tmp-<id>`; the folder is never removed while exports may use it); removed on drop (including 0555 folders) unless committed by the one rename, or swept on the next `project.export` or Store maintenance call when the export was killed or could not remove it. A removal has a few folders open at once, however deep the copy is, and goes through no link | same, [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) `remove` |
-| Strict apply | a folder or file already there is `Conflict` (including `A` and `a` on a case-insensitive host), never merged; every folder on a record's way must already be a real directory. A folder is opened from the one above it and through no link; the last 8 on the way to the current one stay open and are not checked again | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) `Writer` |
+| Strict apply | a folder or file already there is `Conflict` (including `A` and `a` on a case-insensitive host), never merged; every folder on a record's way must already be a real directory. A folder is opened from the one above it and through no link; the last 8 on the way to the current one stay open and are not checked again. A path that is too long for the system below the staging folder, or below the destination when its name is longer, is `Failed` and names it | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) `Writer` |
 | Walk | The shared depth-first walk of a search, in name order. Open folders wait on a stack for their own metadata, written after their last entry. Visibility checks use the full path and records use the suffix below the selected folder. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
 | Read together | On PostgreSQL, where a demand takes a round trip, a window is up to 1,024 entries. One lookup answers the lengths of its files and symlink targets; they are then read and held a run at a time, at most 4 MiB. A file in chunks still reads its chunks as it is written. On SQLite a window is 64 entries and each file is read as it is written. A damaged or missing file or folder page refuses where the walk comes to it, after a stop asked for before it; a damaged page of inode records where the walk reads it, up to 256 names of a folder early. What failed is not read again. A lost connection can show up to one run earlier than the file it was needed for. One reader, no other thread or connection. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
 | Build times | compare files by path and bytes against the supplied immutable snapshot, found a window at a time. Equal directory roots reuse the inode numbers in the window. Each snapshot supplies its own inode values. Only emitted regular-file and symlink mtime records change: equal entries keep the comparison time, while additions and changes use the caller's clock. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
@@ -270,7 +270,14 @@ and keep their pending receipt. Older callers read only `kind` and `stack_id` fr
 `Admitted`, so the name is additive. An older worker retains its own
 legacy index cleanup behavior until upgraded.
 
-The caller attempts one release even after a lost admission reply.
+For a newly minted operation ID the caller attempts one release even after
+a lost admission reply. A retry with a saved ID releases only after successful
+admission. Otherwise it keeps the receipt and leaves any earlier holder alone.
+Current callers send `fenced` on admission and echo the returned `generation`
+on the marker and release. A missing answer allows only legacy generation-zero
+cleanup. The receipt recovers a newer registration on explicit retry. Each registration renews that value, even for the same saved
+ID. The marker transaction checks both values before it writes. Older callers
+use generation zero. Upgrade both ends before relying on retry fencing.
 A missing or mismatched `Released` acknowledgement leaves the operation ID
 in the pending receipt for explicit retry. The marker transaction settles
 dead conflicting owners and commits the marker together. The caller's own

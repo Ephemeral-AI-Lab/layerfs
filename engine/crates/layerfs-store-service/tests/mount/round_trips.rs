@@ -1048,7 +1048,7 @@ fn check(backend: &str, measured: &[Measured], pins: &[Pin]) {
 /// #862 item 1 (StoreService end-to-end): while another process holds the
 /// PostgreSQL `store_lane` row AND a Commit on this daemon's `Store` is
 /// blocked waiting for that lane inside the writer FIFO, a full `Store::bind`
-/// (snapshot + `gc_register_mount` + root + whiteout) and unmount on the SAME
+/// (snapshot + `gc_register_writer` + root + whiteout) and unmount on the SAME
 /// `Store` must complete promptly via the dedicated admission peer.
 #[test]
 fn postgresql_bind_and_unmount_do_not_wait_for_same_store_blocked_commit() {

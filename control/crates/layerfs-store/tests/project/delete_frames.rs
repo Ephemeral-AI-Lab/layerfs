@@ -27,6 +27,7 @@ fn the_frame_names_the_store_stack_and_optional_context() {
     let op = [7u8; 16];
     let record = map(vec![("name", t("shop")), ("kind", t("sqlite"))]);
     let frame = DeleteFrame {
+        generation: None,
         store: StoreName::parse("shop").unwrap(),
         project: Some("app".to_owned()),
         stack,
@@ -80,6 +81,7 @@ fn the_admission_and_release_frames_round_trip() {
     let op = [9u8; 16];
     let record = map(vec![("name", t("shop")), ("kind", t("sqlite"))]);
     let admit = DeleteAdmitFrame {
+        fenced: false,
         store: StoreName::parse("shop").unwrap(),
         stack,
         op,
@@ -100,6 +102,7 @@ fn the_admission_and_release_frames_round_trip() {
     assert_eq!(DeleteAdmitFrame::decode(&encoded).unwrap(), admit);
 
     let release = DeleteReleaseFrame {
+        generation: None,
         store: StoreName::parse("shop").unwrap(),
         op,
         store_record: None,

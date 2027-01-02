@@ -17,7 +17,7 @@ pub(crate) struct Transaction<'a> {
     /// The answers so far, when the caller asked to keep them.
     seen: Option<Seen>,
     /// The writer's own label, until the first statement has read it.
-    holder: Cell<Option<[u8; 16]>>,
+    holder: Cell<Option<layerfs_history::WriterLabel>>,
 }
 impl<'a> Transaction<'a> {
     pub(crate) fn new(backend: &'a dyn HistoryStatements) -> Self {
@@ -28,7 +28,10 @@ impl<'a> Transaction<'a> {
     /// with [`HOLDER_GONE`] before the transaction writes. The question goes
     /// in one message with the statements that follow it, so it costs no
     /// round trip.
-    pub(crate) fn held(backend: &'a dyn HistoryStatements, holder: Option<[u8; 16]>) -> Self {
+    pub(crate) fn held(
+        backend: &'a dyn HistoryStatements,
+        holder: Option<layerfs_history::WriterLabel>,
+    ) -> Self {
         let (seen, holder) = (None, Cell::new(holder));
         Self {
             backend,
@@ -42,7 +45,10 @@ impl<'a> Transaction<'a> {
         let Some(holder) = self.holder.take() else {
             return self.backend.history_ahead(next).map_err(Into::into);
         };
-        let label = vec![Param::Bytes(holder.to_vec())];
+        let label = vec![
+            Param::Bytes(holder.op.to_vec()),
+            Param::I64(holder.generation),
+        ];
         next.insert(0, (LABEL_LIVE, label.clone()));
         self.backend.history_ahead(next)?;
         match self.backend.history(LABEL_LIVE, label)?.is_empty() {

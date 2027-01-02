@@ -69,6 +69,8 @@ impl GcScopeKind {
 pub struct GcIntent {
     /// 16-byte operation identity (`gc_intent.op_id`).
     pub op_id: [u8; 16],
+    /// Registration observed by repair. Zero for legacy and nonpublishing intents.
+    pub generation: i64,
     /// Operation kind.
     pub kind: GcIntentKind,
     /// Scope the intent is recorded at.
@@ -134,6 +136,7 @@ impl GcIntent {
     ) -> Self {
         Self {
             op_id,
+            generation: 0,
             kind,
             scope_kind,
             scope_id: scope_id.into(),

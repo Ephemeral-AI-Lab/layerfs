@@ -256,7 +256,7 @@ impl HistoryCatalog for Counted {
         merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
         merge_into_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
         gc_register(intent: &GcIntent) -> HistoryResult<()>;
-        held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
+        held(holder: layerfs_history::WriterLabel) -> HistoryResult<Box<dyn HistoryCatalog>>;
         gc_release(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_release_lost(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_intents(kind: GcScopeKind, id: &[u8]) -> HistoryResult<Vec<GcIntent>>;

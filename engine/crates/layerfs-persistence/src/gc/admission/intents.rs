@@ -153,6 +153,7 @@ pub(crate) fn intent_row(row: &crate::backend::seam::Record) -> HistoryResult<Gc
     let (machine_incarnation, sandbox_generation) = place_tokens(cell(row, 14)?);
     Ok(GcIntent {
         op_id,
+        generation: 0,
         kind: kind_of(&cell::<String>(row, 1)?)?,
         scope_kind: scope_of(&cell::<String>(row, 2)?)?,
         scope_id: cell(row, 3)?,
@@ -441,7 +442,16 @@ pub(super) fn query(
     key: &str,
     params: Vec<crate::backend::seam::Param>,
 ) -> HistoryResult<Vec<GcIntent>> {
-    tx.query(key, params)?.iter().map(intent_row).collect()
+    tx.query(key, params)?
+        .iter()
+        .map(|row| {
+            let mut intent = intent_row(row)?;
+            if matches!(key, LIST | "gc_intent_adopt_locked") {
+                intent.generation = cell::<Option<i64>>(row, 16)?.unwrap_or_default();
+            }
+            Ok(intent)
+        })
+        .collect()
 }
 
 /// The live intents `intent` conflicts with. A merge registers at project
@@ -609,7 +619,7 @@ pub(crate) fn register_in(
             intent.owner_runtime.clone(),
             intent.owner_boot.clone(),
             "live",
-            0_i64,
+            intent.generation,
             intent.phase.clone(),
             place_evidence(intent),
             now_ms(),

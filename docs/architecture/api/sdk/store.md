@@ -723,7 +723,8 @@ operator evidence separately. Historical rows remain readable.
 Use `--force` only after independently verifying the exact owner is gone,
 draining unguarded builds and resolving any outstanding publication. On a
 reconnected mount without a key, deleting its label revokes later publication.
-An already authorized dispatch may still land. A missing label alone never
+A later registration with the same operation ID cannot authorize an old
+writer. An already authorized dispatch may still land. A missing label alone never
 proves a failed operation did not land. Check the original attempt before
 taking further action. A held PostgreSQL scope key blocks the repair. A
 legacy mount missing owner or placement evidence still needs proof of death.

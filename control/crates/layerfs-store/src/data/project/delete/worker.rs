@@ -14,7 +14,6 @@ use layerfs_home::disk::{now_ms, paths};
 use layerfs_home::reply::outcome::{failed, invalid_input, refused, Outcome};
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_store_service::history::gc_admission as store_admission;
 use layerfs_store_service::history::project_delete::{delete_stack_with, Deletion};
 use layerfs_store_service::lookup;
 use std::path::Path;
@@ -44,11 +43,15 @@ fn worker_project(
 }
 
 /// The optional name tells a newer caller that the worker checked the pair.
-fn admitted(stack: LayerStackId, project: Option<String>) -> SdkValue {
+fn admitted(admission: Admission, project: Option<String>) -> SdkValue {
     SdkValue::map([
         ("kind", SdkValue::text("Admitted")),
         ("project", SdkValue::opt_text(project)),
-        ("stack_id", SdkValue::text(hex(&stack.to_bytes()))),
+        ("stack_id", SdkValue::text(hex(&admission.stack.to_bytes()))),
+        (
+            "generation",
+            SdkValue::Int(admission.generation.unwrap_or_default()),
+        ),
     ])
 }
 
@@ -76,14 +79,17 @@ pub fn admit_project(root: &Path, frame: &DeleteAdmitFrame) -> Outcome {
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
         let project = worker_project(service.store.history(), frame.stack, frame.project.clone())?;
-        Admission::new(frame.stack, frame.op)
-            .register(service.store.history(), project.as_deref())?;
-        Ok(admitted(frame.stack, project))
+        let admission = Admission::new(frame.stack, frame.op).register(
+            service.store.history(),
+            project.as_deref(),
+            frame.fenced,
+        )?;
+        Ok(admitted(admission, project))
     })
 }
 
-/// The worker's `project.delete.release`: deletes the caller's admission row
-/// after the marker, on every exit path.
+/// Release only the caller's registration. A delayed request cannot clear
+/// a newer admission of the same pending deletion.
 pub fn release_project(root: &Path, frame: &DeleteReleaseFrame) -> Outcome {
     let store_record = frame
         .store_record
@@ -92,7 +98,13 @@ pub fn release_project(root: &Path, frame: &DeleteReleaseFrame) -> Outcome {
     let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
-        match store_admission::release_owner(service.store.history(), &frame.op) {
+        match service
+            .store
+            .history()
+            .gc_release_project(layerfs_history::WriterLabel {
+                op: frame.op,
+                generation: frame.generation.unwrap_or_default(),
+            }) {
             Ok(()) | Err(HistoryError::Unsupported(_)) => Ok(released(frame.op)),
             Err(error) => Err(lookup::history(error)),
         }
@@ -115,7 +127,6 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
         project: frame.project.clone(),
         ..OpenArgs::in_root(root, store, Some(store_record))
     };
-    let op = frame.op_id.unwrap_or_else(store_admission::op_id);
     let requested = frame.deleted_ms.unwrap_or_else(now_ms);
     let deletion = service::with_service(&open, |service| {
         // The marker transaction checks a supplied name against its own read.
@@ -123,8 +134,17 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
             Some(name) => Some(name.clone()),
             None => worker_project(service.store.history(), frame.stack, None)?,
         };
-        let intent = store_admission::project_removal_at(frame.stack, op, project.as_deref());
-        delete_stack_with(&service.store, frame.stack, requested, &intent)
+        let label = frame.op_id.map(|op| layerfs_history::WriterLabel {
+            op,
+            generation: frame.generation.unwrap_or_default(),
+        });
+        delete_stack_with(
+            &service.store,
+            frame.stack,
+            requested,
+            project.as_deref(),
+            label,
+        )
     })?;
     let deleted_ms = deletion.deleted_ms(requested);
     let retired = matches!(deletion, Deletion::Retired { .. });

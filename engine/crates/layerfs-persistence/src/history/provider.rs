@@ -26,7 +26,7 @@ pub struct HistoryProvider {
     pub(crate) mark_budget: std::sync::atomic::AtomicU64,
     /// The label of the one call that writes through this handle
     /// ([`Self::held_by`]).
-    pub(crate) holder: Option<[u8; 16]>,
+    pub(crate) holder: Option<layerfs_history::WriterLabel>,
 }
 
 impl HistoryProvider {
@@ -46,7 +46,7 @@ impl HistoryProvider {
     ///
     /// [`HistoryCatalog::held`]: layerfs_history::HistoryCatalog::held
     #[must_use]
-    pub fn held_by(&self, holder: Option<[u8; 16]>) -> Self {
+    pub fn held_by(&self, holder: Option<layerfs_history::WriterLabel>) -> Self {
         Self {
             holder,
             engine: self.engine.clone(),

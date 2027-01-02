@@ -67,12 +67,11 @@ impl Case {
     }
 
     /// Registers this case's label.
-    fn label(&self, history: &dyn HistoryCatalog) -> [u8; 16] {
+    fn label(&self, history: &dyn HistoryCatalog) -> layerfs_history::WriterLabel {
         let (op, branch) = ([self.tag; 16], GcScopeKind::Branch);
         let label = GcIntent::shared(op, GcIntentKind::Mount, branch, self.work.as_slice());
         let label = label.in_project(stack(self.tag).as_slice());
-        history.gc_register(&label).unwrap();
-        op
+        history.gc_register_writer(label, None).unwrap().0
     }
 
     /// Everything a writer here can change, as `history` answers it.
@@ -145,11 +144,24 @@ impl Case {
 fn refuses_once_the_label_is_gone(history: &HistoryProvider, seed: impl Fn(&[u8; 16], &str)) {
     let mut tag = 1;
     for writer in WRITERS {
-        for state in ["none", "live", "released", "uncertain", "flagged", "done"] {
+        for state in [
+            "none",
+            "live",
+            "released",
+            "reused",
+            "uncertain",
+            "flagged",
+            "done",
+        ] {
             let case = Case::new(history, writer, tag);
-            let op = case.label(history);
+            let registered = case.label(history);
+            let op = registered.op;
             match state {
                 "released" => history.gc_release(&op).unwrap(),
+                "reused" => {
+                    history.gc_release(&op).unwrap();
+                    assert_ne!(registered, case.label(history));
+                }
                 "uncertain" | "flagged" | "done" => seed(&op, state),
                 _ => {}
             }
@@ -164,7 +176,7 @@ fn refuses_once_the_label_is_gone(history: &HistoryProvider, seed: impl Fn(&[u8;
                 .in_project(stack(tag).as_slice());
                 assert!(history.gc_register(&label).is_err(), "{writer:?}");
             }
-            let holder = Some(op).filter(|_| state != "none");
+            let holder = Some(registered).filter(|_| state != "none");
             let written = case.write(history)(&history.held_by(holder));
             if matches!(state, "none" | "live") {
                 written.unwrap_or_else(|error| panic!("{writer:?}, {state}: {error}"));
@@ -179,6 +191,43 @@ fn refuses_once_the_label_is_gone(history: &HistoryProvider, seed: impl Fn(&[u8;
 }
 
 #[test]
+fn drop_and_reuse_cannot_reauthorize_the_original_writer() {
+    let temp = Temp::new("drop-reuse");
+    let config = PersistenceConfig::sqlite(temp.join("store.sqlite"))
+        .with_sqlite_profile(SqlitePersistenceProfile::Normal);
+    let catalog = catalog(b"held-sqlite", CURSOR, 3);
+    let store = SqliteHandles::create(config, StoragePolicy::frozen_default(), &catalog).unwrap();
+    let history = &store.history;
+    let case = Case::new(history, Commit, 1);
+    let op = [1; 16];
+    let label = GcIntent::shared(
+        op,
+        GcIntentKind::Mount,
+        GcScopeKind::Branch,
+        case.work.as_slice(),
+    )
+    .in_project(stack(1).as_slice())
+    .placed(Some([1; 32]), Some("box"), Some("box"))
+    .owned(Some("pid:1@0"), Some("boot:1"));
+    let (first, _) = history.gc_register_writer(label.clone(), None).unwrap();
+    let old = history.held_by(Some(first));
+    let write = case.write(history);
+    let listed = history
+        .gc_intents(GcScopeKind::Branch, case.work.as_slice())
+        .unwrap();
+    assert!(history.gc_drop_holder(&listed[0], true).unwrap());
+    assert_eq!(write(&old), Err(GONE));
+    let next = label.owned(Some("pid:2@0"), Some("boot:2"));
+    let (second, _) = history.gc_register_writer(next, None).unwrap();
+    assert_ne!(first, second);
+    let before = case.state(history);
+    let result = write(&old);
+    assert_eq!(result, Err(GONE));
+    assert_eq!(before, case.state(history));
+    write(&history.held_by(Some(second))).unwrap();
+}
+
+#[test]
 fn sqlite_writers_refuse_once_their_label_is_gone() {
     let temp = Temp::new("held-writers");
     let config = PersistenceConfig::sqlite(temp.join("store.sqlite"))
@@ -188,6 +237,37 @@ fn sqlite_writers_refuse_once_their_label_is_gone() {
     refuses_once_the_label_is_gone(&store.history, |op, state| {
         crate::sqlite_legacy(&temp.join("store.sqlite"), op, state, "operator test")
     });
+}
+
+#[test]
+fn postgresql_delayed_project_release_preserves_the_next_registration_and_keys() {
+    let Some(url) = url() else { return };
+    let schema = Schema::new(url, "held_removal");
+    let store = schema.create(schema.name.as_bytes(), CURSOR);
+    let history = &store.history;
+    let (stack, _, _) = project(history, 1);
+    let scope = GcScopeKind::Project;
+    let row = GcIntent::operation([51; 16], GcIntentKind::Removal, scope, stack.as_slice());
+    let (first, _) = history.gc_register_writer(row.clone(), None).unwrap();
+    history.gc_release_project(first).unwrap();
+    let (second, _) = history.gc_register_writer(row, None).unwrap();
+    assert_eq!(
+        history.gc_release_project(first),
+        Err(HistoryError::Conflict("holder changed"))
+    );
+    let current = history.gc_intents(scope, stack.as_slice()).unwrap();
+    assert_eq!(current[0].generation, second.generation);
+    let other = schema.open(schema.name.as_bytes(), CURSOR).unwrap();
+    other.history.gc_release_project(first).unwrap();
+    assert_eq!(
+        other.history.gc_drop_holder(&current[0], true),
+        Err(HistoryError::Busy)
+    );
+    history.gc_release_project(second).unwrap();
+    assert!(history
+        .gc_intents(scope, stack.as_slice())
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

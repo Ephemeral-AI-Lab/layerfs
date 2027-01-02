@@ -471,7 +471,7 @@ impl StoreService {
     /// process has ended (Linux): the close's own release would mark it
     /// uncertain, which only an operator settles.
     fn gave_up(&self, workspace: &BoundWorkspace) -> bool {
-        (workspace.gc_op).is_some_and(|op| self.store.history().gc_release_lost(&op).is_ok())
+        (workspace.gc_op).is_some_and(|op| self.store.history().gc_release_lost(&op.op).is_ok())
     }
 
     /// How many private Workspaces were kept with an uncertain Commit.

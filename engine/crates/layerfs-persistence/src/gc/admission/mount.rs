@@ -95,6 +95,7 @@ pub(crate) fn one_message(
         phase: intent.phase.clone(),
         evidence: place_evidence(intent),
         updated_ms: now_ms(),
+        generation: intent.generation,
     };
     let asked = markers.map(|(stack, node)| (node.as_slice().to_vec(), stack.as_slice().to_vec()));
     let asked = asked
@@ -206,7 +207,7 @@ pub(super) fn try_sqlite_mount_insert(
             intent.owner_runtime.clone(),
             intent.owner_boot.clone(),
             "live",
-            0_i64,
+            intent.generation,
             intent.phase.clone(),
             place_evidence(intent),
             now_ms(),

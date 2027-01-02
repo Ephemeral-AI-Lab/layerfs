@@ -270,6 +270,7 @@ pub(crate) struct IntentRow {
     pub(crate) phase: Option<String>,
     pub(crate) evidence: Option<String>,
     pub(crate) updated_ms: i64,
+    pub(crate) generation: i64,
 }
 
 /// How one admission message ended.
@@ -354,7 +355,7 @@ pub(crate) fn admit(
             &row.owner_runtime,
             &row.owner_boot,
             &"live",
-            &0_i64,
+            &row.generation,
             &row.phase,
             &row.evidence,
             &row.updated_ms,

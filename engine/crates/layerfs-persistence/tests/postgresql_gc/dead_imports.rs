@@ -188,7 +188,10 @@ fn a_live_import_refuses_until_its_connection_ends_and_then_publishes_nothing() 
     let Some(url) = url() else { return };
     let (store, handles) = Store::new(url, "live_import");
     let importing = store.open();
-    importing.history.gc_register(&import(APP)).unwrap();
+    let (label, _) = importing
+        .history
+        .gc_register_writer(import(APP), None)
+        .unwrap();
     begin_init(&importing.acquisition, 4);
 
     assert_busy_with_import(compact(&handles, 10), APP);
@@ -205,7 +208,7 @@ fn a_live_import_refuses_until_its_connection_ends_and_then_publishes_nothing() 
         profile: root(201),
         genesis_root: root(1),
     };
-    let published = (importing.history.held_by(Some(op(APP)))).initialize_project(
+    let published = (importing.history.held_by(Some(label))).initialize_project(
         &project,
         branch_id(APP),
         name("main"),

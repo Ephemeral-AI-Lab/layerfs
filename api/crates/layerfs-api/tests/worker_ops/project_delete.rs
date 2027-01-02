@@ -264,6 +264,7 @@ fn the_worker_path_writes_the_sidecar_then_admits_and_releases_after_the_marker(
     // does too and the retry's `Busy` reports the project rather than the hex
     // LayerStack id.
     let lost_admit = layerfs_store::data::project::frame::DeleteAdmitFrame {
+        fenced: false,
         store: StoreName::parse("shop").unwrap(),
         stack,
         op: [7; 16],
@@ -1327,6 +1328,7 @@ fn a_project_named_like_its_store_is_added_and_deleted_in_a_worker_root() {
     })
     .unwrap();
     let frame = layerfs_store::data::project::frame::DeleteFrame {
+        generation: None,
         store: StoreName::parse("shop").unwrap(),
         project: Some("shop".to_owned()),
         stack,

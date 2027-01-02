@@ -6,6 +6,16 @@
 //! view once, built from a [`GcIntent`]; it never changes an intent.
 use crate::records::GcIntent;
 
+/// Publication authority for one successful registration. A reused operation
+/// ID does not transfer the earlier registration's permission to write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriterLabel {
+    /// Operation identity used for diagnostics and cleanup.
+    pub op: [u8; 16],
+    /// The registration's nonce, checked in the publishing transaction.
+    pub generation: i64,
+}
+
 /// One mount admission as an operator reads it, including the place
 /// authority the Store recorded. The view is read-only: building or reading
 /// it changes no intent and releases nothing.

@@ -152,6 +152,9 @@ const HELD: usize = 8;
 /// same file at once can get `ENOENT`.
 pub struct Writer {
     dir: PathBuf,
+    /// `dir`, or the name it gets later when that is longer: no path below
+    /// it may be too long.
+    longest: PathBuf,
     strict: bool,
     root: OwnedFd,
     /// The path of the last record's folder below `root`, and the folders
@@ -173,11 +176,23 @@ impl Writer {
             .map_err(|e| io_refusal(dir, e))?;
         Ok(Self {
             dir: dir.to_owned(),
+            longest: dir.to_owned(),
             strict,
             root: root.into(),
             at: Vec::new(),
             held: Vec::new(),
         })
+    }
+
+    /// The staging folder is renamed to `dest`, beside it, in the end.
+    pub fn renamed_to(mut self, dest: &Path) -> Self {
+        // its name alone: slashes around it make no path longer
+        let name = dest.file_name().unwrap_or_default();
+        let dest = self.dir.with_file_name(name);
+        if dest.as_os_str().len() > self.longest.as_os_str().len() {
+            self.longest = dest;
+        }
+        self
     }
 
     /// Writes one `record`: a full disk is `Capacity`.
@@ -268,21 +283,21 @@ impl Writer {
             let path = String::from_utf8_lossy(path);
             return Err(failed(format_args!("an entry path {path:?} is not plain")));
         }
-        let at = self.dir.join(OsStr::from_bytes(path));
         // no call here takes the whole path, but those that read or remove
         // the folder later do; macOS also counts where a link on the way
         // goes, so it is asked
+        let longest = self.longest.join(OsStr::from_bytes(path));
         let too_long = match cfg!(target_os = "macos") {
-            true => matches!(fs::symlink_metadata(&at), Err(e)
+            true => matches!(fs::symlink_metadata(&longest), Err(e)
                 if e.raw_os_error() == Some(libc::ENAMETOOLONG)),
-            false => at.as_os_str().len() >= libc::PATH_MAX as usize,
+            false => longest.as_os_str().len() >= libc::PATH_MAX as usize,
         };
         if too_long {
-            return Err(io_refusal(&at, Errno::ENAMETOOLONG.into()));
+            return Err(io_refusal(&longest, Errno::ENAMETOOLONG.into()));
         }
         let (folder, name) = split(path);
         self.enter(folder)?;
-        Ok((at, name))
+        Ok((self.dir.join(OsStr::from_bytes(path)), name))
     }
 
     /// Goes to the folder at `path`, from the last one held that `path` is or

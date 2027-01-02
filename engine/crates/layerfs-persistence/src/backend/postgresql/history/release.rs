@@ -89,25 +89,41 @@ pub(crate) struct Released {
 /// is an orphan the next reopen deletes (`session/reopen.rs`). `Err` only
 /// when nothing was sent.
 pub(crate) fn release(session: &Session, op_id: &[u8; 16]) -> Result<Released, BackendError> {
-    release_inner(session, op_id, false)
+    release_inner(session, op_id, false, None)
+}
+
+/// Project receipts can be registered again while an old release is in flight.
+pub(crate) fn release_project(
+    session: &Session,
+    label: layerfs_history::WriterLabel,
+) -> Result<(), HistoryError> {
+    release_inner(session, &label.op, false, Some(label.generation))?.answer
 }
 
 /// Atomically removes the completed round and its admission row before
 /// giving back the connection's advisory keys. If the delete aborts, the
 /// round remains recoverable and the release token cannot unlock the keys.
 pub(crate) fn release_compaction(session: &Session, op_id: &[u8; 16]) -> Result<(), HistoryError> {
-    release_inner(session, op_id, true)?.answer
+    release_inner(session, op_id, true, None)?.answer
 }
 
 fn release_inner(
     session: &Session,
     op_id: &[u8; 16],
     compaction: bool,
+    registration: Option<i64>,
 ) -> Result<Released, BackendError> {
     let expected = i64::try_from(session.incarnation.load(Ordering::SeqCst))
         .map_err(|_| BackendError::Integrity)?;
     let schema = session.settings.schema.as_str();
     let mut delete = delete_sql(schema)?;
+    if registration.is_some() {
+        // Never unlock a newer registration on the same session. The receipt,
+        // not the ID-only orphan list, owns recovery after a lost response.
+        delete = delete.replace("/* registration */",
+            "AND COALESCE(generation, 0) = $5 AND kind = 'removal' AND scope_kind = 'project' AND state = 'live' AND NOT uncertain")
+            .replace("/* registered release */", "AND EXISTS (SELECT 1 FROM released)");
+    }
     if compaction {
         delete = delete
             .replace(
@@ -141,20 +157,26 @@ fn release_inner(
     let mut transaction = None;
     let released = session.decided_turn(|turn| {
         if let Err(error) = turn.ready() {
-            orphaned(session, op_id);
+            if registration.is_none() {
+                orphaned(session, op_id);
+            }
             return Err(error);
         }
         let keys: Vec<SessionKey> = session.take_op(op_id).unwrap_or_default();
         let (ids, modes): (Vec<i64>, Vec<bool>) = keys.iter().copied().unzip();
         let expected_pid = session.backend_pid.load(Ordering::SeqCst);
-        let delete_params: [&(dyn ToSql + Sync); 4] = [&op, &expected, &token, &attempt];
+        let params: [&(dyn ToSql + Sync); 5] = [&op, &expected, &token, &attempt, &registration];
+        let delete_params = &params[..4 + usize::from(registration.is_some())];
         let unlock_params: [&(dyn ToSql + Sync); 4] = [&ids, &modes, &token, &expected_pid];
         let mut requests = vec![
             Request::Simple(&begin),
             Request::Statement {
                 sql: &delete,
-                params: &delete_params,
-                bytes: 24 + token.len() as u64 + attempt.len() as u64,
+                params: delete_params,
+                bytes: 24
+                    + 8 * u64::from(registration.is_some())
+                    + token.len() as u64
+                    + attempt.len() as u64,
             },
             Request::Simple(commit.as_deref().unwrap_or("COMMIT")),
         ];
@@ -167,7 +189,14 @@ fn release_inner(
         }
         let judge = |replies: Vec<Result<Reply, Refusal>>, trusted| {
             transaction = ended(&replies);
-            decide(session, keys.len(), expected, replies, trusted)
+            decide(
+                session,
+                keys.len(),
+                expected,
+                replies,
+                trusted,
+                registration.is_some(),
+            )
         };
         let released = if compaction {
             turn.send_bounded(&requests, COMPACTION_RELEASE_MARKER, judge)
@@ -180,7 +209,9 @@ fn release_inner(
             // closed (a lost prepare reply), which gave them back; the op
             // was taken above, so its row is recorded here directly.
             Err(_) if turn.quarantined() => {
-                session.note_orphan(*op_id);
+                if registration.is_none() {
+                    session.note_orphan(*op_id);
+                }
                 false
             }
             Err(_) => true,
@@ -247,7 +278,7 @@ pub(crate) fn release_orphan(
     let mut transaction = None;
     let outcome = session.flight(state, &requests, None, None, |replies, trusted| {
         transaction = ended(&replies);
-        let (released, unknown) = decide(session, 0, expected, replies, trusted);
+        let (released, unknown) = decide(session, 0, expected, replies, trusted, false);
         let outcome = if unknown {
             Err(BackendError::Unknown)
         } else {
@@ -320,6 +351,7 @@ fn decide(
     expected: i64,
     replies: Vec<Result<Reply, Refusal>>,
     trusted: bool,
+    registered: bool,
 ) -> (Released, bool) {
     let mut replies = replies.into_iter();
     let begin_reply = replies.next();
@@ -360,13 +392,15 @@ fn decide(
             Some(Ok(Reply::Rows(found))) => match found.first().and_then(|row| {
                 let generation = row.try_get::<_, i64>(0).ok()?;
                 let attempted = row.try_get::<_, bool>(3).ok()?;
-                Some((generation, attempted))
+                let missing = registered && row.try_get::<_, i64>(1).ok()? == 0;
+                Some((generation, attempted, missing))
             }) {
-                Some((_, false)) => return unknown(),
-                Some((generation, true)) if expected != 0 && generation != expected => {
+                Some((_, false, _)) => return unknown(),
+                Some((generation, true, _)) if expected != 0 && generation != expected => {
                     Err(HistoryError::StaleStore)
                 }
-                Some((_, true)) => Ok(()),
+                Some((_, true, true)) if keys > 0 => Err(HistoryError::Conflict("holder changed")),
+                Some((_, true, _)) => Ok(()),
                 None => return unknown(),
             },
             Some(Err(refusal)) => match definite(&refusal, trusted) {

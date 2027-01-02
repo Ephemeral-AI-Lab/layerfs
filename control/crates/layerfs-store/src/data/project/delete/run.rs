@@ -47,12 +47,10 @@
 //! admits the project scope (T4.6, `project.delete.admit` on the worker
 //! route): a crash between the registered row and its reply then leaves the
 //! identity on disk, so the retry re-registers the same row and settles it.
-//! The admission is the same `gc_register` the Store-side removals rely on. A
-//! live mount refuses `MountsActive` with its holders and a live operation
-//! `Busy`; the pending sidecar stays for the retry and no marker is written.
-//! The marker reuses the admission's operation identity, and the caller
-//! releases it on every exit path (`project.delete.release`), so a refused or
-//! failed call leaves no admission row behind.
+//! A live mount refuses with MountsActive and a live operation with Busy.
+//! The pending receipt stays for retry. Each successful admission returns
+//! a new registration for the marker. A refused retry cannot release the
+//! earlier holder just because it knows the saved operation ID.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::{lease, service};
 use crate::admin::record::store::StoreRecord;
@@ -281,6 +279,8 @@ impl Intent {
 pub struct Admission {
     /// The `gc_intent` operation identity.
     pub op: [u8; 16],
+    /// Registration returned by the Store. Older callers use zero.
+    pub generation: Option<i64>,
     /// The project scope it holds.
     pub stack: LayerStackId,
 }
@@ -288,7 +288,11 @@ pub struct Admission {
 impl Admission {
     /// One admission of `stack` under operation `op`.
     pub const fn new(stack: LayerStackId, op: [u8; 16]) -> Self {
-        Self { op, stack }
+        Self {
+            op,
+            stack,
+            generation: None,
+        }
     }
 
     // A provider without admission still admits in the marker. A real
@@ -297,10 +301,21 @@ impl Admission {
         self,
         history: &dyn HistoryCatalog,
         project: Option<&str>,
+        fenced: bool,
     ) -> Result<Self> {
         let intent = store_admission::project_removal_at(self.stack, self.op, project);
-        match history.gc_register(&intent) {
-            Ok(()) => Ok(self),
+        let registered = if fenced {
+            history
+                .gc_register_writer(intent, None)
+                .map(|(label, _)| label.generation)
+        } else {
+            history.gc_register(&intent).map(|()| 0)
+        };
+        match registered {
+            Ok(generation) => Ok(Self {
+                generation: Some(generation),
+                ..self
+            }),
             Err(error) if error.no_admission() => Ok(self),
             Err(error) => {
                 let entity = project
@@ -542,9 +557,10 @@ pub fn delete_pinned(
     };
     // Save identity before admission so a lost reply can reuse its row.
     let stack = current.stack;
+    let saved_op = current.op.is_some();
     let op = current.op.unwrap_or_else(store_admission::op_id);
     // Only a fresh or pre-op_id receipt needs a durable write.
-    if current.op.is_none() {
+    if !saved_op {
         current.op = Some(op);
         current.attempt_ms = now_ms();
         Intent::write(home, &current)?;
@@ -563,6 +579,10 @@ pub fn delete_pinned(
     drop(guard);
     let admission = match effects.admit(stack, op, project) {
         Ok(admission) => admission,
+        // A saved ID may still belong to an uncertain predecessor. Only
+        // successful re-admission authorizes its release. A lost answer
+        // leaves the receipt in place for the next explicit retry.
+        Err(refusal) if saved_op => return Err(refusal),
         Err(refusal) => {
             let released = effects.release(Admission::new(stack, op));
             return Err(crate::admin::record::intent::with_settle(refusal, released));
@@ -630,14 +650,20 @@ impl Effects for Local {
         let open = &self.open;
         crate::admin::route::place_view::scoped(open, || {
             service::with_service(open, |service| {
-                Admission::new(stack, op).register(service.store.history(), Some(project))
+                Admission::new(stack, op).register(service.store.history(), Some(project), true)
             })
         })
     }
 
     fn release(&mut self, admission: Admission) -> Result<()> {
         service::with_service(&self.open, |service| {
-            match store_admission::release_owner(service.store.history(), &admission.op) {
+            match service
+                .store
+                .history()
+                .gc_release_project(layerfs_history::WriterLabel {
+                    op: admission.op,
+                    generation: admission.generation.unwrap_or_default(),
+                }) {
                 Ok(()) | Err(HistoryError::Unsupported(_)) => Ok(()),
                 Err(error) => Err(lookup::history_in(
                     error,
@@ -656,16 +682,23 @@ impl Effects for Local {
         deleted_ms: i64,
         _pending_retry: bool,
     ) -> Result<(Deletion, bool)> {
-        let intent = store_admission::project_removal_at(
-            admission.stack,
-            admission.op,
-            Some(self.project.as_str()),
-        );
+        let label = admission
+            .generation
+            .map(|generation| layerfs_history::WriterLabel {
+                op: admission.op,
+                generation,
+            });
         let open = &self.open;
         crate::admin::route::place_view::scoped(open, || {
             service::with_service(open, |service| {
-                delete_stack_with(&service.store, admission.stack, deleted_ms, &intent)
-                    .map(|deletion| (deletion, false))
+                delete_stack_with(
+                    &service.store,
+                    admission.stack,
+                    deleted_ms,
+                    Some(&self.project),
+                    label,
+                )
+                .map(|deletion| (deletion, false))
             })
         })
     }

@@ -20,7 +20,7 @@ pub struct BoundWorkspace {
     pub(crate) identity: WorkspaceId,
     pub(crate) workspace: Arc<Workspace>,
     /// The mount admission intent this Workspace must delete on unmount.
-    pub(crate) gc_op: Option<[u8; 16]>,
+    pub(crate) gc_op: Option<layerfs_history::WriterLabel>,
     /// Remains true until terminal close starts to release admission.
     pub(crate) admitted: Option<Arc<AtomicBool>>,
     pub(crate) committing: AtomicBool,
@@ -183,9 +183,9 @@ impl BoundWorkspace {
                 if !private && self.lost_publication.load(Ordering::Acquire) {
                     history
                         .pass_publication_lane()
-                        .and_then(|()| release(history, &op))
+                        .and_then(|()| release(history, &op.op))
                 } else {
-                    release(history, &op)
+                    release(history, &op.op)
                 }
             }
             None => Ok(()),

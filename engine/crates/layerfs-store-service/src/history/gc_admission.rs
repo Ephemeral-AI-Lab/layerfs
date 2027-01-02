@@ -138,11 +138,6 @@ pub fn project_removal(stack: &LayerStackRecord) -> GcIntent {
     )
 }
 
-/// A `project.delete` intent when only the stack id is known.
-pub fn project_removal_from_id(stack: LayerStackId) -> GcIntent {
-    project_removal_at(stack, op_id(), None)
-}
-
 /// A `project.delete` intent under an operation identity the caller already
 /// registered. The control layer admits the project scope before its sidecar
 /// and marker and reuses the identity there, so one row is taken and released
@@ -316,12 +311,9 @@ pub fn release_landed(
 /// A short-lived shared intent (Init or merge), released on success or drop.
 pub struct SharedIntent<'a> {
     catalog: &'a dyn HistoryCatalog,
-    op_id: [u8; 16],
-    scope_kind: GcScopeKind,
     entity: String,
     phase: String,
-    admitted: bool,
-    released: bool,
+    admitted: Option<layerfs_history::WriterLabel>,
 }
 
 impl<'a> SharedIntent<'a> {
@@ -361,11 +353,11 @@ impl<'a> SharedIntent<'a> {
             .named(Some(stack.name.as_str()), branch)
             .with_phase(Some(&phase));
         let intent = owned(intent, op);
-        let admitted = match catalog.gc_register(&intent) {
-            Ok(()) => true,
+        let admitted = match catalog.gc_register_writer(intent, None) {
+            Ok((label, _)) => Some(label),
             // Only a catalog with no admission at all proceeds unadmitted; a
             // real provider's `Unsupported` (a pooled connection) refuses.
-            Err(error) if error.no_admission() => false,
+            Err(error) if error.no_admission() => None,
             Err(error) => {
                 // A lost reply may have left the row; the refusal stays the
                 // answer.
@@ -383,36 +375,32 @@ impl<'a> SharedIntent<'a> {
         };
         Ok(Self {
             catalog,
-            op_id: op,
-            scope_kind,
             entity,
             phase,
             admitted,
-            released: false,
         })
     }
 
     /// The catalog this call publishes through, held by the label it
     /// registered; `None` when it registered none.
     pub(crate) fn held(&self) -> Result<Option<Box<dyn HistoryCatalog>>, SdkRefusal> {
-        let held = self.admitted.then(|| self.catalog.held(self.op_id));
+        let held = self.admitted.map(|label| self.catalog.held(label));
         held.transpose().map_err(lookup::history)
     }
 
     /// Releases the intent of a change that is published, reporting only a
     /// delete whose outcome is unknown ([`release_landed`]).
     pub fn release(mut self) -> Result<(), SdkRefusal> {
-        self.released = true;
-        if !self.admitted {
+        let Some(label) = self.admitted.take() else {
             return Ok(());
-        }
-        release_landed(self.catalog, &self.op_id).map_err(|error| {
+        };
+        release_landed(self.catalog, &label.op).map_err(|error| {
             lookup::history_in(
                 error,
-                self.scope_kind,
+                GcScopeKind::Project,
                 &self.entity,
                 Some(&self.phase),
-                Some(&self.op_id),
+                Some(&label.op),
             )
         })
     }
@@ -420,8 +408,8 @@ impl<'a> SharedIntent<'a> {
 
 impl Drop for SharedIntent<'_> {
     fn drop(&mut self) {
-        if !self.released && self.admitted {
-            let _ = release_or_give_up(self.catalog, &self.op_id);
+        if let Some(label) = self.admitted {
+            let _ = release_or_give_up(self.catalog, &label.op);
         }
     }
 }

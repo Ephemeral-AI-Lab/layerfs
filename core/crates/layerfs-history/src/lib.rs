@@ -27,7 +27,7 @@ pub use admission::authority::{
     compare_place, ordered_token_parts, Liveness, PlaceAuthority, PlaceOrder, PlaceRecord,
     PlaceView, SandboxPlace, ORDERED_TOKEN_PREFIX,
 };
-pub use admission::holder::MountHolderView;
+pub use admission::holder::{MountHolderView, WriterLabel};
 
 pub use catalog::{
     ChainRow, ContextTarget, HistoryCatalog, HistoryCatalogConfig, MountMarkers, NamedSnapshot,
