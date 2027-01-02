@@ -111,6 +111,18 @@ impl CanonicalCache {
         let ConstructedObjects {
             mut objects, order, ..
         } = constructed;
+        let staged: Vec<(ObjectId, Constructed, bool)> = order
+            .into_iter()
+            .filter_map(|id| {
+                let item = objects.remove(&id)?;
+                let metadata = match &item {
+                    Constructed::Object(value) => super::fetch::is_canonical_metadata(value),
+                    Constructed::Length(_) => false,
+                };
+                Some((id, item, metadata))
+            })
+            .collect();
+        drop(objects);
         let mut state = self
             .state
             .lock()
@@ -119,25 +131,26 @@ impl CanonicalCache {
             })?;
         // Emission order: the root and the pages above the changed leaves
         // are placed last and are evicted last.
-        for id in order {
-            let evictions = match objects.remove(&id) {
-                Some(Constructed::Object(value)) => {
+        for (id, item, metadata) in staged {
+            let evictions = match item {
+                Constructed::Object(value) => {
                     let length = value.len() as u64;
-                    let placed = state.cache.place(id, value.len(), || Arc::new(value));
+                    let placed = state
+                        .cache
+                        .place_with_kind(id, value.len(), metadata, || Arc::new(value));
                     if placed.is_some() {
                         state.work.seeded_objects = state.work.seeded_objects.saturating_add(1);
                         state.work.seeded_bytes = state.work.seeded_bytes.saturating_add(length);
                     }
                     placed
                 }
-                Some(Constructed::Length(length)) => {
+                Constructed::Length(length) => {
                     let placed = state.cache.remember_length(id, length);
                     if placed.is_some() {
                         state.work.seeded_lengths = state.work.seeded_lengths.saturating_add(1);
                     }
                     placed
                 }
-                None => None,
             };
             state.work.evictions = state.work.evictions.saturating_add(evictions.unwrap_or(0));
         }
@@ -281,6 +294,7 @@ const PORTABLE_CHARGE: usize = 16 + 256;
 /// metadata of an inode of one kind.
 const OBJECT: u8 = 0;
 const LENGTH: u8 = 1;
+const METADATA_OBJECT: u8 = 5;
 const fn portable_tag(kind: InodeKind) -> u8 {
     match kind {
         InodeKind::RegularFile => 2,
@@ -448,7 +462,7 @@ impl Cache {
     fn take_oldest(&mut self) -> Option<(u8, ObjectId)> {
         self.order.pop_oldest(|(tag, id), to| {
             let place = match tag {
-                OBJECT => self.objects.get_mut(&id).map(|(_, place)| place),
+                OBJECT | METADATA_OBJECT => self.objects.get_mut(&id).map(|(_, place)| place),
                 LENGTH => self.lengths.get_mut(&id).map(|(_, place)| place),
                 _ => self.portable.get_mut(&(id, tag)).map(|(_, place)| place),
             };
@@ -462,9 +476,13 @@ impl Cache {
     /// caller has checked that it fits the allowance.
     fn make_room(&mut self, charge: usize) -> u64 {
         let mut evicted = self.shrink_probation(charge, self.probation_limit);
+        let mut evicted_probation = evicted > 0;
+        let mut evicted_objects = false;
+        let mut evicted_lengths = false;
         while self.charged > self.capacity - charge {
             let Some((tag, id)) = self.take_oldest() else {
                 if self.evict_one_probation().is_some() {
+                    evicted_probation = true;
                     evicted = evicted.saturating_add(1);
                     continue;
                 }
@@ -478,9 +496,10 @@ impl Cache {
                 continue;
             };
             let freed = match tag {
-                OBJECT => self.objects.remove(&id).map(|(old, _)| {
+                OBJECT | METADATA_OBJECT => self.objects.remove(&id).map(|(old, _)| {
+                    evicted_objects = true;
                     let charge = old.len() + OBJECT_CHARGE;
-                    if super::fetch::is_canonical_metadata(&old) {
+                    if tag == METADATA_OBJECT {
                         self.charged -= charge;
                         self.note_evicted_normal(id);
                         0
@@ -488,7 +507,10 @@ impl Cache {
                         charge
                     }
                 }),
-                LENGTH => self.lengths.remove(&id).map(|_| LENGTH_CHARGE),
+                LENGTH => self.lengths.remove(&id).map(|_| {
+                    evicted_lengths = true;
+                    LENGTH_CHARGE
+                }),
                 _ => self.portable.remove(&(id, tag)).map(|_| PORTABLE_CHARGE),
             };
             if let Some(freed) = freed {
@@ -496,9 +518,15 @@ impl Cache {
                 evicted = evicted.saturating_add(1);
             }
         }
-        give_back(&mut self.objects);
-        give_back(&mut self.probation);
-        give_back(&mut self.lengths);
+        if evicted_objects {
+            give_back(&mut self.objects);
+        }
+        if evicted_probation {
+            give_back(&mut self.probation);
+        }
+        if evicted_lengths {
+            give_back(&mut self.lengths);
+        }
         evicted
     }
     /// The remembered length of one file content root.
@@ -679,8 +707,18 @@ impl Cache {
                 .is_some_and(|(value, _, _)| value.len() <= limit)
     }
     pub(crate) fn insert(&mut self, id: ObjectId, value: Arc<Vec<u8>>) -> u64 {
+        let metadata = super::fetch::is_canonical_metadata(&value);
+        self.insert_with_kind(id, value, metadata)
+    }
+    pub(crate) fn insert_with_kind(
+        &mut self,
+        id: ObjectId,
+        value: Arc<Vec<u8>>,
+        metadata: bool,
+    ) -> u64 {
         let length = value.len();
-        self.place(id, length, || value).unwrap_or(0)
+        self.place_with_kind(id, length, metadata, || value)
+            .unwrap_or(0)
     }
     /// Places one speculative small-file prefetch into the FIFO probation
     /// segment: into free room, or in a full allowance within its limit
@@ -730,8 +768,9 @@ impl Cache {
         long: bool,
         used: bool,
     ) -> u64 {
+        // Admits whole-file payload prefetches only (`metadata = false`).
         if long && self.probation_charged > self.probation_limit {
-            return self.insert(id, value);
+            return self.insert_with_kind(id, value, false);
         }
         self.insert_probation(id, value, used)
     }
@@ -744,10 +783,11 @@ impl Cache {
     /// Retains one object of `length` bytes and returns what it evicted, or
     /// nothing when it is already cached or larger than the allowance.
     /// `value` is taken only when the object is retained.
-    fn place(
+    fn place_with_kind(
         &mut self,
         id: ObjectId,
         length: usize,
+        metadata: bool,
         value: impl FnOnce() -> Arc<Vec<u8>>,
     ) -> Option<u64> {
         // Charge canonical bytes and a conservative bookkeeping allowance.
@@ -765,7 +805,8 @@ impl Cache {
         let _ = self.take_evicted_normal(id);
         let evicted = self.make_room(charge);
         self.charged += charge;
-        let place = self.order.add((OBJECT, id));
+        let tag = if metadata { METADATA_OBJECT } else { OBJECT };
+        let place = self.order.add((tag, id));
         self.objects.insert(id, (value(), place));
         Some(evicted)
     }

@@ -8,6 +8,7 @@ mod lengths;
 mod payload;
 mod read_ahead;
 mod recognize;
+mod resident_slice;
 mod shared_cache_client;
 mod sibling_lengths;
 mod small_runs;

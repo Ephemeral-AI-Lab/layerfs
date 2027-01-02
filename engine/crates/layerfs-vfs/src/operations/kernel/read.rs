@@ -6,6 +6,7 @@
 //! install, revoke or close waits for it. The reply is the file as it stood
 //! at the visit, over the one base root the visit named.
 use crate::{
+    base::read::ReplyBytes,
     operations::file::read::{file_window, inherited_window},
     view::link_target,
     BaseView, Refusal, Workspace, WorkspaceResult,
@@ -105,39 +106,42 @@ impl KernelDataVisit {
             self.length,
         )?;
         let own = self.resident.identity().0.to_bytes() == root;
-        let (base, mut length) = if local.is_none() && own {
-            self.resident.value_and_length(self.serial)
+        let (base, length, resident_data, resident_error) = if local.is_none() && own {
+            let (value, len, slice) = self.resident.resident_value_length_and_slice(
+                self.serial,
+                self.offset,
+                self.length,
+            );
+            match slice {
+                Ok(Some((slice, total))) => (value, Some(total), Some(slice), None),
+                Ok(None) => (value, len, None, None),
+                Err(err) => (value, len, None, Some(err)),
+            }
         } else {
-            (None, None)
-        };
-        // The one base range the window needs, when it is a resident body's:
-        // the window itself, or what a changed file's rows leave of it.
-        let wanted = match &local {
-            None => base
-                .filter(|_| length.is_none_or(|end| self.offset < end))
-                .map(|value| (value, self.offset, self.length)),
-            Some(local) => local
-                .span
-                .filter(|_| own && local.kind == InodeKind::File && local.references.is_empty())
+            let wanted = local
+                .as_ref()
+                .and_then(|local| {
+                    local.span.filter(|_| {
+                        own && local.kind == InodeKind::File && local.references.is_empty()
+                    })
+                })
                 .and_then(|(from, to)| {
                     let value = self.resident.inode(self.serial).ok()?.value;
                     Some((value, from, u32::try_from(to - from).ok()?))
-                }),
-        };
-        let (mut resident_data, mut resident_error) = (None, None);
-        if let Some((value, offset, bytes)) = wanted {
-            match self
-                .resident
-                .resident_whole_file(self.serial, value, offset, bytes)
-            {
-                Ok(Some((slice, total))) => {
-                    resident_data = Some(slice);
-                    length = local.is_none().then_some(total);
+                });
+            let (mut data, mut error) = (None, None);
+            if let Some((value, offset, bytes)) = wanted {
+                match self
+                    .resident
+                    .resident_whole_file(self.serial, value, offset, bytes)
+                {
+                    Ok(Some((slice, _))) => data = Some(slice),
+                    Ok(None) => {}
+                    Err(err) => error = Some(err),
                 }
-                Ok(None) => {}
-                Err(err) => resident_error = Some(err),
             }
-        }
+            (None, None, data, error)
+        };
         Ok(KernelWindow {
             root,
             local,
@@ -149,7 +153,7 @@ impl KernelDataVisit {
     }
 }
 /// The reply's bytes and, for a regular file, the logical length of their view.
-type WindowBytes = (SharedSlice, Option<u64>);
+type WindowBytes = (ReplyBytes, Option<u64>);
 
 const NO_BASE: ContentError = ContentError::InvalidRecord("kernel window without its base");
 impl KernelWindow {
@@ -256,10 +260,13 @@ impl KernelWindow {
             }
             if let Some(data) = self.resident_data {
                 return Ok(Ok(match self.local {
-                    None => (data, self.length),
+                    None => (ReplyBytes::Shared(data), self.length),
                     Some(local) => {
                         let logical_len = local.size;
-                        (inherited_window(local, data)?, Some(logical_len))
+                        (
+                            ReplyBytes::Shared(inherited_window(local, data)?),
+                            Some(logical_len),
+                        )
                     }
                 }));
             }
@@ -268,27 +275,23 @@ impl KernelWindow {
             (Some(local), _, false) => {
                 let logical_len = local.size;
                 let data = file_window(base, serial, local)?;
-                (data, Some(logical_len))
+                (ReplyBytes::Shared(data), Some(logical_len))
             }
             (Some(local), _, true) => (
-                link_target(base, serial, local)?.as_bytes().to_vec().into(),
+                ReplyBytes::Vec(link_target(base, serial, local)?.as_bytes().to_vec()),
                 None,
             ),
             (None, _, true) => (
-                base.ok_or(NO_BASE)?
-                    .readlink(serial)?
-                    .as_bytes()
-                    .to_vec()
-                    .into(),
+                ReplyBytes::Vec(base.ok_or(NO_BASE)?.readlink(serial)?.as_bytes().to_vec()),
                 None,
             ),
             (None, Some(value), false) => match base {
                 Some(base) => {
                     let plan = base.plan_file(serial, value, offset, length)?;
-                    (plan.shared()?, Some(plan.logical_len()))
+                    (plan.read_reply()?, Some(plan.logical_len()))
                 }
                 None if self.length.is_some_and(|end| offset >= end) => {
-                    (Vec::new().into(), self.length)
+                    (ReplyBytes::Vec(Vec::new()), self.length)
                 }
                 None => return Err(NO_BASE.into()),
             },

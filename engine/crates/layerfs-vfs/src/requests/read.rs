@@ -28,14 +28,17 @@ pub struct KernelData {
 enum Bytes {
     /// A file window the visit decided whole, still in its completion.
     Visit(ServiceReply<Arc<KernelWindow>>),
-    /// One body, shared or owned.
+    /// One shared body.
     Owned(SharedSlice),
+    /// One unshared owned reply buffer (no `Arc` allocation).
+    Vec(Vec<u8>),
 }
 impl KernelData {
     pub fn bytes(&self) -> &[u8] {
         match &self.bytes {
             Bytes::Visit(window) => window.get().whole(false).unwrap_or_default(),
             Bytes::Owned(data) => data.as_slice(),
+            Bytes::Vec(data) => data.as_slice(),
         }
     }
     /// The regular file's logical length from the same view as these bytes.
@@ -130,7 +133,10 @@ impl Custody {
         drop(base); // Return the actual reader before the reply.
         match answer {
             Ok(answer) => Ok(answer.map(|(data, logical_len)| KernelData {
-                bytes: Bytes::Owned(data),
+                bytes: match data {
+                    crate::base::read::ReplyBytes::Shared(data) => Bytes::Owned(data),
+                    crate::base::read::ReplyBytes::Vec(data) => Bytes::Vec(data),
+                },
                 logical_len,
             })),
             Err(error) => Err(self.services.failed_base_read(error.into())),
