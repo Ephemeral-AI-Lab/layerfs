@@ -13,7 +13,7 @@ This document specifies a **four-layer, zero-intrusion verification architecture
 - **L1 (Control-Flow & Unwind Boundaries)**: direct Charon ULLBC extraction -> symbolic Lean 4 kernel proofs (`decide +kernel`) guarding verify-before-cache, reserve-seal-register, authority/intent admission, GC fence-before-removal, and unwind-safe cleanup (`0 prod LOC` edits).
 - **L2 (Bounded Loops & Chain Accounting)**: potential/step-bound proofs via `FlowLean.Account` for bounded trials, paged GC marking, overlay reclaim turns, and delta-chain depth accounting (`#1535`).
 - **L3 (Pure Core Value & Layout Proofs)**: Aeneas + zero-Mathlib `FlowLean.RustScalar` proofs scoped strictly to pure `core/crates/*` decoding, path normalization, pack layout, and history ID invariants.
-- **L4 (Crash/Concurrency Protocols + Trace Validation)**: compact Lean 4 LTS proofs anchored to real SQLite/PostgreSQL + POSIX crash tests via optional test-only JSONL trace replay (`flowlean trace-check`), closing the refinement gap seen in standalone TLA+ specs (`#811`, `#1963`).
+- **L4 (Crash/Concurrency Protocols + Trace Validation)**: compact Lean 4 LTS proofs anchored to real SQLite/PostgreSQL + POSIX crash tests via mandatory test-only JSONL trace replay from real fault/concurrency tests (`flowlean trace-check`), closing the refinement gap seen in standalone TLA+ specs (`#811`, `#1963`).
 
 ---
 
@@ -76,6 +76,21 @@ To prevent verification bloat and preserve LayerFS's build-speed and simplicity 
 Only the Lean 4 typechecker, the minimal `FlowLean` kernel modules (`Graph`, `Properties`, `Account`, `RustScalar`, `Protocol`), and Charon's MIR extraction are trusted:
 - Rule pack expansion (`flowlean/rules.py`) and MetaM graph search (`flowlean_decide`) are **untrusted certificate generators**; every generated proof is verified inside the Lean 4 kernel (`decide +kernel`).
 - `#flowlean_audit` inspects transitive axiom dependencies across all theorems and aborts the build on `sorryAx`, `Lean.ofReduceBool` (`native_decide`), or any custom axiom.
+
+---
+
+### 3.3 Mandatory Auto-Binding (Zero Detached Models)
+
+A formal proof that stays green when the production Rust implementation is broken creates false confidence and drifts silently (as seen in `#1963` and in the `#2050` review catch where `commit_fence.toml` initially omitted `gen == epoch` present in `FusedCommit.lean`).
+
+Therefore, **automatic code binding is a mandatory, fail-closed CI invariant across every layer—never an opt-in check**. No detached hand-written shadow model may graduate from Draft or pass CI:
+
+| Layer | Mandatory Auto-Binding Mechanism | Fail-Closed CI Gate |
+| :--- | :--- | :--- |
+| **L1 (CFG / Unwind)** | Live Charon ULLBC extraction from the current Cargo workspace on every run (`flowlean check`) | Fails immediately if a target symbol is renamed/removed, a guard is bypassed, or `flowlean bind-check` detects uncovered target functions or unguarded `unsafe` |
+| **L2/L3 (Pure Core Values & Accounting)** | Live Charon -> Aeneas extraction of declared `value_roots` into ephemeral `.lake/generated/ValuesExtracted.lean` (never committed) | Kernel audit gate (`#flowlean_audit_bound`) inspects every theorem's transitive Lean constant dependencies and **rejects any theorem that does not directly reference an Aeneas-extracted Rust symbol** (mechanically ruling out hand-written shadow definitions) |
+| **L4a (Protocol Spec Single Source)** | Single-source protocol specification (`flowlean protocol-gen`): one `protocols/*.toml` definition generates both the ephemeral Lean LTS (`State`, `Act`, `init`, `step`, `Inv` under `.lake/generated/`) and the `trace-check` evaluator | Eliminates hand-copied Lean-vs-TOML guard drift by construction—both Lean proofs and runtime trace checks execute the exact same transition relation |
+| **L4b (Live Rust Trace Binding)** | Each `[[protocol]]` entry declares a real `trace_cmd` running LayerFS's fault/concurrency Rust tests (emitting ephemeral JSONL under a temp directory, `0 prod LOC`) plus `required_events` coverage | CI runs `trace_cmd` and validates the live execution trace via `flowlean trace-check`; empty or missing-event traces fail. Synthetic traces are strictly restricted to `negative_tests` (proving the spec catches injected faults), never accepted as a substitute for live execution traces |
 
 ---
 
@@ -158,7 +173,7 @@ Because `layerfs-content` (only `blake3` + `layerfs-telemetry`), `layerfs-histor
 - `layerfs-storage/src/pack/{layout,assemble,audit,units}.rs`: offset alignment, non-overlapping chunk spans, and total byte-length conservation.
 - `layerfs-history/src/{identity,records}.rs`: monotonic non-colliding ID allocation and scoped range bounds.
 
-### 5.4 L4 — Crash/Concurrency Protocols + Optional Trace Validation
+### 5.4 L4 — Crash/Concurrency Protocols + Mandatory Single-Source Trace Validation
 
 Three compact Lean 4 LTS models (~50–150 lines each) paired with optional test-only JSONL trace replay:
 
@@ -204,8 +219,8 @@ tools/verification/
 | Phase | Scope | Concrete Acceptance Criteria |
 | :--- | :--- | :--- |
 | **Phase 1**<br>(L1 Control-Flow MVP) | `layerfs-history`, `layerfs-storage`, `layerfs-persistence/gc`, `layerfs-overlay` | • `0 prod LOC`, `0 Cargo.toml` changes<br>• `flowlean check --scope <mod>` passes `<30s` per scope via `ghcr.io/eunomia-bpf/flowlean`<br>• `0 sorry`, `0 native_decide`, `0 custom axioms`<br>• At least 1 negative regression test proving a deleted guard/fence is caught with a counterexample |
-| **Phase 2**<br>(L2 Bounds + L3 Pure Core) | `layerfs-content/verify`, `layerfs-storage/pack/layout` & `encoding/pool/memo.rs` (`#1535`), `layerfs-history/identity` | • Offline `lake build` passes with zero Mathlib<br>• `#flowlean_audit` confirms `0` forbidden axioms and `100%` theorem coverage of extracted functions<br>• Directly addresses delta-chain accounting invariant tracked in `#1535` |
-| **Phase 3**<br>(L4 Protocols + Trace Replay) | Store GC, Fused Commit / Fence, Overlay Custody / Reclaim | • All 3 Lean 4 LTS proofs pass `#flowlean_audit`<br>• Existing `trial-fault`, concurrent commit, and ext4/PG tests emit optional JSONL traces verified by `flowlean trace-check`<br>• At least 1 injected negative mutation caught per protocol |
+| **Phase 2**<br>(L2 Bounds + L3 Pure Core) | `layerfs-content/verify`, `layerfs-storage/pack/layout` & `encoding/pool/memo.rs` (`#1535`), `layerfs-history/identity` | • Live Charon -> Aeneas extraction runs on declared `value_roots` (no hand-written shadow models)<br>• Offline `lake build` passes with zero Mathlib<br>• `#flowlean_audit` + `#flowlean_audit_bound` confirm `0` forbidden axioms and that every L2/L3 theorem references extracted Rust symbols<br>• Directly addresses delta-chain accounting invariant tracked in `#1535` |
+| **Phase 3**<br>(L4 Protocols + Trace Replay) | Store GC, Fused Commit / Fence, Overlay Custody / Reclaim | • Single-source `protocols/*.toml` generates both the Lean 4 LTS and `trace-check` spec (zero hand-copied guard drift)<br>• All 3 Lean 4 LTS proofs pass `#flowlean_audit`<br>• Mandatory `trace_cmd` runs real `settle_faults`, `concurrent_commits`, `unmount/reclaim`, and `kernel/custody` Rust tests (`0 prod LOC`), verifies `required_events` coverage, and passes `flowlean trace-check`<br>• At least 1 injected negative mutation caught per protocol |
 
 **Rollback**: Because verification lives strictly under `tools/verification/` with zero production crate coupling, rolling back any phase is a single directory removal (`git rm -r tools/verification/`) with zero runtime, storage, or API impact.
 
