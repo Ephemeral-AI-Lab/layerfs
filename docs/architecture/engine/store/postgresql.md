@@ -2336,11 +2336,16 @@ stopped the text and rolled back, and the client closes instead of sending
 `LFU02` and any other refusal `Failed`; a connection-class or shutdown
 SQLSTATE, or no reply, is `Unknown`. Before message 2 goes out two threads
 are admitted: a watcher that reads the cancel flag, and a cancel thread that
-waits on a one-shot channel and, once signalled, sends the
-client's cancel token (nobody joins it; its dial is not waited for). A thread
+waits on a one-shot channel and, once signalled, sends the client's cancel
+token every 50 ms until the conversion answers or a cancel send fails.
+PostgreSQL can accept a cancel while idle, before the statement arrives
+(#1712). A final flag check prevents dispatch when a stop is already visible.
+After dispatch, cancellation is best effort. A short conversion can commit
+between signals and its SQL reply remains authoritative. Nobody joins the cancel thread; its dial is not waited for. A thread
 the OS refused to start is `Failed` naming it ("…; the conversion was not
 sent"): the client is closed and nothing was sent. A `Drop` guard sets
-`done` if message 2 panics, so the watcher always stops. Before message 2 the flag
+`done` if message 2 panics, so the watcher and the cancel thread always stop.
+Before message 2 the flag
 refuses it. The run keeps its own counters: 1 connect, 2 round trips and 1
 write transaction when upgraded; 1, 1, 0 when current.
 

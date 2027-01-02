@@ -19,10 +19,14 @@ use crate::PostgresSelection;
 use layerfs_history::CatalogId;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long message 2 waits for a lock it does not take with `NOWAIT`.
 const LOCK_TIMEOUT_MS: u64 = 2000;
+/// How often the cancel thread re-sends its request while a stop is asked
+/// and the conversion has not answered (#1712).
+const CANCEL_RETRY_MS: u64 = 50;
 /// The SQLSTATE of message 2's assert: the Store changed after message 1.
 const CHANGED: &str = "LFU01";
 /// The SQLSTATE of a failed check before COMMIT (§7).
@@ -219,14 +223,23 @@ pub(crate) fn upgrade(
     phase("convert");
     let (signal, signalled) = mpsc::channel::<()>();
     let (cancelling, token) = (connector.clone(), client.cancel_token());
+    let done = Arc::new(AtomicBool::new(false));
     let cancel = std::thread::Builder::new()
         .name("layerfs-upgrade-cancel".to_owned())
-        .spawn(move || {
-            // One cancel request, on a thread of its own that nobody joins:
-            // its dial has no time limit of ours, and the answer follows the
-            // reply, never the cancel.
-            if signalled.recv().is_ok() {
-                let _ = cancelling.cancel(&token);
+        .spawn({
+            let done = Arc::clone(&done);
+            move || {
+                // PostgreSQL may accept a cancel before it sees the query.
+                // Keep signalling only after a successful send. A transport
+                // error ends the worker; the SQL reply determines the outcome.
+                if signalled.recv().is_ok() {
+                    while !done.load(Ordering::SeqCst) {
+                        if cancelling.cancel(&token).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(CANCEL_RETRY_MS));
+                    }
+                }
             }
         });
     let not_sent =
@@ -237,7 +250,6 @@ pub(crate) fn upgrade(
             "the upgrade's cancel thread did not start ({error})"
         )));
     }
-    let done = AtomicBool::new(false);
     let sent = std::thread::scope(|scope| {
         struct Stop<'a>(&'a AtomicBool);
         impl Drop for Stop<'_> {
@@ -264,6 +276,10 @@ pub(crate) fn upgrade(
         let _stop = Stop(&done);
         #[cfg(feature = "store-fault")]
         crate::backend::fault::hit(crate::backend::fault::FaultPoint::PostgresUpgrade);
+        // A stop observed before dispatch must not depend on server timing.
+        if request.cancel.load(Ordering::SeqCst) {
+            return Err(UpgradeError::Stopped);
+        }
         work.round_trips += 1;
         client.batch_execute(&text).map_err(|e| outcome(&e))
     });
