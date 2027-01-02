@@ -4,6 +4,7 @@
 
 pub mod candidates;
 mod chain_root;
+pub mod chunk_index;
 pub mod edge;
 pub(crate) mod full;
 pub mod losing;

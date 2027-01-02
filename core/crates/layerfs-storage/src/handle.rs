@@ -25,6 +25,8 @@ pub struct Storage {
     /// The signature ring, made at this handle's first Save: one that only
     /// reads has none.
     pub(crate) candidates: RefCell<Option<Candidates>>,
+    /// In-memory independent-chunk similarity ring (#310); `None` when disabled.
+    pub(crate) chunk_index: RefCell<Option<crate::encoding::delta::chunk_index::ChunkIndex>>,
     pub(crate) reservations: crate::ReservationBlocks,
     /// The unused pack ids and ordinals of the last Save that finished on
     /// this handle, which the next Save uses before it reserves (#768).
@@ -94,6 +96,7 @@ impl Storage {
             policy,
             capacities,
             candidates: RefCell::new(None),
+            chunk_index: RefCell::new(None),
             reservations,
             kept: Cell::new(None),
             keeps_ordinals: false,
@@ -113,6 +116,16 @@ impl Storage {
     #[must_use]
     pub fn keeping_ordinals(mut self) -> Self {
         self.keeps_ordinals = true;
+        self
+    }
+    /// Overrides the in-memory chunk delta similarity mode (#310) without
+    /// altering the Store's persisted policy.
+    #[must_use]
+    pub fn with_chunk_similarity_mode(
+        mut self,
+        mode: crate::encoding::delta::chunk_index::ChunkSimilarityMode,
+    ) -> Self {
+        self.policy = self.policy.with_chunk_similarity_mode(mode);
         self
     }
     /// Saves of this handle spill the packs they drop from memory to
