@@ -156,10 +156,24 @@ fn merged(rows: Option<&SdkValue>) -> BTreeMap<String, Found> {
         } else if row.get_bool("stranded") {
             entry.stranded = true;
         } else {
-            entry.published = Some(row.clone());
+            entry.published = Some(own(row));
         }
     }
     found
+}
+
+/// A published `row` without the fields a state has: the caller gives those.
+fn own(row: &SdkValue) -> SdkValue {
+    match row {
+        SdkValue::Map(fields) => {
+            let given = ["state", "op", "blocked_by", "reason", "fix"];
+            let own = fields
+                .iter()
+                .filter(|(key, _)| !given.contains(&key.as_str()));
+            SdkValue::Map(own.cloned().collect())
+        }
+        other => other.clone(),
+    }
 }
 
 /// One image's item and state: `ready` when published (a stale part beside

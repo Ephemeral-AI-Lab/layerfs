@@ -49,7 +49,12 @@ pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io:
             }
         }
         add.extend([flag.to_owned(), quote(&at)]);
-        Some(format!("more: {}", again(call, words, &drop, &add)))
+        // nothing LayerFS gives for a next page holds a control character
+        if add.iter().any(|word| word.contains(char::is_control)) {
+            return None;
+        }
+        let line = again(call, words, &drop, &add);
+        Some(format!("more: {}", output::command(&line)))
     };
     if let Some(line) = next("next_cursor", "--cursor")
         .or_else(|| next("next_line", "--line"))
@@ -58,6 +63,48 @@ pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io:
         output::diagnostic(&line);
     }
     Ok(())
+}
+
+/// `value` of `call` as [`show`] may print it ([`output::printable`]): a
+/// file's own text is left as it is, as `cat` leaves it.
+pub fn printable(call: &Call, mut value: SdkValue) -> SdkValue {
+    let list = match call.name().as_str() {
+        "file.read" => None,
+        "file.grep" => Some("items"),
+        "file.edit" | "file.apply" => Some("changed_lines"),
+        _ if call.family == "file" => return output::printable(value, &[]),
+        _ => return output::printable(value, output::LINES),
+    };
+    let kept: Vec<SdkValue> = (texts(&mut value, list).into_iter())
+        .map(|text| std::mem::replace(text, SdkValue::text("")))
+        .collect();
+    let mut value = output::printable(value, &[]);
+    for (place, text) in texts(&mut value, list).into_iter().zip(kept) {
+        *place = text;
+    }
+    value
+}
+
+/// The `text` of `value`, or of each row of its `list`.
+fn texts<'v>(value: &'v mut SdkValue, list: Option<&str>) -> Vec<&'v mut SdkValue> {
+    fn field<'v>(value: &'v mut SdkValue, name: &str) -> Option<&'v mut SdkValue> {
+        match value {
+            SdkValue::Map(fields) => (fields.iter_mut())
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+    fn text(value: &mut SdkValue) -> Option<&mut SdkValue> {
+        field(value, "text").filter(|text| matches!(text, SdkValue::Text(_)))
+    }
+    let Some(list) = list else {
+        return text(value).into_iter().collect();
+    };
+    match field(value, list) {
+        Some(SdkValue::List(rows)) => (rows.iter_mut()).filter_map(text).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// `printed`, the readable form of any paged `value`, saying `(none on
@@ -73,7 +120,7 @@ pub fn empty_page(printed: String, value: &SdkValue) -> String {
 /// Commits, so a fresh fork has none and its head is the node it was
 /// forked at.
 pub fn since_fork(value: &SdkValue) -> String {
-    let fork = value.get_text("forked_from").unwrap_or_default();
+    let fork = output::one_line(value.get_text("forked_from").unwrap_or_default());
     format!(
         "(none: no Commits since the Branch was forked at {fork}, its head; \
          `commit list <project> main` lists the history before it)\n"
@@ -411,6 +458,7 @@ fn scoped(words: &[String]) -> bool {
 /// it has some: binary, past the 1 MiB a line diff compares, or left out
 /// because the answer was full.
 pub fn no_text_diff(item: &SdkValue, path: &str, scoped: bool) -> String {
+    let path = output::one_line(path);
     let read = format!(
         "compare the two sides with `layerfs file read <project> <branch> {path} --at <commit>`, \
          the Commits `commit diff --detail` names as from and to"
@@ -505,10 +553,14 @@ pub fn exec(value: &SdkValue) -> io::Result<()> {
     }
     for (key, which) in [("stdout_file", "stdout"), ("stderr_file", "stderr")] {
         if let Some(file) = value.get_text(key) {
-            output::diagnostic(&format!(
-                "layerfs: its {which} was cut to the last 1 MiB; all of it is in {file}"
-            ));
+            output::diagnostic(&cut_note(which, file));
         }
     }
     stdout
+}
+
+/// Where the whole of a command's output is when its answer holds the end.
+pub fn cut_note(which: &str, file: &str) -> String {
+    let file = output::one_line(file);
+    format!("layerfs: its {which} was cut to the last 1 MiB; all of it is in {file}")
 }
